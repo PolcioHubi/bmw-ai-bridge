@@ -4150,13 +4150,24 @@ def create_server(
         if is_valid_vin(report["vin"]):
             report["vin_decode"] = ista_kb.decode_vin_offline(report["vin"])
 
-        # Export Markdown + JSON report to exports_dir (always sanitized filename!)
-        cfg.paths.exports_dir.mkdir(parents=True, exist_ok=True)
+        # Export Markdown + JSON report to exports_dir (always sanitized filename; preserve each format independently, #580, #581)
+        export_status: dict[str, str] = {}
+        try:
+            cfg.paths.exports_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as mk_exc:
+            report["warnings"].append(f"Exports directory creation failed: {mk_exc}")
         tag = unique_tag()
         vin_slug = safe_filename_slug(report["vin"] or "UNKNOWN_VIN")
         json_p = cfg.paths.exports_dir / f"health_report_{vin_slug}_{tag}.json"
         md_p = cfg.paths.exports_dir / f"health_report_{vin_slug}_{tag}.md"
-        json_p.write_text(_json(report), encoding="utf-8")
+        try:
+            json_p.write_text(_json(report), encoding="utf-8")
+            report["export_json_path"] = str(json_p)
+            export_status["json"] = "ok"
+        except OSError as j_exc:
+            export_status["json"] = f"error: {j_exc}"
+            report["export_json_error"] = str(j_exc)
+            report["warnings"].append(f"JSON health report export failed: {j_exc}")
 
         vin_display = (
             report["vin"]
@@ -4169,6 +4180,7 @@ def create_server(
             f"- **VIN Verified by ECU:** `{report.get('vin_verified', False)}` (`{report.get('vin_source', 'none')}`)",
             f"- **Interface / IP:** `{interface}` / `{eff_ip or 'auto'}`",
             f"- **KL30 Voltage:** {report.get('voltage_v')} V | **Engine RPM:** {report.get('rpm')}",
+            f"- **Scan Status:** `{report.get('scan_status', 'unknown')}` (coverage: {float(report.get('coverage_ratio') or 0.0):.1%}, complete: `{report.get('dtc_scan_complete', False)}`)",
             f"- **Responding ECUs:** {report.get('responding_ecus', 0)} / {len(targets)} | **DTC Reads OK / Failed:** {report.get('dtc_reads_ok', 0)} / {report.get('dtc_reads_failed', 0)}",
             f"- **Total Faults Found:** {len(report['faults_summary'])}",
             "",
@@ -4198,14 +4210,31 @@ def create_server(
                 md_lines.append(f"- **`{f.get('sgbd', '')}` `{code_disp}`**: {f.get('ecu_text', '')} ({f.get('status', '')}) — ISTA KB: {kb_titles or 'n/a'}")
             if report.get("dtc_reads_failed", 0) > 0:
                 md_lines.append(f"- **WARNING:** FS_LESEN failed on {report['dtc_reads_failed']} additional ECU(s): {report.get('dtc_failed_ecus')}.")
-        md_p.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-        report["export_json_path"] = str(json_p)
-        report["export_md_path"] = str(md_p)
+            # Always disclose partial/incomplete ECU scan in Markdown even when DTCs were found (#579)
+            if report.get("partial_scan") or not report.get("dtc_scan_complete") or report.get("scan_status") != "complete":
+                md_lines.append(
+                    f"- **WARNING (INCOMPLETE SCAN):** `scan_status={report.get('scan_status')}`, "
+                    f"responding={report.get('responding_ecus', 0)}/{len(targets)} "
+                    f"(coverage={float(report.get('coverage_ratio') or 0.0):.1%}); non-responding/unprobed ECUs could still hold faults."
+                )
+        try:
+            md_p.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+            report["export_md_path"] = str(md_p)
+            export_status["markdown"] = "ok"
+        except OSError as md_exc:
+            export_status["markdown"] = f"error: {md_exc}"
+            report["export_md_error"] = str(md_exc)
+            report["warnings"].append(f"Markdown health report export failed: {md_exc}")
+        report["export_status"] = export_status
         if ui_bus is not None:
             rec_fn = getattr(ui_bus, "record_health_snapshot", None)
             if callable(rec_fn):
                 rec_fn(report)
-        safety.write_audit("vehicle_health_report", {"vin": vin_slug, "ok": report["ok"], "fault_count": len(report["faults_summary"])})
+        try:
+            safety.write_audit("vehicle_health_report", {"vin": vin_slug, "ok": report["ok"], "fault_count": len(report["faults_summary"])})
+        except OSError as audit_exc:
+            report["audit_warning"] = f"Audit log write failed (health reports preserved): {audit_exc}"
+            report["warnings"].append(report["audit_warning"])
         return _bounded(report, prefix="health_report")
 
     @mcp.tool(annotations=RO_LIVE_ANN)
@@ -4907,6 +4936,12 @@ def create_server(
             and not aud_scan.budget_exceeded
         )
         if audit["ok"]:
+            if aud_scan.partial_scan or aud_scan.scan_status != "complete":
+                vb.warn(
+                    "scan_completeness",
+                    f"Partial ECU scan during pre-purchase audit: {audit['responding_ecus']}/{audit['probed_ecus']} ECUs responded "
+                    f"(coverage={float(audit.get('coverage_ratio') or 0.0):.1%}, scan_status={audit.get('scan_status')}); non-responding ECUs were not checked.",
+                )
             if sufficient_coverage:
                 vb.ok("cross_ecu_coverage", f"Cross-ECU coverage verified ({audit['responding_ecus']} ECUs, {full_vin17_ecu_count} full-VIN ECUs).")
             else:
@@ -4923,16 +4958,27 @@ def create_server(
         audit["required_checks_total"] = verdict_bundle["required_checks_total"]
         audit["required_checks_ok"] = verdict_bundle["required_checks_ok"]
 
-        cfg.paths.exports_dir.mkdir(parents=True, exist_ok=True)
+        aud_export_status: dict[str, str] = {}
+        try:
+            cfg.paths.exports_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as mk_exc:
+            audit["warnings"].append(f"Exports directory creation failed: {mk_exc}")
         tag = unique_tag()
         vin_slug = safe_filename_slug(audit["vin"] or "UNKNOWN_VIN")
         json_p = cfg.paths.exports_dir / f"pre_purchase_audit_{vin_slug}_{tag}.json"
         md_p = cfg.paths.exports_dir / f"pre_purchase_audit_{vin_slug}_{tag}.md"
-        json_p.write_text(_json(audit), encoding="utf-8")
+        try:
+            json_p.write_text(_json(audit), encoding="utf-8")
+            audit["export_json_path"] = str(json_p)
+            aud_export_status["json"] = "ok"
+        except OSError as j_exc:
+            aud_export_status["json"] = f"error: {j_exc}"
+            audit["warnings"].append(f"Pre-purchase JSON export failed: {j_exc}")
         md_lines = [
             f"# BMW Pre-Purchase Forensic Audit — {vin_slug}",
             f"- **Verdict:** `{audit['verdict']}`",
             f"- **Timestamp (UTC):** {audit['created_utc']}",
+            f"- **ECU Scan Status:** `{audit.get('scan_status', 'unknown')}` ({audit.get('responding_ecus', 0)}/{audit.get('probed_ecus', 0)} ECUs, coverage {float(audit.get('coverage_ratio') or 0.0):.1%})",
             f"- **Odometer Sources:** {audit['odometer_sources'] or 'N/A'}",
             f"- **Engine Operating Hours:** {audit['operating_hours']} h | **Implied Avg Speed:** {audit['implied_avg_speed_kmh']} km/h",
             f"- **Cross-ECU VINs:** {audit['ecu_vins'] or 'N/A'}",
@@ -4946,10 +4992,19 @@ def create_server(
             "## DTC Counts by ECU",
             *(f"- `{k}`: {v}" for k, v in audit["dtc_counts_by_ecu"].items()),
         ]
-        md_p.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-        audit["export_json_path"] = str(json_p)
-        audit["export_md_path"] = str(md_p)
-        safety.write_audit("vehicle_pre_purchase_audit", {"vin": vin_slug, "verdict": audit["verdict"], "red_flags": len(audit["red_flags"])})
+        try:
+            md_p.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+            audit["export_md_path"] = str(md_p)
+            aud_export_status["markdown"] = "ok"
+        except OSError as md_exc:
+            aud_export_status["markdown"] = f"error: {md_exc}"
+            audit["warnings"].append(f"Pre-purchase Markdown export failed: {md_exc}")
+        audit["export_status"] = aud_export_status
+        try:
+            safety.write_audit("vehicle_pre_purchase_audit", {"vin": vin_slug, "verdict": audit["verdict"], "red_flags": len(audit["red_flags"])})
+        except OSError as audit_exc:
+            audit["audit_warning"] = f"Audit log write failed (pre-purchase reports preserved): {audit_exc}"
+            audit["warnings"].append(audit["audit_warning"])
         return _bounded(audit, prefix="pre_purchase_audit")
 
     # =========================================================================
@@ -11503,6 +11558,7 @@ def create_server(
         )
         total_reads = sum(len(snap.get("readings") or {}) for snap in rows)
         failed_reads = total_reads - ok_reads
+        inline_rows = list(rows[:cap])
         tel_payload: dict[str, Any] = {
             "ok": (not aborted_unresolved) and (not budget_exceeded) and total_reads > 0 and ok_reads == total_reads,
             "partial_ok": (not aborted_unresolved) and ((0 < ok_reads < total_reads) or (budget_exceeded and ok_reads > 0)),
@@ -11515,18 +11571,13 @@ def create_server(
             "preset": preset or None,
             "sgbd": sgbd or None,
             "samples": len(rows),
-            "returned_samples": min(len(rows), cap),
-            "omitted_samples": max(0, len(rows) - cap),
-            "truncated": len(rows) > cap,
+            "returned_samples": len(inline_rows),
+            "omitted_samples": max(0, len(rows) - len(inline_rows)),
+            "truncated": len(rows) > len(inline_rows),
             "export_path": export_path,
             "latest_sample": rows[-1] if rows else None,
-            "data": rows[:cap],
+            "data": inline_rows,
         }
-        if len(rows) > cap and not save_export:
-            tel_payload["truncation_note"] = (
-                f"{len(rows) - cap} additional sample(s) omitted due to inline_limit={cap} with save_export=False; "
-                "set save_export=True or raise inline_limit to retain all samples."
-            )
         if budget_exceeded:
             tel_payload["error_code"] = "ERR_LEASE_BUDGET_EXCEEDED"
             tel_payload["error"] = f"Telemetry sampling exceeded the {lease_budget_s:.0f}s vehicle bus lease budget ({elapsed_lease_s:.1f}s)."
@@ -11534,11 +11585,31 @@ def create_server(
             tel_payload["bus_latched_unresolved"] = True
             tel_payload["execution_state"] = "UNKNOWN"
             tel_payload["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+        # Trim inline_rows to fit UTF-8 MCP budget BEFORE json_bounded so returned_samples/omitted_samples stay accurate (#582)
+        tel_budget = 60_000
+        while inline_rows and len(_json(tel_payload).encode("utf-8")) > tel_budget:
+            inline_rows.pop()
+            tel_payload["data"] = inline_rows
+            tel_payload["returned_samples"] = len(inline_rows)
+            tel_payload["omitted_samples"] = max(0, len(rows) - len(inline_rows))
+            tel_payload["truncated"] = len(rows) > len(inline_rows)
+        if not inline_rows and len(_json(tel_payload).encode("utf-8")) > tel_budget:
+            tel_payload["latest_sample"] = None
+            tel_payload["returned_samples"] = 0
+            tel_payload["omitted_samples"] = len(rows)
+            tel_payload["truncated"] = len(rows) > 0
+        if tel_payload["omitted_samples"] > 0 and not save_export:
+            tel_payload["truncation_note"] = (
+                f"{tel_payload['omitted_samples']} additional sample(s) omitted due to inline_limit/response budget with save_export=False; "
+                "set save_export=True or raise inline_limit to retain all samples."
+            )
+        # Reuse existing export_path instead of writing a duplicate telemetry_*.json overflow file (#583)
         return json_bounded(
             tel_payload,
-            exports_dir=cfg.paths.exports_dir if save_export else None,
+            exports_dir=cfg.paths.exports_dir if (save_export and not export_path) else None,
             spill_prefix="telemetry",
-            write_overflow_file=bool(save_export),
+            write_overflow_file=bool(save_export and not export_path),
+            existing_export_path=export_path,
         )
 
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)

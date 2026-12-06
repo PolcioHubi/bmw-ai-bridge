@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import json
 import math
+import os
 import re
 import time
 import uuid
@@ -844,21 +845,35 @@ def json_bounded(
     max_bytes: int = 80_000,
     spill_prefix: str = "mcp_output",
     write_overflow_file: bool = True,
+    existing_export_path: str = "",
 ) -> str:
     """Serializes to JSON and spills oversized payloads (> max_bytes) cleanly to exports_dir."""
+    if int(max_bytes) < 64:
+        raise ValueError(f"max_bytes must be >= 64 to fit minimal JSON envelope, got {max_bytes}")
     txt = json_dumps(data)
-    if len(txt.encode("utf-8")) <= max_bytes or (exports_dir is None and write_overflow_file):
+    if len(txt.encode("utf-8")) <= max_bytes or (exports_dir is None and write_overflow_file and not existing_export_path):
         return txt
-    spill_path_str = ""
+    spill_path_str = existing_export_path or ""
     export_err = ""
-    if write_overflow_file and exports_dir is not None:
+    if not spill_path_str and write_overflow_file and exports_dir is not None:
+        tmp_path: Path | None = None
         try:
             exports_dir.mkdir(parents=True, exist_ok=True)
-            spill_path = exports_dir / f"{safe_filename_slug(spill_prefix)}_{unique_tag()}.json"
-            spill_path.write_text(txt, encoding="utf-8")
+            tag = unique_tag()
+            spill_path = exports_dir / f"{safe_filename_slug(spill_prefix)}_{tag}.json"
+            tmp_path = exports_dir / f".{safe_filename_slug(spill_prefix)}_{tag}.json.tmp"
+            # Atomic temp-file write so disk-full/interrupted writes never leave corrupt JSON in exports_dir (#584)
+            tmp_path.write_text(txt, encoding="utf-8")
+            os.replace(tmp_path, spill_path)
+            tmp_path = None
             spill_path_str = str(spill_path)
         except OSError as exc:
             export_err = f"{type(exc).__name__}: {exc}"
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     summary: dict[str, Any] = {
         "ok": data.get("ok", True) if isinstance(data, dict) else True,
         "truncated": True,
@@ -876,11 +891,26 @@ def json_bounded(
     }
     if export_err:
         summary["export_error"] = export_err
+    # Always preserve critical error metadata BEFORE data preview keys even under tight max_bytes (#585)
+    priority_err_keys = ("error_code", "error", "remediation", "blocked_by_safety")
     if isinstance(data, dict):
+        for ek in priority_err_keys:
+            if ek in data and ek not in summary:
+                ev = data[ek]
+                if isinstance(ev, str) and len(ev) > 220:
+                    ev = ev[:220] + "..."
+                summary[ek] = ev
+                if len(json_dumps(summary).encode("utf-8")) > max_bytes:
+                    if isinstance(ev, str) and len(ev) > 64:
+                        summary[ek] = ev[:64] + "..."
+                        if len(json_dumps(summary).encode("utf-8")) > max_bytes:
+                            del summary[ek]
+                    else:
+                        del summary[ek]
         omitted_keys: list[str] = []
         base_overhead = len(json_dumps(summary).encode("utf-8"))
         # Reserve room for omitted_keys metadata so final UTF-8 size strictly respects max_bytes
-        budget_limit = max(0, max_bytes - 256)
+        budget_limit = max(0, max_bytes - min(256, max_bytes // 4))
         for k, v in data.items():
             if k in summary:
                 continue
@@ -957,10 +987,15 @@ def json_bounded(
         "full_output_bytes": summary["full_output_bytes"],
         "full_output_path": summary["full_output_path"],
     }
+    for ek in ("error_code", "error", "export_error"):
+        if ek in summary:
+            minimal[ek] = summary[ek]
     compact = json.dumps(minimal, separators=(",", ":"), ensure_ascii=False, default=str)
     if len(compact.encode("utf-8")) <= max_bytes:
         return compact
     tiny_obj: dict[str, Any] = {"ok": summary.get("ok", True), "truncated": True}
+    if "error_code" in summary:
+        tiny_obj["error_code"] = summary["error_code"]
     if summary.get("full_output_path"):
         tiny_obj["full_output_name"] = Path(str(summary["full_output_path"])).name
     tiny = json.dumps(tiny_obj, separators=(",", ":"), ensure_ascii=False)

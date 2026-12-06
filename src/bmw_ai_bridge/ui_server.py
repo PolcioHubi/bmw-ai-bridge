@@ -471,7 +471,7 @@ def _scan_exports(exports_dir: Path, limit: int = 40) -> list[dict[str, Any]]:
             try:
                 if p.is_symlink() or not p.is_file():
                     continue
-                if p.suffix.lower() not in (".json", ".xml", ".txt", ".tsv", ".log", ".csv", ".svg"):
+                if p.suffix.lower() not in (".json", ".xml", ".txt", ".tsv", ".log", ".csv", ".svg", ".md"):
                     continue
                 st = p.stat()
                 rel = p.resolve().relative_to(base_resolved).as_posix()
@@ -482,16 +482,17 @@ def _scan_exports(exports_dir: Path, limit: int = 40) -> list[dict[str, Any]]:
         for mtime_v, size_v, p, rel in scored[:limit]:
             kind = "export"
             low = p.name.lower()
-            if "diff" in low:
-                kind = "diff"
-            elif "svt" in low:
-                kind = "svt"
-            elif "fa" in low:
-                kind = "fa"
-            elif "health" in low or "dtc" in low or "audit" in low:
-                kind = "health"
-            elif "telemetry" in low:
+            ext = p.suffix.lower()
+            if "telemetry" in low:
                 kind = "telemetry"
+            elif "diff" in low:
+                kind = "diff"
+            elif ext == ".xml" and "svt" in low:
+                kind = "svt"
+            elif ext == ".xml" and (low == "fa.xml" or low.startswith(("fa_", "fa-")) or "_fa_" in low or "_fa." in low or "-fa." in low):
+                kind = "fa"
+            elif "health" in low or "dtc" in low or "audit" in low or ext == ".md":
+                kind = "health"
             rows.append({
                 "name": p.name,
                 "rel": rel,
@@ -893,6 +894,7 @@ def create_ui_app(
 
             latest_svt: dict[str, Any] | None = None
             svt_candidates: list[tuple[float, str, Path]] = []
+            max_svt_bytes = 512_000
             for b in backups:
                 if b.get("svt_rel"):
                     sp = _safe_resolve_under(cfg.paths.backups_dir, b["svt_rel"])
@@ -900,16 +902,25 @@ def create_ui_app(
                         mt_s = _safe_path_mtime(sp)
                         if mt_s is not None:
                             svt_candidates.append((mt_s, f"backups/{b['svt_rel']}", sp))
-            for ex in exports:
-                if ex.get("kind") == "svt":
-                    sp = _safe_resolve_under(cfg.paths.exports_dir, ex["rel"])
-                    if sp and sp.is_file():
+            # Scan exports_dir directly for XML SVT files so newer JSON exports cannot evict the latest SVT (#591)
+            if cfg.paths.exports_dir.is_dir():
+                exp_res = cfg.paths.exports_dir.resolve()
+                for sp in cfg.paths.exports_dir.rglob("*.xml"):
+                    try:
+                        if sp.is_symlink() or not sp.is_file():
+                            continue
                         mt_s = _safe_path_mtime(sp)
                         if mt_s is not None:
-                            svt_candidates.append((mt_s, f"exports/{ex['rel']}", sp))
+                            rel_s = sp.resolve().relative_to(exp_res).as_posix()
+                            svt_candidates.append((mt_s, f"exports/{rel_s}", sp))
+                    except (OSError, ValueError):
+                        continue
             svt_candidates.sort(key=lambda item: item[0], reverse=True)
             for _mt_s, src_lbl, sp in svt_candidates:
                 try:
+                    # Enforce same 512 KB read budget as /api/esys/file preview (#590)
+                    if sp.stat().st_size > max_svt_bytes:
+                        continue
                     cand_svt = describe_svt_xml(sp)
                     if cand_svt.get("ok") and cand_svt.get("ecus"):
                         latest_svt = {"source": src_lbl, **cand_svt}
@@ -963,7 +974,7 @@ def create_ui_app(
         if target is None or not target.is_file():
             return JSONResponse({"ok": False, "error_code": "ERR_NOT_FOUND", "error": "File not found or path disallowed"}, status_code=404)
         ext = target.suffix.lower()
-        if ext not in (".json", ".xml", ".txt", ".tsv", ".log", ".csv", ".svg"):
+        if ext not in (".json", ".xml", ".txt", ".tsv", ".log", ".csv", ".svg", ".md"):
             return JSONResponse({"ok": False, "error_code": "ERR_SAFETY_BLOCKED", "error": f"Preview disallowed for extension '{ext}'"}, status_code=403)
         def _read_preview() -> tuple[int, bool, str, Any, Any]:
             st_size = target.stat().st_size
@@ -971,7 +982,25 @@ def create_ui_app(
                 head = fh.read(512_001)
             trunc = len(head) > 512_000 or st_size > 512_000
             raw_slice = head[:512_000]
-            if trunc and raw_slice:
+            # Detect UTF-16 & UTF-8 BOM before decoding so JSON with BOM parses cleanly (#592)
+            if raw_slice.startswith((b"\xff\xfe", b"\xfe\xff")):
+                if trunc and len(raw_slice) % 2 == 1:
+                    raw_slice = raw_slice[:-1]
+                txt = raw_slice.decode("utf-16", errors="replace")
+            elif raw_slice.startswith(b"\xef\xbb\xbf"):
+                body = raw_slice[3:]
+                if trunc and body:
+                    for trim_n in range(min(4, len(body))):
+                        try:
+                            txt = (body[:-trim_n] if trim_n else body).decode("utf-8")
+                            break
+                        except UnicodeDecodeError:
+                            continue
+                    else:
+                        txt = body.decode("utf-8", errors="replace")
+                else:
+                    txt = body.decode("utf-8", errors="replace")
+            elif trunc and raw_slice:
                 # Trim incomplete trailing UTF-8 multibyte sequence so Polish/Unicode chars at 512 KB boundary aren't garbled (#382)
                 for trim_n in range(min(4, len(raw_slice))):
                     try:
@@ -983,23 +1012,34 @@ def create_ui_app(
                     txt = raw_slice.decode("utf-8", errors="replace")
             else:
                 txt = raw_slice.decode("utf-8", errors="replace")
+            # Sanitize any lone Unicode surrogates so UTF-8 HTTP serialization never fails with 500 (#593)
+            txt = txt.encode("utf-8", errors="replace").decode("utf-8")
             p_json: Any = None
             svt_d: Any = None
             if ext == ".json" and not trunc:
                 try:
                     cand_j = json.loads(txt)
-                    json.dumps(cand_j, allow_nan=False)
+                    # Reject NaN/Infinity AND lone surrogates that cannot be UTF-8 serialized (#593)
+                    json.dumps(cand_j, allow_nan=False, ensure_ascii=False).encode("utf-8")
                     p_json = cand_j
                 except Exception:
                     p_json = None
-            elif ext == ".xml" and not trunc and "svt" in target.name.lower():
+            elif ext == ".xml" and not trunc:
+                # Detect SVT XML by document root rather than filename (#589)
                 try:
                     svt_d = describe_svt_xml(target)
                 except Exception:
                     svt_d = None
             return st_size, trunc, txt, p_json, svt_d
 
-        size_bytes, truncated, text, parsed_json, svt_described = await asyncio.to_thread(_read_preview)
+        try:
+            size_bytes, truncated, text, parsed_json, svt_described = await asyncio.to_thread(_read_preview)
+        except OSError as exc:
+            status_c = 403 if isinstance(exc, PermissionError) else (404 if isinstance(exc, FileNotFoundError) else 500)
+            return JSONResponse(
+                {"ok": False, "error_code": "ERR_FILE_READ_FAILED", "error": f"Failed to read file '{rel}': {exc}"},
+                status_code=status_c,
+            )
         return JSONResponse({
             "ok": True,
             "scope": scope,
