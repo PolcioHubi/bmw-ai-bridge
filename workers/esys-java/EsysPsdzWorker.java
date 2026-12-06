@@ -1900,6 +1900,8 @@ public final class EsysPsdzWorker {
                 if (t.length() - 1 > uBits) {
                     return true;
                 }
+            } else if (t.matches("^[0-9a-fA-F]+$") && t.length() > uHexChars) {
+                return true;
             }
             try {
                 BigInteger bi = parseMaskBigIntStrict(t);
@@ -3130,8 +3132,24 @@ public final class EsysPsdzWorker {
                             coveredMask[start] |= (mask & 0xFF);
                         } else {
                             int lim = Math.min(end, commonLen - 1);
-                            for (int bi = start; bi <= lim; bi++) {
-                                coveredMask[bi] = 0xFF;
+                            int spanBytes = end - start + 1;
+                            if (isExplicitMultiByteMask(maskBin, mask, 1) && maskBin != null && !maskBin.isBlank()) {
+                                try {
+                                    BigInteger mb = parseMaskBigIntStrict(maskBin);
+                                    for (int bi = start; bi <= lim; bi++) {
+                                        int shift = (spanBytes - 1 - (bi - start)) * 8;
+                                        int byteMask = shift >= 0 ? mb.shiftRight(shift).intValue() & 0xFF : 0xFF;
+                                        coveredMask[bi] |= byteMask;
+                                    }
+                                } catch (IllegalArgumentException ignored) {
+                                    for (int bi = start; bi <= lim; bi++) {
+                                        coveredMask[bi] = 0xFF;
+                                    }
+                                }
+                            } else {
+                                for (int bi = start; bi <= lim; bi++) {
+                                    coveredMask[bi] = 0xFF;
+                                }
                             }
                         }
                     }
@@ -5362,7 +5380,12 @@ public final class EsysPsdzWorker {
         if (isAdvancedCodingNcd(ncdsA[0]) || isAdvancedCodingNcd(ncdsB[0])) {
             Map<String, Object> fdlDiff = tryDiffAdvancedCodingViaFdl(ncdsA[0], ncdsB[0], sgbmId, didFilter);
             Map<String, Object> advOut = new LinkedHashMap<>();
-            advOut.put("ok", true);
+            boolean filterMatched = fdlDiff == null || !Boolean.FALSE.equals(fdlDiff.get("filter_matched"));
+            advOut.put("ok", filterMatched);
+            if (!filterMatched) {
+                advOut.put("filter_matched", false);
+                advOut.put("error", fdlDiff.get("error") != null ? fdlDiff.get("error") : ("did_filter '" + didFilter + "' matched 0 groups in advanced coding diff."));
+            }
             advOut.put("caf", sgbmId.toString());
             advOut.put("coding_mode", fdlDiff != null ? fdlDiff.get("coding_mode") : "advanced");
             advOut.put("fa_a", summarizeFa(faA, rawVinA));
@@ -8715,9 +8738,15 @@ public final class EsysPsdzWorker {
                 fm.put("start", start);
                 fm.put("end", end);
                 fm.put("mask", mask);
-                fm.put("mask_hex", maskBi != null ? formatMaskHexBig(maskBi, isWordCaf ? 4 : 2) : formatMaskHex(null, mask));
+                int unitBits = isWordCaf ? 16 : 8;
+                int unitHex = isWordCaf ? 4 : 2;
+                int effMaskBits = (end > start && maskStr != null && !maskStr.isBlank() && isExplicitMultiByteMask(maskStr, mask, isWordCaf ? 2 : 1))
+                    ? (end - start + 1) * unitBits
+                    : unitBits;
+                int effMaskHex = effMaskBits / 4;
+                fm.put("mask_hex", maskBi != null ? formatMaskHexBig(maskBi, Math.max(unitHex, effMaskHex)) : formatMaskHex(null, mask));
                 if (maskBi != null && !maskInvalid) {
-                    fm.put("mask_bin", formatMaskBin(maskBi, isWordCaf ? 16 : 8));
+                    fm.put("mask_bin", formatMaskBin(maskBi, effMaskBits));
                 }
                 if (maskInvalid) fm.put("mask_invalid", true);
                 if (sizeKind != null) fm.put("size", sizeKind);
@@ -8919,22 +8948,22 @@ public final class EsysPsdzWorker {
         }
 
         Element faEl = findFirstByLocalName(doc.getDocumentElement(), "fa");
-        if (faEl == null) {
-            throw new IllegalArgumentException("No <fa> element found in FA XML");
-        }
-
-        try {
-            FA fromEl = new FA();
-            fromEl.parseXML(faEl);
-            if (fromEl.isValid()) {
-                return fromEl;
+        Element stdEl = null;
+        if (faEl != null) {
+            try {
+                FA fromEl = new FA();
+                fromEl.parseXML(faEl);
+                if (fromEl.isValid()) {
+                    return fromEl;
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
+            stdEl = findFirstByLocalName(faEl, "standardFA");
+        } else if ("standardFA".equalsIgnoreCase(rootLocal)) {
+            stdEl = doc.getDocumentElement();
         }
-
-        Element stdEl = findFirstByLocalName(faEl, "standardFA");
         if (stdEl == null) {
-            throw new IllegalArgumentException("No <standardFA> element found inside <fa>");
+            throw new IllegalArgumentException("No <fa> or <standardFA> element found in FA XML");
         }
         FA fa = new FA();
         fa.setVersion(parseIntSafe(stdEl.getAttribute("faVersion"), 3));

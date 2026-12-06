@@ -1725,7 +1725,7 @@ namespace BmwIstaBridge
                         var parsed = ParseTestAutomationResult(configuredResultDir, runStartedUtc);
                         result["parsed_results"] = parsed;
                         string pStatus = parsed.ContainsKey("status") && parsed["status"] != null ? parsed["status"].ToString() : "";
-                        if (pStatus == "error" || pStatus == "parse_error" || pStatus == "empty" || pStatus == "unparsed_files_only")
+                        if (pStatus == "error" || pStatus == "parse_error" || pStatus == "empty" || pStatus == "unparsed_files_only" || pStatus == "cancelled" || pStatus == "incomplete")
                         {
                             result["ok"] = false;
                             if (!result.ContainsKey("error"))
@@ -2600,7 +2600,7 @@ namespace BmwIstaBridge
                     }
                     else if (int.TryParse(kv.Value.ToString(), out int errCnt))
                     {
-                        if (errCnt > 0) acc.HasErrors = true;
+                        if (errCnt != 0) acc.HasErrors = true;
                     }
                     else if (TryAsJsonSequence(kv.Value, out var errSeq))
                     {

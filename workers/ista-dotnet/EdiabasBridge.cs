@@ -2061,10 +2061,20 @@ namespace BmwIstaBridge
                 {
                     lock (_prgCacheLock)
                     {
-                        if (_prgDecodeCacheBytes + entryBytes > MaxPrgDecodeCacheBytes)
+                        long oldBytes = 0;
+                        if (_prgDecodeCache.TryGetValue(prgPath, out var oldEntry) && oldEntry != null)
+                        {
+                            oldBytes = (long)(oldEntry.DecodedBytes != null ? oldEntry.DecodedBytes.Length : 0)
+                                + (long)(oldEntry.DecodedText != null ? oldEntry.DecodedText.Length : 0) * 2L;
+                        }
+                        if (_prgDecodeCacheBytes - oldBytes + entryBytes > MaxPrgDecodeCacheBytes)
                         {
                             _prgDecodeCache.Clear();
                             _prgDecodeCacheBytes = 0;
+                        }
+                        else
+                        {
+                            _prgDecodeCacheBytes = Math.Max(0, _prgDecodeCacheBytes - oldBytes);
                         }
                         _prgDecodeCache[prgPath] = entry;
                         _prgDecodeCacheBytes += entryBytes;
