@@ -321,7 +321,17 @@ def validate_fa_svt_vin_binding(
     cur_fa_vin = ""
     if fa_xml_path:
         fa_p = Path(fa_xml_path)
-        fa_vins = extract_fa_xml_vins(fa_p)
+        try:
+            fa_root = ET.parse(fa_p).getroot()
+        except (ET.ParseError, OSError, UnicodeError) as exc:
+            return "", {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_ARTIFACT_UNREADABLE",
+                "error": f"FA XML ({fa_p.name}) could not be parsed ({type(exc).__name__}: {exc}); refusing {op_label}.",
+                "target_vin": tgt_vin,
+            }
+        fa_vins = extract_fa_xml_vins(fa_root)
         if len(fa_vins) > 1:
             return "", {
                 "ok": False,
@@ -360,7 +370,17 @@ def validate_fa_svt_vin_binding(
         svt_p = Path(svt_item)
         if not svt_p.is_file():
             continue
-        svt_vins = extract_svt_xml_vins(svt_p)
+        try:
+            svt_root = ET.parse(svt_p).getroot()
+        except (ET.ParseError, OSError, UnicodeError) as exc:
+            return cur_fa_vin, {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_ARTIFACT_UNREADABLE",
+                "error": f"SVT XML ({svt_p.name}) could not be parsed ({type(exc).__name__}: {exc}); refusing {op_label}.",
+                "target_vin": tgt_vin,
+            }
+        svt_vins = extract_svt_xml_vins(svt_root)
         if tgt_vin and is_valid_vin(tgt_vin):
             svt_err = svt_vins_match_target(svt_vins, tgt_vin)
             if svt_err:

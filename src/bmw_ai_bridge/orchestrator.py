@@ -952,10 +952,20 @@ class ExecutionOrchestrator:
                         spec.blocked_message or f"SafetyGate preflight failed during dry-run for '{spec.op}'; no executable plan_hash was registered.",
                     )
                 if unresolved_dry or timed_out_dry:
+                    self.arbiter.mark_unresolved_operation(
+                        owner=spec.bus_owner,
+                        operation=f"{spec.op}:dry_run",
+                        reason=f"Dry-run for '{spec.op}' ended in unresolved/timed-out state ({unresolved_dry or 'timed_out'}).",
+                        vin=ctx.vin,
+                        pid=res.get("pid") if isinstance(res.get("pid"), int) else None,
+                        process_name=str(res.get("process_name") or ""),
+                    )
+                    res["bus_latched_unresolved"] = True
+                    res["execution_state"] = "UNKNOWN"
                     res.setdefault("error_code", "ERR_DRY_RUN_UNRESOLVED")
                     res.setdefault(
                         "error",
-                        f"Dry-run for '{spec.op}' timed out or ended in an unresolved state ({unresolved_dry or 'timed_out'}); no executable plan_hash was registered.",
+                        f"Dry-run for '{spec.op}' timed out or ended in an unresolved state ({unresolved_dry or 'timed_out'}); no executable plan_hash was registered and bus is latched.",
                     )
                 nested_only = [s for s in failed_steps if s != "root"]
                 if nested_only:

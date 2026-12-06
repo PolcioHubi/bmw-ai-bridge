@@ -201,11 +201,12 @@ class SafetyConfig:
                 raise ValueError(f"safety.{bname} must be a boolean (true/false), got {bval!r}")
         if not isinstance(self.bus_mutex_name, str) or not self.bus_mutex_name.strip():
             raise ValueError("safety.bus_mutex_name must be a non-empty string (cannot disable cross-process bus mutex)")
+        self.bus_mutex_name = self.bus_mutex_name.strip()
         if not isinstance(self.bus_state_file, str):
             raise ValueError(f"safety.bus_state_file must be a string, got {self.bus_state_file!r}")
 
-        if isinstance(self.protect_dme_addresses_hex, str):
-            raise ValueError("safety.protect_dme_addresses_hex must be a list of hex ECU addresses, not a string")
+        if self.protect_dme_addresses_hex is not None and not isinstance(self.protect_dme_addresses_hex, (list, tuple, set)):
+            raise ValueError("safety.protect_dme_addresses_hex must be a list of hex ECU addresses")
         for fname, lo, hi in (
             ("min_voltage_coding_v", 11.5, 15.8),
             ("min_voltage_flash_v", 12.5, 15.8),

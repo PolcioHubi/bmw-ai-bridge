@@ -945,7 +945,16 @@ class VehicleBusArbiter:
                     return None
                 # Keep any existing sticky _state_corrupt_error intact (deleting a corrupt file must NOT unlock the bus!)
                 return {}
-            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+            text = ""
+            for attempt in range(5):
+                try:
+                    text = self._state_file.read_text(encoding="utf-8")
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+            raw = json.loads(text)
             if not isinstance(raw, dict):
                 self._state_corrupt_error = f"Shared bus state '{self._state_file}' has non-object JSON root."
                 return None
@@ -1389,6 +1398,10 @@ class VehicleBusArbiter:
                         # Skip generic non-executable labels that don't end with .exe
                         if not chk_img.lower().endswith(".exe"):
                             continue
+                        # java.exe / javaw.exe are checked specifically for E-Sys/PSdZ via _has_live_esys_java_process below
+                        # to avoid self-deadlocking against unrelated Java processes on the workstation.
+                        if chk_img.lower() in ("java.exe", "javaw.exe"):
+                            continue
                         if chk_img.lower() == "bmwistabridge.exe":
                             # Avoid self-deadlocking against this MCP process's own idle persistent BmwIstaBridge.exe
                             # (any detached hung instance from this process is already enforced via _check_known_detached_workers()).
@@ -1612,6 +1625,17 @@ class VehicleBusArbiter:
                         for sd in (rec_src.get("stage_dirs") or []):
                             if sd and str(sd) not in stage_dirs_to_clean:
                                 stage_dirs_to_clean.append(str(sd))
+                # Clear OS kernel unresolved event FIRST before mutating bus_state.json so ERR_PERMISSION_DENIED
+                # leaves on-disk state and sticky error flags completely intact.
+                if not self._os_mutex.clear_unresolved():
+                    return {
+                        "ok": False,
+                        "error_code": "ERR_PERMISSION_DENIED",
+                        "error": (
+                            f"Access denied clearing OS kernel unresolved event '{self._os_mutex._unresolved_event_name}'. "
+                            "Only the owning user account or an Administrator can clear an active cross-session unresolved bus lock."
+                        ),
+                    }
                 self._cleared_latch_nonces = self._cleared_latch_nonces[-32:]
                 self._unresolved_operation = None
                 self._state_corrupt_error = ""
@@ -1625,28 +1649,12 @@ class VehicleBusArbiter:
                         self._state_corrupt_error = prev_corrupt
                     if not self._persist_failure_error:
                         self._persist_failure_error = prev_persist
+                    self._os_mutex.signal_unresolved()
                     return {
                         "ok": False,
                         "error_code": "ERR_BUS_STATE_UNWRITABLE",
                         "error": err_msg,
                     }
-            if not self._os_mutex.clear_unresolved():
-                # Restore full latch / corrupt / persist / abandoned state on disk & memory if kernel event could not be cleared
-                with self._lock:
-                    self._unresolved_operation = prev_unres if prev_unres is not None else (dict(cur) if (abandoned and cur and cur.get("active")) else None)
-                    self._state_corrupt_error = prev_corrupt
-                    self._persist_failure_error = prev_persist
-                    self._cleared_latch_nonces = prev_nonces
-                    if self._unresolved_operation is not None:
-                        self._write_shared_state(critical=False)
-                return {
-                    "ok": False,
-                    "error_code": "ERR_PERMISSION_DENIED",
-                    "error": (
-                        f"Access denied clearing OS kernel unresolved event '{self._os_mutex._unresolved_event_name}'. "
-                        "Only the owning user account or an Administrator can clear an active cross-session unresolved bus lock."
-                    ),
-                }
             # Clean up any deferred staging directories preserved for detached workers (strictly inside tempdir/bmw_verified_*)
             tmp_root = Path(tempfile.gettempdir()).resolve()
             for sd_raw in stage_dirs_to_clean:
