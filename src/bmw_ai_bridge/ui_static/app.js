@@ -320,9 +320,14 @@
     $("#ai-call-count").textContent = L(`${callsN} wywołań`, `${callsN} calls`);
 
     const dmes = (scfg.protected_dme_addresses || ["0x12", "0x13"]).join(" / ");
-    $("#hero-dme-lock").textContent = scfg.dme_protection_enabled
-      ? L(`DME ${dmes} chronione`, `DME ${dmes} protected`)
-      : L("Ochrona DME wyłączona", "DME protection disabled");
+    const dmeLockEl = $("#hero-dme-lock");
+    if (scfg.dme_protection_enabled) {
+      dmeLockEl.textContent = L(`DME ${dmes} chronione`, `DME ${dmes} protected`);
+      dmeLockEl.className = "tag tag-danger mono";
+    } else {
+      dmeLockEl.textContent = L("DME: pełny dostęp (odblokowane)", "DME: full access (unlocked)");
+      dmeLockEl.className = "tag tag-ok mono";
+    }
 
     const planBadge = $("#ai-plan-badge");
     if (ai.pending_plan_hash_prefix) {
@@ -577,7 +582,12 @@
     $("#arbiter-details").innerHTML = renderKvTable(arbRows);
 
     const safRows = [
-      ["Ochrona DME / DDE", scfg.dme_protection_enabled ? `Aktywna (${(scfg.protected_dme_addresses || []).join(", ")})` : "Wyłączona"],
+      [
+        L("Ochrona DME / DDE", "DME / DDE protection"),
+        scfg.dme_protection_enabled
+          ? L(`Aktywna (${(scfg.protected_dme_addresses || []).join(", ")})`, `Active (${(scfg.protected_dme_addresses || []).join(", ")})`)
+          : L("Wyłączona — pełny dostęp", "Disabled — full access"),
+      ],
       ["Minimalne napięcie (kodowanie)", `${scfg.min_voltage_coding_v ?? 12.2} V`],
       ["Minimalne napięcie (flash)", `${scfg.min_voltage_flash_v ?? 13.2} V`],
       ["Wymagany Golden Backup", scfg.require_golden_backup ? "Tak" : "Nie"],

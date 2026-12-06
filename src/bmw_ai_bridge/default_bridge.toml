@@ -23,6 +23,7 @@ default_language = "ENGB"
 min_voltage_coding_v = 12.2
 min_voltage_flash_v = 13.2
 require_engine_off = true
+protect_dme = true
 protect_dme_address_hex = "12"
 protect_dme_addresses_hex = ["12", "13"]
 require_golden_backup = true
