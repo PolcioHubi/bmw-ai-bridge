@@ -3785,9 +3785,13 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
             SafetyGate(cfg_s).sign_backup_manifest(m_nf)
             (b_nf / "golden_manifest.json").write_text(json.dumps(m_nf), encoding="utf-8")
             rb_nf = json.loads(tools["vehicle_backups_manage"].fn(action="rollback_plan", vin=vin, backup_dir=str(b_nf)))
-            assert rb_nf["ok"] is True, rb_nf
-            assert not any(s["action"].startswith("restore_vo_coding_") for s in rb_nf["rollback_steps"]), rb_nf
-            assert rb_nf.get("warnings"), rb_nf
+            if label == "ecu_no_addr":
+                # #008 [P1]: SVT with empty <ecu/> and no diagnostic address MUST be rejected by backup verification
+                assert rb_nf["ok"] is False, rb_nf
+            else:
+                assert rb_nf["ok"] is True, rb_nf
+                assert not any(s["action"].startswith("restore_vo_coding_") for s in rb_nf["rollback_steps"]), rb_nf
+                assert rb_nf.get("warnings"), rb_nf
 
         # 6. Diesel operating_hours does NOT treat ambiguous unit 'm' (meters) as minutes (/60)
         def _fake_audit_m(cmd, params=None, timeout=None):
@@ -4755,7 +4759,7 @@ def test_wave7_p1_p2_audit_regressions(cfg, tmp_path, monkeypatch):
         # 5. [P1] Golden backup MUST reject mixing FA of car A with SVT of car B (both at creation and verify_backup)!
         svt_foreign = tmp_path / "SVT_foreign.xml"
         svt_foreign.write_text(
-            f'<?xml version="1.0" encoding="UTF-8"?><svt><header vinLong="{vin_b}"/><ecu/></svt>',
+            f'<?xml version="1.0" encoding="UTF-8"?><svt><header vinLong="{vin_b}"/><ecu diagAddress="40"/></svt>',
             encoding="utf-8",
         )
         bkp_mix = json.loads(tools["vehicle_snapshot_backup"].fn(
@@ -7381,11 +7385,12 @@ def test_wave17_unified_scanner_verdict_and_readonly_orchestrator(cfg, tmp_path,
             if jb == "IDENT_FUNKTIONAL":
                 return {"ok": sg == "f01", "sets": [{"VARIANTE": "f01"}]}
             if jb == "IDENT":
-                if sg in ("g_cas", "g_motor", "g_kombi", "g_dsc", "g_egs", "g_airbag"):
-                    vmap = {
-                        "g_cas": "bdc_g05", "g_motor": "mevd172", "g_kombi": "komb25",
-                        "g_dsc": "dsc_25", "g_egs": "gsb231", "g_airbag": "acsm4i",
-                    }
+                vmap = {
+                    "g_cas": "bdc_g05", "g_motor": "mevd172", "g_kombi": "komb25",
+                    "g_dsc": "dsc_25", "g_egs": "gsb231", "g_airbag": "acsm4i",
+                    "g_mmi": "hu_nbt2", "g_motor2": "mevd172_2", "g_eme": "eme_01", "g_sme": "sme_01",
+                }
+                if sg in vmap:
                     return {"ok": True, "sets": [{"VARIANTE": vmap[sg], "FGNR": vin}]}
                 return {"ok": False}
             if jb == "STATUS_LESEN" and "KILOMETERSTAND" in ar:

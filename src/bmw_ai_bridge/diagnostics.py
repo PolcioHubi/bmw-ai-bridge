@@ -180,8 +180,19 @@ class EdiabasScanner:
         self._ista_kb = ista_kb
         self._latch_fn = latch_fn
 
-    def _call_checked(self, op_tag: str, cmd: str, params: dict[str, Any]) -> dict[str, Any]:
-        res = self._ista_net.call(cmd, params)
+    def _call_checked(self, op_tag: str, cmd: str, params: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
+        call_params = dict(params)
+        call_kwargs: dict[str, Any] = {}
+        if deadline is not None:
+            rem_s = max(1.0, deadline - time.monotonic())
+            call_kwargs["timeout_s"] = min(60.0, rem_s)
+            if cmd == "ediabas_job" and "timeout_ms" not in call_params:
+                call_params["timeout_ms"] = int(min(60.0, rem_s) * 1000)
+        try:
+            res = self._ista_net.call(cmd, call_params, **call_kwargs)
+        except TypeError:
+            # Test fakes with signature `(cmd, params)` without `timeout_s`
+            res = self._ista_net.call(cmd, params)
         if is_unresolved_response(res):
             latch: dict[str, Any] | None = None
             if (
@@ -228,6 +239,7 @@ class EdiabasScanner:
                 f"{op_prefix}_init",
                 "ediabas_init",
                 {"interface": interface, "remote_host": remote_host},
+                deadline=deadline,
             )
             if not init_res.get("ok"):
                 init_budget_exceeded = deadline is not None and time.monotonic() >= deadline
@@ -301,6 +313,7 @@ class EdiabasScanner:
                     f"{op_prefix}_ident_{sgbd}",
                     "ediabas_job",
                     {"sgbd": sgbd, "job": "IDENT", "interface": interface, "remote_host": remote_host},
+                    deadline=deadline,
                 )
                 if not ident_res.get("ok"):
                     ecus.append(
@@ -405,6 +418,7 @@ class EdiabasScanner:
                 f"{op_prefix}_fs_{sgbd}",
                 "ediabas_job",
                 {"sgbd": sgbd, "job": "FS_LESEN", "interface": interface, "remote_host": remote_host},
+                deadline=deadline,
             )
             if deadline is not None and time.monotonic() >= deadline:
                 budget_exceeded = True

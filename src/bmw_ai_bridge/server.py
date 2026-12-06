@@ -23,6 +23,7 @@ from .diagnostics import AuditVerdictBuilder, expand_powertrain_groups
 from .bmw_dictionaries import (
     FSC_DESCRIPTIONS,
     SFA_TOKEN_DESCRIPTIONS,
+    _extract_ecu_basevariant,
     _extract_ecu_diag_from_element,
     describe_svt_xml,
     edit_svt_xml,
@@ -2436,9 +2437,9 @@ def create_server(
                                 rpm = None
                                 rpm_measured_mono = None
                             else:
-                                rpm = max(rpm, rpm2)
-                                if rpm2 > (rpm if rpm is not None else -1.0):
+                                if rpm2 > rpm:
                                     rpm_probe = rpm2_probe
+                                rpm = max(rpm, rpm2)
                                 rpm_measured_mono = time.monotonic()
                         elif rpm is None and rpm2 is not None:
                             if rpm2 > 0.0:
@@ -2548,21 +2549,9 @@ def create_server(
                                 if ecu_els:
                                     svt_has_egs = False
                                     for ecu_el in ecu_els:
-                                        diag_txt = ""
-                                        base_txt = ""
-                                        for ch in ecu_el.iter():
-                                            ct = ch.tag.split("}")[-1].lower()
-                                            if ct in ("diagnosticaddress", "diagaddress", "address") and ch.text:
-                                                diag_txt = ch.text.strip().lower()
-                                            elif ct in ("basevariant", "ecuvariant", "name") and ch.text:
-                                                base_txt = ch.text.strip().upper()
-                                        for ak, av in ecu_el.attrib.items():
-                                            al = ak.split("}")[-1].lower()
-                                            if al in ("diagnosticaddress", "diagaddress", "address") and av:
-                                                diag_txt = av.strip().lower()
-                                            elif al in ("basevariant", "name") and av:
-                                                base_txt = av.strip().upper()
-                                        if diag_txt in {"18", "0x18", "24"} or any(
+                                        diag_txt = _extract_ecu_diag_from_element(ecu_el)
+                                        base_txt = _extract_ecu_basevariant(ecu_el).upper()
+                                        if diag_txt == "18" or any(
                                             base_txt.startswith(p) for p in ("EGS", "DKG", "GSB", "GSA", "GS1", "GS2", "GS3", "GS4", "GS8", "GS9")
                                         ):
                                             svt_has_egs = True
@@ -2874,6 +2863,14 @@ def create_server(
                                 ),
                                 timeout_s=120.0,
                             )
+                            lt_vcm_bkp = _latch_if_unresolved(live, owner="esys", operation="snapshot_backup_live_read_vcm", default_proc="java.exe")
+                            if lt_vcm_bkp is not None:
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                return err_response(
+                                    "ERR_EXECUTION_STATE_UNKNOWN",
+                                    "vehicle_snapshot_backup aborted on UNKNOWN live_read_vcm state; bus latched safely.",
+                                    extra={"execution_state": "UNKNOWN", "bus_latched_unresolved": bool(lt_vcm_bkp.get("persisted")), "unresolved_operation": lt_vcm_bkp},
+                                )
                             live_vcm_data = live if isinstance(live, dict) else None
                             need_fa_from_live = "fa_xml" not in manifest["files"]
                             # When include_ncds=True, ALWAYS require a freshly read live SVT from the connected vehicle
@@ -2973,12 +2970,25 @@ def create_server(
                                 ),
                                 timeout_s=240.0,
                             )
+                            lt_ncd_bkp = _latch_if_unresolved(ncd_res, owner="esys", operation="snapshot_backup_live_read_ncds", default_proc="java.exe")
+                            if lt_ncd_bkp is not None:
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                return err_response(
+                                    "ERR_EXECUTION_STATE_UNKNOWN",
+                                    "vehicle_snapshot_backup aborted on UNKNOWN live_read_ncds state; bus latched safely.",
+                                    extra={"execution_state": "UNKNOWN", "bus_latched_unresolved": bool(lt_ncd_bkp.get("persisted")), "unresolved_operation": lt_ncd_bkp},
+                                )
                             saved_ncd_verified = 0
                             missing_ncd_paths: list[str] = []
                             for item in ncd_res.get("saved_ncds") or []:
                                 p_str = item.get("path")
                                 if p_str and Path(p_str).is_file():
-                                    key = f"ncd_{item.get('diag_addr', 'xx')}_{item.get('cafd', 'caf')}"
+                                    base_key = f"ncd_{item.get('diag_addr', 'xx')}_{item.get('cafd', 'caf')}"
+                                    key = base_key
+                                    dup_i = 2
+                                    while key in manifest["files"]:
+                                        key = f"{base_key}_{dup_i}"
+                                        dup_i += 1
                                     manifest["files"][key] = str(Path(p_str))
                                     manifest["sha256"][key] = sha256_file(Path(p_str))
                                     saved_ncd_verified += 1
@@ -3186,10 +3196,21 @@ def create_server(
                             if not init_v.get("ok"):
                                 return init_v
                             live_edi_vin = ""
-                            probe_grps = ["g_cas", "g_zgw", "g_motor"] if bkp_arch != "BN2000_E_SERIES" else ["d_cas", "d_zgm", "d_motor"]
+                            probe_grps = (
+                                ["g_mrzgw", "g_mrkomb", "g_mrmot"]
+                                if bkp_arch == "MOTORRAD"
+                                else (["d_cas", "d_zgm", "d_motor"] if bkp_arch == "BN2000_E_SERIES" else ["g_cas", "g_zgw", "g_motor"])
+                            )
                             for pg in probe_grps:
                                 for vjob in ("STATUS_FAHRGESTELLNUMMER", "C_FG_LESEN", "IDENT"):
                                     vr = ista_net.call("ediabas_job", {"sgbd": pg, "job": vjob, "interface": interface, "remote_host": eff_ip_bkp})
+                                    lt_vr = _latch_if_unresolved(vr, owner="ediabas", operation=f"backup_vin_{pg}_{vjob}", default_proc="BmwIstaBridge.exe")
+                                    if lt_vr is not None:
+                                        raise UnresolvedExecutionError(
+                                            f"DTC backup VIN probe '{pg}.{vjob}' ended in UNKNOWN state; bus latched safely.",
+                                            latch=lt_vr,
+                                            result=vr,
+                                        )
                                     if vr.get("ok"):
                                         cand_v = _normalize_ecu_vin(extract_first_value(vr, ("FAHRGESTELLNUMMER", "FGNR", "VIN", "ID_FGN")))
                                         if is_valid_vin(cand_v):
@@ -3797,6 +3818,9 @@ def create_server(
             for cand_gw in gw_candidates:
                 for v_job in ("STATUS_FAHRGESTELLNUMMER", "C_FG_LESEN", "IDENT"):
                     gw_vin = ista_net.call("ediabas_job", {"sgbd": cand_gw, "job": v_job, "interface": interface, "remote_host": eff_ip})
+                    lt_gv = _latch_if_unresolved(gw_vin, owner="ediabas", operation=f"hr_vin_{cand_gw}_{v_job}", default_proc="BmwIstaBridge.exe")
+                    if lt_gv is not None:
+                        return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN VIN probe '{cand_gw}.{v_job}'; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_gv})
                     if gw_vin.get("ok") and gw_grp == gw_candidates[0] and cand_gw != gw_candidates[0]:
                         gw_grp = cand_gw
                     raw_vin = _normalize_ecu_vin(extract_first_value(gw_vin, ("FGNR", "FG_NR", "VIN", "FAHRGESTELL", "AIF_FG_NR")))
@@ -3829,6 +3853,9 @@ def create_server(
             saw_zero_volt = False
             for v_sgbd, v_job, v_args in volt_probes:
                 vp = ista_net.call("ediabas_job", {"sgbd": v_sgbd, "job": v_job, "args": v_args, "interface": interface, "remote_host": eff_ip})
+                lt_vp = _latch_if_unresolved(vp, owner="ediabas", operation=f"hr_volt_{v_sgbd}_{v_job}", default_proc="BmwIstaBridge.exe")
+                if lt_vp is not None:
+                    return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN voltage probe '{v_sgbd}.{v_job}'; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_vp})
                 if not vp.get("ok"):
                     continue
                 v_volts = _extract_voltage_v(vp)
@@ -3845,7 +3872,6 @@ def create_server(
 
             rpm: float | None = None
             rpm_measured_mono: float | None = None
-            last_rpm_probe: dict[str, Any] = {"ok": False}
             for r_job, r_args in (
                 ("STATUS_LESEN", "ARG;INMOT"),
                 ("STATUS_MOTORDREHZAHL", ""),
@@ -3853,30 +3879,47 @@ def create_server(
                 ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
             ):
                 rp = ista_net.call("ediabas_job", {"sgbd": motor_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
-                last_rpm_probe = rp
+                lt_rp = _latch_if_unresolved(rp, owner="ediabas", operation=f"hr_rpm_{r_job}", default_proc="BmwIstaBridge.exe")
+                if lt_rp is not None:
+                    return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN RPM probe '{r_job}'; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_rp})
                 if rp.get("ok"):
                     rv = _extract_engine_rpm(rp)
                     if rv is not None:
                         rpm = rv
                         rpm_measured_mono = time.monotonic()
                         break
+            # Cross-check Bank 2 DME2 (0x13) for dual-DME V8/V12 so Bank 1 0 RPM never masks running Bank 2
+            motor2_grp_hr = "d_motor2" if is_eseries else ("g_motor2" if arch != "MOTORRAD" else "")
+            if motor2_grp_hr and rpm is not None:
+                m2_id_hr = ista_net.call("ediabas_job", {"sgbd": motor2_grp_hr, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
+                lt_m2 = _latch_if_unresolved(m2_id_hr, owner="ediabas", operation=f"hr_ident_{motor2_grp_hr}", default_proc="BmwIstaBridge.exe")
+                if lt_m2 is not None:
+                    return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN {motor2_grp_hr}.IDENT; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_m2})
+                if m2_id_hr.get("ok"):
+                    rpm2_hr: float | None = None
+                    for r_job, r_args in (("STATUS_LESEN", "ARG;INMOT"), ("STATUS_MOTORDREHZAHL", ""), ("STATUS_DREHZAHL", ""), ("STATUS_LESEN", "ARG;MOTORDREHZAHL")):
+                        rp2 = ista_net.call("ediabas_job", {"sgbd": motor2_grp_hr, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
+                        lt_rp2 = _latch_if_unresolved(rp2, owner="ediabas", operation=f"hr_rpm2_{r_job}", default_proc="BmwIstaBridge.exe")
+                        if lt_rp2 is not None:
+                            return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN {motor2_grp_hr} RPM probe; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_rp2})
+                        if rp2.get("ok"):
+                            rv2 = _extract_engine_rpm(rp2)
+                            if rv2 is not None:
+                                rpm2_hr = rv2
+                                break
+                    if rpm2_hr is None and rpm <= 0.0:
+                        rpm = None
+                        rpm_measured_mono = None
+                    elif rpm2_hr is not None:
+                        if (rpm <= 0.0 < rpm2_hr) or (rpm2_hr <= 0.0 < rpm):
+                            rpm = None
+                            rpm_measured_mono = None
+                        else:
+                            rpm = max(rpm, rpm2_hr)
+                            rpm_measured_mono = time.monotonic()
             hr_speed_kmh: float | None = None
             hr_speed_measured_mono: float | None = None
-            if rpm is None and not is_eseries:
-                # BEV fallback: ONLY synthesize 0 RPM when ICE DME explicitly reported IFH-0009 (not fitted)
-                # so a PHEV with a temporarily unreachable DME keeps rpm=None!
-                if _is_ecu_not_fitted_response(last_rpm_probe) and (
-                    ista_net.call("ediabas_job", {"sgbd": "g_eme", "job": "IDENT", "interface": interface, "remote_host": eff_ip}).get("ok")
-                    or ista_net.call("ediabas_job", {"sgbd": "g_sme", "job": "IDENT", "interface": interface, "remote_host": eff_ip}).get("ok")
-                ):
-                    dsc_spd = ista_net.call("ediabas_job", {"sgbd": "g_dsc", "job": "STATUS_LESEN", "args": "ARG;GESCHWINDIGKEIT_RAD", "interface": interface, "remote_host": eff_ip})
-                    spd_val = extract_max_numeric_value(dsc_spd, ("GESCHWINDIGKEIT", "SPEED", "V_RAD", "RAD_GESCHW"))
-                    if spd_val is not None:
-                        hr_speed_kmh = spd_val
-                        hr_speed_measured_mono = time.monotonic()
-                        if abs(spd_val) < 0.5:
-                            rpm = 0.0
-                            rpm_measured_mono = hr_speed_measured_mono
+            # Never synthesize rpm=0.0 from IFH-0009 + wheel speed (PHEV with unresponsive DME can have running ICE!)
             report["voltage_v"] = volt_v
             report["rpm"] = rpm
             if hr_speed_kmh is not None:
@@ -4082,7 +4125,6 @@ def create_server(
                 )
             if report["ok"] and not hr_vin_mismatch:
                 hr_plat = resolve_bmw_platform(eff_model_filter) if eff_model_filter else {}
-                hr_targets_low = {str(t).strip().lower() for t in targets}
                 prev_hr_ctx = arbiter.get_fresh_context(vin=verified_hr_vin) if verified_hr_vin else None
                 prev_hr_egs = bool(
                     prev_hr_ctx
@@ -4091,21 +4133,14 @@ def create_server(
                         or any(k in (prev_hr_ctx.get("discovered_ecus") or {}) for k in ("g_egs", "d_egs"))
                     )
                 )
-                egs_entry = next((e for e in hr_scan.ecus if e.group.lower() == egs_grp.lower()), None)
-                egs_not_fitted = bool(
-                    egs_entry is not None
-                    and not egs_entry.responding
-                    and _is_ecu_not_fitted_response(egs_entry.ident or {})
-                )
                 if arch == "MOTORRAD":
                     hr_has_egs: bool | None = False
                 elif any(k in discovered_map for k in ("g_egs", "d_egs")):
                     hr_has_egs = True
                 elif prev_hr_egs:
                     hr_has_egs = True
-                elif egs_grp.lower() in hr_targets_low and hr_scan.responding_ecus > 0 and not hr_scan.partial_scan and egs_not_fitted:
-                    hr_has_egs = False
                 else:
+                    # Never infer manual transmission (has_egs=False) from IFH-0009 alone
                     hr_has_egs = None
                 arbiter.record_vehicle_context(
                     vin=verified_hr_vin, interface=interface, target_ip=eff_ip,
@@ -4217,6 +4252,10 @@ def create_server(
                     f"responding={report.get('responding_ecus', 0)}/{len(targets)} "
                     f"(coverage={float(report.get('coverage_ratio') or 0.0):.1%}); non-responding/unprobed ECUs could still hold faults."
                 )
+        if report.get("warnings"):
+            md_lines.extend(["", "## Warnings"])
+            for w_item in report["warnings"]:
+                md_lines.append(f"- **WARNING:** {w_item}")
         try:
             md_p.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
             report["export_md_path"] = str(md_p)
@@ -4285,7 +4324,9 @@ def create_server(
             "com_port": resolved_com,
             "transport_notes": transport_notes,
             "architecture": inferred_arch or "UNKNOWN",
-            "vin": vin_hint.strip().upper(),
+            "vin": "",
+            "vin_hint": vin_hint.strip().upper(),
+            "vin_verified": False,
             "vin_decode": {},
             "ecu_vins": {},
             "odometer_sources": {},
@@ -4407,12 +4448,21 @@ def create_server(
                 discovered_prgs[grp] = eff_prg
                 ecu_vin = _normalize_ecu_vin(extract_first_value(ident, ("FGNR", "FG_NR", "VIN", "FAHRGESTELL")))
                 if not is_valid_vin(ecu_vin):
+                    short_fallback = ""
                     for vj in ("STATUS_FAHRGESTELLNUMMER", "C_FG_LESEN", "AIF_LESEN"):
                         vr = _aud_job(f"vin_{grp}_{vj}", {"sgbd": grp, "job": vj, "interface": interface, "remote_host": eff_ip})
+                        if not isinstance(vr, dict) or not vr.get("ok"):
+                            continue
                         cand = _normalize_ecu_vin(extract_first_value(vr, ("FGNR", "FG_NR", "VIN", "FAHRGESTELL", "AIF_FG_NR")))
-                        if cand and len(cand) >= 7:
+                        if not cand or len(set(cand)) <= 1:
+                            continue
+                        if is_valid_vin(cand):
                             ecu_vin = cand
                             break
+                        if len(cand) >= 7 and not short_fallback:
+                            short_fallback = cand
+                    if not is_valid_vin(ecu_vin) and short_fallback:
+                        ecu_vin = short_fallback
                 if ecu_vin:
                     aud_vin_key = f"{grp}({eff_prg})"
                     if aud_vin_key in audit["ecu_vins"] and audit["ecu_vins"][aud_vin_key] != ecu_vin:
@@ -4424,6 +4474,7 @@ def create_server(
                     if is_valid_vin(ecu_vin) and not verified_audit_vin:
                         verified_audit_vin = ecu_vin
                         audit["vin"] = ecu_vin
+                        audit["vin_verified"] = True
                 return {"eff_prg": eff_prg}
 
             try:
@@ -4690,7 +4741,7 @@ def create_server(
                 )
             elif responding > 0:
                 vb.ok("dtc_read_complete", f"FS_LESEN completed on all {dtc_reads_ok} responding ECU(s).")
-            if req_hr_vin_hint and verified_audit_vin:
+            if req_hr_vin_hint and verified_audit_vin and not (len(unique_vin17) > 1 or len(unique_vin7) > 1):
                 aud_vin_ok = (
                     (len(req_hr_vin_hint) == 17 and verified_audit_vin == req_hr_vin_hint)
                     or (len(req_hr_vin_hint) == 7 and verified_audit_vin.endswith(req_hr_vin_hint))
@@ -4975,7 +5026,7 @@ def create_server(
             aud_export_status["json"] = f"error: {j_exc}"
             audit["warnings"].append(f"Pre-purchase JSON export failed: {j_exc}")
         md_lines = [
-            f"# BMW Pre-Purchase Forensic Audit — {vin_slug}",
+            f"# BMW Pre-Purchase Forensic Audit — {vin_slug}{'' if audit.get('vin_verified') else ' (VIN UNVERIFIED)'}",
             f"- **Verdict:** `{audit['verdict']}`",
             f"- **Timestamp (UTC):** {audit['created_utc']}",
             f"- **ECU Scan Status:** `{audit.get('scan_status', 'unknown')}` ({audit.get('responding_ecus', 0)}/{audit.get('probed_ecus', 0)} ECUs, coverage {float(audit.get('coverage_ratio') or 0.0):.1%})",
@@ -5954,8 +6005,22 @@ def create_server(
             eff_idr_excl = [e.strip() for e in (exclude_ecus_hex or []) if str(e).strip()]
             tal_ecus = _extract_ecus_from_tal(Path(tal_xml_path))
             excl_norm_set = {normalize_ecu_hex(e) for e in eff_idr_excl if normalize_ecu_hex(e)}
-            if include_ecus_hex:
-                idr_targets = [e for e in include_ecus_hex if normalize_ecu_hex(e) not in excl_norm_set]
+            clean_idr_incl: list[str] = []
+            if include_ecus_hex is not None:
+                for raw_inc in include_ecus_hex:
+                    s_inc = str(raw_inc or "").strip()
+                    if not s_inc:
+                        continue
+                    n_inc = normalize_ecu_hex(s_inc)
+                    if not n_inc:
+                        return err_response("ERR_INVALID_INPUT", f"Invalid ECU hex address in include_ecus_hex: {raw_inc!r}")
+                    clean_idr_incl.append(n_inc)
+                if not clean_idr_incl:
+                    return err_response("ERR_INVALID_INPUT", "include_ecus_hex cannot be empty or whitespace-only; omit include_ecus_hex to target all non-excluded TAL ECUs.")
+            if clean_idr_incl:
+                idr_targets = [e for e in clean_idr_incl if e not in excl_norm_set]
+                if not idr_targets:
+                    return err_response("ERR_INVALID_INPUT", "All requested include_ecus_hex targets were excluded by exclude_ecus_hex.")
             else:
                 if im in ("backup_live", "restore_live") and not allow_dme_flash:
                     # Auto-exclude protected DME addrs when not explicitly requested
@@ -5974,8 +6039,8 @@ def create_server(
             }
             if eff_idr_excl:
                 idr_p["exclude_ecus_hex"] = eff_idr_excl
-            if include_ecus_hex:
-                idr_p["include_ecus_hex"] = include_ecus_hex
+            if clean_idr_incl:
+                idr_p["include_ecus_hex"] = clean_idr_incl
             if im in ("backup_live", "restore_live"):
                 # Live PSdZ IDR sessions default to dry_run=True and go through full ExecutionOrchestrator (voltage, RPM, VIN, plan_hash)!
                 eff_idr_dry = True if dry_run is None else bool(dry_run)
@@ -6062,7 +6127,12 @@ def create_server(
                         "tal_xml": tal_xml_path,
                         **({"idr_backup": idr_backup_path} if (im == "restore_live" and idr_backup_path) else {}),
                     },
-                    extra_plan_fields={"idr_mode": im, "coding_only": coding_only, "exclude": eff_idr_excl},
+                    extra_plan_fields={
+                        "idr_mode": im,
+                        "coding_only": coding_only,
+                        "exclude": eff_idr_excl,
+                        **({"idr_backup_path": str(Path(idr_backup_path).resolve())} if idr_backup_path else {}),
+                    },
                     blocked_message=f"SafetyGate blocked live IDR operation '{im}'.",
                 )
                 return _bounded(
@@ -6352,21 +6422,21 @@ def create_server(
                             **({"mask": ent.get("mask") or ent.get("mask_bin")} if (ent.get("mask") or ent.get("mask_bin")) else {}),
                             **({"value_hex": ent["value_hex"]} if str(ent.get("value_hex") or "").strip() else {}),
                         }
-                        enr, p_errs = validate_and_enrich_patches_with_caf([probe_patch], caf_by_did)
+                        enr, p_errs = validate_and_enrich_patches_with_caf([probe_patch], caf_by_did, require_value=False)
                         if p_errs:
                             val_errs.extend(f"Entry #{idx_e}: {pe}" for pe in p_errs)
                             continue
                         if enr:
                             ent["did_hex"] = enr[0]["did_hex"]
+                            ent["start"] = enr[0]["start"]
+                            ent["end"] = enr[0]["end"]
+                            if enr[0].get("mask"):
+                                ent["mask"] = enr[0]["mask"]
                     # Scope verified names to the inspected CAFD version when caller left versions empty (#320)
                     if ent.get("verified") is True and not str(ent.get("versions") or "").strip():
                         m_cver = re.search(r"\.caf\.(\d+_\d+_\d+)", eff_caf_target, re.IGNORECASE)
                         if m_cver:
                             ent["versions"] = m_cver.group(1)
-                            ent["start"] = enr[0]["start"]
-                            ent["end"] = enr[0]["end"]
-                            if enr[0].get("mask"):
-                                ent["mask"] = enr[0]["mask"]
                 if val_errs:
                     return err_response(
                         "ERR_CAFD_VALIDATION_FAILED",
@@ -8697,6 +8767,14 @@ def create_server(
             return err_response("ERR_SAFETY_BLOCKED", "Use esys_tal_execute (or esys_coding_execute) for -talexecution so XSD TAL_FILTER and DME 0x12 protection are strictly enforced.", extra={"blocked_by_safety": True})
         if lc in ("swtaction", "-swtaction") or "-swtaction" in extra_flags_lower:
             return err_response("ERR_SAFETY_BLOCKED", "Use esys_fsc_swt for -swtaction so FSC SafetyGate and DME 0x12 protection are strictly enforced.", extra={"blocked_by_safety": True})
+        if lc in ("writevcmmaster", "-writevcmmaster", "writevcmbackup", "-writevcmbackup") or any(
+            fl in ("-writevcmmaster", "-writevcmbackup") for fl in extra_flags_lower
+        ):
+            return err_response(
+                "ERR_SAFETY_BLOCKED",
+                "Use esys_read_vcm or esys_fa_edit for VCM Master/Backup writes so VIN, PSdZ FA validation, SVT_soll topology, and I-Step checks are enforced.",
+                extra={"blocked_by_safety": True},
+            )
 
         # Fail-closed allowlist of benign auxiliary option flags permitted on read-only E-Sys batch commands.
         # Any other flag in extra_args (e.g. -code, -write*, -clear*, -set, unknown flags) is treated as mutating!
@@ -10099,11 +10177,12 @@ def create_server(
                 fs_failed_sets = [f for f in func_failed_sets if f["job"] == "fs_lesen_funktional"]
                 ident_ok_flag = bool(id_res.get("ok"))
                 fs_ok_flag = bool(fs_res.get("ok"))
-                dtc_scan_complete = ident_ok_flag and fs_ok_flag and not fs_failed_sets and not missing_fs_ecus and not worker_read_loss
-                partial_func = bool(func_failed_sets) or (ident_ok_flag != fs_ok_flag) or bool(missing_fs_ecus) or worker_read_loss
+                any_func_ecu = bool(ident_addrs or fs_addrs)
+                dtc_scan_complete = ident_ok_flag and fs_ok_flag and any_func_ecu and not func_failed_sets and not missing_fs_ecus and not worker_read_loss
+                partial_func = bool(func_failed_sets) or (ident_ok_flag != fs_ok_flag) or bool(missing_fs_ecus) or worker_read_loss or (not any_func_ecu and (ident_ok_flag or fs_ok_flag))
                 return _bounded({
-                    "ok": bool(ident_ok_flag and fs_ok_flag),
-                    "dtc_read_ok": fs_ok_flag and not fs_failed_sets,
+                    "ok": bool(ident_ok_flag and fs_ok_flag and any_func_ecu),
+                    "dtc_read_ok": fs_ok_flag and any_func_ecu and not fs_failed_sets,
                     "dtc_scan_complete": dtc_scan_complete,
                     "partial_scan": partial_func,
                     "functional_failed_sets": func_failed_sets,
@@ -10253,9 +10332,11 @@ def create_server(
                 abls = ista_net.call("abl_catalog", {"query": canonical_code, "limit": 50})
             except Exception as exc:  # noqa: BLE001
                 abls = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "matches": []}
-            # Filter ABL matches by exact hex-token boundary (#532) and model_filter (#531)
+            # Filter ABL matches by exact hex-token boundary (matching both zero-padded canonical_code and stripped form) and model_filter (#531, #532)
             raw_abls = list(abls.get("matches") or []) if abls.get("ok") else []
-            code_boundary_re = re.compile(rf"(?<![0-9A-Fa-f]){re.escape(canonical_code.lstrip('0'))}(?![0-9A-Fa-f])", re.IGNORECASE)
+            stripped_c = canonical_code.lstrip("0")
+            tok_alts = f"{re.escape(canonical_code)}|{re.escape(stripped_c)}" if stripped_c != canonical_code else re.escape(canonical_code)
+            code_boundary_re = re.compile(rf"(?<![0-9A-Fa-f])(?:{tok_alts})(?![0-9A-Fa-f])", re.IGNORECASE)
             filtered_abls: list[str] = []
             for abl_m in raw_abls:
                 abl_s = str(abl_m)
@@ -11173,14 +11254,29 @@ def create_server(
                     timeout_s=float(max(60, eff_timeout + 30)),
                     expected_config_sha256=wf_cfg_sha,
                 )
-                _latch_if_unresolved(
+                lt_ta = _latch_if_unresolved(
                     run_res,
                     owner="ista_operation",
                     operation=f"ta_{workflow}",
                     default_proc="TestAutomation.exe",
                     vin_hint=eff_vin,
                 )
-            safety.write_audit("ista_test_automation_workflow", {"workflow": workflow, "ok": run_res.get("ok"), "result_dir": out_res_dir})
+            safety.write_audit("ista_test_automation_workflow", {"workflow": workflow, "ok": run_res.get("ok"), "result_dir": out_res_dir, "unresolved": bool(lt_ta)})
+            if lt_ta is not None:
+                return _bounded(
+                    {
+                        "ok": False,
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "execution_state": "UNKNOWN",
+                        "bus_latched_unresolved": True,
+                        "unresolved_operation": lt_ta,
+                        "workflow": workflow,
+                        "config_path": str(cfg_p),
+                        "result_dir": out_res_dir,
+                        "execution": run_res,
+                    },
+                    prefix="ta_run",
+                )
             return _bounded({"ok": bool(run_res.get("ok")), "workflow": workflow, "config_path": str(cfg_p), "result_dir": out_res_dir, "execution": run_res}, prefix="ta_run")
 
         return err_response("ERR_INVALID_INPUT", f"Unknown mode '{mode}'. Use 'build', 'run', or 'parse_result'.")
@@ -11715,14 +11811,16 @@ def create_server(
                     allow_dme_write=True,  # Clearing DTCs (FS_LOESCHEN) is explicitly permitted on engine SGBD
                     plan_hash=grant.plan_hash,
                 )
-                if clr_fs.get("execution_state") == "UNKNOWN" or clr_fs.get("process_left_running") or clr_fs.get("timed_out"):
+                unres_fs = _detect_unresolved_execution(clr_fs)
+                if unres_fs is not None or (isinstance(clr_fs, dict) and clr_fs.get("timed_out")):
                     report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": None, "after": None, "verified": False})
                     return {
                         "ok": False,
                         "execution_state": "UNKNOWN",
                         "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "process_left_running": bool(clr_fs.get("process_left_running")),
-                        "pid": clr_fs.get("pid"),
+                        "process_left_running": bool((clr_fs.get("process_left_running") if isinstance(clr_fs, dict) else False) or (unres_fs and unres_fs.get("process_left_running"))),
+                        "pid": (clr_fs.get("pid") if isinstance(clr_fs, dict) else None) or (unres_fs.get("pid") if unres_fs else None),
+                        "process_name": (clr_fs.get("process_name") if isinstance(clr_fs, dict) else None) or "BmwIstaBridge.exe",
                         "error": f"FS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
                         "results": report,
                     }
@@ -11737,14 +11835,16 @@ def create_server(
                     if include_info_memory
                     else None
                 )
-                if isinstance(clr_is, dict) and (clr_is.get("execution_state") == "UNKNOWN" or clr_is.get("process_left_running") or clr_is.get("timed_out")):
+                unres_is = _detect_unresolved_execution(clr_is) if isinstance(clr_is, dict) else None
+                if isinstance(clr_is, dict) and (unres_is is not None or clr_is.get("timed_out")):
                     report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": clr_is, "after": None, "verified": False})
                     return {
                         "ok": False,
                         "execution_state": "UNKNOWN",
                         "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "process_left_running": bool(clr_is.get("process_left_running")),
-                        "pid": clr_is.get("pid"),
+                        "process_left_running": bool(clr_is.get("process_left_running") or (unres_is and unres_is.get("process_left_running"))),
+                        "pid": clr_is.get("pid") or (unres_is.get("pid") if unres_is else None),
+                        "process_name": clr_is.get("process_name") or "BmwIstaBridge.exe",
                         "error": f"IS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
                         "results": report,
                     }
@@ -11762,9 +11862,26 @@ def create_server(
                         "error": f"Post-clear FS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
                         "results": report,
                     }
-                after_ok = isinstance(after, dict) and bool(after.get("ok"))
+                after_partial_loss = isinstance(after, dict) and bool(
+                    after.get("partial_ecu_errors")
+                    or after.get("binary_truncated")
+                    or int(after.get("unread_sets_count") or 0) > 0
+                    or int(after.get("unread_fields_count") or 0) > 0
+                )
+                after_ok = isinstance(after, dict) and bool(after.get("ok")) and not after_partial_loss
                 remaining_dtcs: list[str] = []
                 remaining_unparsed_rows = 0
+
+                def _is_zero_placeholder_val(val: Any) -> bool:
+                    if isinstance(val, bool):
+                        return False
+                    if isinstance(val, (int, float)):
+                        return float(val) == 0.0
+                    sv = str(val).strip().lower()
+                    if sv.startswith("0x"):
+                        sv = sv[2:]
+                    return bool(sv) and set(sv) == {"0"}
+
                 if after_ok:
                     for r in (after.get("sets") or [])[1:]:
                         if not isinstance(r, dict):
@@ -11780,8 +11897,9 @@ def create_server(
                                 and v not in (None, "")
                             }
                             if any(
-                                k.startswith("F_") or "ORT" in k or "DTC" in k or "FAULT" in k or "FEHLER" in k
-                                for k in non_meta
+                                (k.startswith("F_") or "ORT" in k or "DTC" in k or "FAULT" in k or "FEHLER" in k)
+                                and not _is_zero_placeholder_val(v)
+                                for k, v in non_meta.items()
                             ):
                                 remaining_unparsed_rows += 1
                 total_remaining_faults = len(remaining_dtcs) + remaining_unparsed_rows

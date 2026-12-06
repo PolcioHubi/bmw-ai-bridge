@@ -981,6 +981,14 @@ def json_bounded(
     out = json_dumps(summary)
     if len(out.encode("utf-8")) <= max_bytes:
         return out
+    # Pull error metadata from original `data` (not trimmed `summary`) so compact fallbacks never lose error_code/error
+    src_err: dict[str, Any] = {}
+    if isinstance(data, dict):
+        for ek in ("error_code", "error", "export_error"):
+            if ek in data and data[ek] is not None:
+                src_err[ek] = data[ek]
+    if export_err and "export_error" not in src_err:
+        src_err["export_error"] = export_err
     minimal: dict[str, Any] = {
         "ok": summary.get("ok", True),
         "truncated": True,
@@ -988,20 +996,30 @@ def json_bounded(
         "full_output_path": summary["full_output_path"],
     }
     for ek in ("error_code", "error", "export_error"):
-        if ek in summary:
-            minimal[ek] = summary[ek]
-    compact = json.dumps(minimal, separators=(",", ":"), ensure_ascii=False, default=str)
+        if ek in src_err:
+            ev = src_err[ek]
+            if isinstance(ev, str) and len(ev) > 120:
+                ev = ev[:120] + "..."
+            minimal[ek] = ev
+    compact = json.dumps(_sanitize_json_strict(minimal), separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str)
     if len(compact.encode("utf-8")) <= max_bytes:
         return compact
     tiny_obj: dict[str, Any] = {"ok": summary.get("ok", True), "truncated": True}
-    if "error_code" in summary:
-        tiny_obj["error_code"] = summary["error_code"]
+    if "error_code" in src_err:
+        tiny_obj["error_code"] = src_err["error_code"]
+    if "error" in src_err:
+        ev_s = str(src_err["error"])
+        tiny_obj["error"] = ev_s[:64] + ("..." if len(ev_s) > 64 else "")
     if summary.get("full_output_path"):
         tiny_obj["full_output_name"] = Path(str(summary["full_output_path"])).name
-    tiny = json.dumps(tiny_obj, separators=(",", ":"), ensure_ascii=False)
+    tiny = json.dumps(_sanitize_json_strict(tiny_obj), separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str)
     if len(tiny.encode("utf-8")) <= max_bytes:
         return tiny
-    return json.dumps({"ok": summary.get("ok", True), "truncated": True}, separators=(",", ":"))
+    if "error_code" in src_err:
+        min_err = json.dumps(_sanitize_json_strict({"ok": summary.get("ok", True), "truncated": True, "error_code": src_err["error_code"]}), separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str)
+        if len(min_err.encode("utf-8")) <= max_bytes:
+            return min_err
+    return json.dumps(_sanitize_json_strict({"ok": summary.get("ok", True), "truncated": True}), separators=(",", ":"), allow_nan=False, default=str)
 
 
 def err_response(code: str, message: str, *, remediation: str = "", extra: dict[str, Any] | None = None) -> str:

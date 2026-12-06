@@ -1055,6 +1055,8 @@ def patches_from_diff_ncd(
 def validate_and_enrich_patches_with_caf(
     patches: list[dict[str, Any]],
     caf_inspect_by_did: dict[str, dict[str, Any]],
+    *,
+    require_value: bool = True,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Validates patches against real PSdZ `inspect_caf` datagroups, blocks SYSTEM DIDs, and auto-fills start/end/mask.
 
@@ -1179,7 +1181,7 @@ def validate_and_enrich_patches_with_caf(
         val_hex_raw = str(p.get("value_hex") or "").strip()
         opt_name_raw = str(p.get("option_name") or "").strip()
         val_fallback_raw = str(p.get("value") or "").strip()
-        if not val_hex_raw and not opt_name_raw and not val_fallback_raw:
+        if require_value and not val_hex_raw and not opt_name_raw and not val_fallback_raw:
             errors.append(f"Patch #{idx}: missing target value (provide value_hex or option_name).")
             continue
         if opt_name_raw and not val_hex_raw:
