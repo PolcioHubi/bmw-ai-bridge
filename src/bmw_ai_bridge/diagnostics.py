@@ -583,6 +583,7 @@ class EdiabasScanner:
                             f"{op_prefix}_ff_{sgbd}",
                             "ediabas_job",
                             {"sgbd": sgbd, "job": "FS_LESEN_DETAIL", "args": f"0x{code_hex}", "interface": interface, "remote_host": remote_host},
+                            deadline=deadline,
                         )
                         if ff.get("ok"):
                             entry["freeze_frame"] = ff.get("sets")
@@ -615,6 +616,7 @@ class EdiabasScanner:
                                 f"{op_prefix}_dtc_lookup_{sgbd}",
                                 "ediabas_lookup_dtc",
                                 {"fault_hex": code_hex, "sgbd_hint": dtc_hint, "limit": 3},
+                                deadline=deadline,
                             )
                             if isinstance(prg_hit, dict) and prg_hit.get("ok") is False:
                                 entry["prg_hits"] = []

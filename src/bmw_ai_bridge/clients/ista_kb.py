@@ -805,7 +805,6 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
                 or _tag_text(blk, "VALIDITIES")
                 or _tag_text(blk, "VALIDITY")
                 or _tag_text(blk, "PINVALIDITY")
-                or block_val
             )
 
             if tag_name == "PINROW1" and idx + 1 < len(row_matches) and row_matches[idx + 1].group(1).upper() == "PINROW2":
@@ -813,10 +812,12 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
                 sig_type = _tag_text(blk2, "PINTESTERDISPLAY") or sig_type
                 hints = _tag_text(blk2, "PINMEASURINGHINTS") or hints
                 if not row_val:
-                    row_val = _tag_text(blk2, "VALIDITIES") or _tag_text(blk2, "VALIDITY") or block_val
+                    row_val = _tag_text(blk2, "VALIDITIES") or _tag_text(blk2, "VALIDITY")
                 idx += 2
             else:
                 idx += 1
+            if not row_val:
+                row_val = block_val
 
             if not (pin or pdesc or pport):
                 continue
@@ -852,7 +853,7 @@ _ENGINE_CODE_RE = re.compile(
 # Handle both "excl. F48" (dot followed by space — no \b after dot!) and "excl F48".
 # Do not cap at 80 chars — scan to the natural clause boundary (., ;, newline) so long exclusion lists never leak into positive matches (#597 [P1]).
 _EXCLUSION_CLAUSE_RE = re.compile(
-    r"\b(?:except\b|excluding\b|excl\.|excl\b|not\s+for\b|not\s+applicable\s+to\b|without\b|außer\b|ausser\b|nicht\s+für\b|nicht\s+fuer\b|ohne\b|z\s+wyjątkiem\b|oprócz\b)([^.;\n]*)",
+    r"\b(?:except\b|excluding\b|excl\.|excl\b|not\s+for\b|not\s+applicable\s+to\b|without\b|außer\b|ausser\b|nicht\s+für\b|nicht\s+fuer\b|ohne\b|z\s+wyjątkiem\b|oprócz\b)((?:\([^.;\n)]*\)|[^.;\n()])*)",
     re.IGNORECASE,
 )
 _NEGATED_REPLACE_RE = re.compile(
@@ -953,7 +954,9 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
         title_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(title_clean)}
         if title_codes or title_fams:
             fam_hit = (req_fam_only in title_fams) or any(c.startswith(fam_prefix) for c in title_codes)
-            return "match" if fam_hit else "mismatch"
+            if not fam_hit:
+                return "mismatch"
+            return "unverified" if (req_lci and has_date_restriction and not re.search(r"\bLCI\b", val_txt, re.IGNORECASE)) else "match"
         return "unverified"
 
     if m_req is None:
@@ -1012,7 +1015,9 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     title_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(title_clean)}
     title_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(title_clean)}
     if title_codes or title_fams:
-        return "match" if (req_code in title_codes or req_fam in title_fams) else "mismatch"
+        if not (req_code in title_codes or req_fam in title_fams):
+            return "mismatch"
+        return "unverified" if (req_lci and has_date_restriction and not re.search(r"\bLCI\b", val_txt, re.IGNORECASE)) else "match"
     if row_excluded_others_only:
         return "match"
     return "unverified"
@@ -1261,7 +1266,7 @@ def _extract_fluid_specs_from_xml(
                 value_str = _tag_text(body, "TECHNICALDATA")
             if not (desc or value_str):
                 continue
-            combined = " ".join([desc, defn, cond_spec, value_str, validity]).lower()
+            combined = " ".join([desc, defn, cond_spec, value_str, validity, doc_title]).lower()
             score = sum(2 for t in q_low if t in combined) + sum(2 for t in m_low if t in combined)
             if score == 0 and (q_low or m_low):
                 continue
@@ -2554,21 +2559,25 @@ class IstaKnowledgeBase:
         m_fts = _expand_model_filter_fts(model_filter)
         if "*" not in comp and re.match(r"^[A-Z]\d+[A-Za-z]?$", comp):
             pib_1b_q = f'("{comp} 1B" AND ({m_fts})) AND "PINASSIGNMENTS"' if m_fts else f'"{comp} 1B" AND "PINASSIGNMENTS"'
-            hits_1b = self._search_db(
-                self.xml_engb_path,
-                pib_1b_q,
-                want_type="PIB",
-                limit=lim,
-                source_label=self.xml_engb_label,
-            )
-            if not hits_1b and m_fts:
+            hits_1b: list[dict[str, Any]] = []
+            try:
                 hits_1b = self._search_db(
                     self.xml_engb_path,
-                    f'"{comp} 1B" AND "PINASSIGNMENTS"',
+                    pib_1b_q,
                     want_type="PIB",
                     limit=lim,
                     source_label=self.xml_engb_label,
                 )
+                if not hits_1b and m_fts:
+                    hits_1b = self._search_db(
+                        self.xml_engb_path,
+                        f'"{comp} 1B" AND "PINASSIGNMENTS"',
+                        want_type="PIB",
+                        limit=lim,
+                        source_label=self.xml_engb_label,
+                    )
+            except sqlite3.DatabaseError:
+                hits_1b = []
             _add_pibs(hits_1b)
         _add_pibs(self.search_documents(comp, info_type="PIB", model_filter=model_filter, limit=lim).get("results") or [])
         if len(pib_candidates) < lim and model_filter:
@@ -2621,6 +2630,11 @@ class IstaKnowledgeBase:
                     if not c_xml:
                         continue
                     c_pins = parse_pinout_table(c_xml)
+                    if model_filter:
+                        c_pins = [
+                            p for p in c_pins
+                            if _assess_model_validity(str(p.get("validity") or ""), str(card.get("title") or ""), model_filter) != "mismatch"
+                        ]
                     filtered = [p for p in c_pins if (p.get("connector") or "").upper() == comp]
                     if filtered:
                         matched_pins = filtered
@@ -2642,6 +2656,11 @@ class IstaKnowledgeBase:
                 top_xml, _ = self._fetch_raw_document(pinouts[0]["doc_id"], source_db=str(pinouts[0].get("source_db") or ""))
                 if top_xml:
                     eff_pins = parse_pinout_table(top_xml)
+                    if model_filter:
+                        eff_pins = [
+                            p for p in eff_pins
+                            if _assess_model_validity(str(p.get("validity") or ""), str(pinouts[0].get("title") or ""), model_filter) != "mismatch"
+                        ]
                     parsed_pinout_total = len(eff_pins)
                     parsed_pinout = eff_pins[:pin_cap]
                     parsed_pinout_truncated = parsed_pinout_total > len(parsed_pinout)
@@ -3026,22 +3045,46 @@ class IstaKnowledgeBase:
         if missing_err is not None:
             return missing_err
         model_filter_relaxed = False
+        tq_db_errors: list[str] = []
+        tq_any_ok = False
         search_res = self.search_documents(query, info_type="AZD", model_filter=model_filter, limit=lim)
+        if search_res.get("ok") is False:
+            tq_db_errors.append(str(search_res.get("error") or "ISTA DB query failed"))
+        else:
+            tq_any_ok = True
         docs = list(search_res.get("results") or [])
         if not docs and model_filter:
             model_filter_relaxed = True
             search_res = self.search_documents(query, info_type="AZD", limit=lim)
+            if search_res.get("ok") is False:
+                tq_db_errors.append(str(search_res.get("error") or "ISTA DB query failed"))
+            else:
+                tq_any_ok = True
             docs = list(search_res.get("results") or [])
 
         # Also check standalone <TIGHTENINGTORQUES> tables (fast ~0.01s) if not already at top
         m_fts = _expand_model_filter_fts(model_filter)
         if q_fts and not any(d.get("doc_type") == "AZD" for d in docs[:3]):
             tt_q = f'(({q_fts}) AND ({m_fts})) AND "TIGHTENINGTORQUES"' if m_fts else f'({q_fts}) AND "TIGHTENINGTORQUES"'
-            tt_hits = self._search_db(self.xml_engb_path, tt_q, want_type="AZD", limit=4, source_label=self.xml_engb_label)
+            try:
+                tt_hits = self._search_db(self.xml_engb_path, tt_q, want_type="AZD", limit=4, source_label=self.xml_engb_label)
+                tq_any_ok = True
+            except sqlite3.DatabaseError as db_exc:
+                tt_hits = []
+                tq_db_errors.append(f"xml_engb_db: {db_exc}")
             if tt_hits:
                 seen_ids = {d["doc_id"] for d in docs}
                 docs = [h for h in tt_hits if h["doc_id"] not in seen_ids] + docs
                 docs = docs[:lim]
+        if not tq_any_ok and tq_db_errors:
+            return {
+                "ok": False,
+                "error": "; ".join(dict.fromkeys(tq_db_errors)),
+                "query": query,
+                "model_filter": model_filter,
+                "count": 0,
+                "torques": [],
+            }
 
         q_tokens = re.findall(r"[\w-]+", query, flags=re.UNICODE)
         m_tokens = re.findall(r"[\w-]+", model_filter, flags=re.UNICODE)
@@ -3156,6 +3199,19 @@ class IstaKnowledgeBase:
 
         m_fts = _expand_model_filter_fts(model_filter)
 
+        fl_db_errors: list[str] = []
+        fl_any_ok = False
+
+        def _safe_search_engb(fts_query: str, *, q_lim: int) -> list[dict[str, Any]]:
+            nonlocal fl_any_ok
+            try:
+                rows = self._search_db(self.xml_engb_path, fts_query, limit=q_lim, source_label=self.xml_engb_label)
+                fl_any_ok = True
+                return rows
+            except sqlite3.DatabaseError as db_exc:
+                fl_db_errors.append(f"xml_engb_db: {db_exc}")
+                return []
+
         # 1. Engine-indexed BMW master fluid bulletins (only rewrite to engine oil Longlife when NOT asking for drivetrain/brake/coolant fluids!)
         q_low = query.lower()
         non_engine_oil_kw = ("transmission", "atf", "gear", "diff", "axle", "transfer", "haldex", "brake", "steering", "hydraulic", "coolant", "refrigerant")
@@ -3164,18 +3220,22 @@ class IstaKnowledgeBase:
             eng_clause = " OR ".join(f'"{e}"' for e in engine_fams)
             q_enc = '("Longlife" OR "engine oils" OR "engine oil")' if is_engine_oil_query else f"({q_fts})"
             enc_fts = f'({q_enc} AND ({eng_clause})) AND "SI-ENCLOSURE"'
-            _add_docs(self._search_db(self.xml_engb_path, enc_fts, limit=min(lim, 4), source_label=self.xml_engb_label))
+            _add_docs(_safe_search_engb(enc_fts, q_lim=min(lim, 4)))
             si_fts = f'(({q_fts}) AND ({eng_clause})) AND ("SERVICEDOCUMENT" OR "TECHNICALDATA")'
-            _add_docs(self._search_db(self.xml_engb_path, si_fts, limit=min(lim, 4), source_label=self.xml_engb_label))
+            _add_docs(_safe_search_engb(si_fts, q_lim=min(lim, 4)))
 
         # 2. Operating fluids / SBS with model filter
         sbs_res = self.search_documents(query, info_type="SBS", model_filter=model_filter, limit=min(lim, 8))
+        if sbs_res.get("ok") is False:
+            fl_db_errors.append(str(sbs_res.get("error") or "ISTA DB query failed"))
+        else:
+            fl_any_ok = True
         _add_docs(sbs_res.get("results") or [])
 
         # 3. Technical data (TD / TD_OVERVIEW / TD_GENERAL) with model filter
         td_clause = '("TECHNICALDATA" OR "TECHNISCHEDATEN" OR "TD_OVERVIEW" OR "TD_GENERAL")'
         td_fts = f"(({q_fts}) AND ({m_fts})) AND {td_clause}" if m_fts else f"({q_fts}) AND {td_clause}"
-        _add_docs(self._search_db(self.xml_engb_path, td_fts, limit=min(lim, 8), source_label=self.xml_engb_label))
+        _add_docs(_safe_search_engb(td_fts, q_lim=min(lim, 8)))
 
         if not engine_fams and len(merged_docs) < lim:
             si_fts = (
@@ -3183,7 +3243,16 @@ class IstaKnowledgeBase:
                 if m_fts
                 else f'({q_fts}) AND ("SI-ENCLOSURE" OR "SERVICEDOCUMENT")'
             )
-            _add_docs(self._search_db(self.xml_engb_path, si_fts, limit=min(lim, 6), source_label=self.xml_engb_label))
+            _add_docs(_safe_search_engb(si_fts, q_lim=min(lim, 6)))
+        if not fl_any_ok and fl_db_errors:
+            return {
+                "ok": False,
+                "error": "; ".join(dict.fromkeys(fl_db_errors)),
+                "query": query,
+                "model_filter": model_filter,
+                "count": 0,
+                "specs": [],
+            }
 
         # Prioritize SI-ENCLOSURE / SIT and TD docs ahead of generic REP docs
         def _doc_priority(d: dict[str, Any]) -> int:

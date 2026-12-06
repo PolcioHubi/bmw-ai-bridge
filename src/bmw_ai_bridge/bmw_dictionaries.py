@@ -670,11 +670,11 @@ def edit_svt_xml(
     uri_to_registered_prefix: dict[str, str] = {}
     for _, elem_ns in ET.iterparse(src, events=("start-ns",)):
         prefix, uri = elem_ns
+        if prefix and prefix not in ns_map:
+            ns_map[prefix] = uri
         if re.fullmatch(r"ns\d+", prefix or ""):
             continue
         prefix_uris.setdefault(prefix, set()).add(uri)
-        if prefix not in ns_map:
-            ns_map[prefix] = uri
     for pfx, uris in prefix_uris.items():
         if len(uris) == 1:
             uri = next(iter(uris))

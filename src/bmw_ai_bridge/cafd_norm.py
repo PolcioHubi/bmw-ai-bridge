@@ -79,8 +79,9 @@ def parse_bitmask(raw: Any) -> tuple[str, int | None]:
         return "", None
     low = s.lower()
     if _EXPLICIT_HEX_MASK_RE.fullmatch(low):
-        iv = int(low, 16)
-        width = max(8, ((iv.bit_length() + 7) // 8) * 8)
+        clean = low[2:]
+        iv = int(clean, 16)
+        width = max(8, ((max(len(clean) * 4, iv.bit_length()) + 7) // 8) * 8)
         return format(iv, f"0{width}b"), iv
     if _EXPLICIT_BIN_MASK_RE.fullmatch(low):
         bits = low[2:]

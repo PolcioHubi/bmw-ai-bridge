@@ -1609,10 +1609,40 @@ class VehicleBusArbiter:
             # Persist cleared state to disk FIRST (with rollback on write failure) BEFORE clearing kernel event!
             stage_dirs_to_clean: list[str] = []
             with self._lock:
+                # Guard against TOCTOU race: if a newer active unresolved latch arrived while we ran slow process checks,
+                # refuse to wipe it without inspecting its live worker PID.
+                cur_nonce = str((cur or {}).get("latch_nonce") or "")
+                live_now = (
+                    self._unresolved_operation
+                    if (isinstance(self._unresolved_operation, dict) and self._unresolved_operation.get("active"))
+                    else None
+                )
+                live_now_nonce = str((live_now or {}).get("latch_nonce") or "")
+                if live_now is not None and (cur is None or not cur.get("active") or live_now_nonce != cur_nonce):
+                    return {
+                        "ok": False,
+                        "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
+                        "error": (
+                            f"A newer unresolved operation '{live_now.get('operation')}' was recorded while clearing the previous latch; "
+                            "verify ECU state and retry clear_unresolved_operation."
+                        ),
+                        "unresolved_operation": dict(live_now),
+                    }
                 prev_unres = dict(self._unresolved_operation) if isinstance(self._unresolved_operation, dict) else None
                 prev_corrupt = self._state_corrupt_error
                 prev_persist = self._persist_failure_error
                 prev_nonces = list(self._cleared_latch_nonces)
+                # Clear OS kernel unresolved event FIRST before mutating _cleared_latch_nonces or bus_state.json
+                # so ERR_PERMISSION_DENIED leaves memory, nonces, and on-disk state completely intact.
+                if not self._os_mutex.clear_unresolved():
+                    return {
+                        "ok": False,
+                        "error_code": "ERR_PERMISSION_DENIED",
+                        "error": (
+                            f"Access denied clearing OS kernel unresolved event '{self._os_mutex._unresolved_event_name}'. "
+                            "Only the owning user account or an Administrator can clear an active cross-session unresolved bus lock."
+                        ),
+                    }
                 for rec_src in (cur, self._unresolved_operation):
                     if isinstance(rec_src, dict):
                         n0 = str(rec_src.get("latch_nonce") or "")
@@ -1625,17 +1655,6 @@ class VehicleBusArbiter:
                         for sd in (rec_src.get("stage_dirs") or []):
                             if sd and str(sd) not in stage_dirs_to_clean:
                                 stage_dirs_to_clean.append(str(sd))
-                # Clear OS kernel unresolved event FIRST before mutating bus_state.json so ERR_PERMISSION_DENIED
-                # leaves on-disk state and sticky error flags completely intact.
-                if not self._os_mutex.clear_unresolved():
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_PERMISSION_DENIED",
-                        "error": (
-                            f"Access denied clearing OS kernel unresolved event '{self._os_mutex._unresolved_event_name}'. "
-                            "Only the owning user account or an Administrator can clear an active cross-session unresolved bus lock."
-                        ),
-                    }
                 self._cleared_latch_nonces = self._cleared_latch_nonces[-32:]
                 self._unresolved_operation = None
                 self._state_corrupt_error = ""

@@ -952,15 +952,30 @@ class ExecutionOrchestrator:
                         spec.blocked_message or f"SafetyGate preflight failed during dry-run for '{spec.op}'; no executable plan_hash was registered.",
                     )
                 if unresolved_dry or timed_out_dry:
-                    self.arbiter.mark_unresolved_operation(
-                        owner=spec.bus_owner,
-                        operation=f"{spec.op}:dry_run",
-                        reason=f"Dry-run for '{spec.op}' ended in unresolved/timed-out state ({unresolved_dry or 'timed_out'}).",
-                        vin=ctx.vin,
-                        pid=res.get("pid") if isinstance(res.get("pid"), int) else None,
-                        process_name=str(res.get("process_name") or ""),
-                    )
-                    res["bus_latched_unresolved"] = True
+                    hit_dict = unresolved_dry if isinstance(unresolved_dry, dict) else {}
+                    existing_latch = self.arbiter.status().get("unresolved_operation")
+                    if isinstance(existing_latch, dict) and existing_latch.get("active"):
+                        latch_dry = existing_latch
+                    else:
+                        pid_raw = hit_dict.get("pid") if hit_dict.get("pid") is not None else res.get("pid")
+                        pid_int = (
+                            int(pid_raw)
+                            if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) and pid_raw > 0
+                            else None
+                        )
+                        proc_nm = str(hit_dict.get("process_name") or res.get("process_name") or "")
+                        latch_dry = self.arbiter.mark_unresolved_operation(
+                            owner=spec.bus_owner,
+                            operation=f"{spec.op}:dry_run",
+                            reason=f"Dry-run for '{spec.op}' ended in unresolved/timed-out state ({unresolved_dry or 'timed_out'}).",
+                            vin=ctx.vin,
+                            pid=pid_int,
+                            process_name=proc_nm,
+                        )
+                    res["bus_latched_unresolved"] = bool(latch_dry.get("persisted", True))
+                    if latch_dry.get("persisted") is False:
+                        res["bus_latch_persist_failed"] = True
+                    res["unresolved_operation"] = latch_dry
                     res["execution_state"] = "UNKNOWN"
                     res.setdefault("error_code", "ERR_DRY_RUN_UNRESOLVED")
                     res.setdefault(

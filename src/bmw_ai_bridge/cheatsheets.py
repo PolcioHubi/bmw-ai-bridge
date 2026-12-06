@@ -710,10 +710,23 @@ class CheatsheetCatalog:
                 mask_bin, mask_int = parse_bitmask(mask_raw)
                 if mask_int is None or mask_int <= 0 or not mask_bin:
                     raise ValueError(f"Patch #{idx}: invalid or zero bitmask '{mask_raw}' (expected non-zero mask e.g. '00000001b', '11111111b', or '0x01').")
+                if start_int is not None and end_int is not None and mask_int >= (1 << ((end_int - start_int + 1) * 8)):
+                    raise ValueError(
+                        f"Patch #{idx}: bitmask '{mask_raw}' exceeds byte span {start_int}..{end_int} ({end_int - start_int + 1} byte(s))."
+                    )
 
             val_hex_raw = str(raw_p.get("value_hex") or "").strip()
             opt_name_raw = str(raw_p.get("option_name") or "").strip()
             raw_val_fallback = str(raw_p.get("value") or "").strip()
+            if not val_hex_raw and not opt_name_raw and raw_val_fallback:
+                span_b = (end_int - start_int + 1) if (start_int is not None and end_int is not None) else None
+                pv_hex, pv_opt = parse_function_value(raw_val_fallback, byte_len=span_b)
+                if pv_hex:
+                    val_hex_raw = pv_hex
+                elif pv_opt:
+                    opt_name_raw = pv_opt
+                else:
+                    raise ValueError(f"Patch #{idx}: invalid fallback value '{raw_val_fallback}'.")
             is_explicit_opt = False
             if val_hex_raw:
                 cleaned_hex = _normalize_hex_bytes(val_hex_raw)
@@ -1202,7 +1215,16 @@ def validate_and_enrich_patches_with_caf(
         val_hex_raw = str(p.get("value_hex") or "").strip()
         opt_name_raw = str(p.get("option_name") or "").strip()
         val_fallback_raw = str(p.get("value") or "").strip()
-        if require_value and not val_hex_raw and not opt_name_raw and not val_fallback_raw:
+        if not val_hex_raw and not opt_name_raw and val_fallback_raw:
+            pv_hex, pv_opt = parse_function_value(val_fallback_raw, byte_len=(f_end - f_start + 1))
+            if pv_hex:
+                val_hex_raw = pv_hex
+            elif pv_opt:
+                opt_name_raw = pv_opt
+            else:
+                errors.append(f"Patch #{idx}: invalid value '{val_fallback_raw}'.")
+                continue
+        if require_value and not val_hex_raw and not opt_name_raw:
             errors.append(f"Patch #{idx}: missing target value (provide value_hex or option_name).")
             continue
         if opt_name_raw and not val_hex_raw:

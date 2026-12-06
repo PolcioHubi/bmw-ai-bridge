@@ -2050,6 +2050,7 @@ def create_server(
         interface: str,
         target: str,
         hint_arch: str = "",
+        owner: str = "ediabas",
     ) -> str:
         """Probes functional SGBDs (BN2020 f01 vs BN2000 E-series vs Motorrad) inside an active EDIABAS session."""
         if hint_arch:
@@ -2067,6 +2068,14 @@ def create_server(
             ("x_x001", "MOTORRAD"),
         ):
             pr = ista_net.call("ediabas_job", {"sgbd": fprg, "job": "IDENT_FUNKTIONAL", "interface": interface, "remote_host": target})
+            lt_pr = _latch_if_unresolved(pr, owner=owner, operation=f"probe_arch_{fprg}", default_proc="BmwIstaBridge.exe")
+            if lt_pr is not None:
+                raise UnresolvedExecutionError(
+                    f"Live architecture probe '{fprg}.IDENT_FUNKTIONAL' ended in UNKNOWN/timeout state; bus latched safely.",
+                    latch=lt_pr,
+                    result=pr,
+                    operation=f"probe_arch_{fprg}",
+                )
             if pr.get("ok"):
                 return arch_name
         return "BN2020_F_G_I"
@@ -3193,6 +3202,14 @@ def create_server(
                         # If live_read_vcm did NOT run (offline FA + offline SVT + include_dtc=True), verify live 17-char VIN via EDIABAS first!
                         if not (needs_live_vcm or eff_inc_ncds):
                             init_v = ista_net.call("ediabas_init", {"interface": interface, "remote_host": eff_ip_bkp})
+                            lt_iv = _latch_if_unresolved(init_v, owner="ediabas", operation="backup_dtc_init", default_proc="BmwIstaBridge.exe")
+                            if lt_iv is not None:
+                                raise UnresolvedExecutionError(
+                                    "DTC backup EDIABAS init ended in UNKNOWN/timeout state; bus latched safely.",
+                                    latch=lt_iv,
+                                    result=init_v,
+                                    operation="backup_dtc_init",
+                                )
                             if not init_v.get("ok"):
                                 return init_v
                             live_edi_vin = ""
@@ -3968,10 +3985,26 @@ def create_server(
                 ser_val = str(extract_first_value(ident, ("ID_SERIEN_NR", "SERIENNUMMER", "ECU_SERIAL", "SERIAL_NUMBER")) or "").strip()
                 if not ser_val:
                     ser_r = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "SERIENNUMMER_LESEN", "interface": interface, "remote_host": eff_ip})
+                    lt_sr = _latch_if_unresolved(ser_r, owner="ediabas", operation=f"hr_serial_{sgbd}", default_proc="BmwIstaBridge.exe", vin_hint=verified_hr_vin)
+                    if lt_sr is not None:
+                        raise UnresolvedExecutionError(
+                            f"Health report SERIENNUMMER_LESEN on '{sgbd}' ended in UNKNOWN/timeout state; bus latched safely.",
+                            latch=lt_sr,
+                            result=ser_r,
+                            operation=f"hr_serial_{sgbd}",
+                        )
                     if ser_r.get("ok"):
                         ser_val = str(extract_first_value(ser_r, ("SERIENNUMMER", "ID_SERIEN_NR", "SERIAL_NUMBER", "SNR", "STAT_SERIENNUMMER")) or "").strip()
                 if not ser_val:
                     aif_r = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "AIF_LESEN", "interface": interface, "remote_host": eff_ip})
+                    lt_ar = _latch_if_unresolved(aif_r, owner="ediabas", operation=f"hr_aif_{sgbd}", default_proc="BmwIstaBridge.exe", vin_hint=verified_hr_vin)
+                    if lt_ar is not None:
+                        raise UnresolvedExecutionError(
+                            f"Health report AIF_LESEN on '{sgbd}' ended in UNKNOWN/timeout state; bus latched safely.",
+                            latch=lt_ar,
+                            result=aif_r,
+                            operation=f"hr_aif_{sgbd}",
+                        )
                     if aif_r.get("ok"):
                         # Do NOT treat AIF_ZB_NR (assembly part number) as ECU serial number (#480)
                         ser_val = str(extract_first_value(aif_r, ("AIF_SERIEN_NR", "SERIENNUMMER")) or "").strip()
@@ -4161,7 +4194,7 @@ def create_server(
 
         if include_psdz_ecu_health and eff_ip and not is_eseries and interface.strip().upper() not in _DCAN_INTERFACES:
             eff_proj, eff_vinfo = _resolve_esys_target(arbiter, project=project, vehicle_info=vehicle_info, vin=report["vin"], psdzdata_dir=cfg.paths.psdzdata_dir, backups_dir=cfg.paths.backups_dir)
-            report["psdz_ecu_health"] = orch.execute_readonly(
+            hr_psdz = orch.execute_readonly(
                 owner="esys",
                 operation="health_report_psdz",
                 interface=interface,
@@ -4181,6 +4214,18 @@ def create_server(
                     timeout_s=120.0,
                 ),
             )
+            report["psdz_ecu_health"] = hr_psdz
+            if isinstance(hr_psdz, dict) and (hr_psdz.get("bus_latched_unresolved") or _detect_unresolved_execution(hr_psdz) is not None):
+                return err_response(
+                    "ERR_EXECUTION_STATE_UNKNOWN",
+                    "vehicle_health_report aborted because PSdZ live_ecu_health ended in UNKNOWN/timeout state; bus latched safely.",
+                    extra={
+                        "execution_state": "UNKNOWN",
+                        "bus_latched_unresolved": bool(hr_psdz.get("bus_latched_unresolved", True)),
+                        "unresolved_operation": hr_psdz.get("unresolved_operation"),
+                        "psdz_ecu_health": hr_psdz,
+                    },
+                )
 
         if is_valid_vin(report["vin"]):
             report["vin_decode"] = ista_kb.decode_vin_offline(report["vin"])
@@ -4791,6 +4836,18 @@ def create_server(
                 ),
             )
             audit["psdz_forensics"] = ph
+            if isinstance(ph, dict) and (ph.get("bus_latched_unresolved") or _detect_unresolved_execution(ph) is not None):
+                return err_response(
+                    "ERR_EXECUTION_STATE_UNKNOWN",
+                    "vehicle_pre_purchase_audit aborted because PSdZ live_ecu_health ended in UNKNOWN/timeout state; bus latched safely.",
+                    extra={
+                        "verdict": "INCOMPLETE",
+                        "execution_state": "UNKNOWN",
+                        "bus_latched_unresolved": bool(ph.get("bus_latched_unresolved", True)),
+                        "unresolved_operation": ph.get("unresolved_operation"),
+                        "psdz_forensics": ph,
+                    },
+                )
             if ph.get("ok"):
                 if ph.get("partial_errors") or ph.get("errors"):
                     vb.unavailable(
@@ -10081,7 +10138,7 @@ def create_server(
         dtc_failed_ecus: list[str] = []
         with arbiter.acquire("ista_operation", "ista_vehicle_test", interface=interface, target_ip=eff_ip):
             if not inferred_arch and mode in ("auto", "functional"):
-                arch = _probe_live_architecture(interface=interface, target=eff_ip)
+                arch = _probe_live_architecture(interface=interface, target=eff_ip, owner="ista_operation")
             if mode == "functional":
                 ctx_target_ok = bool(
                     ctx_now

@@ -870,7 +870,7 @@ class IstaDotNetClient(BusGuardMixin):
                                     process_left_running=True,
                                 )
                             self._cleanup_handles(kill_if_alive=True, dcan=dcan)
-                            if cmd in ("ista_test_automation", "ediabas_job", "ediabas_init") and proc.poll() is None:
+                            if cmd in ("ista_test_automation", "ediabas_job", "ediabas_init", "ista_run_ta", "ista_run_abl") and proc.poll() is None:
                                 # Child process tree failed to terminate after timeout -> latch UNKNOWN (RT-8)
                                 return make_unknown_state_result(
                                     (
@@ -980,9 +980,27 @@ class IstaDotNetClient(BusGuardMixin):
                                 },
                             )
                         try:
-                            self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan, close_stdin=not authorize_write)
+                            self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan, close_stdin=True)
                         except TypeError:
                             self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
+                        if (
+                            not authorize_write
+                            and proc.poll() is None
+                            and cmd in ("ista_test_automation", "ediabas_job", "ediabas_init", "ista_run_ta", "ista_run_abl")
+                            and self._on_unresolved_hook is not None
+                        ):
+                            self._on_unresolved_hook(
+                                cmd,
+                                {"params": dict(params or {}), "authorize_write": False},
+                                {
+                                    "ok": False,
+                                    "execution_state": "UNKNOWN",
+                                    "process_left_running": True,
+                                    "pid": getattr(proc, "pid", None),
+                                    "process_name": "BmwIstaBridge.exe",
+                                    "error": f"Interrupted during live ISTA/EDIABAS command '{cmd}' and worker survived kill ({type(exc).__name__}: {exc})",
+                                },
+                            )
                     raise
             raise RuntimeError(f"BmwIstaBridge failed during '{cmd}': {last_err}")
 

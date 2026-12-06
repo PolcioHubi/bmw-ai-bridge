@@ -3127,7 +3127,7 @@ public final class EsysPsdzWorker {
                     int end = ((Number) fn.get("end")).intValue();
                     int mask = ((Number) fn.get("mask")).intValue();
                     String maskBin = (String) fn.get("mask_bin");
-                    if (start >= 0 && end >= start && commonLen > 0) {
+                    if (start >= 0 && end >= start && commonLen > 0 && !Boolean.TRUE.equals(fn.get("mask_invalid"))) {
                         if (start == end && start < commonLen) {
                             coveredMask[start] |= (mask & 0xFF);
                         } else {
@@ -3142,13 +3142,15 @@ public final class EsysPsdzWorker {
                                         coveredMask[bi] |= byteMask;
                                     }
                                 } catch (IllegalArgumentException ignored) {
+                                    int perByteMask = (mask == 0) ? 0xFF : (mask & 0xFF);
                                     for (int bi = start; bi <= lim; bi++) {
-                                        coveredMask[bi] = 0xFF;
+                                        coveredMask[bi] |= perByteMask;
                                     }
                                 }
                             } else {
+                                int perByteMask = (mask == 0) ? 0xFF : (mask & 0xFF);
                                 for (int bi = start; bi <= lim; bi++) {
-                                    coveredMask[bi] = 0xFF;
+                                    coveredMask[bi] |= perByteMask;
                                 }
                             }
                         }

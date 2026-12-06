@@ -7399,6 +7399,8 @@ def test_wave17_unified_scanner_verdict_and_readonly_orchestrator(cfg, tmp_path,
                 return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_HIST_COUNT": 0}]}
             if jb.startswith("STATUS_EDR_READ_PUBLIC_DATA_"):
                 return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_EDR_DATA": "00 00 00 00"}]}
+            if sg == "sme_01" and jb == "STATUS_LESEN":
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_SOH_WERT": 96.0, "STAT_ISOLATIONSWIDERSTAND_WERT": 5000}]}
             return {"ok": True, "sets": [{}]}
 
         monkeypatch.setattr(orch.ista_net, "call", _clean_audit_call)
@@ -7409,13 +7411,16 @@ def test_wave17_unified_scanner_verdict_and_readonly_orchestrator(cfg, tmp_path,
                 "ok": True,
                 "odometer": {"eeprom_km": 54000, "kombi_display_km": 54000},
                 "vcm_backup": {"vin": vin},
-                "ecu_context": [{"diag_addr": "0x12", "base_variant": "DME_BAC2", "performed_flash_cycles": 1}],
+                "ecu_context": [
+                    {"diag_addr": "0x12", "base_variant": "DME_BAC2", "performed_flash_cycles": 1},
+                    {"diag_addr": "0x13", "base_variant": "DME_BAC2", "performed_flash_cycles": 1},
+                ],
             },
         )
         pa_clean = json.loads(tools["vehicle_pre_purchase_audit"].fn(
             interface="ENET", enet_ip="169.254.1.10", include_psdz_forensics=True,
         ))
-        assert pa_clean["verdict"] == "PASS", pa_clean
+        assert pa_clean["verdict"] == "PASS", (pa_clean.get("warnings"), pa_clean.get("red_flags"))
         assert pa_clean.get("audit_checks") and pa_clean["required_checks_ok"] == pa_clean["required_checks_total"], pa_clean
     finally:
         orch.close()
@@ -7760,7 +7765,10 @@ def test_wave19_findings_32_to_38_regressions(cfg, tmp_path, monkeypatch):
                 "ok": True,
                 "odometer": {"eeprom_km": 54000},
                 "vcm_backup": {"vin": vin},
-                "ecu_context": [{"diag_addr": "0x12", "base_variant": "DME_BAC2", "performed_flash_cycles": 1}],
+                "ecu_context": [
+                    {"diag_addr": "0x12", "base_variant": "DME_BAC2", "performed_flash_cycles": 1},
+                    {"diag_addr": "0x13", "base_variant": "DME_BAC2", "performed_flash_cycles": 1},
+                ],
             },
         )
         r32 = json.loads(tools["vehicle_pre_purchase_audit"].fn(
@@ -7781,7 +7789,10 @@ def test_wave19_findings_32_to_38_regressions(cfg, tmp_path, monkeypatch):
                 "ok": True,
                 "odometer": {"eeprom_km": 54000, "kombi_display_km": 54000},
                 "vcm_backup": {"vin": vin},
-                "ecu_context": [{"diag_addr": "0x12", "base_variant": "DME_BAC2", "performed_flash_cycles": 1}],
+                "ecu_context": [
+                    {"diag_addr": "0x12", "base_variant": "DME_BAC2", "performed_flash_cycles": 1},
+                    {"diag_addr": "0x13", "base_variant": "DME_BAC2", "performed_flash_cycles": 1},
+                ],
             },
         )
         r34 = json.loads(tools["vehicle_pre_purchase_audit"].fn(
@@ -7818,7 +7829,10 @@ def test_wave19_findings_32_to_38_regressions(cfg, tmp_path, monkeypatch):
                 "ok": True,
                 "odometer": {"eeprom_km": 54000, "kombi_display_km": 54000},
                 "vcm_backup": {},
-                "ecu_context": [{"diag_addr": "0x12", "base_variant": "DME_BAC2", "performed_flash_cycles": 1}],
+                "ecu_context": [
+                    {"diag_addr": "0x12", "base_variant": "DME_BAC2", "performed_flash_cycles": 1},
+                    {"diag_addr": "0x13", "base_variant": "DME_BAC2", "performed_flash_cycles": 1},
+                ],
             },
         )
         r37 = json.loads(tools["vehicle_pre_purchase_audit"].fn(
@@ -8526,7 +8540,10 @@ def test_wave21_findings_39_to_59_regressions(cfg, tmp_path, monkeypatch):
                 "ok": True,
                 "odometer": {"eeprom_km": 54000, "kombi_display_km": 54000},
                 "vcm_backup": {"vin": vin_a[-7:]},  # 7-char suffix only!
-                "ecu_context": [{"diag_addr": "0x12", "base_variant": "DME_BAC2", "performed_flash_cycles": 1}],
+                "ecu_context": [
+                    {"diag_addr": "0x12", "base_variant": "DME_BAC2", "performed_flash_cycles": 1},
+                    {"diag_addr": "0x13", "base_variant": "DME_BAC2", "performed_flash_cycles": 1},
+                ],
             },
         )
         r37b = json.loads(tools["vehicle_pre_purchase_audit"].fn(enet_ip="169.254.1.10", include_psdz_forensics=True))

@@ -1051,6 +1051,8 @@ class EsysClient(BusGuardMixin):
             vin=vin,
             require_explicit_target=require_explicit_target,
         )
+        if not str(tal_path or "").strip():
+            raise ValueError("tal_path is required for -talexecution.")
         lines.append(f"TAL = {_prop_path(tal_path)}")
         if not str(fa_path).strip():
             raise ValueError(
@@ -1084,7 +1086,9 @@ class EsysClient(BusGuardMixin):
                     if not p_it.is_absolute() and p_it.parent == Path("."):
                         if path_ncd:
                             return _prop_path(str(Path(path_ncd) / item), reject_semicolon=True)
-                        return item
+                        if ":" in item:
+                            raise ValueError(f"NTFS Alternate Data Stream (':') is not allowed in NCD_LIST entry: {item!r}")
+                        return _prop_val(item, field_name="NCD_LIST")
                     return _prop_path(item, reject_semicolon=True)
                 lines.append("NCD_LIST = " + ";".join(_ncd_item_prop(n) for n in clean_ncds))
         if path_ncd:
@@ -1277,7 +1281,7 @@ class EsysClient(BusGuardMixin):
                     stdout, stderr = "", ""
                 if proc.poll() is None:
                     process_left_running = True
-            except BaseException:
+            except BaseException as exc:
                 _kill_process_tree(proc.pid)
                 for fh in (proc.stdout, proc.stderr):
                     if fh is not None:
@@ -1289,6 +1293,19 @@ class EsysClient(BusGuardMixin):
                     proc.wait(timeout=2)
                 except Exception:
                     pass
+                if proc.poll() is None and self._on_unresolved_hook is not None:
+                    self._on_unresolved_hook(
+                        str(args[0]).strip().lower() if args else "esys_batch",
+                        {"args": list(args), "use_server": use_server, "mutating": False},
+                        {
+                            "ok": False,
+                            "execution_state": "UNKNOWN",
+                            "process_left_running": True,
+                            "pid": getattr(proc, "pid", None),
+                            "process_name": "E-Sys.bat",
+                            "error": f"Interrupted during E-Sys batch and process survived termination ({type(exc).__name__}: {exc})",
+                        },
+                    )
                 raise
 
         elapsed = round(time.monotonic() - t0, 2)

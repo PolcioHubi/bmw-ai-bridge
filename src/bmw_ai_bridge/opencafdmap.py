@@ -284,15 +284,23 @@ class _CafdTable:
             or self.comm_u_vals
             or self.bmw_groups
             or self.bmw_funcs
+            or self.bmw_vals
+            or self.bmw_field_funcs
+            or self.bmw_field_vals
             or self.xml_groups
             or self.xml_funcs
+            or self.xml_vals
             or self.tr_groups
             or self.tr_funcs
+            or self.tr_vals
             or self.cs_funcs
+            or self.cs_vals
             or self.cs_xml_funcs
+            or self.cs_xml_vals
             or self.cs_xml_comments
             or self.legacy_groups
             or self.legacy_funcs
+            or self.legacy_vals
         )
 
     @staticmethod
@@ -1561,7 +1569,7 @@ class OpenCafdMapStore:
                 return {"ok": False, "error": f"Invalid caf_id filter '{caf_id}': expected 8-hex CAFD identifier."}
         addr_f = ""
         if did_hex and str(did_hex).strip():
-            addr_f = norm_did_addr(did_hex)
+            addr_f = normalize_did(did_hex, with_prefix=False, strict=True)
             if not addr_f:
                 return {"ok": False, "error": f"Invalid did_hex filter '{did_hex}': expected hex DID/group address."}
         q = (query or "").strip().lower()
@@ -1602,9 +1610,9 @@ class OpenCafdMapStore:
         for idx_e, raw in enumerate(entries):
             if not isinstance(raw, dict):
                 raise ValueError(f"Entry #{idx_e} must be a dict.")
-            addr = norm_did_addr(raw.get("did_hex") or raw.get("address") or raw.get("group") or raw.get("did"))
+            addr = normalize_did(raw.get("did_hex") or raw.get("address") or raw.get("group") or raw.get("did"), with_prefix=False, strict=True)
             if not addr:
-                raise ValueError(f"Entry #{idx_e}: did_hex/address is required.")
+                raise ValueError(f"Entry #{idx_e}: valid hex did_hex/address is required.")
             raw_start = raw.get("start")
             if raw_start is None or str(raw_start).strip() == "":
                 st_v, en_v, mk_v = None, None, ""
