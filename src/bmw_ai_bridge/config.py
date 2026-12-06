@@ -238,9 +238,13 @@ class SafetyConfig:
             )
 
         def _norm_dme_hex(raw: Any, fname: str) -> str:
-            if isinstance(raw, bool):
-                raise ValueError(f"Invalid {fname} entry {raw!r}")
-            tok = (str(raw) if raw is not None else "").strip().lower().removeprefix("0x")
+            if raw is None:
+                return ""
+            if not isinstance(raw, str):
+                raise ValueError(
+                    f"Invalid {fname} entry {raw!r}: expected hex string (e.g. '12' or '0x12'), got {type(raw).__name__}"
+                )
+            tok = raw.strip().lower().removeprefix("0x")
             if not tok:
                 return ""
             if not re.fullmatch(r"[0-9a-f]+", tok) or not (0 <= int(tok, 16) <= 0xFF):
@@ -257,6 +261,7 @@ class SafetyConfig:
             if tok and tok not in seen:
                 seen.append(tok)
         self.protect_dme_addresses_hex = seen or ["12", "13"]
+        self.protect_dme_address_hex = primary or self.protect_dme_addresses_hex[0]
 
 
 @dataclass

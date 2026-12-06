@@ -3716,6 +3716,7 @@ def create_server(
         except ValueError as ve:
             return err_response("ERR_INVALID_INPUT", str(ve))
         req_hr_vin_hint = _normalize_ecu_vin(vin_hint)
+        disc_hr_vin = ""
         if interface.strip().upper() in ("ENET", "ETHERNET") and not eff_ip:
             disc = ista_net.call("enet_discover", {"timeout_ms": 1200}, timeout_s=10.0)
             eff_ip, disc_hr_vin, sel_err = _select_discovered_enet_vehicle(
@@ -3905,9 +3906,9 @@ def create_server(
                         rpm = rv
                         rpm_measured_mono = time.monotonic()
                         break
-            # Cross-check Bank 2 DME2 (0x13) for dual-DME V8/V12 so Bank 1 0 RPM never masks running Bank 2
+            # Cross-check Bank 2 DME2 (0x13) for dual-DME V8/V12 even when Bank 1 RPM failed or reported 0 RPM
             motor2_grp_hr = "d_motor2" if is_eseries else ("g_motor2" if arch != "MOTORRAD" else "")
-            if motor2_grp_hr and rpm is not None:
+            if motor2_grp_hr:
                 m2_id_hr = ista_net.call("ediabas_job", {"sgbd": motor2_grp_hr, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
                 lt_m2 = _latch_if_unresolved(m2_id_hr, owner="ediabas", operation=f"hr_ident_{motor2_grp_hr}", default_proc="BmwIstaBridge.exe")
                 if lt_m2 is not None:
@@ -3924,7 +3925,11 @@ def create_server(
                             if rv2 is not None:
                                 rpm2_hr = rv2
                                 break
-                    if rpm2_hr is None and rpm <= 0.0:
+                    if rpm is None:
+                        if rpm2_hr is not None and rpm2_hr > 0.0:
+                            rpm = rpm2_hr
+                            rpm_measured_mono = time.monotonic()
+                    elif rpm2_hr is None and rpm <= 0.0:
                         rpm = None
                         rpm_measured_mono = None
                     elif rpm2_hr is not None:
@@ -4138,6 +4143,12 @@ def create_server(
                 report["warnings"].append(
                     f"CROSS-ECU VIN MISMATCH detected during health report: {hr_unique_vins}. Vehicle identity is NOT verified."
                 )
+            if is_valid_vin(disc_hr_vin) and is_valid_vin(verified_hr_vin) and not hr_vin_mismatch and disc_hr_vin != verified_hr_vin:
+                return err_response(
+                    "ERR_VIN_MISMATCH",
+                    f"Health report ENET discovery VIN '{disc_hr_vin}' does NOT match ECU-verified VIN '{verified_hr_vin}'.",
+                    extra={"discovered_vin": disc_hr_vin, "actual_vehicle_vin": verified_hr_vin, "enet_ip": eff_ip},
+                )
             if req_hr_vin_hint and verified_hr_vin and not hr_vin_mismatch:
                 hr_vin_ok = (
                     (len(req_hr_vin_hint) == 17 and verified_hr_vin == req_hr_vin_hint)
@@ -4188,8 +4199,11 @@ def create_server(
                     has_egs=hr_has_egs,
                     telemetry_source="live_ediabas",
                     reset_if_vin_missing=True,
-                    # Do NOT wipe fresh vehicle_speed_kmh / gear_position captured by vehicle_connect on the same VIN!
+                    # Do NOT wipe fresh vehicle_speed_kmh / gear_position captured by vehicle_connect on the same VIN,
+                    # BUT DO invalidate stale voltage_v/rpm if our live probes failed or saw a dual-DME contradiction!
                     clear_missing_telemetry=False,
+                    clear_missing_voltage=True,
+                    clear_missing_rpm=True,
                 )
 
         if include_psdz_ecu_health and eff_ip and not is_eseries and interface.strip().upper() not in _DCAN_INTERFACES:
@@ -4339,6 +4353,7 @@ def create_server(
         except ValueError as ve:
             return err_response("ERR_INVALID_INPUT", str(ve))
         req_hr_vin_hint = _normalize_ecu_vin(vin_hint)
+        disc_hr_vin = ""
         if interface.strip().upper() in ("ENET", "ETHERNET") and not eff_ip:
             disc = ista_net.call("enet_discover", {"timeout_ms": 1200}, timeout_s=10.0)
             eff_ip, disc_hr_vin, sel_err = _select_discovered_enet_vehicle(
@@ -4786,6 +4801,14 @@ def create_server(
                 )
             elif responding > 0:
                 vb.ok("dtc_read_complete", f"FS_LESEN completed on all {dtc_reads_ok} responding ECU(s).")
+            disc_ecu_vin_mismatch = bool(
+                is_valid_vin(disc_hr_vin) and is_valid_vin(verified_audit_vin) and disc_hr_vin != verified_audit_vin
+            )
+            if disc_ecu_vin_mismatch:
+                vb.fail(
+                    "cross_ecu_vin_consistency",
+                    f"ENET DISCOVERY vs ECU VIN MISMATCH: discovery={disc_hr_vin} vs ECU={verified_audit_vin}",
+                )
             if req_hr_vin_hint and verified_audit_vin and not (len(unique_vin17) > 1 or len(unique_vin7) > 1):
                 aud_vin_ok = (
                     (len(req_hr_vin_hint) == 17 and verified_audit_vin == req_hr_vin_hint)
@@ -4798,7 +4821,7 @@ def create_server(
                         f"Pre-purchase audit vehicle VIN '{verified_audit_vin}' does NOT match requested vin_hint '{req_hr_vin_hint}'.",
                         extra={"requested_vin_hint": req_hr_vin_hint, "actual_vehicle_vin": verified_audit_vin, "enet_ip": eff_ip},
                     )
-            if audit["ok"] and not (len(unique_vin17) > 1 or len(unique_vin7) > 1):
+            if audit["ok"] and not disc_ecu_vin_mismatch and not (len(unique_vin17) > 1 or len(unique_vin7) > 1):
                 arbiter.record_vehicle_context(
                     vin=verified_audit_vin,
                     interface=interface,
@@ -9736,7 +9759,7 @@ def create_server(
         op_key = (operation or "").strip().lower()
         extras = list(extra_args or [])
         extra_flags_lower = [a.strip().lower() for a in extras if isinstance(a, str) and a.strip().startswith("-")]
-        if "-talexecution" in extra_flags_lower or "-swtaction" in extra_flags_lower:
+        if any(fl in ("-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup") for fl in extra_flags_lower):
             return err_response("ERR_SAFETY_BLOCKED", "Blocked forbidden flag in extra_args.", extra={"blocked_by_safety": True})
         sec_out_err = _validate_batch_output_args(extras, cfg.paths.exports_dir)
         if sec_out_err:
@@ -10238,8 +10261,8 @@ def create_server(
                 dtc_scan_complete = ident_ok_flag and fs_ok_flag and any_func_ecu and not func_failed_sets and not missing_fs_ecus and not worker_read_loss
                 partial_func = bool(func_failed_sets) or (ident_ok_flag != fs_ok_flag) or bool(missing_fs_ecus) or worker_read_loss or (not any_func_ecu and (ident_ok_flag or fs_ok_flag))
                 return _bounded({
-                    "ok": bool(ident_ok_flag and fs_ok_flag and any_func_ecu),
-                    "dtc_read_ok": fs_ok_flag and any_func_ecu and not fs_failed_sets,
+                    "ok": bool(ident_ok_flag and fs_ok_flag and bool(fs_addrs)),
+                    "dtc_read_ok": bool(fs_ok_flag and bool(fs_addrs) and not fs_failed_sets),
                     "dtc_scan_complete": dtc_scan_complete,
                     "partial_scan": partial_func,
                     "functional_failed_sets": func_failed_sets,
@@ -11850,7 +11873,13 @@ def create_server(
                         "error": f"Pre-clear FS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets before any FS_LOESCHEN.",
                         "results": report,
                     }
-                if not isinstance(before, dict) or not before.get("ok"):
+                before_partial_loss = isinstance(before, dict) and bool(
+                    before.get("partial_ecu_errors")
+                    or before.get("binary_truncated")
+                    or int(before.get("unread_sets_count") or 0) > 0
+                    or int(before.get("unread_fields_count") or 0) > 0
+                )
+                if not isinstance(before, dict) or not before.get("ok") or before_partial_loss:
                     report.append({
                         "sgbd": sgbd,
                         "before": before,
@@ -11858,7 +11887,11 @@ def create_server(
                         "clear_is": None,
                         "after": None,
                         "verified": False,
-                        "skipped_reason": "Pre-clear FS_LESEN failed; refusing to run FS_LOESCHEN without recording prior fault state.",
+                        "skipped_reason": (
+                            "Pre-clear FS_LESEN suffered partial worker read loss; refusing to run FS_LOESCHEN without complete prior fault state."
+                            if before_partial_loss
+                            else "Pre-clear FS_LESEN failed; refusing to run FS_LOESCHEN without recording prior fault state."
+                        ),
                     })
                     continue
                 clr_fs = ista_net.call(

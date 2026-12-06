@@ -1609,6 +1609,8 @@ class VehicleBusArbiter:
             # Persist cleared state to disk FIRST (with rollback on write failure) BEFORE clearing kernel event!
             stage_dirs_to_clean: list[str] = []
             with self._lock:
+                # Re-sync from disk before TOCTOU check so a peer process's newly written latch is never silently overwritten.
+                self._sync_from_disk()
                 # Guard against TOCTOU race: if a newer active unresolved latch arrived while we ran slow process checks,
                 # refuse to wipe it without inspecting its live worker PID.
                 cur_nonce = str((cur or {}).get("latch_nonce") or "")
@@ -1837,6 +1839,8 @@ class VehicleBusArbiter:
         telemetry_source: str = "live_ediabas",
         reset_if_vin_missing: bool = False,
         clear_missing_telemetry: bool = False,
+        clear_missing_voltage: bool | None = None,
+        clear_missing_rpm: bool | None = None,
     ) -> None:
         now_mono = time.monotonic()
         now_wall = time.time()
@@ -1910,11 +1914,13 @@ class VehicleBusArbiter:
                 m = _valid_finite_num(measured)
                 return min(m, now_mono) if (m is not None and m >= 0.0) else now_mono
 
+            eff_clear_v = clear_missing_telemetry if clear_missing_voltage is None else bool(clear_missing_voltage)
+            eff_clear_rpm = clear_missing_telemetry if clear_missing_rpm is None else bool(clear_missing_rpm)
             if eff_v is not None:
                 self._last_vehicle["voltage_v"] = eff_v
                 self._last_vehicle["voltage_updated_mono"] = _eff_mono(voltage_measured_mono)
                 self._last_vehicle["voltage_source"] = (telemetry_source or "unknown").strip().lower()
-            elif clear_missing_telemetry:
+            elif eff_clear_v:
                 self._last_vehicle.pop("voltage_v", None)
                 self._last_vehicle.pop("voltage_updated_mono", None)
                 self._last_vehicle.pop("voltage_source", None)
@@ -1922,7 +1928,7 @@ class VehicleBusArbiter:
                 self._last_vehicle["rpm"] = eff_rpm
                 self._last_vehicle["rpm_updated_mono"] = _eff_mono(rpm_measured_mono)
                 self._last_vehicle["rpm_source"] = (telemetry_source or "unknown").strip().lower()
-            elif clear_missing_telemetry:
+            elif eff_clear_rpm:
                 self._last_vehicle.pop("rpm", None)
                 self._last_vehicle.pop("rpm_updated_mono", None)
                 self._last_vehicle.pop("rpm_source", None)

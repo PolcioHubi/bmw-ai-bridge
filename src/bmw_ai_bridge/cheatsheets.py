@@ -790,8 +790,8 @@ class CheatsheetCatalog:
                 root = ET.Element("FDL")
                 tree = ET.ElementTree(root)
 
-            # Find or create matching <cafd id="..."> node matching BOTH cafd_id AND cafd_version (#314, #628)
-            cafd_el: ET.Element | None = None
+            # Collect ALL <cafd id="..."> nodes matching BOTH cafd_id AND cafd_version (#314, #628)
+            matching_cafd_els: list[ET.Element] = []
             for el in root.iter():
                 if _local_tag(el.tag) == "cafd":
                     el_attrs_l = {k.lower(): v for k, v in el.attrib.items()}
@@ -799,8 +799,26 @@ class CheatsheetCatalog:
                     cid_existing = extract_cafd_prefix(raw_existing_cid)
                     ver_existing = _extract_cafd_version(raw_existing_cid)
                     if cid_existing == cafd_hex and ver_existing == cafd_ver:
-                        cafd_el = el
+                        matching_cafd_els.append(el)
+
+            # Check for duplicate description across ALL matching <cafd> blocks (including containers like <codes>, #314, #637)
+            cafd_el: ET.Element | None = None
+            existing_code_parent: ET.Element | None = None
+            existing_code_el: ET.Element | None = None
+            for cand_cafd in matching_cafd_els:
+                for par_el, child in _iter_direct_codes_under_cafd(cand_cafd):
+                    ch_attrs_l = {k.lower(): v for k, v in child.attrib.items()}
+                    c_desc = (ch_attrs_l.get("description") or ch_attrs_l.get("name") or ch_attrs_l.get("title") or "").strip()
+                    if c_desc.lower() == desc_clean.lower():
+                        cafd_el = cand_cafd
+                        existing_code_parent = par_el
+                        existing_code_el = child
                         break
+                if existing_code_el is not None:
+                    break
+            if cafd_el is None and matching_cafd_els:
+                cafd_el = matching_cafd_els[0]
+
             if cafd_el is None:
                 # If existing root is itself a <cafd> for another ID/version, wrap it in <FDL> instead of nesting <cafd> inside <cafd> (#638)
                 if _local_tag(root.tag) == "cafd":
@@ -820,16 +838,6 @@ class CheatsheetCatalog:
                     cafd_el.set("name", ecu_clean)
                 # Do NOT widen parent <cafd series="..."> when appending a new <code> (prevents widening older siblings, #313)
 
-            # Check for duplicate description within the same <cafd> (including inside containers like <codes>, #314, #637)
-            existing_code_parent: ET.Element | None = None
-            existing_code_el: ET.Element | None = None
-            for par_el, child in _iter_direct_codes_under_cafd(cafd_el):
-                ch_attrs_l = {k.lower(): v for k, v in child.attrib.items()}
-                c_desc = (ch_attrs_l.get("description") or ch_attrs_l.get("name") or ch_attrs_l.get("title") or "").strip()
-                if c_desc.lower() == desc_clean.lower():
-                    existing_code_parent = par_el
-                    existing_code_el = child
-                    break
             if existing_code_el is not None:
                 if eff_mode != "overwrite_entry":
                     raise FileExistsError(

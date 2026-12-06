@@ -1773,11 +1773,14 @@ namespace BmwIstaBridge
                 var dict = ser.Deserialize<Dictionary<string, object>>(json);
                 if (dict != null)
                 {
+                    string lastFound = "";
                     foreach (var kv in dict)
                     {
                         if (kv.Key.Equals("TestAutomationResult", StringComparison.OrdinalIgnoreCase) && kv.Value != null)
-                            return kv.Value.ToString().Trim();
+                            lastFound = kv.Value.ToString().Trim();
                     }
+                    if (!string.IsNullOrEmpty(lastFound))
+                        return lastFound;
                 }
             }
             catch { }
@@ -1836,7 +1839,8 @@ namespace BmwIstaBridge
                     string kl = k.ToLowerInvariant();
                     if (kl == "key" && kv.Value is string ks) keyField = ks.Trim().ToLowerInvariant();
                     if (kl == "value" && kv.Value is string vs) valField = vs.Trim();
-                    if ((kl == "destinationdirectory" || kl == "defaultdirectoryforsavingfiles" ||
+                    if ((kl == "testautomationresult" ||
+                         kl == "destinationdirectory" || kl == "defaultdirectoryforsavingfiles" ||
                          kl.EndsWith(".destinationdirectory", StringComparison.Ordinal) ||
                          kl.EndsWith(".defaultdirectoryforsavingfiles", StringComparison.Ordinal)) &&
                         kv.Value is string dirVal && !string.IsNullOrWhiteSpace(dirVal))

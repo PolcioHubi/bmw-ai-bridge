@@ -2124,6 +2124,7 @@ class IstaKnowledgeBase:
         blob: bytes | None = None
         source_db = ""
         best_mod = -1
+        stream_db_errors: list[str] = []
         for label, db_path in (
             ("streamdataprimitive_OTHER", self.stream_other_path),
             (self.stream_engb_label, self.stream_engb_path),
@@ -2137,7 +2138,8 @@ class IstaKnowledgeBase:
                     (sid_int,),
                 ).fetchone()
             except (OverflowError, sqlite3.DatabaseError) as exc:
-                return {"ok": False, "stream_id": sid_int, "error": f"Stream DB query failed for {sid_int} ({label}): {exc}"}
+                stream_db_errors.append(f"{label}: {exc}")
+                continue
             if row and row[0]:
                 mod_v = _safe_int(row[1], 0)
                 if blob is None or mod_v > best_mod:
@@ -2146,6 +2148,8 @@ class IstaKnowledgeBase:
                     best_mod = mod_v
 
         if blob is None:
+            if stream_db_errors:
+                return {"ok": False, "stream_id": sid_int, "error": f"Stream DB query failed for {sid_int}: {'; '.join(stream_db_errors)}"}
             return {"ok": False, "error": f"Stream ID {sid_int} not found in streamdataprimitive OTHER/{self._lang}"}
 
         raw = blob
@@ -2539,11 +2543,23 @@ class IstaKnowledgeBase:
                 if _assess_model_validity(str(h.get("validity") or ""), str(h.get("title") or ""), model_filter) != "mismatch"
             ]
 
+        comp_any_ok = False
+        comp_first_err = ""
+
+        def _comp_search(q_txt: str, *, info_type: str, mf: str = "") -> list[dict[str, Any]]:
+            nonlocal comp_any_ok, comp_first_err
+            r = self.search_documents(q_txt, info_type=info_type, model_filter=mf, limit=lim)
+            if r.get("ok") is False:
+                if not comp_first_err:
+                    comp_first_err = str(r.get("error") or "ISTA DB query failed")
+                return []
+            comp_any_ok = True
+            return list(r.get("results") or [])
+
         # 1. Wiring diagrams (SSP across ENGB + OTHER)
-        ssp_res = self.search_documents(comp, info_type="SSP", model_filter=model_filter, limit=lim)
-        wiring_diagrams = ssp_res.get("results") or []
+        wiring_diagrams = _comp_search(comp, info_type="SSP", mf=model_filter)
         if not wiring_diagrams and model_filter:
-            wiring_diagrams = _filter_relaxed_model(self.search_documents(comp, info_type="SSP", limit=lim).get("results") or [])
+            wiring_diagrams = _filter_relaxed_model(_comp_search(comp, info_type="SSP"))
 
         # 2. Pinouts (PIB in ENGB) — prefer the component's OWN pinout sheet first
         pib_candidates: list[dict[str, Any]] = []
@@ -2557,7 +2573,7 @@ class IstaKnowledgeBase:
 
         # For a control unit base ID like 'A258', searching 'A258*1B' finds A258's own master PIB directly!
         m_fts = _expand_model_filter_fts(model_filter)
-        if "*" not in comp and re.match(r"^[A-Z]\d+[A-Za-z]?$", comp):
+        if "*" not in comp and re.match(r"^[A-Z]\d+[A-Za-z]?$", comp) and self.xml_engb_path.exists():
             pib_1b_q = f'("{comp} 1B" AND ({m_fts})) AND "PINASSIGNMENTS"' if m_fts else f'"{comp} 1B" AND "PINASSIGNMENTS"'
             hits_1b: list[dict[str, Any]] = []
             try:
@@ -2568,6 +2584,7 @@ class IstaKnowledgeBase:
                     limit=lim,
                     source_label=self.xml_engb_label,
                 )
+                comp_any_ok = True
                 if not hits_1b and m_fts:
                     hits_1b = self._search_db(
                         self.xml_engb_path,
@@ -2576,17 +2593,19 @@ class IstaKnowledgeBase:
                         limit=lim,
                         source_label=self.xml_engb_label,
                     )
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as db_exc:
                 hits_1b = []
+                if not comp_first_err:
+                    comp_first_err = f"xml_engb_db: {db_exc}"
             _add_pibs(hits_1b)
-        _add_pibs(self.search_documents(comp, info_type="PIB", model_filter=model_filter, limit=lim).get("results") or [])
+        _add_pibs(_comp_search(comp, info_type="PIB", mf=model_filter))
         if len(pib_candidates) < lim and model_filter:
-            _add_pibs(self.search_documents(comp, info_type="PIB", limit=lim).get("results") or [])
+            _add_pibs(_comp_search(comp, info_type="PIB"))
         if not pib_candidates and base_comp != comp:
             if model_filter:
-                _add_pibs(self.search_documents(base_comp, info_type="PIB", model_filter=model_filter, limit=lim).get("results") or [])
+                _add_pibs(_comp_search(base_comp, info_type="PIB", mf=model_filter))
             if not pib_candidates:
-                _add_pibs(self.search_documents(base_comp, info_type="PIB", limit=lim).get("results") or [])
+                _add_pibs(_comp_search(base_comp, info_type="PIB"))
 
         # Rank own component PIB (title starts with comp/base_comp + model match) above cross-referencing PIBs
         mf_up = (model_filter or "").strip().upper()
@@ -2666,37 +2685,42 @@ class IstaKnowledgeBase:
                     parsed_pinout_truncated = parsed_pinout_total > len(parsed_pinout)
 
         # 3. Installation locations (EBO across ENGB + OTHER)
-        ebo_res = self.search_documents(comp, info_type="EBO", model_filter=model_filter, limit=lim)
-        locations = ebo_res.get("results") or []
+        locations = _comp_search(comp, info_type="EBO", mf=model_filter)
         if not locations and base_comp != comp:
             if model_filter:
-                locations = self.search_documents(base_comp, info_type="EBO", model_filter=model_filter, limit=lim).get("results") or []
+                locations = _comp_search(base_comp, info_type="EBO", mf=model_filter)
             if not locations:
-                locations = _filter_relaxed_model(self.search_documents(base_comp, info_type="EBO", limit=lim).get("results") or [])
+                locations = _filter_relaxed_model(_comp_search(base_comp, info_type="EBO"))
 
         # 4. Connector views (CON / PLUGIMAGE across ENGB + OTHER)
-        con_res = self.search_documents(comp, info_type="CON", model_filter=model_filter, limit=lim)
-        connector_views = con_res.get("results") or []
+        connector_views = _comp_search(comp, info_type="CON", mf=model_filter)
         if not connector_views and base_comp != comp:
             if model_filter:
-                connector_views = self.search_documents(base_comp, info_type="CON", model_filter=model_filter, limit=lim).get("results") or []
+                connector_views = _comp_search(base_comp, info_type="CON", mf=model_filter)
             if not connector_views:
-                connector_views = _filter_relaxed_model(self.search_documents(base_comp, info_type="CON", limit=lim).get("results") or [])
+                connector_views = _filter_relaxed_model(_comp_search(base_comp, info_type="CON"))
 
         # 5. Functional descriptions (FUB in ENGB)
-        fub_res = self.search_documents(comp, info_type="FUB", model_filter=model_filter, limit=lim)
-        functional_descriptions = fub_res.get("results") or []
+        functional_descriptions = _comp_search(comp, info_type="FUB", mf=model_filter)
         if not functional_descriptions and model_filter:
-            functional_descriptions = _filter_relaxed_model(self.search_documents(comp, info_type="FUB", limit=lim).get("results") or [])
+            functional_descriptions = _filter_relaxed_model(_comp_search(comp, info_type="FUB"))
         if not functional_descriptions and pinouts:
             # Discover English component name from top PIB title (e.g. 'A258 Body Domain Controller' -> 'Body Domain Controller')
             top_title = pinouts[0].get("title") or ""
             eng_name = re.sub(rf"^{re.escape(base_comp)}\b\s*", "", top_title, flags=re.IGNORECASE).strip()
             if len(eng_name) >= 4:
                 functional_descriptions = (
-                    self.search_documents(eng_name, info_type="FUB", model_filter=model_filter, limit=lim).get("results")
-                    or _filter_relaxed_model(self.search_documents(eng_name, info_type="FUB", limit=lim).get("results") or [])
+                    _comp_search(eng_name, info_type="FUB", mf=model_filter)
+                    or _filter_relaxed_model(_comp_search(eng_name, info_type="FUB"))
                 )
+
+        if not comp_any_ok and comp_first_err:
+            return {
+                "ok": False,
+                "error": comp_first_err,
+                "component_id": comp,
+                "model_filter": model_filter,
+            }
 
         out_comp: dict[str, Any] = {
             "ok": True,
@@ -3064,7 +3088,7 @@ class IstaKnowledgeBase:
 
         # Also check standalone <TIGHTENINGTORQUES> tables (fast ~0.01s) if not already at top
         m_fts = _expand_model_filter_fts(model_filter)
-        if q_fts and not any(d.get("doc_type") == "AZD" for d in docs[:3]):
+        if self.xml_engb_path.exists() and q_fts and not any(d.get("doc_type") == "AZD" for d in docs[:3]):
             tt_q = f'(({q_fts}) AND ({m_fts})) AND "TIGHTENINGTORQUES"' if m_fts else f'({q_fts}) AND "TIGHTENINGTORQUES"'
             try:
                 tt_hits = self._search_db(self.xml_engb_path, tt_q, want_type="AZD", limit=4, source_label=self.xml_engb_label)
@@ -3204,6 +3228,8 @@ class IstaKnowledgeBase:
 
         def _safe_search_engb(fts_query: str, *, q_lim: int) -> list[dict[str, Any]]:
             nonlocal fl_any_ok
+            if not self.xml_engb_path.exists():
+                return []
             try:
                 rows = self._search_db(self.xml_engb_path, fts_query, limit=q_lim, source_label=self.xml_engb_label)
                 fl_any_ok = True

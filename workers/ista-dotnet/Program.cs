@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -25,9 +26,33 @@ namespace BmwIstaBridge
         private static string _testModulesDir = "";
         private static string _exportsDir = "";
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int nStdHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+        private static void DisableStdHandleInheritance()
+        {
+            const uint HANDLE_FLAG_INHERIT = 0x00000001u;
+            foreach (int stdId in new[] { -10, -11, -12 }) // STD_INPUT, STD_OUTPUT, STD_ERROR
+            {
+                try
+                {
+                    IntPtr h = GetStdHandle(stdId);
+                    if (h != IntPtr.Zero && h != new IntPtr(-1))
+                        SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0u);
+                }
+                catch { }
+            }
+        }
+
         [STAThread]
         private static int Main(string[] args)
         {
+            // Prevent detached child processes (e.g. TestAutomation.exe launched with bInheritHandles=true)
+            // from inheriting NDJSON stdin/stdout/stderr pipe handles and blocking EOF on worker shutdown.
+            DisableStdHandleInheritance();
             try { Console.InputEncoding = Encoding.UTF8; } catch (IOException) { } catch (ArgumentException) { }
             try { Console.OutputEncoding = Encoding.UTF8; } catch (IOException) { } catch (ArgumentException) { }
 

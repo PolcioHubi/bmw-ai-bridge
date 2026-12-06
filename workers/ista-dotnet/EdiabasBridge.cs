@@ -2153,8 +2153,13 @@ namespace BmwIstaBridge
             {
                 if (hits.Count >= cap) break;
                 searchedSet.Add(prgPath);
-                searchedCount++;
-                ScanPrgForDtc(prgPath, needles, norm, cap, hits, allowCache: true);
+                try
+                {
+                    ScanPrgForDtc(prgPath, needles, norm, cap, hits, allowCache: true);
+                    searchedCount++;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
 
             bool didSearchAll = false;
@@ -2169,8 +2174,13 @@ namespace BmwIstaBridge
                         if (hits.Count >= cap) { stoppedEarly = true; break; }
                         var p = Path.Combine(_ecuDir, name + ".prg");
                         if (!File.Exists(p) || !searchedSet.Add(p)) continue;
-                        searchedCount++;
-                        ScanPrgForDtc(p, needles, norm, cap, hits, allowCache: true);
+                        try
+                        {
+                            ScanPrgForDtc(p, needles, norm, cap, hits, allowCache: true);
+                            searchedCount++;
+                        }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
                     }
                 }
                 if (!stoppedEarly && hits.Count < cap)
@@ -2179,8 +2189,13 @@ namespace BmwIstaBridge
                     {
                         if (hits.Count >= cap) { stoppedEarly = true; break; }
                         if (searchedSet.Contains(prgPath)) continue;
-                        searchedCount++;
-                        ScanPrgForDtc(prgPath, needles, norm, cap, hits, allowCache: false);
+                        try
+                        {
+                            ScanPrgForDtc(prgPath, needles, norm, cap, hits, allowCache: false);
+                            searchedCount++;
+                        }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
                     }
                 }
                 else

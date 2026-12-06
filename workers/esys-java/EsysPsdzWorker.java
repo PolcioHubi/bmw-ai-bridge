@@ -2172,7 +2172,7 @@ public final class EsysPsdzWorker {
                 int end = ((Number) fn.get("end")).intValue();
                 int mask = ((Number) fn.get("mask")).intValue();
                 String maskBin = (String) fn.get("mask_bin");
-                if (start < 0 || end < start || end >= raw.length) {
+                if (start < 0 || end < start || end >= raw.length || Boolean.TRUE.equals(fn.get("mask_invalid"))) {
                     blockSkippedFns++;
                     skippedFunctions++;
                     continue;
@@ -3154,6 +3154,9 @@ public final class EsysPsdzWorker {
                                 }
                             }
                         }
+                    }
+                    if (Boolean.TRUE.equals(fn.get("mask_invalid"))) {
+                        continue;
                     }
                     String valA = (rawA != null && start >= 0 && end >= start && end < rawA.length)
                         ? extractFunctionValueHex(rawA, start, end, mask, maskBin) : null;
@@ -5416,7 +5419,12 @@ public final class EsysPsdzWorker {
             Map<String, Object> fdlDiff = tryDiffAdvancedCodingViaFdl(ncdsA[0], ncdsB[0], sgbmId, didFilter);
             if (fdlDiff != null) {
                 Map<String, Object> wordOut = new LinkedHashMap<>();
-                wordOut.put("ok", true);
+                boolean filterMatched = !Boolean.FALSE.equals(fdlDiff.get("filter_matched"));
+                wordOut.put("ok", filterMatched);
+                if (!filterMatched) {
+                    wordOut.put("filter_matched", false);
+                    wordOut.put("error", fdlDiff.get("error") != null ? fdlDiff.get("error") : ("DID filter '" + didFilter + "' matched 0 groups in word-layout FA coding diff."));
+                }
                 wordOut.put("caf", sgbmId.toString());
                 wordOut.put("caf_id", parsedCaf.get("caf_id"));
                 wordOut.put("caf_version", parsedCaf.get("caf_version"));
@@ -5466,7 +5474,7 @@ public final class EsysPsdzWorker {
                     int end = ((Number) fn.get("end")).intValue();
                     int mask = ((Number) fn.get("mask")).intValue();
                     String maskBin = (String) fn.get("mask_bin");
-                    if (start < 0 || end < start || end >= rawA.length || end >= rawB.length) continue;
+                    if (start < 0 || end < start || end >= rawA.length || end >= rawB.length || Boolean.TRUE.equals(fn.get("mask_invalid"))) continue;
 
                     String valA = extractFunctionValueHex(rawA, start, end, mask, maskBin);
                     String valB = extractFunctionValueHex(rawB, start, end, mask, maskBin);
