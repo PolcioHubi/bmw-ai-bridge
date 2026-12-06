@@ -278,6 +278,7 @@ class EdiabasScanner:
             dedup_targets.append(t_norm)
         targets = dedup_targets
         seen_ecu_identities: set[tuple[str, str]] = set()
+        seen_ecu_vins: dict[tuple[str, str], set[str]] = {}
         failed_ecu_identities: dict[tuple[str, str], int] = {}
         skipped_alias_count = 0
 
@@ -319,11 +320,22 @@ class EdiabasScanner:
                     m_adr = re.fullmatch(r"(?:0x)?([0-9a-f]{1,4})", s_adr)
                     ecu_addr_raw = f"0x{int(m_adr.group(1), 16):02x}" if m_adr else s_adr
                 ecu_id_key: tuple[str, str] | None = (real_prg, ecu_addr_raw) if (real_prg and ecu_addr_raw) else None
+                raw_ident_vin = str(extract_first_value(ident_res, ("FGNR", "FG_NR", "VIN", "FAHRGESTELL", "AIF_FG_NR")) or "").strip().upper()
+                if len(raw_ident_vin) == 18:
+                    raw_ident_vin = raw_ident_vin[:17]
                 # Deduplicate alias targets ONLY when an earlier alias already completed cleanly for the exact same physical ECU (#483, #484)
+                # Still forward any newly observed or conflicting IDENT VIN to on_ident_hook so VIN mismatch checks never miss it (#497 [P1]).
                 if ecu_id_key is not None and ecu_id_key in seen_ecu_identities:
                     discovered[sgbd.lower()] = real_prg
+                    prev_vins = seen_ecu_vins.setdefault(ecu_id_key, set())
+                    if raw_ident_vin and raw_ident_vin not in prev_vins:
+                        prev_vins.add(raw_ident_vin)
+                        if on_ident_hook is not None:
+                            on_ident_hook(sgbd, real_prg, ident_res)
                     skipped_alias_count += 1
                     continue
+                if ecu_id_key is not None and raw_ident_vin:
+                    seen_ecu_vins.setdefault(ecu_id_key, set()).add(raw_ident_vin)
                 if ecu_id_key is None or ecu_id_key not in failed_ecu_identities:
                     responding += 1
                 if real_prg:

@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace BmwIstaBridge
@@ -353,15 +354,21 @@ namespace BmwIstaBridge
         {
             if (!ediabas.HasDetachedBusyHandle)
                 return true;
-            bool cleared = ediabas.WaitForDetachedBusyHandle(120000);
-            if (!cleared && ediabas.HasDetachedBusyHandle)
+
+            Console.Error.WriteLine($"[BmwIstaBridge] {contextLabel} while native EDIABAS handle is still APIBUSY; waiting without timeout until native completion (#006 [P1]).");
+            bool loggedUnreadable = false;
+            while (ediabas.HasDetachedBusyHandle)
             {
-                Console.Error.WriteLine($"[BmwIstaBridge] {contextLabel} while native EDIABAS handle is still APIBUSY; waiting for native completion.");
-                cleared = ediabas.WaitForDetachedBusyHandle(600000);
-                if (!cleared && ediabas.HasDetachedBusyHandle)
+                if (ediabas.WaitForDetachedBusyHandle(-1))
+                    return true;
+                if (ediabas.HasDetachedBusyHandle)
                 {
-                    Console.Error.WriteLine($"[BmwIstaBridge] Native EDIABAS handle remained APIBUSY ({contextLabel}); exiting with code 2 (unresolved bus state).");
-                    return false;
+                    if (!loggedUnreadable)
+                    {
+                        Console.Error.WriteLine($"[BmwIstaBridge] Native EDIABAS handle state unreadable ({contextLabel}) while detached busy handle is still active; holding process alive to avoid aborting native ECU operation.");
+                        loggedUnreadable = true;
+                    }
+                    Thread.Sleep(500);
                 }
             }
             return true;

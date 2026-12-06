@@ -196,11 +196,35 @@ def validate_fa_xml_restore_content(root_xml: ET.Element) -> str | None:
 
 
 def validate_svt_xml_restore_content(root_xml: ET.Element) -> str | None:
-    """Validates that SVT XML contains at least one ECU entry required for restore."""
+    """Validates that SVT XML contains at least one ECU entry with a valid diagnostic address required for restore (#008 [P1])."""
+    addr_keys = {
+        "diagaddress",
+        "diagnosticaddress",
+        "diagaddr",
+        "ecuaddress",
+        "ecuadr",
+        "address",
+        "physicaloffsetashex",
+        "physicaloffset",
+    }
+    addr_re = re.compile(r"^(?:0x)?[0-9a-fA-F]{1,4}$")
+    has_ecu = False
     for el in root_xml.iter():
         tag_l = el.tag.split("}")[-1].lower()
-        if tag_l == "ecu":
-            return None
+        if tag_l != "ecu":
+            continue
+        has_ecu = True
+        # Inspect attributes on <ecu> and all descendant tags/attributes for a valid diagnostic address
+        for node in el.iter():
+            nt = node.tag.split("}")[-1].lower()
+            if nt in addr_keys and node.text and addr_re.match(node.text.strip()):
+                return None
+            for ak, av in node.attrib.items():
+                al = ak.split("}")[-1].lower()
+                if al in addr_keys and av and addr_re.match(av.strip()):
+                    return None
+    if has_ecu:
+        return "SVT XML contains <ecu> element(s) without any valid ECU diagnostic address"
     return "SVT XML lacks ECU entries (no <ecu> elements found)"
 
 

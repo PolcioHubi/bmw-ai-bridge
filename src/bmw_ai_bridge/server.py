@@ -2374,7 +2374,7 @@ def create_server(
                                 rpm = rv
                                 rpm_measured_mono = time.monotonic()
                                 break
-                    # Check for V8/V12 Bank 2 DME2 (0x13)
+                    # Check for V8/V12 Bank 2 DME2 (0x13) and cross-check RPM across both DMEs (#499 [P1])
                     motor2_grp = "d_motor2" if detected_arch == "BN2000_E_SERIES" else "g_motor2"
                     m2_ident = _vc_job(f"motor2_{motor2_grp}", {"sgbd": motor2_grp, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
                     if m2_ident.get("ok"):
@@ -2382,22 +2382,52 @@ def create_server(
                         m2_prg = str(extract_first_value(m2_ident, ("VARIANTE", "ECU_SGBD")) or "").lower()
                         if m2_prg:
                             connect_discovered_ecus[motor2_grp.lower()] = m2_prg
+                        rpm2: float | None = None
+                        rpm2_probe: dict[str, Any] = {"ok": False}
+                        for r_job, r_args in (
+                            ("STATUS_LESEN", "ARG;INMOT"),
+                            ("STATUS_MOTORDREHZAHL", ""),
+                            ("STATUS_DREHZAHL", ""),
+                            ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
+                        ):
+                            rp2 = _vc_job(f"rpm2_{r_job}", {"sgbd": motor2_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
+                            if rp2.get("ok"):
+                                rv2 = _extract_engine_rpm(rp2)
+                                if rv2 is not None:
+                                    rpm2_probe = rp2
+                                    rpm2 = rv2
+                                    break
+                        if rpm is not None and rpm2 is not None:
+                            if (rpm <= 0.0 < rpm2) or (rpm2 <= 0.0 < rpm):
+                                # Contradictory 0 vs running RPM across Bank 1 & Bank 2 -> fail closed (unknown)
+                                rpm = None
+                                rpm_measured_mono = None
+                            else:
+                                rpm = max(rpm, rpm2)
+                                if rpm2 > (rpm if rpm is not None else -1.0):
+                                    rpm_probe = rpm2_probe
+                                rpm_measured_mono = time.monotonic()
+                        elif rpm is None and rpm2 is not None:
+                            if rpm2 > 0.0:
+                                rpm = rpm2
+                                rpm_probe = rpm2_probe
+                                rpm_measured_mono = time.monotonic()
+                            else:
+                                # Bank 1 RPM unavailable while Bank 2 reads 0 -> cannot confirm both banks stopped
+                                rpm = None
+                                rpm_measured_mono = None
+                        elif rpm is not None and rpm2 is None and rpm <= 0.0:
+                            # Bank 1 reads 0 while Bank 2 RPM unavailable -> fail closed (unknown)
+                            rpm = None
+                            rpm_measured_mono = None
                 elif detected_arch != "BN2000_E_SERIES":
-                    # Pure BEV check: ONLY classify as BEV and synthesize 0 RPM when ICE DME explicitly reported
-                    # IFH-0009 (not fitted) — on a PHEV whose DME timed out/errored, RPM MUST remain unknown (None)!
+                    # EV / PHEV check (#007 [P1]): IFH-0009 on g_motor does NOT prove pure BEV or 0 RPM
+                    # (a PHEV with an unresponsive DME can still have a running ICE while wheels are stationary).
+                    # Never synthesize rpm=0.0 or drivetrain='bev' without an independent motor RPM measurement.
                     eme_id = _vc_job("bev_eme", {"sgbd": "g_eme", "job": "IDENT", "interface": interface, "remote_host": eff_ip})
                     sme_id = _vc_job("bev_sme", {"sgbd": "g_sme", "job": "IDENT", "interface": interface, "remote_host": eff_ip})
                     if eme_id.get("ok") or sme_id.get("ok"):
-                        if _is_ecu_not_fitted_response(motor_ident):
-                            drivetrain = "bev"
-                            dsc_spd = _vc_job("bev_dsc_spd", {"sgbd": "g_dsc", "job": "STATUS_LESEN", "args": "ARG;GESCHWINDIGKEIT_RAD", "interface": interface, "remote_host": eff_ip})
-                            spd_val = extract_max_numeric_value(dsc_spd, ("GESCHWINDIGKEIT", "SPEED", "V_RAD", "RAD_GESCHW"))
-                            if spd_val is not None and abs(spd_val) < 0.5:
-                                rpm = 0.0
-                                rpm_probe = dsc_spd
-                                rpm_measured_mono = time.monotonic()
-                        else:
-                            drivetrain = "phev_or_ev_unconfirmed"
+                        drivetrain = "phev_or_ev_unconfirmed"
 
                 # 5b. Best-effort live vehicle speed (DSC/MRABS) & gear selector (EGS) probes for standstill verification
                 vehicle_speed_kmh: float | None = None
@@ -2460,14 +2490,17 @@ def create_server(
                 )
             )
             fa_known_auto_egs = False
+            fa_svt_confirmed_manual = False
             if verified_vin and not prev_known_egs and not gear_probe.get("ok") and not egs_ident_probe.get("ok"):
-                # Cross-check verified Golden Backup FA.xml SA codes for factory automatic/DCT/SMG transmission (P1-01)
+                # Cross-check verified Golden Backup FA.xml & SVT.xml for automatic vs confirmed manual transmission (P1-01)
                 _auto_sa_codes = {"205", "206", "2TB", "2TC", "2TE", "2TF", "2MK"}
                 try:
                     bkp_fa_dir = safety.find_latest_backup(verified_vin)
                     if bkp_fa_dir is not None:
                         bkp_info = safety.verify_backup_dir(bkp_fa_dir, expected_vin=verified_vin)
-                        fa_p_str = (bkp_info.get("verified_file_paths") or {}).get("fa_xml")
+                        vpaths = bkp_info.get("verified_file_paths") or {}
+                        fa_p_str = vpaths.get("fa_xml")
+                        svt_p_str = vpaths.get("svt_ist_xml") or vpaths.get("svt_xml")
                         if bkp_info.get("ok") and fa_p_str and Path(fa_p_str).is_file():
                             fa_r = ET.parse(fa_p_str).getroot()
                             for el_sa in fa_r.iter():
@@ -2476,6 +2509,33 @@ def create_server(
                                     if tok_sa in _auto_sa_codes:
                                         fa_known_auto_egs = True
                                         break
+                            if not fa_known_auto_egs and svt_p_str and Path(svt_p_str).is_file():
+                                svt_r = ET.parse(svt_p_str).getroot()
+                                ecu_els = [el for el in svt_r.iter() if el.tag.split("}")[-1].lower() == "ecu"]
+                                if ecu_els:
+                                    svt_has_egs = False
+                                    for ecu_el in ecu_els:
+                                        diag_txt = ""
+                                        base_txt = ""
+                                        for ch in ecu_el.iter():
+                                            ct = ch.tag.split("}")[-1].lower()
+                                            if ct in ("diagnosticaddress", "diagaddress", "address") and ch.text:
+                                                diag_txt = ch.text.strip().lower()
+                                            elif ct in ("basevariant", "ecuvariant", "name") and ch.text:
+                                                base_txt = ch.text.strip().upper()
+                                        for ak, av in ecu_el.attrib.items():
+                                            al = ak.split("}")[-1].lower()
+                                            if al in ("diagnosticaddress", "diagaddress", "address") and av:
+                                                diag_txt = av.strip().lower()
+                                            elif al in ("basevariant", "name") and av:
+                                                base_txt = av.strip().upper()
+                                        if diag_txt in {"18", "0x18", "24"} or any(
+                                            base_txt.startswith(p) for p in ("EGS", "DKG", "GSB", "GSA", "GS1", "GS2", "GS3", "GS4", "GS8", "GS9")
+                                        ):
+                                            svt_has_egs = True
+                                            break
+                                    if not svt_has_egs:
+                                        fa_svt_confirmed_manual = True
                 except Exception:
                     pass
             if detected_arch == "MOTORRAD" or drivetrain == "bev":
@@ -2490,51 +2550,67 @@ def create_server(
                 # Sticky automatic detection (from prior session OR verified FA SA205/2TB/2TC): never downgrade to manual
                 connect_has_egs = True
             elif (
-                spd_probe.get("ok")
+                fa_svt_confirmed_manual
+                and spd_probe.get("ok")
                 and motor_ident.get("ok")
                 and _is_ecu_not_fitted_response(gear_probe)
                 and _is_ecu_not_fitted_response(egs_ident_probe)
             ):
-                # DSC and DME responded cleanly while EGS explicitly returned IFH-0009 (not fitted) on both probes -> manual
+                # Verified Golden Backup FA (no auto SA) + SVT (no EGS) AND EGS returned IFH-0009 -> confirmed manual (#001 [P1])
                 connect_has_egs = False
             else:
+                # Never infer manual transmission from IFH-0009 alone — an unresponsive automatic EGS also returns IFH-0009 (#001 [P1])
                 connect_has_egs = None
+            gear_conflict: list[str] = []
             if gear_probe.get("ok"):
                 connect_has_egs = True
                 connect_discovered_ecus.setdefault(egs_grp.lower(), egs_grp.lower())
                 # Strictly prefer explicit _TEXT labels (e.g. gsaw01/gsb231 STAT_WAEHLHEBELSTELLUNG_TEXT='P'/'N').
                 # NEVER interpret raw numeric values as Park/Neutral: e.g. on ZF 8HP gsb231.prg, 0x00 means 'NA' (not Park)!
-                raw_gear_txt: Any = None
+                # Also detect contradictory gear labels across rows/fields regardless of row order (#498 [P1]).
+                _gear_hints = ("WAEHLHEBEL", "STELLUNG", "GANG", "GEAR", "WH_POSITION", "GETRIEBEPOSITION")
+
+                def _norm_gear_label(val: Any, *, is_text: bool) -> str:
+                    gv_s = re.sub(r"\s+", " ", str(val).strip().upper())
+                    if not gv_s:
+                        return ""
+                    if gv_s in {"P", "PARK", "PARKEN", "POSITION P", "STELLUNG P"}:
+                        return "P"
+                    if gv_s in {"N", "NEUT", "NEUTRAL", "LEERLAUF", "POSITION N", "STELLUNG N"}:
+                        return "N"
+                    return gv_s if is_text else f"RAW:{gv_s}"
+
+                text_labels: set[str] = set()
+                non_text_labels: set[str] = set()
                 for grow in gear_probe.get("sets") or []:
+                    if not isinstance(grow, dict):
+                        continue
                     for gk, gv_item in grow.items():
-                        gku = gk.upper()
-                        if gv_item in (None, ""):
+                        gku = str(gk).upper()
+                        if gv_item in (None, "") or isinstance(gv_item, bool):
                             continue
-                        if gku.endswith("_TEXT") and any(
-                            h in gku for h in ("WAEHLHEBEL", "STELLUNG", "GANG", "GEAR", "WH_POSITION", "GETRIEBEPOSITION")
-                        ):
-                            raw_gear_txt = gv_item
-                            break
-                    if raw_gear_txt is not None:
-                        break
-                if raw_gear_txt is not None:
-                    gv = re.sub(r"\s+", " ", str(raw_gear_txt).strip().upper())
-                    if gv in {"P", "PARK", "PARKEN", "POSITION P", "STELLUNG P"}:
-                        gear_position = "P"
-                    elif gv in {"N", "NEUT", "NEUTRAL", "LEERLAUF", "POSITION N", "STELLUNG N"}:
-                        gear_position = "N"
-                    elif gv:
-                        gear_position = gv
-                else:
-                    raw_gv = extract_first_value(gear_probe, ("WAEHLHEBEL", "STELLUNG", "GANG", "GEAR", "WH_POSITION", "GETRIEBEPOSITION"))
-                    gv = re.sub(r"\s+", " ", str(raw_gv).strip().upper()) if raw_gv is not None else ""
-                    if gv in {"P", "PARK", "PARKEN", "POSITION P", "STELLUNG P"}:
-                        gear_position = "P"
-                    elif gv in {"N", "NEUT", "NEUTRAL", "LEERLAUF", "POSITION N", "STELLUNG N"}:
-                        gear_position = "N"
-                    elif gv:
-                        # Prefix non-text / raw numeric readings so SafetyGate never treats ambiguous numeric '0' as Park
-                        gear_position = f"RAW:{gv}"
+                        if not any(h in gku for h in _gear_hints):
+                            continue
+                        if gku.endswith("_TEXT"):
+                            nl = _norm_gear_label(gv_item, is_text=True)
+                            if nl:
+                                text_labels.add(nl)
+                        elif not gku.endswith(("_EINH", "_UNIT", "_INFO", "_MIN", "_MAX", "_STATUS")):
+                            nl = _norm_gear_label(gv_item, is_text=False)
+                            if nl:
+                                non_text_labels.add(nl)
+                if len(text_labels) == 1:
+                    gear_position = next(iter(text_labels))
+                elif len(text_labels) > 1:
+                    gear_position = ""
+                    gear_measured_mono = None
+                    gear_conflict = sorted(text_labels)
+                elif len(non_text_labels) == 1:
+                    gear_position = next(iter(non_text_labels))
+                elif len(non_text_labels) > 1:
+                    gear_position = ""
+                    gear_measured_mono = None
+                    gear_conflict = sorted(non_text_labels)
 
             # Infer series & mainseries from VIN decode or series_hint
             vin_info = ista_kb.decode_vin_offline(vin) if is_valid_vin(vin) else {}
@@ -2584,6 +2660,10 @@ def create_server(
                 "gateway_prg": gw_prg,
                 "voltage_v": voltage_v,
                 "rpm": rpm,
+                "vehicle_speed_kmh": vehicle_speed_kmh,
+                "gear_position": gear_position,
+                "gear_conflict": gear_conflict or None,
+                "has_egs": connect_has_egs,
                 "external_bmw_processes": ext_procs,
                 "usb_dcan": ista_net.dcan_info() if interface.strip().upper() in _DCAN_INTERFACES else None,
                 "discovery": discovery,
@@ -2882,7 +2962,10 @@ def create_server(
                                 has_fa_svt = "fa_xml" in manifest["files"] and "svt_ist_xml" in manifest["files"]
                                 if manifest["ncd_count"] == 0 and not has_fa_svt:
                                     shutil.rmtree(out_dir, ignore_errors=True)
-                                    safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "ok": False, "error": "ERR_BACKUP_FAILED", "ncd_count": 0})
+                                    try:
+                                        safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "ok": False, "error": "ERR_BACKUP_FAILED", "ncd_count": 0})
+                                    except OSError:
+                                        pass
                                     return err_response(
                                         "ERR_BACKUP_FAILED",
                                         "Live NCD backup failed (0 NCDs saved) — incomplete backup discarded.",
@@ -2896,7 +2979,10 @@ def create_server(
                                 ver_part = safety.verify_backup_dir(out_dir, expected_vin=vin_clean)
                                 if not ver_part.get("ok"):
                                     shutil.rmtree(out_dir, ignore_errors=True)
-                                    safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "ok": False, "verification": ver_part})
+                                    try:
+                                        safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "ok": False, "verification": ver_part})
+                                    except OSError:
+                                        pass
                                     return err_response("ERR_BACKUP_CORRUPT", "Preserved backup failed verification and was discarded.", extra={"verification": ver_part})
                                 err_code = "ERR_NCD_BACKUP_PARTIAL" if manifest["ncd_count"] > 0 else "ERR_NCD_BACKUP_FAILED"
                                 err_msg = (
@@ -2904,11 +2990,23 @@ def create_server(
                                     if manifest["ncd_count"] > 0
                                     else "Live NCD backup saved 0 NCDs (coding preflight will still require NCDs), but verified FA.xml & SVT_ist.xml were preserved in backup_dir."
                                 )
-                                safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "backup_dir": str(out_dir), "ok": False, "error_code": err_code, "ncd_count": manifest["ncd_count"]})
+                                audit_warn: str | None = None
+                                try:
+                                    safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "backup_dir": str(out_dir), "ok": False, "error_code": err_code, "ncd_count": manifest["ncd_count"]})
+                                except OSError as audit_exc:
+                                    audit_warn = f"Audit log write failed (verified backup preserved): {audit_exc}"
+                                    manifest.setdefault("backup_warnings", []).append(audit_warn)
                                 return err_response(
                                     err_code,
                                     err_msg,
-                                    extra={"backup_dir": str(out_dir), "fa_svt_preserved": has_fa_svt, "ncd_count": manifest["ncd_count"], "ncd_backup": manifest["ncd_backup"], "verification": ver_part},
+                                    extra={
+                                        "backup_dir": str(out_dir),
+                                        "fa_svt_preserved": has_fa_svt,
+                                        "ncd_count": manifest["ncd_count"],
+                                        "ncd_backup": manifest["ncd_backup"],
+                                        "verification": ver_part,
+                                        **({"audit_warning": audit_warn, "backup_warnings": manifest["backup_warnings"]} if audit_warn else {}),
+                                    },
                                 )
 
             # Optional Full Backup extras (FP, FSC with descriptions, I-Steps, live DTC snapshot) — all SHA-256 hashed in manifest!
@@ -4184,7 +4282,13 @@ def create_server(
                             ecu_vin = cand
                             break
                 if ecu_vin:
-                    audit["ecu_vins"][f"{grp}({eff_prg})"] = ecu_vin
+                    aud_vin_key = f"{grp}({eff_prg})"
+                    if aud_vin_key in audit["ecu_vins"] and audit["ecu_vins"][aud_vin_key] != ecu_vin:
+                        sfx = 2
+                        while f"{aud_vin_key}#{sfx}" in audit["ecu_vins"]:
+                            sfx += 1
+                        aud_vin_key = f"{aud_vin_key}#{sfx}"
+                    audit["ecu_vins"][aud_vin_key] = ecu_vin
                     if is_valid_vin(ecu_vin) and not verified_audit_vin:
                         verified_audit_vin = ecu_vin
                         audit["vin"] = ecu_vin

@@ -832,9 +832,10 @@ _ENGINE_CODE_RE = re.compile(
     r"\b((?:B[3456]\d|N[1-7]\d|M[2-8]\d|S[1-8]\d)(?:[A-Z]\d{2}[A-Z]\d?|[A-Z]\d{0,2})?|W\d{2}|P\d{2})\b",
     re.IGNORECASE,
 )
-# Handle both "excl. F48" (dot followed by space — no \b after dot!) and "excl F48"
+# Handle both "excl. F48" (dot followed by space — no \b after dot!) and "excl F48".
+# Do not cap at 80 chars — scan to the natural clause boundary (., ;, newline) so long exclusion lists never leak into positive matches (#597 [P1]).
 _EXCLUSION_CLAUSE_RE = re.compile(
-    r"\b(?:except\b|excluding\b|excl\.|excl\b|not\s+for\b|not\s+applicable\s+to\b|without\b|außer\b|ausser\b|nicht\s+für\b|nicht\s+fuer\b|ohne\b|z\s+wyjątkiem\b|oprócz\b)([^.;\n]{0,80})",
+    r"\b(?:except\b|excluding\b|excl\.|excl\b|not\s+for\b|not\s+applicable\s+to\b|without\b|außer\b|ausser\b|nicht\s+für\b|nicht\s+fuer\b|ohne\b|z\s+wyjątkiem\b|oprócz\b)([^.;\n]*)",
     re.IGNORECASE,
 )
 _NEGATED_REPLACE_RE = re.compile(
@@ -890,30 +891,36 @@ def _engine_matches(a: str, b: str) -> bool:
 
 
 def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str) -> str:
-    """Classifies whether a spec/torque row matches `model_filter`: 'match' | 'mismatch' | 'unverified' (#257, #258, #259)."""
+    """Classifies whether a spec/torque row matches `model_filter`: 'match' | 'mismatch' | 'unverified' (#257, #258, #259, #595-#597)."""
     mf = (model_filter or "").strip().upper()
     if not mf:
         return "unverified"
     m_req = _CHASSIS_CODE_RE.search(mf)
+    req_engines = [e.upper() for e in _ENGINE_CODE_RE.findall(mf)]
     val_txt = validity_text or ""
     title_txt = doc_title or ""
+
+    ex_c_val, ex_f_val, ex_e_val = _extract_excluded_tokens(val_txt)
+    ex_c_t, ex_f_t, ex_e_t = _extract_excluded_tokens(title_txt)
+    val_clean = _EXCLUSION_CLAUSE_RE.sub(" ", val_txt)
+    title_clean = _EXCLUSION_CLAUSE_RE.sub(" ", title_txt)
+    val_engines = {e.upper() for e in _ENGINE_CODE_RE.findall(val_clean)}
+    title_engines = {e.upper() for e in _ENGINE_CODE_RE.findall(title_clean)}
 
     if m_req is None:
         # Non-chassis filter (e.g. engine code B48/B58/N55/B47): honor exclusions (#257) and row-level restrictions (#258)!
         pat = re.compile(rf"\b{re.escape(mf)}\b", re.IGNORECASE)
-        _, _, ex_eng_val = _extract_excluded_tokens(val_txt)
-        if any(_engine_matches(mf, e) for e in ex_eng_val):
+        eng_targets = req_engines or [mf]
+        if any(_engine_matches(et, e) for et in eng_targets for e in ex_e_val):
             return "mismatch"
-        val_clean = _EXCLUSION_CLAUSE_RE.sub(" ", val_txt)
-        val_engines = {e.upper() for e in _ENGINE_CODE_RE.findall(val_clean)}
         if val_engines:
-            return "match" if any(_engine_matches(mf, e) for e in val_engines) else "mismatch"
+            return "match" if any(_engine_matches(et, e) for et in eng_targets for e in val_engines) else "mismatch"
         if pat.search(val_clean):
             return "match"
-        _, _, ex_eng_title = _extract_excluded_tokens(title_txt)
-        if any(_engine_matches(mf, e) for e in ex_eng_title):
+        if any(_engine_matches(et, e) for et in eng_targets for e in ex_e_t):
             return "mismatch"
-        title_clean = _EXCLUSION_CLAUSE_RE.sub(" ", title_txt)
+        if title_engines and req_engines:
+            return "match" if any(_engine_matches(et, e) for et in eng_targets for e in title_engines) else "mismatch"
         if pat.search(title_clean):
             return "match"
         return "unverified"
@@ -921,22 +928,35 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     req_code = _norm_chassis_code(m_req.group(1))
     req_fam = (req_code[:3] + "X") if req_code.startswith("RR") else (req_code[:2] + "X")
 
-    # 1. Row/validity exclusion check (#257)
-    ex_c_val, ex_f_val, _ = _extract_excluded_tokens(val_txt)
+    # 1. Row/validity exclusion & positive restriction check — enforce BOTH chassis AND engine constraints (#257, #595, #596)
     if req_code in ex_c_val or req_fam in ex_f_val:
         return "mismatch"
-    val_clean = _EXCLUSION_CLAUSE_RE.sub(" ", val_txt)
+    if req_engines and any(_engine_matches(re_eng, e) for re_eng in req_engines for e in ex_e_val):
+        return "mismatch"
+    if req_engines and val_engines and not any(_engine_matches(re_eng, e) for re_eng in req_engines for e in val_engines):
+        return "mismatch"
+
     val_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(val_clean)}
     val_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(val_clean)}
+    val_chassis_matched = False
     if val_codes or val_fams:
-        return "match" if (req_code in val_codes or req_fam in val_fams) else "mismatch"
-    row_excluded_others_only = bool(ex_c_val or ex_f_val)
+        if req_code not in val_codes and req_fam not in val_fams:
+            return "mismatch"
+        val_chassis_matched = True
 
-    # 2. Document title check (even when row excluded other models, title may still restrict doc to another series!)
-    ex_c_t, ex_f_t, _ = _extract_excluded_tokens(title_txt)
+    # 2. Document title check — also enforce chassis & engine exclusions/restrictions from doc_title (#595, #596)
     if req_code in ex_c_t or req_fam in ex_f_t:
         return "mismatch"
-    title_clean = _EXCLUSION_CLAUSE_RE.sub(" ", title_txt)
+    if req_engines and any(_engine_matches(re_eng, e) for re_eng in req_engines for e in ex_e_t):
+        return "mismatch"
+    if req_engines and not val_engines and title_engines:
+        if not any(_engine_matches(re_eng, e) for re_eng in req_engines for e in title_engines):
+            return "mismatch"
+
+    if val_chassis_matched:
+        return "match"
+    row_excluded_others_only = bool(ex_c_val or ex_f_val or (req_engines and ex_e_val))
+
     title_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(title_clean)}
     title_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(title_clean)}
     if title_codes or title_fams:

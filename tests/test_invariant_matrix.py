@@ -1921,8 +1921,17 @@ def test_wave26_all_fixes_regression(tmp_path: Path, monkeypatch):
 
         with monkeypatch.context() as mp:
             mp.setattr(orch.ista_net, "call", _manual_6mt_call)
+            # #001 [P1]: Without a verified manual FA+SVT Golden Backup, IFH-0009 on EGS MUST stay has_egs=None (unknown)
+            orig_find_bkp = orch.safety.find_latest_backup
+            mp.setattr(orch.safety, "find_latest_backup", lambda _vin: None)
             rc = json.loads(tools["vehicle_connect"].fn(interface="ENET", enet_ip=IP_A))
             assert rc.get("ok") is True, rc
+            ctx_6mt_unverified = orch.arbiter.get_fresh_context(vin=VIN_A)
+            assert ctx_6mt_unverified.get("has_egs") is None, ctx_6mt_unverified
+            # With verified manual Golden Backup (FA without auto SA + SVT without EGS) AND IFH-0009 -> confirmed manual
+            mp.setattr(orch.safety, "find_latest_backup", orig_find_bkp)
+            rc2 = json.loads(tools["vehicle_connect"].fn(interface="ENET", enet_ip=IP_A))
+            assert rc2.get("ok") is True, rc2
             ctx_6mt = orch.arbiter.get_fresh_context(vin=VIN_A)
             assert ctx_6mt.get("has_egs") is False, ctx_6mt
             r_pf = json.loads(tools["vehicle_safety_preflight"].fn(
