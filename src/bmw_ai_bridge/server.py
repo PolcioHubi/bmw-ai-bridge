@@ -6621,6 +6621,10 @@ def create_server(
             if conn_cfg is not None:
                 res["connection_config"] = str(conn_cfg)
             return _json(res)
+        if m in ("decode_blocks", "generate_ncd", "ncd_to_fdl", "verify_ncd", "sign_ncd") and caf_id:
+            caf_id, _short_caf_meta = _resolve_short_caf_id(caf_id)
+        else:
+            _short_caf_meta = {}
         if m == "decode_blocks":
             if not caf_id or (not blocks_spec and not ncd_file_path):
                 return err_response("ERR_INVALID_INPUT", "caf_id and (blocks_spec or ncd_file_path) are required for mode='decode_blocks'")
@@ -6632,6 +6636,8 @@ def create_server(
             dec_res = esys_java.call("decode_blocks", p)
             if untrim and ocm_store.available:
                 ocm_store.enrich_caf_payload(caf_id, dec_res)
+            if _short_caf_meta and isinstance(dec_res, dict):
+                dec_res.update(_short_caf_meta)
             return _bounded(dec_res, prefix="decode_blocks")
         if m == "generate_ncd":
             if not fa_xml_path or not caf_id:
@@ -6683,6 +6689,8 @@ def create_server(
                     gen_res.setdefault("block_count", compact_ncds[0].get("block_count"))
                     gen_res.setdefault("signed", compact_ncds[0].get("signed"))
                     gen_res.setdefault("valid", compact_ncds[0].get("valid"))
+            if _short_caf_meta and isinstance(gen_res, dict):
+                gen_res.update(_short_caf_meta)
             return _bounded(gen_res, prefix="generate_ncd")
         if m == "ncd_to_fdl":
             if not caf_id or (not blocks_spec and not ncd_file_path):
