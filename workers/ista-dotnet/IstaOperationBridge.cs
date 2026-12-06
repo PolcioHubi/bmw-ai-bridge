@@ -658,12 +658,12 @@ namespace BmwIstaBridge
         {
             string wf = string.IsNullOrWhiteSpace(workflow) ? "vin_ident_and_test" : workflow.Trim().ToLowerInvariant();
             string cleanVin = (vin ?? "").Trim().ToUpperInvariant();
-            if (!string.IsNullOrEmpty(cleanVin) && !Regex.IsMatch(cleanVin, "^[A-HJ-NPR-Z0-9]{17}$"))
+            if (!string.IsNullOrEmpty(cleanVin) && (!Regex.IsMatch(cleanVin, "^[A-HJ-NPR-Z0-9]{17}$") || cleanVin.Distinct().Count() <= 1))
             {
                 return new Dictionary<string, object>
                 {
                     ["ok"] = false,
-                    ["error"] = $"Invalid VIN '{vin}': expected 17-character alphanumeric BMW VIN (excluding I, O, Q)."
+                    ["error"] = $"Invalid VIN '{vin}': expected 17-character alphanumeric BMW VIN (excluding I, O, Q and placeholder repeats)."
                 };
             }
             string cleanEnetIp = (enetIp ?? "").Trim();
@@ -888,7 +888,14 @@ namespace BmwIstaBridge
                     {
                         ["DestinationDirectory"] = resolvedResultDir
                     }));
-                    AppendExtraActions(vehicleActions, extraActions, resolvedResultDir);
+                    try
+                    {
+                        AppendExtraActions(vehicleActions, extraActions, resolvedResultDir);
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        return new Dictionary<string, object> { ["ok"] = false, ["error"] = ex.Message };
+                    }
                     break;
 
                 default:
@@ -1046,6 +1053,21 @@ namespace BmwIstaBridge
                     }
                     if (string.IsNullOrWhiteSpace(dictName))
                         throw new ArgumentException("Each extra_actions object must specify a non-empty 'Name' field.");
+                    if (dictName.Equals("ZipResultAction", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (actions.Any(a => a.ContainsKey("Name") && string.Equals(a["Name"]?.ToString(), "ZipResultAction", StringComparison.OrdinalIgnoreCase)))
+                            throw new ArgumentException("Duplicate ZipResultAction in extra_actions is not allowed when workflow already includes ZipResultAction (#626).");
+                        bool hasDest = false;
+                        foreach (var kv in actionDict)
+                        {
+                            if (kv.Key.Equals("Parameters", StringComparison.OrdinalIgnoreCase) && kv.Value is Dictionary<string, object> pDict)
+                            {
+                                hasDest = pDict.Any(pkv => pkv.Key.Equals("DestinationDirectory", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(pkv.Value?.ToString()));
+                            }
+                        }
+                        if (!hasDest)
+                            throw new ArgumentException("ZipResultAction in extra_actions requires Parameters.DestinationDirectory (#626).");
+                    }
                     actions.Add(actionDict);
                     continue;
                 }
@@ -1053,6 +1075,8 @@ namespace BmwIstaBridge
                 if (string.IsNullOrWhiteSpace(name)) continue;
                 if (name.Equals("ZipResultAction", StringComparison.OrdinalIgnoreCase))
                 {
+                    if (actions.Any(a => a.ContainsKey("Name") && string.Equals(a["Name"]?.ToString(), "ZipResultAction", StringComparison.OrdinalIgnoreCase)))
+                        throw new ArgumentException("Duplicate ZipResultAction in extra_actions is not allowed when workflow already includes ZipResultAction (#626).");
                     actions.Add(MakeAction("ZipResultAction", new Dictionary<string, object>
                     {
                         ["DestinationDirectory"] = resultDir
@@ -1898,6 +1922,8 @@ namespace BmwIstaBridge
             public readonly HashSet<string> SeenTestItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly HashSet<string> SeenMeasureItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public bool HasErrors;
+            public bool HasCancelled;
+            public bool HasIncomplete;
             public bool EcusTruncated;
             public bool DtcsTruncated;
             public bool TestPlanTruncated;
@@ -1930,6 +1956,25 @@ namespace BmwIstaBridge
                 return s == "failed" || s == "error" || s == "aborted" || s == "crashed" || s == "timeout";
             }
 
+            public static bool IsCancelledStatus(string raw)
+            {
+                string s = (raw ?? "").Trim().ToLowerInvariant();
+                return s == "cancelled" || s == "canceled" || s == "interrupted";
+            }
+
+            public static bool IsIncompleteStatus(string raw)
+            {
+                string s = (raw ?? "").Trim().ToLowerInvariant();
+                return s == "incomplete" || s == "partial" || s == "unfinished";
+            }
+
+            public void RecordStatusString(string raw)
+            {
+                if (IsFailureStatus(raw)) HasErrors = true;
+                else if (IsCancelledStatus(raw)) HasCancelled = true;
+                else if (IsIncompleteStatus(raw)) HasIncomplete = true;
+            }
+
             public static bool IsFalseFlag(object val)
             {
                 if (val is bool b) return !b;
@@ -1945,9 +1990,10 @@ namespace BmwIstaBridge
 
         private static bool IsConfigJsonFile(string path, FileInfo fi)
         {
-            return fi.Name.Equals("simulation_config.json", StringComparison.OrdinalIgnoreCase) ||
-                fi.Name.EndsWith(".config.json", StringComparison.OrdinalIgnoreCase) ||
-                IsSimulationConfigJson(path, fi);
+            // Check JSON content before rejecting by filename so diagnostic reports ending in .config.json are not hidden (#614)
+            if (IsSimulationConfigJson(path, fi))
+                return true;
+            return fi.Name.Equals("simulation_config.json", StringComparison.OrdinalIgnoreCase);
         }
 
         public Dictionary<string, object> ParseTestAutomationResult(string resultDir, DateTime? minModifiedUtc = null)
@@ -2046,20 +2092,34 @@ namespace BmwIstaBridge
 
             if (targetExists)
             {
-                IEnumerable<string> walked = SafeWalkFiles(targetDir, "*.*", true);
+                bool walkDepthTruncated = false;
+                IEnumerable<string> walked = SafeWalkFilesWithDepthFlag(targetDir, "*.*", true, out walkDepthTruncated);
+                if (walkDepthTruncated)
+                    acc.DepthTruncated = true;
                 if (minModifiedUtc.HasValue)
                 {
                     DateTime cutoff = minModifiedUtc.Value;
                     walked = walked.Where(p => { try { return File.GetLastWriteTimeUtc(p) >= cutoff; } catch { return false; } });
                 }
-                // Filter out TestAutomation input config JSONs BEFORE applying the 100-file cap (#114)
+                // Filter out TestAutomation input config JSONs BEFORE applying the 100-file cap (#114),
+                // and prioritize parseable report extensions over auxiliary/binary files so 100 helper files never evict a real report (#624).
                 var filtered = walked
                     .Where(p =>
                     {
                         try { return !IsConfigJsonFile(p, new FileInfo(p)); }
                         catch { return false; }
                     })
-                    .OrderByDescending(p => { try { return File.GetLastWriteTimeUtc(p); } catch { return DateTime.MinValue; } })
+                    .OrderByDescending(p =>
+                    {
+                        try
+                        {
+                            string e = Path.GetExtension(p).ToLowerInvariant();
+                            bool isRep = e == ".xml" || e == ".json" || e == ".html" || e == ".htm" || e == ".log" || e == ".txt";
+                            return isRep ? 1 : 0;
+                        }
+                        catch { return 0; }
+                    })
+                    .ThenByDescending(p => { try { return File.GetLastWriteTimeUtc(p); } catch { return DateTime.MinValue; } })
                     .ToList();
                 if (filtered.Count > 100)
                 {
@@ -2147,6 +2207,10 @@ namespace BmwIstaBridge
                 status = "error";
             else if (parseErrors.Count > 0)
                 status = "parse_error";
+            else if (acc.HasCancelled)
+                status = "cancelled";
+            else if (acc.HasIncomplete)
+                status = "incomplete";
             else if (acc.Dtcs.Count > 0)
                 status = "completed_with_faults";
             else if (parsedReportCount == 0)
@@ -2206,23 +2270,24 @@ namespace BmwIstaBridge
             }
             if (doc.Root == null) return false;
 
-            // Strict diagnostic root name check — do not match unrelated words like <contest> (#427)
+            // Strict diagnostic root name check — do not match unrelated words like <contest> (#427, #612)
             string rootLower = doc.Root.Name.LocalName.ToLowerInvariant();
             bool rootNameHint = rootLower.Contains("ista") || rootLower.Contains("report") || rootLower.Contains("protocol")
                 || rootLower.Contains("vehicle") || rootLower == "test" || rootLower.StartsWith("test_")
-                || rootLower.StartsWith("testautomation") || rootLower.StartsWith("testresult") || rootLower.EndsWith("test")
+                || rootLower.StartsWith("testautomation") || rootLower.StartsWith("testresult")
+                || rootLower.EndsWith("_test") || rootLower.EndsWith("-test")
                 || rootLower.Contains("measureplan") || rootLower.Contains("diagnos") || rootLower.Contains("operation")
                 || rootLower.Contains("faultmemory") || rootLower.Contains("fehlerspeicher");
             // An empty root element like <TestReport/> without any child elements or attributes is NOT a valid report (#189)
             bool recognized = rootNameHint && (doc.Root.HasElements || doc.Root.HasAttributes || !string.IsNullOrWhiteSpace(doc.Root.Value));
 
-            // Check root-level explicit failure status/result/success attributes (#425)
+            // Check root-level explicit failure/cancelled/incomplete status/result/success attributes (#425, #609)
             foreach (var attr in doc.Root.Attributes())
             {
                 string an = attr.Name.LocalName.ToLowerInvariant();
-                if ((an == "status" || an == "result" || an == "state") && ReportAccumulator.IsFailureStatus(attr.Value))
+                if (an == "status" || an == "result" || an == "state")
                 {
-                    acc.HasErrors = true;
+                    acc.RecordStatusString(attr.Value);
                 }
                 else if ((an == "success" || an == "ok") && ReportAccumulator.IsFalseFlag(attr.Value))
                 {
@@ -2265,30 +2330,37 @@ namespace BmwIstaBridge
                         code = el.Value.Trim();
                     }
                     string ecu = GetXmlField(el, "ECU", "SGBD", "CONTROLUNIT", "ECU_NAME");
-                    if (string.IsNullOrEmpty(ecu))
+                    string ecuAddr = GetXmlField(el, "ID_SG_ADR", "ADDRESS", "DIAG_ADDR", "BUS_ADDR");
+                    if (string.IsNullOrEmpty(ecu) || string.IsNullOrEmpty(ecuAddr))
                     {
-                        // Walk ancestor elements to inherit enclosing <ECU>/<ControlUnit> identity (#39)
+                        // Walk ancestor elements to inherit BOTH enclosing <ECU> name/SGBD AND diagnostic address (#39, #616)
                         for (var anc = el.Parent; anc != null; anc = anc.Parent)
                         {
                             string ancL = anc.Name.LocalName.ToLowerInvariant();
                             if (ancL == "ecu" || ancL == "controlunit" || ancL == "busecu" || ancL == "ecuvariant")
                             {
-                                ecu = GetXmlField(anc, "ECU_SGBD", "SGBD", "VARIANTE", "NAME", "TITLE", "IDENT_ECU", "BaseVariant", "ID_SG_ADR", "ADDRESS", "DIAG_ADDR", "BUS_ADDR");
-                                if (!string.IsNullOrEmpty(ecu)) break;
+                                if (string.IsNullOrEmpty(ecu))
+                                    ecu = GetXmlField(anc, "ECU_SGBD", "SGBD", "VARIANTE", "NAME", "TITLE", "IDENT_ECU", "BaseVariant", "ID_SG_ADR", "ADDRESS", "DIAG_ADDR", "BUS_ADDR");
+                                if (string.IsNullOrEmpty(ecuAddr))
+                                    ecuAddr = GetXmlField(anc, "ID_SG_ADR", "ADDRESS", "DIAG_ADDR", "BUS_ADDR");
+                                if (!string.IsNullOrEmpty(ecu) && !string.IsNullOrEmpty(ecuAddr)) break;
                             }
                         }
                     }
                     string mileage = GetXmlField(el, "MILEAGE", "KM", "ODOMETER");
                     if (!string.IsNullOrEmpty(code) || !string.IsNullOrEmpty(text))
                     {
-                        acc.AddDtc($"{code}|{ecu}|{text}|{mileage}", new Dictionary<string, object>
+                        var dtcObj = new Dictionary<string, object>
                         {
                             ["code"] = code,
                             ["text"] = text,
                             ["ecu"] = ecu,
                             ["mileage"] = mileage,
                             ["source"] = Path.GetFileName(path)
-                        });
+                        };
+                        if (!string.IsNullOrEmpty(ecuAddr))
+                            dtcObj["ecu_address"] = ecuAddr;
+                        acc.AddDtc($"{code}|{ecu}|{ecuAddr}|{text}|{mileage}|{path}", dtcObj);
                     }
                 }
                 else if (lower == "testplanitem" || lower == "testmodule" || lower == "diagnosisobject" || lower == "abl" || lower == "teststep")
@@ -2296,16 +2368,22 @@ namespace BmwIstaBridge
                     recognized = true;
                     string id = GetXmlField(el, "ID", "NAME", "MODULE", "ABL_NAME");
                     string title = GetXmlField(el, "TITLE", "DESCRIPTION", "TEXT");
-                    string prio = GetXmlField(el, "PRIORITY", "RANK", "STATUS");
+                    string prio = GetXmlField(el, "PRIORITY", "RANK");
+                    string stepStatus = GetXmlField(el, "STATUS", "STATE", "RESULT");
+                    if (!string.IsNullOrEmpty(stepStatus))
+                        acc.RecordStatusString(stepStatus);
                     if (!string.IsNullOrEmpty(id) || !string.IsNullOrEmpty(title))
                     {
-                        acc.AddTestPlanItem($"{id}|{title}", new Dictionary<string, object>
+                        var tpItem = new Dictionary<string, object>
                         {
                             ["id"] = id,
                             ["title"] = title,
                             ["priority"] = prio,
+                            ["status"] = stepStatus,
                             ["source"] = Path.GetFileName(path)
-                        });
+                        };
+                        // Preserve distinct priority/status entries for the same step ID (#610, #621)
+                        acc.AddTestPlanItem($"{id}|{title}|{prio}|{stepStatus}", tpItem);
                     }
                 }
                 else if (lower == "measureplanitem" || lower == "measure" || lower == "actionplanitem" || lower == "programmingaction")
@@ -2314,9 +2392,11 @@ namespace BmwIstaBridge
                     string id = GetXmlField(el, "ID", "NAME", "ACTION", "ECU");
                     string title = GetXmlField(el, "TITLE", "DESCRIPTION", "TYPE", "TEXT");
                     string state = GetXmlField(el, "STATUS", "STATE");
+                    if (!string.IsNullOrEmpty(state))
+                        acc.RecordStatusString(state);
                     if (!string.IsNullOrEmpty(id) || !string.IsNullOrEmpty(title))
                     {
-                        acc.AddMeasurePlanItem($"{id}|{title}", new Dictionary<string, object>
+                        acc.AddMeasurePlanItem($"{id}|{title}|{state}", new Dictionary<string, object>
                         {
                             ["id"] = id,
                             ["title"] = title,
@@ -2327,11 +2407,20 @@ namespace BmwIstaBridge
                 }
                 else if (lower == "status" || lower == "result" || lower == "state" || lower == "success" || lower == "ok")
                 {
+                    // Check BOTH element text AND attributes like <Status code="failed"/> (#610)
+                    foreach (var a in el.Attributes())
+                    {
+                        string an = a.Name.LocalName.ToLowerInvariant();
+                        if (an == "code" || an == "value" || an == "status" || an == "result" || an == "state")
+                            acc.RecordStatusString(a.Value);
+                        else if ((an == "success" || an == "ok") && ReportAccumulator.IsFalseFlag(a.Value))
+                            acc.HasErrors = true;
+                    }
                     if (!el.HasElements)
                     {
-                        if ((lower == "status" || lower == "result" || lower == "state") && ReportAccumulator.IsFailureStatus(el.Value))
+                        if (lower == "status" || lower == "result" || lower == "state")
                         {
-                            acc.HasErrors = true;
+                            acc.RecordStatusString(el.Value);
                         }
                         else if ((lower == "success" || lower == "ok") && ReportAccumulator.IsFalseFlag(el.Value))
                         {
@@ -2413,6 +2502,7 @@ namespace BmwIstaBridge
             if (obj == null) return false;
             int beforeCount = acc.TotalItems;
             bool beforeErr = acc.HasErrors;
+            bool beforeNonOk = acc.HasCancelled || acc.HasIncomplete;
             bool hasDiagKeys = false;
             if (obj is Dictionary<string, object> root)
             {
@@ -2422,8 +2512,9 @@ namespace BmwIstaBridge
                 foreach (var k in root.Keys)
                 {
                     string kl = (k ?? "").ToLowerInvariant();
-                    if (kl == "ecus" || kl == "dtcs" || kl == "faults" || kl == "testplan" || kl == "test_plan"
-                        || kl == "measureplan" || kl == "measure_plan" || kl == "vin" || kl == "status"
+                    // Require actual diagnostic/report keys — a bare {"status": "active"} JSON is NOT a diagnostic report (#611)
+                    if (kl == "ecus" || kl == "dtcs" || kl == "faults" || kl == "testplan" || kl == "test_plan" || kl == "test_plan_items"
+                        || kl == "measureplan" || kl == "measure_plan" || kl == "measure_plan_items" || kl == "vin"
                         || kl == "vehicletest" || kl == "errors" || kl == "error" || kl == "actions")
                     {
                         hasDiagKeys = true;
@@ -2432,8 +2523,8 @@ namespace BmwIstaBridge
                 }
             }
 
-            WalkJsonReportNode(obj, ser, acc, 0);
-            return hasDiagKeys || acc.TotalItems > beforeCount || (acc.HasErrors && !beforeErr);
+            WalkJsonReportNode(obj, ser, acc, 0, "", "", Path.GetFileName(path), path);
+            return hasDiagKeys || acc.TotalItems > beforeCount || (acc.HasErrors && !beforeErr) || ((acc.HasCancelled || acc.HasIncomplete) && !beforeNonOk);
         }
 
         private static bool TryAsJsonSequence(object val, out IEnumerable seq)
@@ -2447,9 +2538,28 @@ namespace BmwIstaBridge
             return false;
         }
 
-        private static bool SequenceHasAny(IEnumerable seq)
+        private static bool SequenceHasRealError(IEnumerable seq)
         {
-            foreach (var _ in seq) return true;
+            // Ignore null, empty strings, 0, and false placeholders in an errors[] array (#622)
+            foreach (var item in seq)
+            {
+                if (item == null) continue;
+                if (item is bool b) { if (b) return true; continue; }
+                if (item is int iv) { if (iv != 0) return true; continue; }
+                if (item is long lv) { if (lv != 0) return true; continue; }
+                if (item is double dv) { if (dv != 0.0) return true; continue; }
+                if (item is decimal mv) { if (mv != 0m) return true; continue; }
+                if (item is string s)
+                {
+                    string t = s.Trim();
+                    if (!string.IsNullOrEmpty(t) && t != "0" && !t.Equals("false", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                    continue;
+                }
+                if (item is IDictionary d) { if (d.Count > 0) return true; continue; }
+                if (TryAsJsonSequence(item, out var nested)) { if (SequenceHasRealError(nested)) return true; continue; }
+                return true;
+            }
             return false;
         }
 
@@ -2458,7 +2568,10 @@ namespace BmwIstaBridge
             JavaScriptSerializer ser,
             ReportAccumulator acc,
             int depth,
-            string parentEcu = "")
+            string parentEcu = "",
+            string parentEcuAddr = "",
+            string sourceFileName = "",
+            string sourcePath = "")
         {
             if (node == null) return;
             if (depth > 12)
@@ -2470,7 +2583,7 @@ namespace BmwIstaBridge
             {
                 foreach (var item in arr)
                 {
-                    WalkJsonReportNode(item, ser, acc, depth + 1, parentEcu);
+                    WalkJsonReportNode(item, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath);
                 }
                 return;
             }
@@ -2491,7 +2604,7 @@ namespace BmwIstaBridge
                     }
                     else if (TryAsJsonSequence(kv.Value, out var errSeq))
                     {
-                        if (SequenceHasAny(errSeq)) acc.HasErrors = true;
+                        if (SequenceHasRealError(errSeq)) acc.HasErrors = true;
                     }
                     else if (kv.Value is IDictionary errDict)
                     {
@@ -2509,8 +2622,7 @@ namespace BmwIstaBridge
                 }
                 else if ((k == "status" || k == "result" || k == "state") && kv.Value is string stStr)
                 {
-                    if (ReportAccumulator.IsFailureStatus(stStr))
-                        acc.HasErrors = true;
+                    acc.RecordStatusString(stStr);
                 }
                 else if (k == "ecus" && TryAsJsonSequence(kv.Value, out var ecuSeq))
                 {
@@ -2520,6 +2632,7 @@ namespace BmwIstaBridge
                         {
                             acc.AddEcu(ser.Serialize(d), d);
                             string ecuIdent = "";
+                            string ecuAddr = "";
                             foreach (var ek in new[] { "sgbd", "name", "ecu", "title", "address", "diag_addr" })
                             {
                                 foreach (var dkv in d)
@@ -2532,8 +2645,49 @@ namespace BmwIstaBridge
                                 }
                                 if (!string.IsNullOrEmpty(ecuIdent)) break;
                             }
-                            // Propagate parent ECU identity into nested dtcs/faults so identical DTCs on 2 ECUs never collapse (#39)
-                            WalkJsonReportNode(d, ser, acc, depth + 1, ecuIdent);
+                            foreach (var ak in new[] { "address", "diag_addr", "id_sg_adr", "bus_addr", "ecu_address" })
+                            {
+                                foreach (var dkv in d)
+                                {
+                                    if (string.Equals(dkv.Key, ak, StringComparison.OrdinalIgnoreCase) && dkv.Value != null && !string.IsNullOrWhiteSpace(dkv.Value.ToString()))
+                                    {
+                                        ecuAddr = dkv.Value.ToString();
+                                        break;
+                                    }
+                                }
+                                if (!string.IsNullOrEmpty(ecuAddr)) break;
+                            }
+                            // Propagate BOTH parent ECU name/SGBD AND address into nested dtcs/faults (#39, #616)
+                            WalkJsonReportNode(d, ser, acc, depth + 1, ecuIdent, ecuAddr, sourceFileName, sourcePath);
+                        }
+                    }
+                }
+                else if (k == "ecus" && kv.Value is Dictionary<string, object> ecuMap)
+                {
+                    // Support address-keyed ECU map objects such as {"0x12": {"sgbd": "dme", "dtcs": [...]}} (#618)
+                    foreach (var ekv in ecuMap)
+                    {
+                        string mapAddr = (ekv.Key ?? "").Trim();
+                        if (ekv.Value is Dictionary<string, object> ed)
+                        {
+                            var ecuCopy = new Dictionary<string, object>(ed);
+                            if (!string.IsNullOrEmpty(mapAddr) && !ecuCopy.Keys.Any(ck => ck.Equals("address", StringComparison.OrdinalIgnoreCase) || ck.Equals("diag_addr", StringComparison.OrdinalIgnoreCase)))
+                                ecuCopy["address"] = mapAddr;
+                            acc.AddEcu(ser.Serialize(ecuCopy), ecuCopy);
+                            string ecuIdent = "";
+                            foreach (var ek in new[] { "sgbd", "name", "ecu", "title" })
+                            {
+                                foreach (var dkv in ed)
+                                {
+                                    if (string.Equals(dkv.Key, ek, StringComparison.OrdinalIgnoreCase) && dkv.Value != null && !string.IsNullOrWhiteSpace(dkv.Value.ToString()))
+                                    {
+                                        ecuIdent = dkv.Value.ToString();
+                                        break;
+                                    }
+                                }
+                                if (!string.IsNullOrEmpty(ecuIdent)) break;
+                            }
+                            WalkJsonReportNode(ed, ser, acc, depth + 1, string.IsNullOrEmpty(ecuIdent) ? mapAddr : ecuIdent, mapAddr, sourceFileName, sourcePath);
                         }
                     }
                 }
@@ -2547,15 +2701,46 @@ namespace BmwIstaBridge
                             bool hasEcuField = copy.Any(ckv => string.Equals(ckv.Key, "ecu", StringComparison.OrdinalIgnoreCase) && ckv.Value != null && !string.IsNullOrWhiteSpace(ckv.Value.ToString()));
                             if (!string.IsNullOrEmpty(parentEcu) && !hasEcuField)
                                 copy["ecu"] = parentEcu;
-                            acc.AddDtc(ser.Serialize(copy), copy);
+                            bool hasAddrField = copy.Any(ckv => (string.Equals(ckv.Key, "ecu_address", StringComparison.OrdinalIgnoreCase) || string.Equals(ckv.Key, "address", StringComparison.OrdinalIgnoreCase) || string.Equals(ckv.Key, "diag_addr", StringComparison.OrdinalIgnoreCase)) && ckv.Value != null && !string.IsNullOrWhiteSpace(ckv.Value.ToString()));
+                            if (!string.IsNullOrEmpty(parentEcuAddr) && !hasAddrField)
+                                copy["ecu_address"] = parentEcuAddr;
+                            if (!string.IsNullOrEmpty(sourceFileName) && !copy.ContainsKey("source"))
+                                copy["source"] = sourceFileName;
+                            if (!string.IsNullOrEmpty(sourcePath) && !copy.ContainsKey("source_path"))
+                                copy["source_path"] = sourcePath;
+                            acc.AddDtc(ser.Serialize(copy) + "|" + sourcePath, copy);
                         }
                         else if (item is string ds && !string.IsNullOrWhiteSpace(ds))
                         {
-                            // Preserve string DTC codes in JSON arrays (#432)
+                            // Preserve string DTC codes in JSON arrays (#432, #620)
                             var strDtc = new Dictionary<string, object> { ["code"] = ds.Trim() };
                             if (!string.IsNullOrEmpty(parentEcu))
                                 strDtc["ecu"] = parentEcu;
-                            acc.AddDtc(ser.Serialize(strDtc), strDtc);
+                            if (!string.IsNullOrEmpty(parentEcuAddr))
+                                strDtc["ecu_address"] = parentEcuAddr;
+                            if (!string.IsNullOrEmpty(sourceFileName))
+                                strDtc["source"] = sourceFileName;
+                            if (!string.IsNullOrEmpty(sourcePath))
+                                strDtc["source_path"] = sourcePath;
+                            acc.AddDtc(ser.Serialize(strDtc) + "|" + sourcePath, strDtc);
+                        }
+                        else if (item is int || item is long || item is decimal || item is double)
+                        {
+                            // Preserve numeric DTC codes in JSON arrays (#617)
+                            string numCode = Convert.ToString(item, System.Globalization.CultureInfo.InvariantCulture);
+                            if (!string.IsNullOrWhiteSpace(numCode) && numCode != "0")
+                            {
+                                var numDtc = new Dictionary<string, object> { ["code"] = numCode };
+                                if (!string.IsNullOrEmpty(parentEcu))
+                                    numDtc["ecu"] = parentEcu;
+                                if (!string.IsNullOrEmpty(parentEcuAddr))
+                                    numDtc["ecu_address"] = parentEcuAddr;
+                                if (!string.IsNullOrEmpty(sourceFileName))
+                                    numDtc["source"] = sourceFileName;
+                                if (!string.IsNullOrEmpty(sourcePath))
+                                    numDtc["source_path"] = sourcePath;
+                                acc.AddDtc(ser.Serialize(numDtc) + "|" + sourcePath, numDtc);
+                            }
                         }
                     }
                 }
@@ -2566,7 +2751,7 @@ namespace BmwIstaBridge
                         if (item is Dictionary<string, object> d)
                         {
                             acc.AddTestPlanItem(ser.Serialize(d), d);
-                            WalkJsonReportNode(d, ser, acc, depth + 1);
+                            WalkJsonReportNode(d, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath);
                         }
                         else if (item is string ts && !string.IsNullOrWhiteSpace(ts))
                         {
@@ -2582,7 +2767,7 @@ namespace BmwIstaBridge
                         if (item is Dictionary<string, object> d)
                         {
                             acc.AddMeasurePlanItem(ser.Serialize(d), d);
-                            WalkJsonReportNode(d, ser, acc, depth + 1);
+                            WalkJsonReportNode(d, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath);
                         }
                         else if (item is string ms && !string.IsNullOrWhiteSpace(ms))
                         {
@@ -2593,7 +2778,7 @@ namespace BmwIstaBridge
                 }
                 else if (kv.Value is Dictionary<string, object> || TryAsJsonSequence(kv.Value, out _))
                 {
-                    WalkJsonReportNode(kv.Value, ser, acc, depth + 1, parentEcu);
+                    WalkJsonReportNode(kv.Value, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath);
                 }
             }
         }
@@ -2647,8 +2832,9 @@ namespace BmwIstaBridge
                         bool hasDigit = hex.Any(char.IsDigit);
                         if (hasDigit && hex != "0000" && hex != "FFFF" && hex != "000000" && hex != "FFFFFF")
                         {
-                            // Include full source path key so identically named logs in different folders never collapse (#436)
-                            string key = $"{hex}|{sourcePathKey}";
+                            // Include full source path AND normalized line text so two occurrences of the same DTC on different ECUs in one log never collapse (#436, #619)
+                            string segKey = trimmed.Length > 200 ? trimmed.Substring(0, 200) : trimmed;
+                            string key = $"{hex}|{sourcePathKey}|{segKey}";
                             if (seenDtcs.Add(key))
                             {
                                 if (dtcs.Count < 500)
@@ -2713,14 +2899,16 @@ namespace BmwIstaBridge
         private static bool LooksLikeDiagnosticReportLine(string line)
         {
             if (string.IsNullOrWhiteSpace(line)) return false;
-            return line.IndexOf("TestAutomation", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   line.IndexOf("ServiceFailures", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            // Require a real diagnostic report marker rather than bare program names in prose documentation (#613)
+            return line.IndexOf("ServiceFailures", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    line.IndexOf("VehicleTest", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   line.IndexOf("ISTA", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    line.IndexOf("FaultMemory", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    line.IndexOf("Fehlerspeicher", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   line.IndexOf("DTC", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   line.IndexOf("VIN:", StringComparison.OrdinalIgnoreCase) >= 0;
+                   line.IndexOf("FinalizeTestAction", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("GenerateReportAction", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("ActionException", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("VIN:", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   Regex.IsMatch(line, @"\b(?:DTC|Fault|Fehler)\s*[:=#-]", RegexOptions.IgnoreCase);
         }
 
         private static bool ParseTextOrHtmlReport(
@@ -2961,7 +3149,8 @@ namespace BmwIstaBridge
                 if (kl == "vehiclesactions" || kl == "globalactions")
                     hasConfigKey = true;
                 else if (kl == "ecus" || kl == "dtcs" || kl == "faults" || kl == "status"
-                         || kl == "vehicletest" || kl == "test_plan" || kl == "measure_plan")
+                         || kl == "vehicletest" || kl == "test_plan" || kl == "testplan" || kl == "test_plan_items"
+                         || kl == "measure_plan" || kl == "measureplan" || kl == "measure_plan_items")
                     hasResultKey = true;
             }
             // Do not reject a diagnostic result report just because it also carries GlobalActions (#430)
@@ -2988,13 +3177,14 @@ namespace BmwIstaBridge
             return false;
         }
 
-        private static IEnumerable<string> SafeWalkFiles(string rootDir, string pattern, bool recursive, int maxDepth = 16, int maxFiles = 5000)
+        private static List<string> SafeWalkFilesWithDepthFlag(string rootDir, string pattern, bool recursive, out bool depthTruncated, int maxDepth = 16, int maxFiles = 5000)
         {
-            if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) yield break;
+            depthTruncated = false;
+            var results = new List<string>();
+            if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) return results;
             var stack = new Stack<Tuple<string, int>>();
             stack.Push(Tuple.Create(rootDir, 0));
-            int yielded = 0;
-            while (stack.Count > 0 && yielded < maxFiles)
+            while (stack.Count > 0 && results.Count < maxFiles)
             {
                 var cur = stack.Pop();
                 string dir = cur.Item1;
@@ -3012,12 +3202,11 @@ namespace BmwIstaBridge
                                 continue;
                         }
                         catch { continue; }
-                        yield return f;
-                        yielded++;
-                        if (yielded >= maxFiles) yield break;
+                        results.Add(f);
+                        if (results.Count >= maxFiles) return results;
                     }
                 }
-                if (recursive && depth < maxDepth)
+                if (recursive)
                 {
                     IEnumerable<string> subDirs = null;
                     try { subDirs = Directory.EnumerateDirectories(dir); }
@@ -3028,16 +3217,25 @@ namespace BmwIstaBridge
                         {
                             try
                             {
-                                // Skip NTFS junctions/symlinks to prevent infinite directory cycles
                                 if (IsUnsafeReparsePointEntry(sd, File.GetAttributes(sd)))
                                     continue;
                             }
                             catch { continue; }
-                            stack.Push(Tuple.Create(sd, depth + 1));
+                            if (depth < maxDepth)
+                                stack.Push(Tuple.Create(sd, depth + 1));
+                            else
+                                depthTruncated = true;
                         }
                     }
                 }
             }
+            return results;
+        }
+
+        private static IEnumerable<string> SafeWalkFiles(string rootDir, string pattern, bool recursive, int maxDepth = 16, int maxFiles = 5000)
+        {
+            bool ignored;
+            return SafeWalkFilesWithDepthFlag(rootDir, pattern, recursive, out ignored, maxDepth, maxFiles);
         }
 
         private static List<Dictionary<string, object>> SafeEnumerateRecentFiles(string dir, string pattern, SearchOption opt, int cap)

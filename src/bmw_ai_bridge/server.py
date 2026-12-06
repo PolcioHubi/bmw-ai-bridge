@@ -7232,19 +7232,22 @@ def create_server(
             if ocm_store.available:
                 ocm_store.reload(eff_psdz_caf or caf_id)
 
-            safety.write_audit(
-                "esys_cheatsheet_save",
-                {
-                    "cheat_id": saved.get("cheat_id"),
-                    "undo_cheat_id": saved.get("undo_cheat_id"),
-                    "file": saved.get("file"),
-                    "caf_id": caf_id,
-                    "created_from_diff": created_from_diff,
-                    "psdz_validated": psdz_validated,
-                    "ocm_names_saved_count": len(saved.get("ocm_names_saved") or []),
-                    "ok": True,
-                },
-            )
+            try:
+                safety.write_audit(
+                    "esys_cheatsheet_save",
+                    {
+                        "cheat_id": saved.get("cheat_id"),
+                        "undo_cheat_id": saved.get("undo_cheat_id"),
+                        "file": saved.get("file"),
+                        "caf_id": caf_id,
+                        "created_from_diff": created_from_diff,
+                        "psdz_validated": psdz_validated,
+                        "ocm_names_saved_count": len(saved.get("ocm_names_saved") or []),
+                        "ok": True,
+                    },
+                )
+            except OSError as audit_exc:
+                saved["audit_warning"] = f"Audit log write failed (cheatsheet entry saved): {audit_exc}"
             return _json(saved)
         if delete_cheat_id and delete_cheat_id.strip():
             try:
@@ -7255,7 +7258,10 @@ def create_server(
                 return err_response("ERR_INVALID_INPUT", str(exc))
             if ocm_store.available:
                 ocm_store.reload()
-            safety.write_audit("esys_cheatsheet_delete", {"cheat_id": delete_cheat_id.strip(), "ok": True})
+            try:
+                safety.write_audit("esys_cheatsheet_delete", {"cheat_id": delete_cheat_id.strip(), "ok": True})
+            except OSError as audit_exc:
+                deleted["audit_warning"] = f"Audit log write failed (cheatsheet entry deleted): {audit_exc}"
             return _json(deleted)
         has_apply_targets = bool((cheat_id and cheat_id.strip()) or (cheat_ids and any(str(c).strip() for c in cheat_ids)) or patches or preset)
         if (

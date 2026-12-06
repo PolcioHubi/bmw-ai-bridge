@@ -52,7 +52,7 @@ def parse_function_value(raw_val: str, *, byte_len: int | None = None) -> tuple[
     if not s:
         return "", ""
 
-    # Explicit werte=... prefix (common in E-Sys / Launcher cheat sheets)
+    # Explicit werte=... / hex=... prefix (common in E-Sys / Launcher cheat sheets)
     m_werte = re.match(r"^(?:werte|wert|hex)\s*[:=]\s*(.+)$", s, flags=re.IGNORECASE)
     if m_werte:
         inner = m_werte.group(1).strip()
@@ -62,6 +62,8 @@ def parse_function_value(raw_val: str, *, byte_len: int | None = None) -> tuple[
         cleaned = inner.lower().removeprefix("0x").replace(" ", "")
         if cleaned and len(cleaned) % 2 == 0 and re.fullmatch(r"[0-9a-f]+", cleaned):
             return cleaned.upper(), ""
+        # Invalid explicit hex=/werte= syntax must NOT silently fall back to symbolic option_name (#636)
+        return "", ""
 
     # Explicit 0x... hex literal(s)
     if re.search(r"(?:^|[\s,;])0[xX][0-9a-fA-F]+", s):
@@ -184,9 +186,9 @@ class CheatsheetEntry:
 
 
 def _extract_cafd_version(raw: str | None) -> str:
-    """Extracts normalized CAFD version triplet like '062_010_112' from a full CAFD identifier (#317)."""
-    m = re.search(r"(\d{3})[_.-](\d{3})[_.-](\d{3})", str(raw or ""))
-    return f"{m.group(1)}_{m.group(2)}_{m.group(3)}" if m else ""
+    """Extracts normalized 3x3-digit CAFD version triplet (e.g. '9_9_9' -> '009_009_009', '062_010_112') (#317, #629)."""
+    m = re.search(r"(?<![0-9])(\d{1,3})[_.-](\d{1,3})[_.-](\d{1,3})(?![0-9])", str(raw or ""))
+    return f"{int(m.group(1)):03d}_{int(m.group(2)):03d}_{int(m.group(3)):03d}" if m else ""
 
 
 def _build_patch_signature(patches: list[CheatsheetPatch]) -> str:
@@ -195,6 +197,21 @@ def _build_patch_signature(patches: list[CheatsheetPatch]) -> str:
         f"{p.did_hex}:{p.start}:{p.end}:{p.mask_bin}:{p.function_name}:{p.raw_value}"
         for p in patches
     )
+
+
+def _iter_direct_codes_under_cafd(cafd_el: ET.Element) -> Iterator[tuple[ET.Element, ET.Element]]:
+    """Yields `(parent_el, code_el)` owned by `cafd_el` without crossing into nested `<cafd>` blocks (#635, #637)."""
+    stack: list[ET.Element] = [cafd_el]
+    while stack:
+        cur = stack.pop()
+        for ch in reversed(list(cur)):
+            ct = _local_tag(ch.tag)
+            if ct == "cafd":
+                continue  # Nested <cafd> owns its own <code> entries
+            if ct == "code":
+                yield (cur, ch)
+            else:
+                stack.append(ch)
 
 
 def _iter_cheatsheet_code_nodes(
@@ -219,7 +236,7 @@ def _iter_cheatsheet_code_nodes(
 ]:
     """Single Source of Truth traversal over `<cafd> -> <code>` XML nodes with canonical `cheat_id` generation."""
     seen_ids: set[str] = set()
-    cafd_nodes = [root] if _local_tag(root.tag) == "cafd" else [el for el in root.iter() if _local_tag(el.tag) == "cafd"]
+    cafd_nodes = [el for el in root.iter() if _local_tag(el.tag) == "cafd"]
     for cafd_el in cafd_nodes:
         attrs = {k.lower(): v for k, v in cafd_el.attrib.items()}
         raw_cafd_attr = attrs.get("id", "") or attrs.get("cafd", "")
@@ -229,17 +246,16 @@ def _iter_cheatsheet_code_nodes(
             if warnings is not None:
                 warnings.append(f"{xml_name}: skipped <cafd> element without valid 8-char hex id.")
             continue
-        ecu_name = (attrs.get("name", "") or attrs.get("ecu", "")).strip()
+        cafd_ecu_name = (attrs.get("name", "") or attrs.get("ecu", "")).strip()
         cafd_author = (attrs.get("author", "") or "").strip()
         cafd_series = _split_series(attrs.get("series", "") or attrs.get("chassis", ""))
 
-        for code_el in list(cafd_el.iter()):
-            if _local_tag(code_el.tag) != "code":
-                continue
+        for _code_parent, code_el in _iter_direct_codes_under_cafd(cafd_el):
             c_attrs = {k.lower(): v for k, v in code_el.attrib.items()}
             desc = (c_attrs.get("description", "") or c_attrs.get("name", "") or c_attrs.get("title", "")).strip()
             if not desc:
                 continue
+            ecu_name = (c_attrs.get("ecu", "") or c_attrs.get("ecu_name", "") or cafd_ecu_name).strip()
             author = (c_attrs.get("author", "") or cafd_author).strip()
             series = _split_series(c_attrs.get("series", "")) or list(cafd_series)
 
@@ -249,11 +265,13 @@ def _iter_cheatsheet_code_nodes(
                 ctag = _local_tag(child.tag)
                 if ctag == "group":
                     g_attrs = {k.lower(): v for k, v in child.attrib.items()}
-                    did_hex = normalize_did_hex(g_attrs.get("id", "") or g_attrs.get("did", ""))
+                    raw_gid = (g_attrs.get("id", "") or g_attrs.get("did", "")).strip()
+                    did_hex = normalize_did_hex(raw_gid)
+                    group_did_invalid = bool(raw_gid) and not did_hex
                     for fn_el in child.iter():
                         if _local_tag(fn_el.tag) != "function":
                             continue
-                        p = _parse_function_el(fn_el, default_did_hex=did_hex)
+                        p = _parse_function_el(fn_el, default_did_hex=did_hex, reject_missing_did=group_did_invalid)
                         if p is not None:
                             patches.append(p)
                         else:
@@ -264,17 +282,23 @@ def _iter_cheatsheet_code_nodes(
                         patches.append(p)
                     else:
                         skipped_fn_count += 1
+                else:
+                    # Count any <function> elements hidden inside unsupported container tags so incomplete=True is set (#634)
+                    nested_fns = sum(1 for el in child.iter() if _local_tag(el.tag) == "function")
+                    if nested_fns > 0:
+                        skipped_fn_count += nested_fns
 
             if skipped_fn_count > 0 and warnings is not None:
                 warnings.append(
-                    f"{xml_name}: code '{desc}' ({cafd_id}) skipped {skipped_fn_count} incomplete/value-less <function> element(s); marked incomplete=True."
+                    f"{xml_name}: code '{desc}' ({cafd_id}) skipped {skipped_fn_count} incomplete/invalid <function> element(s); marked incomplete=True."
                 )
             if not patches:
                 continue
 
             desc_slug = safe_filename_slug(desc, max_len=40).lower()
             patch_sigs = _build_patch_signature(patches)
-            sig_src = f"{xml_name}|{cafd_id}|{desc}|{len(patches)}|{patch_sigs}"
+            # Include cafd_version in cheat_id hash so reordering versioned <cafd> blocks never swaps IDs (#630)
+            sig_src = f"{xml_name}|{cafd_id}|{cafd_version}|{desc}|{len(patches)}|{patch_sigs}"
             h6 = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:6]
             base_id = f"{file_slug}:{cafd_id.lower()}:{desc_slug}_{h6}"
             cheat_id = base_id
@@ -345,7 +369,7 @@ def parse_cheatsheet_xml(xml_path: Path) -> tuple[list[CheatsheetEntry], list[st
         if size > _MAX_CHEATSHEET_BYTES:
             return [], [f"Cheatsheet '{xml_path.name}' exceeds {_MAX_CHEATSHEET_BYTES} byte safety limit ({size} bytes)."]
         root = ET.parse(xml_path).getroot()
-    except (OSError, ET.ParseError) as exc:
+    except (OSError, ET.ParseError, LookupError, UnicodeError) as exc:
         return [], [f"Failed to parse cheatsheet '{xml_path.name}': {exc}"]
 
     file_slug = safe_filename_slug(xml_path.stem, max_len=32).lower()
@@ -383,7 +407,7 @@ def parse_cheatsheet_xml(xml_path: Path) -> tuple[list[CheatsheetEntry], list[st
     return entries, warnings
 
 
-def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str) -> CheatsheetPatch | None:
+def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str, reject_missing_did: bool = False) -> CheatsheetPatch | None:
     f_attrs = {k.lower(): v for k, v in fn_el.attrib.items()}
     raw_did_attr = (f_attrs.get("did", "") or f_attrs.get("group", "")).strip()
     if raw_did_attr:
@@ -391,6 +415,8 @@ def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str) -> Cheatsheet
         if not did_hex:
             return None  # Reject malformed explicit DID instead of inheriting group DID (#312)
     else:
+        if reject_missing_did:
+            return None  # Parent <group> had an invalid DID and function has no valid override (#633)
         did_hex = default_did_hex
     raw_start_s = (f_attrs.get("start") or "").strip()
     raw_end_s = (f_attrs.get("end") or "").strip()
@@ -420,11 +446,24 @@ def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str) -> Cheatsheet
         return None
 
     byte_len = (end - start + 1) if (start is not None and end is not None and end >= start) else None
-    if (f_attrs.get("value_kind") or "").strip().lower() == "option":
+    # Reject bitmasks wider than the declared byte span (#632)
+    if byte_len is not None and mask_int is not None and mask_int >= (1 << (byte_len * 8)):
+        return None
+    val_kind = (f_attrs.get("value_kind") or "").strip().lower()
+    if val_kind == "option":
         val_hex, opt_name = "", raw_val
+    elif val_kind == "hex":
+        # Explicit value_kind="HEX" must parse as hex bytes and never fall back to option_name (#636)
+        cleaned_h = _normalize_hex_bytes(raw_val)
+        if not cleaned_h:
+            return None
+        val_hex, opt_name = cleaned_h, ""
     else:
         val_hex, opt_name = parse_function_value(raw_val, byte_len=byte_len)
     if not val_hex and not opt_name:
+        return None
+    # Reject hex values wider than the declared byte span (#632)
+    if byte_len is not None and val_hex and (len(val_hex) // 2) > byte_len:
         return None
 
     return CheatsheetPatch(
@@ -611,10 +650,13 @@ class CheatsheetCatalog:
             eff_mode = "overwrite_entry"
 
         cafd_hex = extract_cafd_prefix(caf_id)
+        cafd_ver = _extract_cafd_version(caf_id)
         if not cafd_hex:
             raise ValueError(
                 f"Invalid caf_id '{caf_id}': must contain an 8-character hex CAFD ID (e.g. '000017BE' or 'cafd_000017be.caf.085_010_028')."
             )
+        # Preserve explicit CAFD version triplet in XML <cafd id="..."> when provided (#627)
+        cafd_xml_id = f"{cafd_hex}.{cafd_ver}" if cafd_ver else cafd_hex
         desc_clean = (description or "").strip()
         if not desc_clean:
             raise ValueError("cheatsheet_description is required and cannot be empty.")
@@ -670,6 +712,10 @@ class CheatsheetCatalog:
             val_hex_raw = str(raw_p.get("value_hex") or "").strip()
             opt_name_raw = str(raw_p.get("option_name") or "").strip()
             raw_val_fallback = str(raw_p.get("value") or "").strip()
+            if val_hex_raw and opt_name_raw:
+                raise ValueError(
+                    f"Patch #{idx}: specify either value_hex or option_name, not both conflicting values ({val_hex_raw!r} vs {opt_name_raw!r})."
+                )
             is_explicit_opt = False
             if val_hex_raw:
                 cleaned_hex = _normalize_hex_bytes(val_hex_raw)
@@ -705,8 +751,10 @@ class CheatsheetCatalog:
 
         # Serialize full read-modify-write-verify cycle under thread + cross-process lock (#149)
         with self._lock, _cheatsheet_file_lock(target_path.with_suffix(".xml.lock")):
+            prev_file_bytes: bytes | None = None
             # Load existing XML tree or create a fresh <FDL> document
             if target_path.exists() and eff_mode != "overwrite_file":
+                prev_file_bytes = target_path.read_bytes()
                 try:
                     tree = ET.parse(target_path)
                     root = tree.getroot()
@@ -716,17 +764,25 @@ class CheatsheetCatalog:
                 root = ET.Element("FDL")
                 tree = ET.ElementTree(root)
 
-            # Find or create matching <cafd id="..."> node (case-insensitive across id/cafd aliases, #314)
+            # Find or create matching <cafd id="..."> node matching BOTH cafd_id AND cafd_version (#314, #628)
             cafd_el: ET.Element | None = None
             for el in root.iter():
                 if _local_tag(el.tag) == "cafd":
                     el_attrs_l = {k.lower(): v for k, v in el.attrib.items()}
-                    cid_existing = extract_cafd_prefix(el_attrs_l.get("id", "") or el_attrs_l.get("cafd", ""))
-                    if cid_existing == cafd_hex:
+                    raw_existing_cid = el_attrs_l.get("id", "") or el_attrs_l.get("cafd", "")
+                    cid_existing = extract_cafd_prefix(raw_existing_cid)
+                    ver_existing = _extract_cafd_version(raw_existing_cid)
+                    if cid_existing == cafd_hex and ver_existing == cafd_ver:
                         cafd_el = el
                         break
             if cafd_el is None:
-                cafd_attrs: dict[str, str] = {"id": cafd_hex}
+                # If existing root is itself a <cafd> for another ID/version, wrap it in <FDL> instead of nesting <cafd> inside <cafd> (#638)
+                if _local_tag(root.tag) == "cafd":
+                    new_root = ET.Element("FDL")
+                    new_root.append(root)
+                    root = new_root
+                    tree = ET.ElementTree(root)
+                cafd_attrs: dict[str, str] = {"id": cafd_xml_id}
                 if ecu_clean:
                     cafd_attrs["name"] = ecu_clean
                 cafd_attrs["author"] = author_clean
@@ -738,25 +794,30 @@ class CheatsheetCatalog:
                     cafd_el.set("name", ecu_clean)
                 # Do NOT widen parent <cafd series="..."> when appending a new <code> (prevents widening older siblings, #313)
 
-            # Check for duplicate description within the same <cafd> (case-insensitive across description/name/title, #314)
+            # Check for duplicate description within the same <cafd> (including inside containers like <codes>, #314, #637)
+            existing_code_parent: ET.Element | None = None
             existing_code_el: ET.Element | None = None
-            for child in list(cafd_el):
-                if _local_tag(child.tag) == "code":
-                    ch_attrs_l = {k.lower(): v for k, v in child.attrib.items()}
-                    c_desc = (ch_attrs_l.get("description") or ch_attrs_l.get("name") or ch_attrs_l.get("title") or "").strip()
-                    if c_desc.lower() == desc_clean.lower():
-                        existing_code_el = child
-                        break
+            for par_el, child in _iter_direct_codes_under_cafd(cafd_el):
+                ch_attrs_l = {k.lower(): v for k, v in child.attrib.items()}
+                c_desc = (ch_attrs_l.get("description") or ch_attrs_l.get("name") or ch_attrs_l.get("title") or "").strip()
+                if c_desc.lower() == desc_clean.lower():
+                    existing_code_parent = par_el
+                    existing_code_el = child
+                    break
             if existing_code_el is not None:
                 if eff_mode != "overwrite_entry":
                     raise FileExistsError(
-                        f"A cheat code with description '{desc_clean}' already exists for CAFD {cafd_hex} in '{target_path.name}'. "
+                        f"A cheat code with description '{desc_clean}' already exists for CAFD {cafd_xml_id} in '{target_path.name}'. "
                         "Pass cheatsheet_overwrite=True (or cheatsheet_mode='overwrite_entry'|'overwrite_file') to replace it."
                     )
-                cafd_el.remove(existing_code_el)
+                if existing_code_parent is not None:
+                    existing_code_parent.remove(existing_code_el)
 
             # Build <code description="..."> grouped by DID <group id="...">
             code_attrs: dict[str, str] = {"description": desc_clean}
+            if ecu_clean and ecu_clean != (cafd_el.attrib.get("name") or "").strip():
+                # Preserve caller's explicit ecu_name when appending to a <cafd> with a different name (#639)
+                code_attrs["ecu"] = ecu_clean
             if author_clean and author_clean != cafd_el.attrib.get("author", ""):
                 code_attrs["author"] = author_clean
             if series_list:
@@ -774,7 +835,7 @@ class CheatsheetCatalog:
                 fn_el.text = text_val
                 grouped_patches_by_id[group_id].append((group_id, fn_attrs, text_val))
 
-            # Atomic write with pre-replace size + XML parse validation (#150)
+            # Atomic write with pre-replace size + XML parse validation (#150) and rollback on round-trip failure (#638)
             atomic_write_xml(
                 target_path,
                 tree,
@@ -799,17 +860,22 @@ class CheatsheetCatalog:
             parsed_entries, parse_warns = parse_cheatsheet_xml(target_path)
             created_entry: CheatsheetEntry | None = None
             for e in reversed(parsed_entries):
-                if e.cafd_id == cafd_hex and e.description.lower() == desc_clean.lower():
+                if e.cafd_id == cafd_hex and e.cafd_version == cafd_ver and e.description.lower() == desc_clean.lower():
                     if _build_patch_signature(e.patches) == expected_patch_sig:
                         created_entry = e
                         break
             if created_entry is None:
                 for e in reversed(parsed_entries):
-                    if e.cafd_id == cafd_hex and e.description.lower() == desc_clean.lower():
+                    if e.cafd_id == cafd_hex and e.cafd_version == cafd_ver and e.description.lower() == desc_clean.lower():
                         created_entry = e
                         break
             if created_entry is None:
-                raise RuntimeError(f"Saved XML to '{target_path.name}', but round-trip verification could not locate the new entry.")
+                # Roll back file on disk if round-trip verification failed (#638)
+                if prev_file_bytes is not None:
+                    target_path.write_bytes(prev_file_bytes)
+                else:
+                    target_path.unlink(missing_ok=True)
+                raise RuntimeError(f"Saved XML to '{target_path.name}', but round-trip verification could not locate the new entry (reverted).")
 
             ET.indent(code_el, space="  ")
             xml_snippet = ET.tostring(code_el, encoding="unicode")
@@ -1109,8 +1175,29 @@ def validate_and_enrich_patches_with_caf(
         f_end = int(mfn["end"])
         f_mask_bin, f_mask_int = _fn_mask_int(mfn)
 
-        # Validate value_hex byte length & exact bitmask compatibility across single- AND multi-byte functions
+        # Validate value_hex / option_name presence and compatibility with CAFD function schema (#641)
         val_hex_raw = str(p.get("value_hex") or "").strip()
+        opt_name_raw = str(p.get("option_name") or "").strip()
+        val_fallback_raw = str(p.get("value") or "").strip()
+        if not val_hex_raw and not opt_name_raw and not val_fallback_raw:
+            errors.append(f"Patch #{idx}: missing target value (provide value_hex or option_name).")
+            continue
+        if opt_name_raw and not val_hex_raw:
+            raw_opts = mfn.get("options") or mfn.get("auspraegungen") or []
+            if isinstance(raw_opts, list) and raw_opts:
+                known_opt_names: set[str] = set()
+                for opt_item in raw_opts:
+                    if isinstance(opt_item, dict):
+                        on = str(opt_item.get("name") or opt_item.get("option_name") or "").strip().lower()
+                        if on and on != ".":
+                            known_opt_names.add(on)
+                    elif isinstance(opt_item, str) and opt_item.strip() and opt_item.strip() != ".":
+                        known_opt_names.add(opt_item.strip().lower())
+                if known_opt_names and opt_name_raw.lower() not in known_opt_names:
+                    errors.append(
+                        f"Patch #{idx}: option_name '{opt_name_raw}' is not present in CAFD options for {did_norm}@{f_start}..{f_end} (available: {sorted(known_opt_names)[:10]})."
+                    )
+                    continue
         if val_hex_raw:
             cleaned = _normalize_hex_bytes(val_hex_raw)
             if not cleaned:
@@ -1233,6 +1320,33 @@ def merge_cheatsheet_entries(
                     and prev_patch.mask_int == patch.mask_int
                     and _val_sig(prev_patch) == _val_sig(patch)
                 ):
+                    fn_a = (prev_patch.function_name or "").strip().lower()
+                    fn_b = (patch.function_name or "").strip().lower()
+                    if fn_a and fn_b and fn_a != fn_b:
+                        # Conflicting function names on identical coordinates/value must surface as a conflict (#642)
+                        conflicts.append({
+                            "did_hex": patch.did_hex,
+                            "reason": "conflicting_function_name",
+                            "cheat_a": prev_entry.cheat_id,
+                            "description_a": prev_entry.description,
+                            "target_a": {
+                                "start": prev_patch.start,
+                                "end": prev_patch.end,
+                                "mask": prev_patch.mask_bin or None,
+                                "function_name": prev_patch.function_name or None,
+                                "value": prev_patch.value_hex or prev_patch.option_name,
+                            },
+                            "cheat_b": entry.cheat_id,
+                            "description_b": entry.description,
+                            "target_b": {
+                                "start": patch.start,
+                                "end": patch.end,
+                                "mask": patch.mask_bin or None,
+                                "function_name": patch.function_name or None,
+                                "value": patch.value_hex or patch.option_name,
+                            },
+                        })
+                        continue
                     exact_dup = True
                     break
                 if _masked_bits_agree(prev_patch, patch):
