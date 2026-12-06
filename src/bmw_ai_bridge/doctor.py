@@ -32,10 +32,93 @@ def _run_version(cmd: list[str]) -> str | None:
         )
         if p.returncode != 0:
             return None
-        out = (p.stdout or p.stderr or "").strip().splitlines()
-        return out[0] if out else None
+        combined = "\n".join(part for part in (p.stdout, p.stderr) if part)
+        lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+        # Skip JVM banner noise such as "Picked up JAVA_TOOL_OPTIONS: ..." (#519)
+        filtered = [ln for ln in lines if not ln.lower().startswith("picked up ")]
+        if filtered:
+            return filtered[0]
+        return lines[0] if lines else None
     except Exception:
         return None
+
+
+def _dir_has_any_file(root: Path) -> bool:
+    """Returns True if `root` is a directory containing at least one regular file (#521)."""
+    if not root.is_dir():
+        return False
+    for _dp, _dns, fns in os.walk(root):
+        if fns:
+            return True
+    return False
+
+
+def _is_valid_pe_exe(path: Path) -> bool:
+    """Checks that `path` is a regular file with a valid Windows PE ('MZ' + 'PE\\0\\0') header (#518)."""
+    if not path.is_file():
+        return False
+    try:
+        sz = path.stat().st_size
+        if sz < 512:
+            return False
+        with path.open("rb") as f:
+            dos = f.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return False
+            pe_off = int.from_bytes(dos[60:64], "little")
+            if pe_off < 64 or pe_off + 4 > sz:
+                return False
+            f.seek(pe_off)
+            return f.read(4) == b"PE\x00\x00"
+    except OSError:
+        return False
+
+
+def _parse_valid_java_class_major(path: Path) -> int | None:
+    """Validates basic JVM .class file structure (magic, constant pool, class header) and returns major version or None (#518)."""
+    if not path.is_file():
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    n = len(data)
+    if n < 24 or data[:4] != b"\xca\xfe\xba\xbe":
+        return None
+    major = int.from_bytes(data[6:8], "big")
+    cp_count = int.from_bytes(data[8:10], "big")
+    if cp_count < 1:
+        return None
+    pos = 10
+    idx = 1
+    while idx < cp_count:
+        if pos >= n:
+            return None
+        tag = data[pos]
+        pos += 1
+        if tag == 1:  # Utf8
+            if pos + 2 > n:
+                return None
+            ulen = int.from_bytes(data[pos : pos + 2], "big")
+            pos += 2 + ulen
+        elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+            pos += 4
+        elif tag in (5, 6):  # Long / Double occupy 2 slots
+            pos += 8
+            idx += 1
+        elif tag in (7, 8, 16, 19, 20):
+            pos += 2
+        elif tag == 15:
+            pos += 3
+        else:
+            return None
+        if pos > n:
+            return None
+        idx += 1
+    # Require access_flags(2) + this_class(2) + super_class(2) + interfaces_count(2)
+    if pos + 8 > n:
+        return None
+    return major
 
 
 def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
@@ -54,13 +137,14 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
 
     # 1. E-Sys 25.10
     esys_bat = cfg.paths.esys_bat
-    psdz_jars = list((cfg.paths.esys_home / "lib" / "PsdZ").glob("*.jar")) if (cfg.paths.esys_home / "lib" / "PsdZ").exists() else []
+    psdz_dir = cfg.paths.esys_home / "lib" / "PsdZ"
+    psdz_jars = [p for p in psdz_dir.glob("*.jar") if p.is_file()] if psdz_dir.is_dir() else []
     add(
         "esys_installation",
-        esys_bat.exists() and len(psdz_jars) > 0,
+        esys_bat.is_file() and len(psdz_jars) > 0,
         {
             "esys_home": str(cfg.paths.esys_home),
-            "esys_bat_exists": esys_bat.exists(),
+            "esys_bat_exists": esys_bat.is_file(),
             "psdz_jar_count": len(psdz_jars),
         },
     )
@@ -73,8 +157,8 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     installed_kiswb = sorted(d.name for d in kiswb_dir.iterdir() if d.is_dir()) if kiswb_dir.is_dir() else []
     cafd_dir = psdzdata / "swe" / "cafd"
     swfl_dir = psdzdata / "swe" / "swfl"
-    swe_cafd = cafd_dir.is_dir() and any(cafd_dir.iterdir())
-    swe_swfl = swfl_dir.is_dir() and any(swfl_dir.iterdir())
+    swe_cafd = _dir_has_any_file(cafd_dir)
+    swe_swfl = _dir_has_any_file(swfl_dir)
     add(
         "psdzdata",
         psdzdata.is_dir() and (len(installed_kiswb) > 0 or len(installed_mainseries) > 0) and swe_cafd and swe_swfl,
@@ -115,14 +199,25 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             dbs[db] = round(sz / (1024**3), 2)
             valid_sq = False
             if db in encrypted_ista_dbs:
-                # DiagDocDb.sqlite & ConWoyDb.sqlite use BMW SQLite encryption (no plain SQLite 3 header)
-                valid_sq = sz >= 4096
+                # DiagDocDb.sqlite & ConWoyDb.sqlite use BMW SQLite encryption (no plain SQLite 3 header).
+                # Reject zero-filled / constant dummy files by checking non-trivial byte diversity (#523).
+                if sz >= 4096:
+                    try:
+                        with p.open("rb") as f_enc:
+                            sample = f_enc.read(4096)
+                        valid_sq = len(sample) == 4096 and len(set(sample)) >= 16
+                    except OSError:
+                        valid_sq = False
             elif sz >= 100:
                 try:
                     con = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
                     try:
-                        con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-                        valid_sq = True
+                        expected_tbl = "xmlvalueprimitive" if db.lower().startswith("xmlvalueprimitive_") else "streamdataprimitive"
+                        row_tbl = con.execute(
+                            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = ? LIMIT 1",
+                            (expected_tbl,),
+                        ).fetchone()
+                        valid_sq = row_tbl is not None
                     finally:
                         con.close()
                 except Exception:
@@ -151,10 +246,10 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     )
     add(
         "ista_operation_and_test_automation",
-        op_exe.exists() and ta_exe.exists(),
+        op_exe.is_file() and ta_exe.is_file(),
         {
-            "ista_operation_exists": op_exe.exists(),
-            "test_automation_exists": ta_exe.exists(),
+            "ista_operation_exists": op_exe.is_file(),
+            "test_automation_exists": ta_exe.is_file(),
         },
         severity="warning",
     )
@@ -168,12 +263,23 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "ISPIDATA"
     )
     prog_enabled = str(reg_prog or "").strip().lower() == "true"
-    data_swi_ok = cfg.paths.ista_data_swi.exists()
+    data_swi_ok = cfg.paths.ista_data_swi.is_dir()
+    reg_install_matches = False
+    if reg_install:
+        try:
+            reg_install_matches = os.path.normcase(os.path.normpath(str(Path(reg_install).resolve()))) == os.path.normcase(
+                os.path.normpath(str(cfg.paths.ista_home.resolve()))
+            )
+        except OSError:
+            reg_install_matches = os.path.normcase(os.path.normpath(reg_install)) == os.path.normcase(
+                os.path.normpath(str(cfg.paths.ista_home))
+            )
     add(
         "ista_registry_and_env",
-        bool(reg_install) and bool(ispidata) and (not prog_enabled or data_swi_ok),
+        bool(reg_install) and reg_install_matches and bool(ispidata) and (not prog_enabled or data_swi_ok),
         {
             "InstallLocation": reg_install,
+            "InstallLocationMatchesConfig": reg_install_matches,
             "ProductVersion": reg_ver,
             "ProgrammingEnabled": reg_prog,
             "PsdzDataPath": reg_psdz,
@@ -186,9 +292,9 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     api64 = cfg.paths.ediabas_bin / "api64.dll"
     ediabaslib_dir = cfg.paths.ista_home / "EdiabasLib"
     ediabaslib_api64_ok = (ediabaslib_dir / "api64.dll").is_file() or (ediabaslib_dir / "Api64.dll").is_file()
-    prg_count = len(list(cfg.paths.ediabas_ecu.glob("*.prg"))) if cfg.paths.ediabas_ecu.is_dir() else 0
-    grp_count = len(list(cfg.paths.ediabas_ecu.glob("*.grp"))) if cfg.paths.ediabas_ecu.is_dir() else 0
-    tm_count = len(list(cfg.paths.ista_testmodules.glob("*.dll"))) if cfg.paths.ista_testmodules.is_dir() else 0
+    prg_count = sum(1 for p in cfg.paths.ediabas_ecu.glob("*.prg") if p.is_file()) if cfg.paths.ediabas_ecu.is_dir() else 0
+    grp_count = sum(1 for p in cfg.paths.ediabas_ecu.glob("*.grp") if p.is_file()) if cfg.paths.ediabas_ecu.is_dir() else 0
+    tm_count = sum(1 for p in cfg.paths.ista_testmodules.glob("*.dll") if p.is_file()) if cfg.paths.ista_testmodules.is_dir() else 0
     add(
         "ediabas_and_testmodules",
         api64.is_file() and prg_count > 100,
@@ -224,28 +330,17 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         java_exe = Path(shutil.which("java") or "java")
     java_ver = _run_version([str(java_exe), "-version"])
     dotnet_ver = _run_version(["dotnet", "--version"])
-    dotnet_built = cfg.workers.ista_dotnet_exe.is_file()
+    dotnet_built = _is_valid_pe_exe(cfg.workers.ista_dotnet_exe)
     java_class_path = cfg.workers.esys_java_classes / "EsysPsdzWorker.class"
-    java_built = java_class_path.is_file()
-    # Parse Java runtime feature version and .class bytecode major version (#242)
+    # Parse Java runtime feature version and .class bytecode major version (#242, #518, #519)
     java_runtime_major: int | None = None
     m_jv = _re.search(r'"(\d+)(?:\.(\d+))?', java_ver or "")
     if m_jv:
         v1 = int(m_jv.group(1))
         java_runtime_major = int(m_jv.group(2)) if (v1 == 1 and m_jv.group(2)) else v1
-    class_major: int | None = None
-    class_compat = True
-    if java_built:
-        try:
-            hdr = java_class_path.read_bytes()[:8]
-            if len(hdr) == 8 and hdr[:4] == b"\xca\xfe\xba\xbe":
-                class_major = int.from_bytes(hdr[6:8], "big")
-                if java_runtime_major is not None and class_major > (44 + java_runtime_major):
-                    class_compat = False
-            else:
-                class_compat = False
-        except OSError:
-            class_compat = False
+    class_major: int | None = _parse_valid_java_class_major(java_class_path)
+    java_built = class_major is not None
+    class_compat = java_built and (java_runtime_major is None or class_major is not None and class_major <= (44 + java_runtime_major))
     add(
         "toolchains",
         bool(java_ver) and (bool(dotnet_ver) or dotnet_built),

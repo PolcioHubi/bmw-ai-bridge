@@ -230,11 +230,12 @@ class EdiabasScanner:
                 {"interface": interface, "remote_host": remote_host},
             )
             if not init_res.get("ok"):
+                init_budget_exceeded = deadline is not None and time.monotonic() >= deadline
                 return ScanSummary(
                     ok=False,
                     init_ok=False,
                     init_result=init_res,
-                    probed_ecus=len(targets),
+                    probed_ecus=0,
                     responding_ecus=0,
                     dtc_reads_ok=0,
                     dtc_reads_failed=0,
@@ -247,7 +248,7 @@ class EdiabasScanner:
                     ecus=[],
                     faults_summary=[],
                     warnings=[f"EDIABAS init failed: {init_res.get('error_text') or init_res.get('error') or 'init_failed'}"],
-                    budget_exceeded=False,
+                    budget_exceeded=init_budget_exceeded,
                     elapsed_s=round(time.monotonic() - t0, 3),
                 )
 
@@ -281,6 +282,7 @@ class EdiabasScanner:
         seen_ecu_vins: dict[tuple[str, str], set[str]] = {}
         failed_ecu_identities: dict[tuple[str, str], int] = {}
         skipped_alias_count = 0
+        ident_partial_loss = False
 
         for idx, sgbd in enumerate(targets):
             # Check deadline BEFORE idx == 0 as well so init overrun never starts IDENT past budget (#468)
@@ -336,6 +338,17 @@ class EdiabasScanner:
                     continue
                 if ecu_id_key is not None and raw_ident_vin:
                     seen_ecu_vins.setdefault(ecu_id_key, set()).add(raw_ident_vin)
+                if (
+                    ident_res.get("partial_ecu_errors")
+                    or ident_res.get("binary_truncated")
+                    or int(ident_res.get("unread_sets_count") or 0) > 0
+                    or int(ident_res.get("unread_fields_count") or 0) > 0
+                ):
+                    ident_partial_loss = True
+                    extra_warnings.append(
+                        f"Partial EDIABAS result loss during IDENT on {real_prg or sgbd} "
+                        f"(unread_sets={ident_res.get('unread_sets_count', 0)}, unread_fields={ident_res.get('unread_fields_count', 0)}, binary_truncated={bool(ident_res.get('binary_truncated'))})."
+                    )
                 if ecu_id_key is None or ecu_id_key not in failed_ecu_identities:
                     responding += 1
                 if real_prg:
@@ -370,19 +383,22 @@ class EdiabasScanner:
                     f"Scan lease time budget ({max_duration_s:.0f}s) exceeded before FS_LESEN on {sgbd}; remaining ECUs/DTC reads skipped."
                 )
                 if run_ident:
-                    dtc_reads_failed += 1
-                    dtc_failed_ecus.append(real_prg or sgbd)
-                    ecus.append(
-                        EcuScanEntry(
-                            group=sgbd,
-                            sgbd=real_prg or sgbd,
-                            responding=True,
-                            ident=ident_res,
-                            dtc_read_ok=False,
-                            dtc_read_error="budget_exceeded",
-                            extra=hook_extra,
+                    if ecu_id_key is not None and ecu_id_key in failed_ecu_identities:
+                        skipped_alias_count += 1
+                    else:
+                        dtc_reads_failed += 1
+                        dtc_failed_ecus.append(real_prg or sgbd)
+                        ecus.append(
+                            EcuScanEntry(
+                                group=sgbd,
+                                sgbd=real_prg or sgbd,
+                                responding=True,
+                                ident=ident_res,
+                                dtc_read_ok=False,
+                                dtc_read_error="budget_exceeded",
+                                extra=hook_extra,
+                            )
                         )
-                    )
                 break
 
             fs_res = self._call_checked(
@@ -440,11 +456,18 @@ class EdiabasScanner:
             if not run_ident:
                 responding += 1
             elif ecu_id_key is not None:
-                if ecu_id_key in failed_ecu_identities:
-                    # Fallback alias succeeded after earlier alias failed FS_LESEN (#484): supersede the failed entry
+                if fs_partial_loss and ecu_id_key in failed_ecu_identities:
+                    # Earlier alias already recorded failure/partial loss for this ECU; do not duplicate (#500)
+                    skipped_alias_count += 1
+                    continue
+                if not fs_partial_loss and ecu_id_key in failed_ecu_identities:
+                    # Fallback alias succeeded cleanly after earlier alias failed or had partial loss (#484, #500): supersede the failed/partial entry
                     prev_idx = failed_ecu_identities.pop(ecu_id_key)
-                    prev_name = ecus[prev_idx].sgbd
-                    ecus.pop(prev_idx)
+                    prev_entry = ecus.pop(prev_idx)
+                    prev_name = prev_entry.sgbd
+                    if prev_entry.faults:
+                        prev_fault_ids = {id(f) for f in prev_entry.faults}
+                        faults_summary = [f for f in faults_summary if id(f) not in prev_fault_ids]
                     for fk, fidx in list(failed_ecu_identities.items()):
                         if fidx > prev_idx:
                             failed_ecu_identities[fk] = fidx - 1
@@ -454,6 +477,8 @@ class EdiabasScanner:
                     skipped_alias_count += 1
                 if not fs_partial_loss:
                     seen_ecu_identities.add(ecu_id_key)
+                else:
+                    failed_ecu_identities[ecu_id_key] = len(ecus)
             if fs_partial_loss:
                 dtc_reads_failed += 1
                 dtc_failed_ecus.append(real_prg or sgbd)
@@ -481,11 +506,25 @@ class EdiabasScanner:
                         if k not in ("JOB_STATUS", "VARIANTE", "ECU_SGBD", "SAETZE", "SET")
                         and v not in (None, "")
                     }
-                    has_fault_indicator = any(
-                        k.startswith("F_") or "ORT" in k or "DTC" in k or "FAULT" in k or "FEHLER" in k
-                        for k in non_meta_keys
-                    )
-                    if not has_fault_indicator:
+
+                    def _is_zero_code_val(val: Any) -> bool:
+                        if isinstance(val, bool):
+                            return False
+                        if isinstance(val, (int, float)):
+                            return float(val) == 0.0
+                        sv = str(val).strip().lower()
+                        if sv.startswith("0x"):
+                            sv = sv[2:]
+                        return bool(sv) and set(sv) == {"0"}
+
+                    # Ignore pure zero-placeholder fault code rows (e.g. F_ORT_NR=0 with no fault text) (#504)
+                    meaningful_fault_keys = {
+                        k: v
+                        for k, v in non_meta_keys.items()
+                        if (k.startswith("F_") or "ORT" in k or "DTC" in k or "FAULT" in k or "FEHLER" in k)
+                        and not _is_zero_code_val(v)
+                    }
+                    if not meaningful_fault_keys:
                         continue
                     unparsed_entry: dict[str, Any] = {
                         "sgbd": real_prg or sgbd,
@@ -653,7 +692,7 @@ class EdiabasScanner:
         all_warnings = list(comp["warnings"]) + extra_warnings
         scan_status = comp["scan_status"]
         partial_scan = comp["partial_scan"]
-        if budget_exceeded and scan_status == "complete":
+        if (budget_exceeded or ident_partial_loss) and scan_status == "complete":
             scan_status = "partial"
             partial_scan = True
 
@@ -666,7 +705,7 @@ class EdiabasScanner:
             dtc_reads_ok=comp["dtc_reads_ok"],
             dtc_reads_failed=comp["dtc_reads_failed"],
             dtc_failed_ecus=comp["dtc_failed_ecus"],
-            dtc_scan_complete=comp["dtc_scan_complete"] and not budget_exceeded,
+            dtc_scan_complete=comp["dtc_scan_complete"] and not budget_exceeded and not ident_partial_loss,
             coverage_ratio=comp["coverage_ratio"],
             scan_status=scan_status,
             partial_scan=partial_scan,

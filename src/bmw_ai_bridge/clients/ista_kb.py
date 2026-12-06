@@ -2177,21 +2177,29 @@ class IstaKnowledgeBase:
         }
 
     def lookup_fault_in_kb(self, fault_hex: str, model_filter: str = "", limit: int = 15) -> dict[str, Any]:
-        """Searches ISTA XML KB by BOTH hex code (e.g. 8041B6, 002B15/2B15) AND decimal (8405430), prioritizing FEB/FKB first."""
+        """Searches ISTA XML KB by BOTH hex code (e.g. 8041B6, 002B15/2B15, 00002AAF) AND decimal (8405430), prioritizing hex & FEB/FKB first (#528-#530)."""
         limit = max(1, min(int(limit), 50))
         norm = (fault_hex or "").strip().upper().removeprefix("0X")
         if not norm:
             return {"ok": False, "error": "fault_hex is required"}
-        if not re.fullmatch(r"[0-9A-F]{1,6}", norm):
+        if not re.fullmatch(r"[0-9A-F]{1,8}", norm):
             return {
                 "ok": False,
-                "error": f"Invalid fault_hex '{fault_hex}': expected 1 to 6 hexadecimal digits (16-bit or 24-bit BMW DTC).",
+                "error": f"Invalid fault_hex '{fault_hex}': expected 1 to 8 hexadecimal digits (16-bit or 24-bit BMW DTC).",
                 "fault_hex": norm,
             }
-        val = int(norm, 16)
-        dec_str = str(val)
-        hex_variants: list[str] = [norm]
         stripped = norm.lstrip("0") or "0"
+        if stripped == "0" or len(stripped) > 6:
+            return {
+                "ok": False,
+                "error": f"Invalid fault_hex '{fault_hex}': must be a non-zero 16-bit or 24-bit BMW DTC.",
+                "fault_hex": norm,
+            }
+        val = int(stripped, 16)
+        dec_str = str(val)
+        hex_variants: list[str] = []
+        if len(norm) <= 6:
+            hex_variants.append(norm)
         if stripped not in hex_variants:
             hex_variants.append(stripped)
         if len(stripped) <= 4:
@@ -2202,10 +2210,15 @@ class IstaKnowledgeBase:
             h6 = stripped.zfill(6)
             if h6 not in hex_variants:
                 hex_variants.append(h6)
+        if norm not in hex_variants:
+            hex_variants.append(norm)
 
-        terms = [t for t in dict.fromkeys([dec_str] + hex_variants) if t]
+        # Prioritize exact hex variants BEFORE decimal mentions so incidental numbers never displace exact hex DTC cards (#528)
+        terms = [t for t in dict.fromkeys(hex_variants + [dec_str]) if t]
         seen: set[str] = set()
         merged: list[dict[str, Any]] = []
+        any_query_ok = False
+        first_query_error = ""
 
         def _accept_doc(item: dict[str, Any]) -> bool:
             if item["doc_id"] in seen:
@@ -2222,9 +2235,19 @@ class IstaKnowledgeBase:
             merged.append(item)
             return True
 
+        def _run_search(term: str, *, info_type: str = "", mf: str = "") -> None:
+            nonlocal any_query_ok, first_query_error
+            res = self.search_documents(term, info_type=info_type, model_filter=mf, limit=limit)
+            if res.get("ok"):
+                any_query_ok = True
+                for item in res.get("results") or []:
+                    _accept_doc(item)
+            elif not first_query_error:
+                first_query_error = str(res.get("error") or "ISTA KB search failed")
+
         # 1. Prioritize FEB / FKB fault description documents first
         missing_err = self._missing_xml_dbs_error(
-            fault_hex=norm,
+            fault_hex=stripped if len(norm) > 6 else norm,
             fault_decimal=dec_str or None,
             model_filter=model_filter,
             count=0,
@@ -2233,31 +2256,35 @@ class IstaKnowledgeBase:
         if missing_err is not None:
             return missing_err
         for term in terms:
-            r_feb = self.search_documents(term, info_type="FEB", model_filter=model_filter, limit=limit)
-            for item in r_feb.get("results") or []:
-                _accept_doc(item)
+            _run_search(term, info_type="FEB", mf=model_filter)
         if not merged and model_filter:
             # FKB documents rarely embed chassis names in XML; retry FEB without model_filter (still excluding other-model docs!)
             for term in terms:
-                r_feb = self.search_documents(term, info_type="FEB", limit=limit)
-                for item in r_feb.get("results") or []:
-                    _accept_doc(item)
+                _run_search(term, info_type="FEB")
 
         # 2. Fill remaining slots with general documents
         if len(merged) < limit:
             for term in terms:
-                r_gen = self.search_documents(term, model_filter=model_filter, limit=limit)
-                for item in r_gen.get("results") or []:
-                    _accept_doc(item)
+                _run_search(term, mf=model_filter)
         if not merged and model_filter:
             for term in terms:
-                r_gen = self.search_documents(term, limit=limit)
-                for item in r_gen.get("results") or []:
-                    _accept_doc(item)
+                _run_search(term)
+
+        # Never report ok=True with empty results when every underlying SQLite query errored (e.g. corrupt DB) (#529)
+        if not any_query_ok and first_query_error:
+            return {
+                "ok": False,
+                "error": first_query_error,
+                "fault_hex": stripped if len(norm) > 6 else norm,
+                "fault_decimal": dec_str or None,
+                "model_filter": model_filter,
+                "count": 0,
+                "results": [],
+            }
 
         return {
             "ok": True,
-            "fault_hex": norm,
+            "fault_hex": stripped if len(norm) > 6 else norm,
             "fault_decimal": dec_str or None,
             "model_filter": model_filter,
             "count": len(merged[:limit]),

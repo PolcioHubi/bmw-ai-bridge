@@ -3146,7 +3146,10 @@ def create_server(
                             {
                                 "sgbd": e.sgbd or e.group,
                                 "group": e.group,
-                                "fault_count": len(e.faults),
+                                "dtc_read_ok": bool(e.dtc_read_ok),
+                                **({"dtc_read_error": e.dtc_read_error} if not e.dtc_read_ok and e.dtc_read_error else {}),
+                                "fault_count": len(e.faults) if e.dtc_read_ok else None,
+                                **({"partial_fault_count": len(e.faults)} if not e.dtc_read_ok and e.faults else {}),
                                 "faults": [
                                     {
                                         "fault_hex": f["fault_hex"],
@@ -3159,7 +3162,7 @@ def create_server(
                                 ],
                             }
                             for e in dtc_summary.ecus
-                            if e.responding and e.dtc_read_ok
+                            if e.responding and (e.dtc_read_ok or bool(e.faults))
                         ]
                         has_dtc_errors = (
                             (dtc_summary.dtc_reads_failed > 0)
@@ -4318,10 +4321,6 @@ def create_server(
                         continue
                     eff_prg = str(e.extra.get("eff_prg") or e.sgbd or e.group)
                     ecu_key = f"{e.group}({eff_prg})"
-                    if not e.dtc_read_ok:
-                        dtc_failed_ecus.append(ecu_key)
-                        audit.setdefault("dtc_read_errors", {})[ecu_key] = e.dtc_read_error or "FS_LESEN failed"
-                        continue
                     fault_codes: list[str] = []
                     for f in e.faults:
                         if f.get("fault_hex"):
@@ -4329,6 +4328,18 @@ def create_server(
                         elif f.get("unparsed_dtc"):
                             raw_c = str(f.get("raw_code") or "").strip()
                             fault_codes.append(f"UNPARSED:{raw_c}" if raw_c else "UNPARSED")
+                    if not e.dtc_read_ok:
+                        dtc_failed_ecus.append(ecu_key)
+                        audit.setdefault("dtc_read_errors", {})[ecu_key] = e.dtc_read_error or "FS_LESEN failed"
+                        # Preserve any DTCs decoded from a partial ECU read (#506)
+                        if fault_codes:
+                            audit.setdefault("dtc_codes_by_ecu", {})[ecu_key] = fault_codes
+                            if e.group == airbag_grp:
+                                vb.warn(
+                                    "acsm_fault_memory",
+                                    f"ACSM/Airbag ({eff_prg}) has {len(fault_codes)} stored fault(s) from partial read ({fault_codes[:5]}) — inspect crash/restraint history.",
+                                )
+                        continue
                     audit["dtc_counts_by_ecu"][ecu_key] = len(fault_codes)
                     if fault_codes:
                         audit.setdefault("dtc_codes_by_ecu", {})[ecu_key] = fault_codes
@@ -9692,11 +9703,21 @@ def create_server(
         limit: int = 15,
     ) -> str:
         """Look up a BMW hex DTC (e.g. 8041B6, 140010) in BOTH ISTA+ XML KB (`<FKB>` prioritized, hex + decimal) AND factory `.prg` SGBD fault tables (optional full 1,433-PRG scan)."""
-        kb_res = ista_kb.lookup_fault_in_kb(fault_hex, model_filter=model_filter, limit=limit)
-        prg_res = ista_net.call("ediabas_lookup_dtc", {"fault_hex": fault_hex, "sgbd_hint": sgbd_hint, "search_all": search_all_prgs, "limit": limit})
-        ok = bool(kb_res.get("ok") or prg_res.get("ok"))
+        try:
+            kb_res = ista_kb.lookup_fault_in_kb(fault_hex, model_filter=model_filter, limit=limit)
+        except Exception as exc:  # noqa: BLE001
+            kb_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "results": [], "count": 0}
+        try:
+            prg_res = ista_net.call("ediabas_lookup_dtc", {"fault_hex": fault_hex, "sgbd_hint": sgbd_hint, "search_all": search_all_prgs, "limit": limit})
+        except Exception as exc:  # noqa: BLE001
+            prg_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": [], "count": 0}
+        kb_ok = bool(kb_res.get("ok"))
+        prg_ok = bool(prg_res.get("ok"))
+        ok = bool(kb_ok or prg_ok)
         out_fl: dict[str, Any] = {
             "ok": ok,
+            "partial": ok and (kb_ok != prg_ok),
+            "sources_ok": {"ista_kb": kb_ok, "ediabas_prg": prg_ok},
             "fault_hex": kb_res.get("fault_hex") or fault_hex,
             "fault_decimal": kb_res.get("fault_decimal"),
             "prg_factory_hits": prg_res.get("hits", []),
@@ -9732,6 +9753,19 @@ def create_server(
         valid_vt_scan_modes = {"auto", "groups", "f48_groups", "f48_prg", "eseries", "motorrad", "functional"}
         if mode not in valid_vt_scan_modes:
             return err_response("ERR_INVALID_INPUT", f"Unknown scan_mode '{scan_mode}'. Valid: {sorted(valid_vt_scan_modes)}")
+        if mode == "functional" and sgbd_list is not None:
+            return err_response(
+                "ERR_INVALID_INPUT",
+                "scan_mode='functional' probes the platform functional PRG and does not accept sgbd_list; omit sgbd_list or use scan_mode='groups'.",
+            )
+        if sgbd_list is not None:
+            cleaned_sgbds = [str(s).strip() for s in sgbd_list if str(s or "").strip()]
+            if not cleaned_sgbds:
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    "sgbd_list cannot be empty; omit sgbd_list to scan default ECU groups.",
+                )
+            sgbd_list = cleaned_sgbds
         try:
             eff_target, _, _ = _resolve_transport_target(interface, enet_ip=enet_ip, com_port=com_port)
         except ValueError as ve:
@@ -9919,7 +9953,8 @@ def create_server(
                             "dtc_read_ok": False,
                             "dtc_read_error": e.dtc_read_error or "FS_LESEN failed",
                             "fault_count": None,
-                            "dtcs": [],
+                            **({"partial_fault_count": len(decoded_dtcs)} if decoded_dtcs else {}),
+                            "dtcs": decoded_dtcs,
                         })
                 else:
                     results.append({
@@ -9962,21 +9997,52 @@ def create_server(
         if not fault_codes_hex:
             return err_response("ERR_INVALID_INPUT", "fault_codes_hex must be a non-empty list of hex DTC codes.")
         validated_codes: list[tuple[str, str]] = []
+        seen_norm_codes: set[str] = set()
         for raw_c in fault_codes_hex:
             clean_c = str(raw_c or "").strip().upper().removeprefix("0X")
-            if not clean_c or not re.fullmatch(r"[0-9A-F]{2,8}", clean_c):
+            stripped_c = clean_c.lstrip("0")
+            if not clean_c or not re.fullmatch(r"[0-9A-F]{2,8}", clean_c) or not stripped_c or len(stripped_c) > 6:
                 return err_response(
                     "ERR_INVALID_INPUT",
-                    f"Invalid hex DTC code in fault_codes_hex: {raw_c!r}. Expected 2-8 hex characters (e.g. '8041B6', '2AAF').",
+                    f"Invalid hex DTC code in fault_codes_hex: {raw_c!r}. Expected non-zero 2-8 hex characters (16-bit or 24-bit BMW DTC, e.g. '8041B6', '2AAF').",
                 )
-            validated_codes.append((str(raw_c), clean_c))
+            # Deduplicate equivalent representations (e.g. '2AAF', '0x2aaf', ' 00002aaf ') (#534)
+            if stripped_c in seen_norm_codes:
+                continue
+            seen_norm_codes.add(stripped_c)
+            canonical_c = stripped_c.zfill(4) if len(stripped_c) <= 4 else stripped_c.zfill(6)
+            validated_codes.append((canonical_c, clean_c))
+        from .clients.ista_kb import _assess_model_validity as _assess_abl_model
+
         plan = []
         any_source_ok = False
         any_source_failed = False
-        for code, clean_code in validated_codes:
-            docs = ista_kb.lookup_fault_in_kb(clean_code, model_filter=eff_model, limit=5)
-            prg = ista_net.call("ediabas_lookup_dtc", {"fault_hex": clean_code, "limit": 5})
-            abls = ista_net.call("abl_catalog", {"query": clean_code, "limit": 5})
+        for canonical_code, clean_code in validated_codes:
+            try:
+                docs = ista_kb.lookup_fault_in_kb(clean_code, model_filter=eff_model, limit=5)
+            except Exception as exc:  # noqa: BLE001
+                docs = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "results": []}
+            try:
+                prg = ista_net.call("ediabas_lookup_dtc", {"fault_hex": clean_code, "limit": 5})
+            except Exception as exc:  # noqa: BLE001
+                prg = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": []}
+            try:
+                abls = ista_net.call("abl_catalog", {"query": canonical_code, "limit": 50})
+            except Exception as exc:  # noqa: BLE001
+                abls = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "matches": []}
+            # Filter ABL matches by exact hex-token boundary (#532) and model_filter (#531)
+            raw_abls = list(abls.get("matches") or []) if abls.get("ok") else []
+            code_boundary_re = re.compile(rf"(?<![0-9A-Fa-f]){re.escape(canonical_code.lstrip('0'))}(?![0-9A-Fa-f])", re.IGNORECASE)
+            filtered_abls: list[str] = []
+            for abl_m in raw_abls:
+                abl_s = str(abl_m)
+                if not code_boundary_re.search(abl_s):
+                    continue
+                if eff_model and _assess_abl_model(abl_s, "", eff_model) == "mismatch":
+                    continue
+                filtered_abls.append(abl_s)
+                if len(filtered_abls) >= 5:
+                    break
             src_status = {
                 "ista_kb": bool(docs.get("ok")),
                 "ediabas_prg": bool(prg.get("ok")),
@@ -9987,17 +10053,17 @@ def create_server(
             if not all(src_status.values()):
                 any_source_failed = True
             plan.append({
-                "fault_hex": code,
+                "fault_hex": canonical_code,
                 "fault_decimal": docs.get("fault_decimal"),
                 "sources_ok": src_status,
                 "source_errors": {
-                    k: str(r.get("error") or "failed")
+                    k: str(r.get("error") or r.get("error_text") or "failed")
                     for k, r in (("ista_kb", docs), ("ediabas_prg", prg), ("abl_catalog", abls))
                     if not r.get("ok")
                 },
                 "prg_factory_hits": prg.get("hits", []),
                 "ista_docs": docs.get("results", []),
-                "matching_abls": abls.get("matches", []),
+                "matching_abls": filtered_abls,
             })
         if not any_source_ok:
             return err_response(
@@ -10019,9 +10085,11 @@ def create_server(
     @wrap_tool_errors
     def ista_service_functions_list(query: str = "", limit: int = 50) -> str:
         """Search all 23,437 official BMW ISTA+ 4.62.11 ABL Testmodule DLLs (cached sub-ms) AND list all universal + F48/UKL2 EDIABAS service procedures."""
-        abls = ista_net.call("abl_catalog", {"query": query, "limit": limit})
-        q = query.lower().strip()
-        procs = {
+        q_clean = (query or "").strip()
+        cap = max(1, min(int(limit), 200))
+        abls = ista_net.call("abl_catalog", {"query": q_clean, "limit": cap})
+        q = q_clean.lower()
+        procs_all = {
             k: v for k, v in ALL_SERVICE_PROCEDURES.items()
             if not q or q in k.lower() or q in v["description"].lower() or q in v["sgbd"].lower()
         }
@@ -10034,10 +10102,16 @@ def create_server(
             if "f48" in kl or "ukl" in kl or "F48" in desc or "UKL" in desc or sg.startswith("g_") or sg in F48_UKL2_PRGS:
                 return True
             return False
-        f48_procs = {k: v for k, v in procs.items() if _applies_to_f48(k, v)}
+        f48_procs_all = {k: v for k, v in procs_all.items() if _applies_to_f48(k, v)}
+        procs = dict(list(procs_all.items())[:cap])
+        f48_procs = dict(list(f48_procs_all.items())[:cap])
         abls["service_procedures_count"] = len(procs)
+        abls["service_procedures_total"] = len(procs_all)
+        abls["service_procedures_truncated"] = len(procs_all) > len(procs)
         abls["service_procedures"] = procs
         abls["f48_service_procedures_count"] = len(f48_procs)
+        abls["f48_service_procedures_total"] = len(f48_procs_all)
+        abls["f48_service_procedures_truncated"] = len(f48_procs_all) > len(f48_procs)
         abls["f48_service_procedures"] = f48_procs
         return _bounded(abls, prefix="service_list")
 

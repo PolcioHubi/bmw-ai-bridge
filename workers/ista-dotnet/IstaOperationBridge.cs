@@ -49,7 +49,7 @@ namespace BmwIstaBridge
 
         private readonly object _ablLock = new object();
         private List<string> _ablCache;
-        private DateTime _ablCacheStampUtc = DateTime.MinValue;
+        private ulong _ablCacheFingerprint;
         private int _ablCacheCount = -1;
         private HashSet<string> _knownSgbdNames;
         private DateTime _sgbdCacheStampUtc = DateTime.MinValue;
@@ -64,28 +64,52 @@ namespace BmwIstaBridge
             _exportsDir = string.IsNullOrWhiteSpace(exportsDir) ? "" : Path.GetFullPath(exportsDir.Trim());
         }
 
+        private static ulong ComputeDirFilesFingerprint(string dir, string pattern, out List<string> namesWithoutExt)
+        {
+            var entries = new List<string>();
+            namesWithoutExt = new List<string>();
+            foreach (var f in Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    var fi = new FileInfo(f);
+                    string baseName = Path.GetFileNameWithoutExtension(f) ?? "";
+                    namesWithoutExt.Add(baseName);
+                    entries.Add($"{baseName.ToLowerInvariant()}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}");
+                }
+                catch { }
+            }
+            entries.Sort(StringComparer.Ordinal);
+            namesWithoutExt.Sort(StringComparer.OrdinalIgnoreCase);
+            ulong hash = 14695981039346656037UL;
+            foreach (var e in entries)
+            {
+                for (int i = 0; i < e.Length; i++)
+                {
+                    hash ^= (byte)(e[i] & 0xFF);
+                    hash *= 1099511628211UL;
+                    hash ^= (byte)((e[i] >> 8) & 0xFF);
+                    hash *= 1099511628211UL;
+                }
+                hash ^= 0xFF;
+                hash *= 1099511628211UL;
+            }
+            return hash;
+        }
+
         private List<string> GetCachedAblModules()
         {
             lock (_ablLock)
             {
-                if (_ablCache != null && Directory.Exists(_testModuleDir))
-                {
-                    try
-                    {
-                        var stamp = Directory.GetLastWriteTimeUtc(_testModuleDir);
-                        int curCount = Directory.EnumerateFiles(_testModuleDir, "*.dll", SearchOption.TopDirectoryOnly).Count();
-                        if (stamp == _ablCacheStampUtc && curCount == _ablCacheCount)
-                            return _ablCache;
-                    }
-                    catch { }
-                }
-                try { _ablCacheStampUtc = Directory.GetLastWriteTimeUtc(_testModuleDir); } catch { }
-                var list = Directory.EnumerateFiles(_testModuleDir, "*.dll", SearchOption.TopDirectoryOnly)
-                    .Select(Path.GetFileNameWithoutExtension)
-                    .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-                _ablCacheCount = list.Count;
-                _ablCache = list;
+                if (!Directory.Exists(_testModuleDir))
+                    return new List<string>();
+                List<string> freshList;
+                ulong fp = ComputeDirFilesFingerprint(_testModuleDir, "*.dll", out freshList);
+                if (_ablCache != null && fp == _ablCacheFingerprint && freshList.Count == _ablCacheCount)
+                    return _ablCache;
+                _ablCacheFingerprint = fp;
+                _ablCacheCount = freshList.Count;
+                _ablCache = freshList;
                 return _ablCache;
             }
         }
@@ -95,20 +119,23 @@ namespace BmwIstaBridge
             if (!Directory.Exists(_testModuleDir))
                 return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Testmodule dir not found: {_testModuleDir}" };
 
+            string cleanQuery = (query ?? "").Trim();
             var all = GetCachedAblModules();
             int cap = Math.Max(1, Math.Min(limit, 200));
 
-            var matches = all
-                .Where(n => string.IsNullOrWhiteSpace(query) ||
-                            n.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
-                .Take(cap)
+            var allMatched = all
+                .Where(n => string.IsNullOrWhiteSpace(cleanQuery) ||
+                            n.IndexOf(cleanQuery, StringComparison.OrdinalIgnoreCase) >= 0)
                 .ToList();
+            var matches = allMatched.Take(cap).ToList();
 
             return new Dictionary<string, object>
             {
                 ["ok"] = true,
                 ["total_testmodules"] = all.Count,
-                ["query"] = query,
+                ["matched_count"] = allMatched.Count,
+                ["truncated"] = allMatched.Count > matches.Count,
+                ["query"] = cleanQuery,
                 ["matches"] = matches
             };
         }
@@ -186,7 +213,16 @@ namespace BmwIstaBridge
                 return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"ABL Testmodule DLL not found: {cleanName}.dll" };
 
             var fi = new FileInfo(fullDll);
-            var typesOut = ReflectAblTypesInIsolatedDomain(fullDll, _releaseDir);
+            var reflectInfo = ReflectAblTypesInIsolatedDomain(fullDll, _releaseDir);
+            var typesOut = reflectInfo.ContainsKey("types") && reflectInfo["types"] is IEnumerable rawTypes
+                ? rawTypes.Cast<object>().OfType<Dictionary<string, object>>().ToList()
+                : new List<Dictionary<string, object>>();
+            var loaderErrors = reflectInfo.ContainsKey("loader_errors") && reflectInfo["loader_errors"] is IEnumerable rawErrs
+                ? rawErrs.Cast<object>().Select(x => x?.ToString() ?? "").Where(x => !string.IsNullOrEmpty(x)).ToList()
+                : new List<string>();
+            int unloadedTypesCount = reflectInfo.ContainsKey("unloaded_types_count") ? Convert.ToInt32(reflectInfo["unloaded_types_count"]) : 0;
+            int totalTypesCount = reflectInfo.ContainsKey("total_types") ? Convert.ToInt32(reflectInfo["total_types"]) : typesOut.Count;
+            bool typesTruncated = reflectInfo.ContainsKey("types_truncated") && Convert.ToBoolean(reflectInfo["types_truncated"]);
 
             // Extract embedded UTF-16LE CLR user strings (#US heap) safely from raw DLL bytes (both even & odd offsets)
             var knownSgbds = GetKnownSgbdNames();
@@ -207,9 +243,9 @@ namespace BmwIstaBridge
                 {
                     referencedSgbds.Add(trimmed.ToLowerInvariant());
                 }
-                // EDIABAS job names (UPPERCASE_WITH_UNDERSCORES)
+                // EDIABAS job names (case-insensitive to catch lowercase/mixed-case job references, #542)
                 if (trimmed.Length >= 4 && trimmed.Length <= 64 &&
-                    Regex.IsMatch(trimmed, @"^(?:IDENT|STATUS|STEUERN|FS_|IS_|CBS_|ENERGIESPARMODE|ABGLEICH|ANLERN|INITIALISIER|AIF_|SVK_|LESEN|SCHREIBEN|RESET)[A-Z0-9_]*$"))
+                    Regex.IsMatch(trimmed, @"^(?:IDENT|STATUS|STEUERN|FS_|IS_|CBS_|ENERGIESPARMODE|ABGLEICH|ANLERN|INITIALISIER|AIF_|SVK_|LESEN|SCHREIBEN|RESET)[A-Z0-9_]*$", RegexOptions.IgnoreCase))
                 {
                     referencedJobs.Add(trimmed);
                 }
@@ -231,7 +267,9 @@ namespace BmwIstaBridge
                 }
             }
 
-            bool reflectionFailed = typesOut.Count > 0 && typesOut.All(t => t.ContainsKey("reflection_note"));
+            bool reflectionFailed = (typesOut.Count > 0 && typesOut.All(t => t.ContainsKey("reflection_note")))
+                || (typesOut.Count == 0 && (loaderErrors.Count > 0 || unloadedTypesCount > 0));
+            bool reflectionPartial = !reflectionFailed && (loaderErrors.Count > 0 || unloadedTypesCount > 0);
             // Compute engine/DME SGBD references BEFORE .Take(60) truncation using authoritative WorkerSafetyGuard.IsDmeSgbd (RT-7, ISTA-4)
             var dmeReferencedSgbds = referencedSgbds
                 .Where(s => WorkerSafetyGuard.IsDmeSgbd(s))
@@ -239,19 +277,33 @@ namespace BmwIstaBridge
             var ablRes = new Dictionary<string, object>
             {
                 ["ok"] = !reflectionFailed,
+                ["partial"] = reflectionPartial,
                 ["abl_name"] = cleanName,
                 ["dll_path"] = fullDll,
                 ["size_kb"] = Math.Round(fi.Length / 1024.0, 1),
                 ["types"] = typesOut,
+                ["total_types"] = totalTypesCount,
+                ["types_truncated"] = typesTruncated,
+                ["unloaded_types_count"] = unloadedTypesCount,
+                ["loader_errors"] = loaderErrors,
                 ["referenced_sgbds"] = referencedSgbds.Take(60).ToList(),
+                ["referenced_sgbds_total"] = referencedSgbds.Count,
                 ["referenced_sgbds_truncated"] = referencedSgbds.Count > 60,
                 ["dme_referenced_sgbds"] = dmeReferencedSgbds,
                 ["referenced_ediabas_jobs"] = referencedJobs.Take(80).ToList(),
+                ["referenced_ediabas_jobs_total"] = referencedJobs.Count,
+                ["referenced_ediabas_jobs_truncated"] = referencedJobs.Count > 80,
                 ["referenced_ediabas_args"] = referencedArgs.Take(80).ToList(),
+                ["referenced_ediabas_args_total"] = referencedArgs.Count,
+                ["referenced_ediabas_args_truncated"] = referencedArgs.Count > 80,
                 ["interaction_hints"] = interactionHints
             };
             if (reflectionFailed)
-                ablRes["error"] = typesOut[0]["reflection_note"];
+            {
+                ablRes["error"] = (typesOut.Count > 0 && typesOut[0].ContainsKey("reflection_note"))
+                    ? typesOut[0]["reflection_note"]
+                    : (loaderErrors.Count > 0 ? loaderErrors[0] : "Reflection failed to load ABL types");
+            }
             return ablRes;
         }
 
@@ -260,6 +312,9 @@ namespace BmwIstaBridge
             public string InspectJson(string dllPath, string istaReleaseDir)
             {
                 var typesOut = new List<Dictionary<string, object>>();
+                var loaderErrors = new List<string>();
+                int unloadedTypesCount = 0;
+                int totalTypesCount = 0;
                 ResolveEventHandler resolver = (sender, ev) =>
                 {
                     try
@@ -276,29 +331,48 @@ namespace BmwIstaBridge
                 try
                 {
                     var asm = Assembly.ReflectionOnlyLoadFrom(dllPath);
-                    IEnumerable<Type> loadedTypes;
-                    try { loadedTypes = asm.GetTypes(); }
-                    catch (ReflectionTypeLoadException rtle) { loadedTypes = rtle.Types.Where(t => t != null); }
+                    List<Type> loadedTypes;
+                    try
+                    {
+                        loadedTypes = asm.GetTypes().ToList();
+                    }
+                    catch (ReflectionTypeLoadException rtle)
+                    {
+                        loadedTypes = (rtle.Types ?? new Type[0]).Where(t => t != null).ToList();
+                        unloadedTypesCount = (rtle.Types ?? new Type[0]).Count(t => t == null);
+                        if (rtle.LoaderExceptions != null)
+                        {
+                            foreach (var lex in rtle.LoaderExceptions.Where(e => e != null))
+                            {
+                                string msg = lex.Message ?? lex.GetType().Name;
+                                if (!loaderErrors.Contains(msg))
+                                    loaderErrors.Add(msg);
+                            }
+                        }
+                    }
+                    totalTypesCount = loadedTypes.Count;
                     foreach (var t in loadedTypes.Take(12))
                     {
-                        var methods = new List<string>();
+                        var allMethods = new List<string>();
                         try
                         {
-                            methods = t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+                            allMethods = t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly)
                                 .Where(m => !m.IsSpecialName && !m.Name.StartsWith("<", StringComparison.Ordinal))
                                 .Select(m => m.Name)
                                 .Distinct()
-                                .Take(40)
                                 .ToList();
                         }
                         catch { }
+                        var methods = allMethods.Take(40).ToList();
                         string baseName = "";
                         try { baseName = t.BaseType != null ? t.BaseType.FullName : ""; } catch { }
                         typesOut.Add(new Dictionary<string, object>
                         {
                             ["full_name"] = t.FullName,
                             ["base_type"] = baseName,
-                            ["methods"] = methods
+                            ["methods"] = methods,
+                            ["total_methods"] = allMethods.Count,
+                            ["methods_truncated"] = allMethods.Count > methods.Count
                         });
                     }
                 }
@@ -311,7 +385,14 @@ namespace BmwIstaBridge
                     AppDomain.CurrentDomain.ReflectionOnlyAssemblyResolve -= resolver;
                 }
                 var ser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
-                return ser.Serialize(typesOut);
+                return ser.Serialize(new Dictionary<string, object>
+                {
+                    ["types"] = typesOut,
+                    ["total_types"] = totalTypesCount,
+                    ["types_truncated"] = totalTypesCount > typesOut.Count,
+                    ["unloaded_types_count"] = unloadedTypesCount,
+                    ["loader_errors"] = loaderErrors
+                });
             }
             public string InspectContractJson(string ctrlDll, string taExe, string istaReleaseDir)
             {
@@ -394,7 +475,7 @@ namespace BmwIstaBridge
             }
         }
 
-        private static List<Dictionary<string, object>> ReflectAblTypesInIsolatedDomain(string dllPath, string istaReleaseDir)
+        private static Dictionary<string, object> ReflectAblTypesInIsolatedDomain(string dllPath, string istaReleaseDir)
         {
             AppDomain child = null;
             try
@@ -410,14 +491,17 @@ namespace BmwIstaBridge
                     typeof(AblReflectionProxy).FullName);
                 string json = proxy.InspectJson(dllPath, istaReleaseDir);
                 var ser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
-                var parsed = ser.Deserialize<List<Dictionary<string, object>>>(json);
-                return parsed ?? new List<Dictionary<string, object>>();
+                var parsed = ser.Deserialize<Dictionary<string, object>>(json);
+                return parsed ?? new Dictionary<string, object>();
             }
             catch (Exception ex)
             {
-                return new List<Dictionary<string, object>>
+                return new Dictionary<string, object>
                 {
-                    new Dictionary<string, object> { ["reflection_note"] = ex.Message }
+                    ["types"] = new List<Dictionary<string, object>>
+                    {
+                        new Dictionary<string, object> { ["reflection_note"] = ex.Message }
+                    }
                 };
             }
             finally
@@ -427,6 +511,16 @@ namespace BmwIstaBridge
                     try { AppDomain.Unload(child); } catch { }
                 }
             }
+        }
+
+        private static bool IsPrintableAblUtf16Char(char ch)
+        {
+            if (ch >= 0x20 && ch <= 0x7E)
+                return true;
+            // Support Latin-1 Supplement & Latin Extended-A/B (Polish, German, French, etc.) + common punctuation (#541)
+            if ((ch >= 0x00A0 && ch <= 0x024F) || (ch >= 0x2010 && ch <= 0x2026))
+                return char.IsLetterOrDigit(ch) || char.IsPunctuation(ch) || char.IsSymbol(ch) || ch == ' ';
+            return false;
         }
 
         private static IEnumerable<string> ExtractUtf16Strings(byte[] data, int minChars, int maxChars)
@@ -441,12 +535,11 @@ namespace BmwIstaBridge
                 bool skippingLong = false;
                 for (int i = startOffset; i + 1 < data.Length; i += 2)
                 {
-                    byte lo = data[i];
-                    byte hi = data[i + 1];
-                    if (hi == 0 && lo >= 0x20 && lo <= 0x7E)
+                    char ch = (char)(data[i] | (data[i + 1] << 8));
+                    if (IsPrintableAblUtf16Char(ch))
                     {
                         if (skippingLong) continue;
-                        sb.Append((char)lo);
+                        sb.Append(ch);
                         if (sb.Length > maxChars)
                         {
                             sb.Clear();

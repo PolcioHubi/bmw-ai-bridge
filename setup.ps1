@@ -55,13 +55,27 @@ function Assert-SafeToken([string]$Name, [string]$Value, [string]$Pattern) {
     }
 }
 
-Assert-SafeToken -Name "Interface" -Value $Interface -Pattern '^[A-Za-z0-9:_+-]{2,24}$'
-Assert-SafeToken -Name "Language" -Value $Language -Pattern '^[A-Za-z0-9_]{2,16}$'
+$AllowedInterfaces = @(
+    "ENET", "ETHERNET", "ICOM", "ICOM_ENET", "ICOM_DIRECT", "ICOM_DOIP",
+    "ICOM_VCPI", "ICOM_DCAN", "DCAN", "K+DCAN", "KDCAN", "STD:OBD", "OBD", "OMITEC"
+)
+$Interface = $Interface.Trim().ToUpperInvariant()
+if ($AllowedInterfaces -notcontains $Interface) {
+    throw "Unsupported -Interface value '$Interface'. Allowed: $($AllowedInterfaces -join ', ')."
+}
+$Language = $Language.Trim().ToUpperInvariant()
+Assert-SafeToken -Name "Language" -Value $Language -Pattern '^[A-Z0-9]{2,8}$'
+
+function Resolve-AbsolutePath([string]$RawPath) {
+    if ([string]::IsNullOrWhiteSpace($RawPath)) { return "" }
+    $trimmed = $RawPath.Trim().Trim('"')
+    return [System.IO.Path]::GetFullPath($trimmed)
+}
 
 function Find-FirstExisting([string[]]$Candidates) {
     foreach ($c in $Candidates) {
-        if ($c -and (Test-Path $c)) {
-            return (Resolve-Path $c).Path
+        if ($c -and (Test-Path -LiteralPath $c)) {
+            return (Resolve-Path -LiteralPath $c).Path
         }
     }
     return ""
@@ -139,6 +153,36 @@ if (-not $JavaHome) {
     if (-not $JavaHome) { $JavaHome = Join-Path $EsysHome "jre" }
 }
 
+$EsysHome = Resolve-AbsolutePath $EsysHome
+$PsdzHome = Resolve-AbsolutePath $PsdzHome
+$IstaHome = Resolve-AbsolutePath $IstaHome
+$EdiabasBin = Resolve-AbsolutePath $EdiabasBin
+$EdiabasEcu = Resolve-AbsolutePath $EdiabasEcu
+$JavaHome = Resolve-AbsolutePath $JavaHome
+
+$cfgPath = Join-Path $RepoRoot "config\bridge.toml"
+$BuildIstaHome = $IstaHome
+$BuildEsysHome = $EsysHome
+$BuildJavaHome = $JavaHome
+if ((Test-Path -LiteralPath $cfgPath) -and (-not $ForceConfig)) {
+    # Keep build targets consistent with the preserved config/bridge.toml (#511)
+    try {
+        $existingToml = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8
+        if ($existingToml -match '(?m)^\s*ista_home\s*=\s*"([^"]+)"') {
+            $cfgIsta = ($matches[1] -replace '\\\\', '\')
+            if ($cfgIsta) { $BuildIstaHome = $cfgIsta }
+        }
+        if ($existingToml -match '(?m)^\s*esys_home\s*=\s*"([^"]+)"') {
+            $cfgEsys = ($matches[1] -replace '\\\\', '\')
+            if ($cfgEsys) { $BuildEsysHome = $cfgEsys }
+        }
+        if ($existingToml -match '(?m)^\s*java_home\s*=\s*"([^"]+)"') {
+            $cfgJava = ($matches[1] -replace '\\\\', '\')
+            if ($cfgJava) { $BuildJavaHome = $cfgJava }
+        }
+    } catch { }
+}
+
 $SqliteDbs = Join-Path $IstaHome "SQLiteDBs"
 $TestModules = Join-Path $IstaHome "Testmodule"
 
@@ -180,10 +224,11 @@ if (-not $SkipBuild) {
     } else {
         $csproj = Join-Path $RepoRoot "workers\ista-dotnet\BmwIstaBridge.csproj"
         $dotnetArgs = @("build", $csproj, "-c", "Release", "-p:Platform=x64")
-        if ($IstaHome) {
-            $istaBinDir = Join-Path $IstaHome "TesterGUI\bin\Release"
-            if (Test-Path $istaBinDir) {
-                $dotnetArgs += "-p:IstaBinDir=$istaBinDir"
+        if ($BuildIstaHome) {
+            $istaBinDir = Join-Path $BuildIstaHome "TesterGUI\bin\Release"
+            if (Test-Path -LiteralPath $istaBinDir) {
+                $escapedIstaBinDir = $istaBinDir -replace ';', '%3B'
+                $dotnetArgs += "-p:IstaBinDir=$escapedIstaBinDir"
             }
         }
         & $dotnet @dotnetArgs
@@ -191,24 +236,51 @@ if (-not $SkipBuild) {
         Write-Ok "Built BmwIstaBridge.exe (.NET 4.8.1 x64)"
     }
 
-    $javac = (Get-Command javac -ErrorAction SilentlyContinue).Source
+    $javac = ""
+    if ($BuildJavaHome) {
+        $candJavac = Join-Path $BuildJavaHome "bin\javac.exe"
+        if (Test-Path -LiteralPath $candJavac -PathType Leaf) {
+            $javac = $candJavac
+        }
+    }
+    if (-not $javac) {
+        $javacCmd = Get-Command javac -ErrorAction SilentlyContinue
+        if ($javacCmd) { $javac = $javacCmd.Source }
+    }
     if (-not $javac) {
         $javacFound = Get-ChildItem "C:\Program Files\Eclipse Adoptium", "C:\Program Files\Java", "C:\Program Files\Microsoft" -Recurse -Filter "javac.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($javacFound) { $javac = $javacFound.FullName }
     }
-    $esysLibDir = Join-Path $EsysHome "lib"
+    $esysLibDir = Join-Path $BuildEsysHome "lib"
     if (-not $javac) {
         Write-Warn "JDK 11+ (javac.exe) not found — skipping Java PSdZ worker build. Install Temurin JDK 11+ or 21."
-    } elseif (-not (Test-Path $esysLibDir)) {
+    } elseif (-not (Test-Path -LiteralPath $esysLibDir)) {
         Write-Warn "E-Sys lib directory not found at '$esysLibDir' — skipping Java PSdZ worker build."
     } else {
-        $jars = Get-ChildItem -Path $esysLibDir -Recurse -Filter "*.jar" | ForEach-Object { $_.FullName }
+        $jars = Get-ChildItem -LiteralPath $esysLibDir -Recurse -File -Filter "*.jar" | ForEach-Object { $_.FullName }
         $cp = ($jars -join ";")
         $javaBuildDir = Join-Path $RepoRoot "workers\esys-java\build"
         $javaSrc = Join-Path $RepoRoot "workers\esys-java\EsysPsdzWorker.java"
         New-Item -ItemType Directory -Force -Path $javaBuildDir | Out-Null
-        & $javac --release 11 -encoding UTF-8 -cp $cp -d $javaBuildDir $javaSrc
-        if ($LASTEXITCODE -ne 0) { throw "Java 11 worker build failed (exit $LASTEXITCODE)." }
+        # Use @argfile to avoid Windows 32KB command-line length limit on large E-Sys classpaths (#517)
+        $javacArgFile = Join-Path $javaBuildDir "javac_setup.args"
+        $cpEsc = ($cp -replace '\\', '\\') -replace '"', '\"'
+        $outEsc = ($javaBuildDir -replace '\\', '\\') -replace '"', '\"'
+        $srcEsc = ($javaSrc -replace '\\', '\\') -replace '"', '\"'
+        $argLines = @(
+            "--release", "11",
+            "-encoding", "UTF-8",
+            "-cp", "`"$cpEsc`"",
+            "-d", "`"$outEsc`"",
+            "`"$srcEsc`""
+        )
+        [System.IO.File]::WriteAllLines($javacArgFile, $argLines, (New-Object System.Text.UTF8Encoding($false)))
+        try {
+            & $javac "@$javacArgFile"
+            if ($LASTEXITCODE -ne 0) { throw "Java 11 worker build failed (exit $LASTEXITCODE)." }
+        } finally {
+            Remove-Item -LiteralPath $javacArgFile -Force -ErrorAction SilentlyContinue
+        }
         Copy-Item (Join-Path $javaBuildDir "EsysPsdzWorker*.class") (Join-Path $RepoRoot "workers\esys-java\") -Force
         Write-Ok "Built EsysPsdzWorker.class (Java 11 bytecode)"
     }
@@ -223,7 +295,7 @@ $dataDir = Join-Path $RepoRoot "data"
 $dotnetExe = Join-Path $RepoRoot "workers\ista-dotnet\bin\x64\Release\net481\BmwIstaBridge.exe"
 $javaClasses = Join-Path $RepoRoot "workers\esys-java\build"
 
-if ((Test-Path $cfgPath) -and (-not $ForceConfig)) {
+if ((Test-Path -LiteralPath $cfgPath) -and (-not $ForceConfig)) {
     Write-Warn "config/bridge.toml already exists — keeping your current file (use -ForceConfig to overwrite)."
 } else {
     $toml = @"
@@ -276,7 +348,7 @@ programming_use_case = ""
 
 # 5. Run doctor and print MCP client config snippet
 Write-Step "5/5 Running bridge doctor..."
-& $PythonExe -X utf8 -m bmw_ai_bridge.cli doctor
+& $PythonExe -X utf8 -m bmw_ai_bridge.cli --config $cfgPath doctor
 $doctorRc = $LASTEXITCODE
 if ($doctorRc -ne 0) {
     Write-Host "`n[ERROR] bridge doctor failed with exit code $doctorRc." -ForegroundColor Red
