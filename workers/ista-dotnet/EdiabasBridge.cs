@@ -1039,8 +1039,42 @@ namespace BmwIstaBridge
 
         private DateTime _sgbdCacheStampUtc = DateTime.MinValue;
         private int _sgbdCacheEntryCount = -1;
-        private long _sgbdCacheTotalBytes = -1;
-        private long _sgbdCacheMaxWriteTicks = -1;
+        private ulong _sgbdCacheFingerprint = 0;
+
+        private static ulong ComputeSgbdCatalogFingerprint(List<FileInfo> files)
+        {
+            files.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+            unchecked
+            {
+                const ulong fnvOffset = 14695981039346656037UL;
+                const ulong fnvPrime = 1099511628211UL;
+                ulong h = fnvOffset;
+                foreach (var fi in files)
+                {
+                    string lowerName = fi.Name.ToLowerInvariant();
+                    for (int i = 0; i < lowerName.Length; i++)
+                    {
+                        h ^= lowerName[i];
+                        h *= fnvPrime;
+                    }
+                    h ^= 0xFFUL;
+                    h *= fnvPrime;
+                    ulong len = (ulong)fi.Length;
+                    for (int b = 0; b < 8; b++)
+                    {
+                        h ^= (len >> (b * 8)) & 0xFFUL;
+                        h *= fnvPrime;
+                    }
+                    ulong ticks = (ulong)fi.LastWriteTimeUtc.Ticks;
+                    for (int b = 0; b < 8; b++)
+                    {
+                        h ^= (ticks >> (b * 8)) & 0xFFUL;
+                        h *= fnvPrime;
+                    }
+                }
+                return h;
+            }
+        }
 
         private List<SgbdCatalogEntry> GetCachedSgbdCatalog()
         {
@@ -1051,37 +1085,29 @@ namespace BmwIstaBridge
                     try
                     {
                         var dirStamp = Directory.GetLastWriteTimeUtc(_ecuDir);
-                        int curCount = 0;
-                        long curBytes = 0;
-                        long curMaxTicks = 0;
+                        var curFiles = new List<FileInfo>();
                         foreach (var p in Directory.EnumerateFiles(_ecuDir, "*.prg", SearchOption.TopDirectoryOnly)
                             .Concat(Directory.EnumerateFiles(_ecuDir, "*.grp", SearchOption.TopDirectoryOnly)))
                         {
-                            var fi = new FileInfo(p);
-                            curCount++;
-                            curBytes += fi.Length;
-                            long ticks = fi.LastWriteTimeUtc.Ticks;
-                            if (ticks > curMaxTicks) curMaxTicks = ticks;
+                            curFiles.Add(new FileInfo(p));
                         }
+                        ulong curFp = ComputeSgbdCatalogFingerprint(curFiles);
                         if (dirStamp == _sgbdCacheStampUtc
-                            && curCount == _sgbdCacheEntryCount
-                            && curBytes == _sgbdCacheTotalBytes
-                            && curMaxTicks == _sgbdCacheMaxWriteTicks)
+                            && curFiles.Count == _sgbdCacheEntryCount
+                            && curFp == _sgbdCacheFingerprint)
                             return _sgbdCatalogCache;
                     }
                     catch { }
                 }
                 var list = new List<SgbdCatalogEntry>();
-                long totalBytes = 0;
-                long maxWriteTicks = 0;
+                var allFiles = new List<FileInfo>();
                 if (Directory.Exists(_ecuDir))
                 {
                     try { _sgbdCacheStampUtc = Directory.GetLastWriteTimeUtc(_ecuDir); } catch { }
                     foreach (var p in Directory.EnumerateFiles(_ecuDir, "*.prg", SearchOption.TopDirectoryOnly))
                     {
                         var fi = new FileInfo(p);
-                        totalBytes += fi.Length;
-                        if (fi.LastWriteTimeUtc.Ticks > maxWriteTicks) maxWriteTicks = fi.LastWriteTimeUtc.Ticks;
+                        allFiles.Add(fi);
                         list.Add(new SgbdCatalogEntry
                         {
                             Sgbd = Path.GetFileNameWithoutExtension(fi.Name),
@@ -1093,8 +1119,7 @@ namespace BmwIstaBridge
                     foreach (var p in Directory.EnumerateFiles(_ecuDir, "*.grp", SearchOption.TopDirectoryOnly))
                     {
                         var fi = new FileInfo(p);
-                        totalBytes += fi.Length;
-                        if (fi.LastWriteTimeUtc.Ticks > maxWriteTicks) maxWriteTicks = fi.LastWriteTimeUtc.Ticks;
+                        allFiles.Add(fi);
                         list.Add(new SgbdCatalogEntry
                         {
                             Sgbd = Path.GetFileNameWithoutExtension(fi.Name),
@@ -1106,8 +1131,7 @@ namespace BmwIstaBridge
                     list.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.FileName, b.FileName));
                 }
                 _sgbdCacheEntryCount = list.Count;
-                _sgbdCacheTotalBytes = totalBytes;
-                _sgbdCacheMaxWriteTicks = maxWriteTicks;
+                _sgbdCacheFingerprint = ComputeSgbdCatalogFingerprint(allFiles);
                 _sgbdCatalogCache = list;
                 return _sgbdCatalogCache;
             }
@@ -1178,7 +1202,7 @@ namespace BmwIstaBridge
                 else
                 {
                     var fi = new FileInfo(prgPath);
-                    bool validBest2 = fi.Length >= 64;
+                    bool validBest2 = fi.Length >= 0x94;
                     if (validBest2)
                     {
                         try
@@ -1201,8 +1225,9 @@ namespace BmwIstaBridge
                             validBest2 = false;
                         }
                     }
-                    var allJobs = validBest2 ? ExtractBest2Jobs(prgPath) : new List<string>();
-                    if (!validBest2)
+                    bool hasValidJobDir = false;
+                    var allJobs = validBest2 ? ExtractBest2Jobs(prgPath, out hasValidJobDir) : new List<string>();
+                    if (!validBest2 || !hasValidJobDir || allJobs.Count == 0)
                     {
                         string errMsg = $"Invalid or corrupt BEST/2 SGBD file: {Path.GetFileName(prgPath)} ({fi.Length} bytes)";
                         res["inspected_sgbd"] = Path.GetFileNameWithoutExtension(prgPath);
@@ -1282,7 +1307,13 @@ namespace BmwIstaBridge
 
             uint declaredLen = BitConverter.ToUInt32(data, (int)infoOff);
             long avail = data.Length - ((long)infoOff + 4L);
-            int actualLen = (declaredLen > 0 && declaredLen <= avail) ? (int)declaredLen : (int)Math.Min(avail, int.MaxValue);
+            if (declaredLen == 0 || declaredLen > avail || declaredLen > (uint)int.MaxValue)
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["error"] = $"Invalid or truncated BEST/2 Job Info section length ({declaredLen} bytes declared, {avail} available) in {Path.GetFileName(prgPath)}"
+                };
+            int actualLen = (int)declaredLen;
 
             var decoded = new byte[actualLen];
             int srcBase = (int)(infoOff + 4);
@@ -2059,12 +2090,27 @@ namespace BmwIstaBridge
             if (!Regex.IsMatch(norm, "^[0-9A-F]{2,8}$"))
                 return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Invalid hex DTC code: '{faultHex}' (expected 2-8 hex chars)" };
 
-            // Build candidate needles so 4-digit E-series codes ("2AAF" / "002AAF") and 6-digit BN2020 codes both match
+            // Build candidate needles so 4-digit E-series codes ("2AAF" / "002AAF"), 6-digit BN2020 codes,
+            // and 8-digit zero-padded inputs ("008041B6") all match cleanly.
             var needles = new List<string> { "0x" + norm };
-            if (norm.Length == 6 && norm.StartsWith("00", StringComparison.Ordinal))
-                needles.Add("0x" + norm.Substring(2));
-            else if (norm.Length == 4)
+            if (norm.Length == 8 && norm.StartsWith("00", StringComparison.Ordinal))
+            {
+                string hex6 = norm.Substring(2);
+                needles.Add("0x" + hex6);
+                if (hex6.StartsWith("00", StringComparison.Ordinal))
+                    needles.Add("0x" + hex6.Substring(2));
+            }
+            else if (norm.Length == 6)
+            {
                 needles.Add("0x00" + norm);
+                if (norm.StartsWith("00", StringComparison.Ordinal))
+                    needles.Add("0x" + norm.Substring(2));
+            }
+            else if (norm.Length == 4)
+            {
+                needles.Add("0x00" + norm);
+                needles.Add("0x0000" + norm);
+            }
 
             int cap = Math.Max(1, Math.Min(limit, 200));
             var targets = new List<string>();
@@ -2182,12 +2228,13 @@ namespace BmwIstaBridge
                     int pos = text.IndexOf(needle, idx, StringComparison.OrdinalIgnoreCase);
                     if (pos < 0) break;
                     int endHex = pos + needle.Length;
-                    bool startBoundaryOk = pos == 0 || !IsHexChar(text[pos - 1]);
-                    bool endBoundaryOk = endHex >= text.Length || !IsHexChar(text[endHex]);
+                    // Require standalone NUL/control-delimited DTC table field (reject prose mentions like "code 0x8041B6 in text")
+                    bool startBoundaryOk = pos == 0 || decoded[pos - 1] < 0x20;
+                    bool endBoundaryOk = endHex >= decoded.Length || decoded[endHex] < 0x20;
                     if (startBoundaryOk && endBoundaryOk && seenPositions.Add(pos))
                     {
                         var fields = ExtractNearbyStrings(decoded, pos, 260);
-                        if (fields.Count >= 2)
+                        if (fields.Count >= 2 && string.Equals(fields[0], needle, StringComparison.OrdinalIgnoreCase))
                         {
                             hits.Add(new Dictionary<string, object>
                             {
@@ -2201,6 +2248,8 @@ namespace BmwIstaBridge
                 }
             }
         }
+
+        private static readonly Regex DtcCodeTokenRx = new Regex(@"^0x[0-9A-Fa-f]{4,8}\b", RegexOptions.Compiled);
 
         private static List<string> ExtractNearbyStrings(byte[] decoded, int startPos, int maxWindow)
         {
@@ -2217,7 +2266,13 @@ namespace BmwIstaBridge
                 if (len >= 3)
                 {
                     string val = enc.GetString(decoded, s0, len).Trim();
-                    if (!string.IsNullOrWhiteSpace(val)) outList.Add(val);
+                    if (!string.IsNullOrWhiteSpace(val))
+                    {
+                        // Stop at the start of the next DTC record so adjacent codes/descriptions never bleed into this hit
+                        if (outList.Count >= 1 && DtcCodeTokenRx.IsMatch(val))
+                            break;
+                        outList.Add(val);
+                    }
                 }
                 else
                 {
@@ -2253,19 +2308,21 @@ namespace BmwIstaBridge
         /// Parses the exact BEST/2 job directory table (pointer at header offset 0x88 -> count + 68-byte records,
         /// bytes [0..63] XOR 0xF7) so ONLY real top-level EDIABAS jobs are returned (zero SG_FUNKTIONEN false positives).
         /// </summary>
-        private static List<string> ExtractBest2Jobs(string prgPath)
+        private static List<string> ExtractBest2Jobs(string prgPath, out bool validJobDir)
         {
+            validJobDir = false;
             var data = File.ReadAllBytes(prgPath);
             var jobs = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            if (data.Length > 0x90)
+            if (data.Length >= 0x94)
             {
                 uint jobDirOff = BitConverter.ToUInt32(data, 0x88);
-                if (jobDirOff > 0 && (long)jobDirOff + 4L <= data.Length && jobDirOff <= (uint)int.MaxValue)
+                if (jobDirOff >= 0x94 && (long)jobDirOff + 4L <= data.Length && jobDirOff <= (uint)int.MaxValue)
                 {
                     uint count = BitConverter.ToUInt32(data, (int)jobDirOff);
                     if (count > 0 && count < 10000 && (long)jobDirOff + 4L + (long)count * 68L <= data.Length)
                     {
+                        validJobDir = true;
                         var nameBytes = new byte[64];
                         for (uint i = 0; i < count; i++)
                         {

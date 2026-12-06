@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
@@ -277,6 +278,7 @@ class EdiabasScanner:
             dedup_targets.append(t_norm)
         targets = dedup_targets
         seen_ecu_identities: set[tuple[str, str]] = set()
+        failed_ecu_identities: dict[tuple[str, str], int] = {}
         skipped_alias_count = 0
 
         for idx, sgbd in enumerate(targets):
@@ -310,21 +312,20 @@ class EdiabasScanner:
                     continue
                 real_prg = str(extract_first_value(ident_res, ("VARIANTE", "ECU_SGBD")) or "").strip().lower()
                 raw_adr_obj = extract_first_value(ident_res, ("ID_SG_ADR", "ADR", "ECU_ADR"))
-                ecu_addr_raw = (
-                    f"0x{raw_adr_obj:02x}"
-                    if isinstance(raw_adr_obj, int) and not isinstance(raw_adr_obj, bool)
-                    else str(raw_adr_obj or "").strip().lower()
-                )
-                # Deduplicate alias targets ONLY when both real_prg and diag address identify the exact same physical ECU
-                # (preserves dual-ECU setups like g_motor/g_motor2 when ID_SG_ADR is absent, and adjusts probed denominator)
-                if real_prg and ecu_addr_raw:
-                    ecu_id_key = (real_prg, ecu_addr_raw)
-                    if ecu_id_key in seen_ecu_identities:
-                        discovered[sgbd.lower()] = real_prg
-                        skipped_alias_count += 1
-                        continue
-                    seen_ecu_identities.add(ecu_id_key)
-                responding += 1
+                if isinstance(raw_adr_obj, int) and not isinstance(raw_adr_obj, bool):
+                    ecu_addr_raw = f"0x{raw_adr_obj:02x}"
+                else:
+                    s_adr = str(raw_adr_obj or "").strip().lower()
+                    m_adr = re.fullmatch(r"(?:0x)?([0-9a-f]{1,4})", s_adr)
+                    ecu_addr_raw = f"0x{int(m_adr.group(1), 16):02x}" if m_adr else s_adr
+                ecu_id_key: tuple[str, str] | None = (real_prg, ecu_addr_raw) if (real_prg and ecu_addr_raw) else None
+                # Deduplicate alias targets ONLY when an earlier alias already completed cleanly for the exact same physical ECU (#483, #484)
+                if ecu_id_key is not None and ecu_id_key in seen_ecu_identities:
+                    discovered[sgbd.lower()] = real_prg
+                    skipped_alias_count += 1
+                    continue
+                if ecu_id_key is None or ecu_id_key not in failed_ecu_identities:
+                    responding += 1
                 if real_prg:
                     discovered[sgbd.lower()] = real_prg
                 if on_ident_hook is not None:
@@ -333,6 +334,8 @@ class EdiabasScanner:
                         hook_extra.update(ext)
 
             if not read_dtcs:
+                if ecu_id_key is not None:
+                    seen_ecu_identities.add(ecu_id_key)
                 if deadline is not None and time.monotonic() >= deadline:
                     budget_exceeded = True
                     extra_warnings.append(
@@ -382,13 +385,14 @@ class EdiabasScanner:
                 )
             fs_partial_loss = bool(
                 fs_res.get("partial_ecu_errors")
+                or fs_res.get("binary_truncated")
                 or int(fs_res.get("unread_sets_count") or 0) > 0
                 or int(fs_res.get("unread_fields_count") or 0) > 0
             )
             if not fs_res.get("ok"):
-                dtc_reads_failed += 1
-                dtc_failed_ecus.append(sgbd if not run_ident else (real_prg or sgbd))
                 if not run_ident:
+                    dtc_reads_failed += 1
+                    dtc_failed_ecus.append(sgbd)
                     ecus.append(
                         EcuScanEntry(
                             group=sgbd,
@@ -400,6 +404,13 @@ class EdiabasScanner:
                         )
                     )
                     continue
+                if ecu_id_key is not None and ecu_id_key in failed_ecu_identities:
+                    skipped_alias_count += 1
+                    continue
+                dtc_reads_failed += 1
+                dtc_failed_ecus.append(real_prg or sgbd)
+                if ecu_id_key is not None:
+                    failed_ecu_identities[ecu_id_key] = len(ecus)
                 ecus.append(
                     EcuScanEntry(
                         group=sgbd,
@@ -416,12 +427,27 @@ class EdiabasScanner:
 
             if not run_ident:
                 responding += 1
+            elif ecu_id_key is not None:
+                if ecu_id_key in failed_ecu_identities:
+                    # Fallback alias succeeded after earlier alias failed FS_LESEN (#484): supersede the failed entry
+                    prev_idx = failed_ecu_identities.pop(ecu_id_key)
+                    prev_name = ecus[prev_idx].sgbd
+                    ecus.pop(prev_idx)
+                    for fk, fidx in list(failed_ecu_identities.items()):
+                        if fidx > prev_idx:
+                            failed_ecu_identities[fk] = fidx - 1
+                    dtc_reads_failed = max(0, dtc_reads_failed - 1)
+                    if prev_name in dtc_failed_ecus:
+                        dtc_failed_ecus.remove(prev_name)
+                    skipped_alias_count += 1
+                if not fs_partial_loss:
+                    seen_ecu_identities.add(ecu_id_key)
             if fs_partial_loss:
                 dtc_reads_failed += 1
                 dtc_failed_ecus.append(real_prg or sgbd)
                 extra_warnings.append(
                     f"Partial EDIABAS result loss during FS_LESEN on {real_prg or sgbd} "
-                    f"(unread_sets={fs_res.get('unread_sets_count', 0)}, unread_fields={fs_res.get('unread_fields_count', 0)})."
+                    f"(unread_sets={fs_res.get('unread_sets_count', 0)}, unread_fields={fs_res.get('unread_fields_count', 0)}, binary_truncated={bool(fs_res.get('binary_truncated'))})."
                 )
             else:
                 dtc_reads_ok += 1

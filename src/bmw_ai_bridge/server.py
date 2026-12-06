@@ -1845,8 +1845,17 @@ def create_server(
 
     def _allowed_ta_result_roots(*, include_extended_parse_roots: bool = False) -> tuple[Path, ...]:
         """Single Source of Truth for allowed ISTA TestAutomation result directories (synced with C# GetAllowedWriteRoots)."""
-        _ = include_extended_parse_roots
         ispi_proto_root = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "BMW" / "ISPI" / "data" / "protocols" / "ISTA"
+        if include_extended_parse_roots:
+            # parse_result must NOT allow arbitrary directories under system %TEMP%
+            return (
+                cfg.paths.exports_dir,
+                cfg.paths.data_dir / "ista_results",
+                cfg.paths.ista_home / "Temp",
+                cfg.paths.ista_home / "Logs",
+                cfg.paths.ista_release_bin / "TestAutomationResult",
+                ispi_proto_root,
+            )
         return (
             cfg.paths.exports_dir,
             cfg.paths.data_dir / "ista_results",
@@ -9711,6 +9720,7 @@ def create_server(
                         func_failed_sets.append({"job": job_label, "set_index": 0, "status": "MISSING_STATUS", "ecu": ""})
                     if (
                         job_res.get("partial_ecu_errors")
+                        or job_res.get("binary_truncated")
                         or int(job_res.get("unread_sets_count") or 0) > 0
                         or int(job_res.get("unread_fields_count") or 0) > 0
                     ):

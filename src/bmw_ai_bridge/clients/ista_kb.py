@@ -2555,9 +2555,10 @@ class IstaKnowledgeBase:
             parsed_root = ET.fromstring(xml_text)
         except ET.ParseError as exc:
             return {"ok": False, "error": f"Document '{doc_id_clean}' is truncated or malformed SVG XML: {exc}"}
+        root_ns_svg = parsed_root.tag[1:].split("}", 1)[0] if parsed_root.tag.startswith("{") and "}" in parsed_root.tag else ""
         root_local_svg = parsed_root.tag.rsplit("}", 1)[-1].lower() if "}" in parsed_root.tag else parsed_root.tag.lower()
-        if root_local_svg != "svg":
-            return {"ok": False, "error": f"Document '{doc_id_clean}' root element is <{root_local_svg}>, not an SVG wiring diagram."}
+        if root_local_svg != "svg" or (root_ns_svg and root_ns_svg != "http://www.w3.org/2000/svg"):
+            return {"ok": False, "error": f"Document '{doc_id_clean}' root element is <{parsed_root.tag}>, not an SVG wiring diagram."}
 
         title = _tag_text(xml_text[:4000], "title")
 

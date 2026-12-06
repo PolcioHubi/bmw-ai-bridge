@@ -161,7 +161,8 @@ Skrypt `setup.ps1` automatycznie wykrywa ścieżki BMW, tworzy `.venv`, kompiluj
 # Uruchomienie Kokpitu Web UI Zero-Write (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Pełna suita testów automatycznych (73 testy)
+# Instalacja opcjonalnych zależności dev/test i pełna suita testów automatycznych (73 testy)
+.\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
 

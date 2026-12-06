@@ -42,8 +42,21 @@ function Write-Warn([string]$Msg) {
 }
 
 function Escape-Toml([string]$PathStr) {
-    return ($PathStr -replace '\\', '\\')
+    if ($null -eq $PathStr) { return "" }
+    if ($PathStr -match '[\r\n\x00-\x1F]') {
+        throw "Invalid control character in configuration value: '$PathStr'"
+    }
+    return (($PathStr -replace '\\', '\\') -replace '"', '\"')
 }
+
+function Assert-SafeToken([string]$Name, [string]$Value, [string]$Pattern) {
+    if ([string]::IsNullOrWhiteSpace($Value) -or ($Value -notmatch $Pattern)) {
+        throw "Invalid -$Name value '$Value' (must match $Pattern)."
+    }
+}
+
+Assert-SafeToken -Name "Interface" -Value $Interface -Pattern '^[A-Za-z0-9:_+-]{2,24}$'
+Assert-SafeToken -Name "Language" -Value $Language -Pattern '^[A-Za-z0-9_]{2,16}$'
 
 function Find-FirstExisting([string[]]$Candidates) {
     foreach ($c in $Candidates) {
@@ -166,7 +179,14 @@ if (-not $SkipBuild) {
         Write-Warn "dotnet SDK not found in PATH — skipping C# worker build. Install .NET SDK + .NET Framework 4.8.1 Developer Pack."
     } else {
         $csproj = Join-Path $RepoRoot "workers\ista-dotnet\BmwIstaBridge.csproj"
-        & $dotnet build $csproj -c Release -p:Platform=x64
+        $dotnetArgs = @("build", $csproj, "-c", "Release", "-p:Platform=x64")
+        if ($IstaHome) {
+            $istaBinDir = Join-Path $IstaHome "TesterGUI\bin\Release"
+            if (Test-Path $istaBinDir) {
+                $dotnetArgs += "-p:IstaBinDir=$istaBinDir"
+            }
+        }
+        & $dotnet @dotnetArgs
         if ($LASTEXITCODE -ne 0) { throw "C# worker build failed (exit $LASTEXITCODE)." }
         Write-Ok "Built BmwIstaBridge.exe (.NET 4.8.1 x64)"
     }
@@ -224,9 +244,9 @@ esys_java_classes = "$(Escape-Toml $javaClasses)"
 java_heap_mb = 2048
 
 [vehicle]
-default_interface = "$Interface"
+default_interface = "$(Escape-Toml $Interface)"
 default_enet_ip = ""
-default_language = "$Language"
+default_language = "$(Escape-Toml $Language)"
 
 [safety]
 min_voltage_coding_v = 12.2
@@ -248,13 +268,21 @@ tester_usage_code = ""
 programming_use_case = ""
 "@
     New-Item -ItemType Directory -Force -Path (Split-Path $cfgPath -Parent) | Out-Null
-    [System.IO.File]::WriteAllText($cfgPath, $toml, (New-Object System.Text.UTF8Encoding($false)))
+    $tmpCfgPath = "$cfgPath.tmp"
+    [System.IO.File]::WriteAllText($tmpCfgPath, $toml, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmpCfgPath -Destination $cfgPath -Force
     Write-Ok "Wrote $cfgPath"
 }
 
 # 5. Run doctor and print MCP client config snippet
 Write-Step "5/5 Running bridge doctor..."
 & $PythonExe -X utf8 -m bmw_ai_bridge.cli doctor
+$doctorRc = $LASTEXITCODE
+if ($doctorRc -ne 0) {
+    Write-Host "`n[ERROR] bridge doctor failed with exit code $doctorRc." -ForegroundColor Red
+    Write-Host "Fix the reported environment/config issues above and re-run .\setup.ps1." -ForegroundColor Yellow
+    exit $doctorRc
+}
 
 $pyJson = Escape-Toml $PythonExe
 $cwdJson = Escape-Toml $RepoRoot

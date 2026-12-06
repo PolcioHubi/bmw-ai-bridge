@@ -10,11 +10,11 @@ ediabas_ecu = "C:\\EC-APPS\\ISTA\\Ecu"
 ista_sqlitedbs = "C:\\EC-APPS\\ISTA\\SQLiteDBs"
 ista_testmodules = "C:\\EC-APPS\\ISTA\\Testmodule"
 java_home = "C:\\EC-APPS\\E-Sys2510\\jre"
-data_dir = "./data"
+data_dir = "../data"
 
 [workers]
-ista_dotnet_exe = "./workers/ista-dotnet/bin/x64/Release/net481/BmwIstaBridge.exe"
-esys_java_classes = "./workers/esys-java/build"
+ista_dotnet_exe = "../workers/ista-dotnet/bin/x64/Release/net481/BmwIstaBridge.exe"
+esys_java_classes = "../workers/esys-java/build"
 java_heap_mb = 2048
 
 [vehicle]

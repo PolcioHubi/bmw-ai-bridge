@@ -161,7 +161,8 @@ cd bmw-ai-bridge
 # Launch Zero-Write Web UI Cockpit (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Run full automated test suite (73 tests)
+# Install optional dev/test dependencies & run full automated test suite (73 tests)
+.\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
 
