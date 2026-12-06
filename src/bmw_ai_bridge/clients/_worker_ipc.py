@@ -1,0 +1,148 @@
+"""Shared IPC, process lifecycle, log rotation, and bus-guard primitives for persistent BMW workers."""
+
+from __future__ import annotations
+
+import queue
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any, Callable, TextIO
+
+MAX_WORKER_LOG_BYTES = 5 * 1024 * 1024  # 5 MB rotation threshold
+
+
+def rotate_log_if_large(path: Path, *, max_bytes: int = MAX_WORKER_LOG_BYTES) -> None:
+    """Rotates a worker stderr log file to `<path>.1` when it exceeds `max_bytes`."""
+    try:
+        if path.exists() and path.stat().st_size > max_bytes:
+            backup = path.with_suffix(path.suffix + ".1")
+            if backup.exists():
+                backup.unlink()
+            path.replace(backup)
+    except OSError:
+        pass
+
+
+def read_log_tail(path: Path, max_bytes: int = 4096) -> str:
+    """Reads up to the last `max_bytes` of a UTF-8 log file safely."""
+    try:
+        if not path.exists():
+            return ""
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+            return f.read().decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def kill_process_tree(pid: int) -> None:
+    """Force-terminates a Windows process tree via `taskkill /T /F /PID`."""
+    if not pid or pid <= 0:
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(pid)],
+            capture_output=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        pass
+
+
+def terminate_and_reap_process(proc: subprocess.Popen[str]) -> None:
+    """Kills a live worker process tree with `taskkill` + `terminate`/`kill` fallback and reaps it."""
+    kill_process_tree(proc.pid)
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
+def close_proc_streams(proc: subprocess.Popen[str], stderr_f: TextIO | None = None) -> None:
+    """Best-effort closes stdin, stdout, and optional stderr log file of an exited process."""
+    for stream in (proc.stdin, proc.stdout):
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
+    if stderr_f is not None:
+        try:
+            stderr_f.close()
+        except Exception:
+            pass
+
+
+def stdout_pump(
+    proc: subprocess.Popen[str],
+    q: queue.Queue[str | None],
+    detach_ev: threading.Event,
+) -> None:
+    """Drains worker stdout into a queue; switches to silent drain once detached so pipe buffers never deadlock."""
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if not detach_ev.is_set():
+                q.put(line)
+    except Exception:
+        pass
+    finally:
+        if not detach_ev.is_set():
+            q.put(None)
+
+
+def make_unknown_state_result(
+    error: str,
+    *,
+    process_name: str,
+    pid: int | None = None,
+    timed_out: bool = False,
+    process_left_running: bool = True,
+) -> dict[str, Any]:
+    """Single Source of Truth for ERR_EXECUTION_STATE_UNKNOWN worker IPC envelopes."""
+    out: dict[str, Any] = {
+        "ok": False,
+        "execution_state": "UNKNOWN",
+        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+        "process_left_running": process_left_running,
+        "pid": pid,
+        "process_name": process_name,
+        "error": error,
+    }
+    if timed_out:
+        out["timed_out"] = True
+    return out
+
+
+class BusGuardMixin:
+    """Shared by-construction pre-live bus guard & post-call UNKNOWN auto-latch interface for all vehicle clients."""
+
+    _pre_live_guard: Callable[[str, dict[str, Any]], None] | None
+    _on_unresolved_hook: Callable[[str, dict[str, Any], dict[str, Any]], None] | None
+
+    def set_bus_guard(
+        self,
+        pre_live_guard: Callable[[str, dict[str, Any]], None] | None,
+        on_unresolved_hook: Callable[[str, dict[str, Any], dict[str, Any]], None] | None,
+    ) -> None:
+        """Installs central by-construction pre-call unresolved-bus check and post-call auto-latch hooks."""
+        self._pre_live_guard = pre_live_guard
+        self._on_unresolved_hook = on_unresolved_hook
+
+    @staticmethod
+    def _is_unresolved_result(res: dict[str, Any]) -> bool:
+        return (
+            res.get("process_left_running") is True
+            or res.get("detach_worker") is True
+            or str(res.get("execution_state") or "").strip().upper() == "UNKNOWN"
+            or str(res.get("error_code") or "") == "ERR_EXECUTION_STATE_UNKNOWN"
+        )

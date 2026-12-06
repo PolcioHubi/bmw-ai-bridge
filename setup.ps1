@@ -1,0 +1,279 @@
+﻿<#
+.SYNOPSIS
+    One-command setup script for bmw-ai-bridge (Windows x64).
+    Auto-detects E-Sys, PSdZData, ISTA+, EDIABAS, Python, JDK 11+, and .NET SDK,
+    builds both native workers (C# .NET 4.8.1 x64 + Java 11 PSdZ), generates
+    config/bridge.toml, and runs bridge doctor.
+
+.EXAMPLE
+    .\setup.ps1
+.EXAMPLE
+    .\setup.ps1 -EsysHome "C:\EC-APPS\E-Sys2510" -PsdzHome "C:\Data" -IstaHome "D:\BMW\ISPI\TRIC\ISTA" -ForceConfig
+#>
+[CmdletBinding()]
+param(
+    [string]$EsysHome = "",
+    [string]$PsdzHome = "",
+    [string]$IstaHome = "",
+    [string]$EdiabasBin = "",
+    [string]$EdiabasEcu = "",
+    [string]$JavaHome = "",
+    [string]$Language = "ENGB",
+    [string]$Interface = "ENET",
+    [switch]$ForceConfig,
+    [switch]$SkipVenv,
+    [switch]$SkipBuild,
+    [switch]$NonInteractive
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path $PSScriptRoot).Path
+
+function Write-Step([string]$Msg) {
+    Write-Host "`n==> $Msg" -ForegroundColor Cyan
+}
+
+function Write-Ok([string]$Msg) {
+    Write-Host "    [OK] $Msg" -ForegroundColor Green
+}
+
+function Write-Warn([string]$Msg) {
+    Write-Host "    [WARN] $Msg" -ForegroundColor Yellow
+}
+
+function Escape-Toml([string]$PathStr) {
+    return ($PathStr -replace '\\', '\\')
+}
+
+function Find-FirstExisting([string[]]$Candidates) {
+    foreach ($c in $Candidates) {
+        if ($c -and (Test-Path $c)) {
+            return (Resolve-Path $c).Path
+        }
+    }
+    return ""
+}
+
+function Prompt-Path([string]$Label, [string]$Detected, [string]$Fallback) {
+    $def = if ($Detected) { $Detected } else { $Fallback }
+    if ($NonInteractive) { return $def }
+    $ans = Read-Host "    $Label [$def]"
+    if ([string]::IsNullOrWhiteSpace($ans)) { return $def }
+    return $ans.Trim().Trim('"')
+}
+
+Write-Host "============================================================" -ForegroundColor White
+Write-Host "  bmw-ai-bridge Setup (Windows x64 / MCP + C# + Java 11)" -ForegroundColor White
+Write-Host "============================================================" -ForegroundColor White
+
+# 1. Auto-detect BMW software installations
+Write-Step "1/5 Detecting local BMW installations (E-Sys, PSdZData, ISTA+, EDIABAS)..."
+
+if (-not $EsysHome) {
+    $esysCandidates = @()
+    foreach ($root in @("C:\EC-APPS", "D:\EC-APPS", "C:\BMW", "D:\BMW")) {
+        if (Test-Path $root) {
+            $esysCandidates += (Get-ChildItem -Path $root -Directory -Filter "E-Sys*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+        }
+    }
+    $EsysHome = Prompt-Path "E-Sys install directory" (Find-FirstExisting $esysCandidates) "C:\EC-APPS\E-Sys2510"
+}
+
+if (-not $PsdzHome) {
+    $psdzCandidates = @("C:\Data", "D:\Data", "C:\PSdZData", "D:\PSdZData")
+    $detectedPsdz = ""
+    foreach ($c in $psdzCandidates) {
+        if (Test-Path (Join-Path $c "psdzdata")) { $detectedPsdz = $c; break }
+    }
+    $PsdzHome = Prompt-Path "PSdZData parent directory (folder containing 'psdzdata')" $detectedPsdz "C:\Data"
+}
+
+if (-not $IstaHome) {
+    $istaCandidates = @(
+        "C:\EC-APPS\ISTA",
+        "D:\BMW\ISPI\TRIC\ISTA",
+        "C:\BMW\ISPI\TRIC\ISTA",
+        "C:\Program Files\BMW\ISPI\TRIC\ISTA",
+        "C:\Rheingold",
+        "D:\ISTA"
+    )
+    $IstaHome = Prompt-Path "ISTA+ install directory" (Find-FirstExisting $istaCandidates) "C:\EC-APPS\ISTA"
+}
+
+if (-not $EdiabasBin) {
+    $EdiabasBin = Find-FirstExisting @(
+        (Join-Path $IstaHome "Ediabas\BIN"),
+        "C:\EDIABAS\Bin",
+        "C:\EC-APPS\EDIABAS\Bin"
+    )
+    if (-not $EdiabasBin) { $EdiabasBin = Join-Path $IstaHome "Ediabas\BIN" }
+}
+
+if (-not $EdiabasEcu) {
+    $EdiabasEcu = Find-FirstExisting @(
+        (Join-Path $IstaHome "Ecu"),
+        "C:\EDIABAS\Ecu",
+        "C:\EC-APPS\EDIABAS\Ecu"
+    )
+    if (-not $EdiabasEcu) { $EdiabasEcu = Join-Path $IstaHome "Ecu" }
+}
+
+if (-not $JavaHome) {
+    $JavaHome = Find-FirstExisting @(
+        (Join-Path $EsysHome "jre"),
+        $env:JAVA_HOME
+    )
+    if (-not $JavaHome) { $JavaHome = Join-Path $EsysHome "jre" }
+}
+
+$SqliteDbs = Join-Path $IstaHome "SQLiteDBs"
+$TestModules = Join-Path $IstaHome "Testmodule"
+
+Write-Ok "E-Sys:      $EsysHome"
+Write-Ok "PSdZData:   $PsdzHome"
+Write-Ok "ISTA+:      $IstaHome"
+Write-Ok "EDIABAS:    $EdiabasBin (ECU: $EdiabasEcu)"
+Write-Ok "Java JRE:   $JavaHome"
+
+# 2. Python virtual environment + package install
+Write-Step "2/5 Setting up Python environment..."
+$PythonExe = ""
+if (-not $SkipVenv) {
+    $venvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+    if (-not (Test-Path $venvPython)) {
+        $sysPy = (Get-Command python -ErrorAction SilentlyContinue).Source
+        if (-not $sysPy) { throw "Python 3.11+ not found in PATH. Install Python 3.11+ (64-bit) first." }
+        & $sysPy -m venv (Join-Path $RepoRoot ".venv")
+        if ($LASTEXITCODE -ne 0) { throw "Failed to create .venv" }
+    }
+    $PythonExe = $venvPython
+    & $PythonExe -m pip install --upgrade pip
+    & $PythonExe -m pip install -e $RepoRoot
+    if ($LASTEXITCODE -ne 0) { throw "pip install -e . failed" }
+    Write-Ok "Installed bmw-ai-bridge into .venv ($PythonExe)"
+} else {
+    $PythonExe = (Get-Command python -ErrorAction SilentlyContinue).Source
+    if (-not $PythonExe) { throw "Python 3.11+ not found in PATH." }
+    Write-Ok "Using existing Python ($PythonExe)"
+}
+
+# 3. Build C# (.NET 4.8.1 x64) and Java 11 (PSdZ) workers
+if (-not $SkipBuild) {
+    Write-Step "3/5 Building native C# (.NET 4.8.1 x64) and Java 11 (PSdZ) workers..."
+
+    $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source
+    if (-not $dotnet) {
+        Write-Warn "dotnet SDK not found in PATH — skipping C# worker build. Install .NET SDK + .NET Framework 4.8.1 Developer Pack."
+    } else {
+        $csproj = Join-Path $RepoRoot "workers\ista-dotnet\BmwIstaBridge.csproj"
+        & $dotnet build $csproj -c Release -p:Platform=x64
+        if ($LASTEXITCODE -ne 0) { throw "C# worker build failed (exit $LASTEXITCODE)." }
+        Write-Ok "Built BmwIstaBridge.exe (.NET 4.8.1 x64)"
+    }
+
+    $javac = (Get-Command javac -ErrorAction SilentlyContinue).Source
+    if (-not $javac) {
+        $javacFound = Get-ChildItem "C:\Program Files\Eclipse Adoptium", "C:\Program Files\Java", "C:\Program Files\Microsoft" -Recurse -Filter "javac.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($javacFound) { $javac = $javacFound.FullName }
+    }
+    $esysLibDir = Join-Path $EsysHome "lib"
+    if (-not $javac) {
+        Write-Warn "JDK 11+ (javac.exe) not found — skipping Java PSdZ worker build. Install Temurin JDK 11+ or 21."
+    } elseif (-not (Test-Path $esysLibDir)) {
+        Write-Warn "E-Sys lib directory not found at '$esysLibDir' — skipping Java PSdZ worker build."
+    } else {
+        $jars = Get-ChildItem -Path $esysLibDir -Recurse -Filter "*.jar" | ForEach-Object { $_.FullName }
+        $cp = ($jars -join ";")
+        $javaBuildDir = Join-Path $RepoRoot "workers\esys-java\build"
+        $javaSrc = Join-Path $RepoRoot "workers\esys-java\EsysPsdzWorker.java"
+        New-Item -ItemType Directory -Force -Path $javaBuildDir | Out-Null
+        & $javac --release 11 -encoding UTF-8 -cp $cp -d $javaBuildDir $javaSrc
+        if ($LASTEXITCODE -ne 0) { throw "Java 11 worker build failed (exit $LASTEXITCODE)." }
+        Copy-Item (Join-Path $javaBuildDir "EsysPsdzWorker*.class") (Join-Path $RepoRoot "workers\esys-java\") -Force
+        Write-Ok "Built EsysPsdzWorker.class (Java 11 bytecode)"
+    }
+} else {
+    Write-Step "3/5 Skipping native worker builds (-SkipBuild)"
+}
+
+# 4. Generate config/bridge.toml
+Write-Step "4/5 Generating config/bridge.toml..."
+$cfgPath = Join-Path $RepoRoot "config\bridge.toml"
+$dataDir = Join-Path $RepoRoot "data"
+$dotnetExe = Join-Path $RepoRoot "workers\ista-dotnet\bin\x64\Release\net481\BmwIstaBridge.exe"
+$javaClasses = Join-Path $RepoRoot "workers\esys-java\build"
+
+if ((Test-Path $cfgPath) -and (-not $ForceConfig)) {
+    Write-Warn "config/bridge.toml already exists — keeping your current file (use -ForceConfig to overwrite)."
+} else {
+    $toml = @"
+[paths]
+esys_home = "$(Escape-Toml $EsysHome)"
+psdz_home = "$(Escape-Toml $PsdzHome)"
+ista_home = "$(Escape-Toml $IstaHome)"
+ediabas_bin = "$(Escape-Toml $EdiabasBin)"
+ediabas_ecu = "$(Escape-Toml $EdiabasEcu)"
+ista_sqlitedbs = "$(Escape-Toml $SqliteDbs)"
+ista_testmodules = "$(Escape-Toml $TestModules)"
+java_home = "$(Escape-Toml $JavaHome)"
+data_dir = "$(Escape-Toml $dataDir)"
+
+[workers]
+ista_dotnet_exe = "$(Escape-Toml $dotnetExe)"
+esys_java_classes = "$(Escape-Toml $javaClasses)"
+java_heap_mb = 2048
+
+[vehicle]
+default_interface = "$Interface"
+default_enet_ip = ""
+default_language = "$Language"
+
+[safety]
+min_voltage_coding_v = 12.2
+min_voltage_flash_v = 13.2
+require_engine_off = true
+protect_dme_address_hex = "12"
+protect_dme_addresses_hex = ["12", "13"]
+require_golden_backup = true
+backup_max_age_hours = 168
+default_dry_run = true
+require_measured_telemetry_for_live_writes = true
+telemetry_max_age_seconds = 15.0
+
+[psdz]
+dealer_id = ""
+plant_id = ""
+tester_serial = ""
+tester_usage_code = ""
+programming_use_case = ""
+"@
+    New-Item -ItemType Directory -Force -Path (Split-Path $cfgPath -Parent) | Out-Null
+    [System.IO.File]::WriteAllText($cfgPath, $toml, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Ok "Wrote $cfgPath"
+}
+
+# 5. Run doctor and print MCP client config snippet
+Write-Step "5/5 Running bridge doctor..."
+& $PythonExe -X utf8 -m bmw_ai_bridge.cli doctor
+
+$pyJson = Escape-Toml $PythonExe
+$cwdJson = Escape-Toml $RepoRoot
+
+Write-Host "`n============================================================" -ForegroundColor Green
+Write-Host "  Setup complete! Paste this into your MCP client config:" -ForegroundColor Green
+Write-Host "  (Claude Desktop / Cursor / Antigravity / Codex)" -ForegroundColor Green
+Write-Host "============================================================" -ForegroundColor Green
+Write-Host @"
+{
+  "mcpServers": {
+    "bmw-ai-bridge": {
+      "command": "$pyJson",
+      "args": ["-X", "utf8", "-m", "bmw_ai_bridge.cli", "serve"],
+      "cwd": "$cwdJson"
+    }
+  }
+}
+"@ -ForegroundColor White
+
+Write-Host "`nOptional Zero-Write Web UI Cockpit (127.0.0.1:8765):" -ForegroundColor Cyan
+Write-Host "  `"$PythonExe`" -X utf8 -m bmw_ai_bridge.cli ui" -ForegroundColor White

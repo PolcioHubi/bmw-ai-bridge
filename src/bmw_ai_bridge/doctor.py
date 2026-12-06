@@ -1,0 +1,462 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import winreg
+from pathlib import Path
+from typing import Any
+
+from .config import BridgeConfig
+
+
+def _read_reg_value(root: int, subkey: str, name: str) -> str | None:
+    try:
+        with winreg.OpenKey(root, subkey) as k:
+            val, _ = winreg.QueryValueEx(k, name)
+            return str(val)
+    except OSError:
+        return None
+
+
+def _run_version(cmd: list[str]) -> str | None:
+    try:
+        p = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if p.returncode != 0:
+            return None
+        out = (p.stdout or p.stderr or "").strip().splitlines()
+        return out[0] if out else None
+    except Exception:
+        return None
+
+
+def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
+    """Comprehensive offline environment & configuration health check."""
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, ok: bool, detail: Any, severity: str = "error") -> None:
+        checks.append(
+            {
+                "name": name,
+                "ok": ok,
+                "severity": "ok" if ok else severity,
+                "detail": detail,
+            }
+        )
+
+    # 1. E-Sys 25.10
+    esys_bat = cfg.paths.esys_bat
+    psdz_jars = list((cfg.paths.esys_home / "lib" / "PsdZ").glob("*.jar")) if (cfg.paths.esys_home / "lib" / "PsdZ").exists() else []
+    add(
+        "esys_installation",
+        esys_bat.exists() and len(psdz_jars) > 0,
+        {
+            "esys_home": str(cfg.paths.esys_home),
+            "esys_bat_exists": esys_bat.exists(),
+            "psdz_jar_count": len(psdz_jars),
+        },
+    )
+
+    # 2. PSdZData Full (universal across all installed Baureihenverbunde)
+    psdzdata = cfg.paths.psdzdata_dir
+    ms_dir = psdzdata / "mainseries"
+    kiswb_dir = psdzdata / "kiswb"
+    installed_mainseries = sorted(d.name for d in ms_dir.iterdir() if d.is_dir()) if ms_dir.is_dir() else []
+    installed_kiswb = sorted(d.name for d in kiswb_dir.iterdir() if d.is_dir()) if kiswb_dir.is_dir() else []
+    cafd_dir = psdzdata / "swe" / "cafd"
+    swfl_dir = psdzdata / "swe" / "swfl"
+    swe_cafd = cafd_dir.is_dir() and any(cafd_dir.iterdir())
+    swe_swfl = swfl_dir.is_dir() and any(swfl_dir.iterdir())
+    add(
+        "psdzdata",
+        psdzdata.is_dir() and (len(installed_kiswb) > 0 or len(installed_mainseries) > 0) and swe_cafd and swe_swfl,
+        {
+            "path": str(psdzdata),
+            "exists": psdzdata.is_dir(),
+            "mainseries_count": len(installed_mainseries),
+            "installed_mainseries": installed_mainseries,
+            "kiswb_count": len(installed_kiswb),
+            "swe_cafd": swe_cafd,
+            "swe_swfl": swe_swfl,
+        },
+        severity="warning",
+    )
+
+    # 3. ISTA+ 4.62.11 files & SQLiteDBs
+    import sqlite3
+    ista_gui = cfg.paths.ista_release_bin / "ISTAGUI.exe"
+    conwoy_dll = cfg.paths.ista_release_bin / "RheingoldConWoyDataConnector.dll"
+    op_exe = cfg.paths.ista_release_bin / "IstaOperation.exe"
+    ta_exe = cfg.paths.ista_release_bin / "TestAutomation.exe"
+    lang = cfg.vehicle.default_language.upper()
+    required_dbs = (
+        "DiagDocDb.sqlite",
+        "ConWoyDb.sqlite",
+        f"xmlvalueprimitive_{lang}.sqlite",
+        "xmlvalueprimitive_OTHER.sqlite",
+        "streamdataprimitive_OTHER.sqlite",
+    )
+    optional_dbs = (f"streamdataprimitive_{lang}.sqlite",)
+    encrypted_ista_dbs = {"DiagDocDb.sqlite", "ConWoyDb.sqlite"}
+    dbs: dict[str, float | None] = {}
+    db_valid: dict[str, bool] = {}
+    for db in (*required_dbs, *optional_dbs):
+        p = cfg.paths.ista_sqlitedbs / db
+        if p.is_file():
+            sz = p.stat().st_size
+            dbs[db] = round(sz / (1024**3), 2)
+            valid_sq = False
+            if db in encrypted_ista_dbs:
+                # DiagDocDb.sqlite & ConWoyDb.sqlite use BMW SQLite encryption (no plain SQLite 3 header)
+                valid_sq = sz >= 4096
+            elif sz >= 100:
+                try:
+                    con = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+                    try:
+                        con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                        valid_sq = True
+                    finally:
+                        con.close()
+                except Exception:
+                    valid_sq = False
+            db_valid[db] = valid_sq
+        else:
+            dbs[db] = None
+            db_valid[db] = False
+    leftover_xzw = list(cfg.paths.ista_sqlitedbs.glob("*_xzw_*")) if cfg.paths.ista_sqlitedbs.is_dir() else []
+    add(
+        "ista_installation",
+        ista_gui.is_file()
+        and conwoy_dll.is_file()
+        and all(dbs[db] is not None and db_valid[db] for db in required_dbs)
+        and len(leftover_xzw) == 0,
+        {
+            "ista_home": str(cfg.paths.ista_home),
+            "istagui_exists": ista_gui.is_file(),
+            "conwoy_dll_exists": conwoy_dll.is_file(),
+            "ista_operation_exists": op_exe.is_file(),
+            "test_automation_exists": ta_exe.is_file(),
+            "sqlitedbs_gb": dbs,
+            "sqlitedbs_valid": db_valid,
+            "unjoined_xzw_count": len(leftover_xzw),
+        },
+    )
+    add(
+        "ista_operation_and_test_automation",
+        op_exe.exists() and ta_exe.exists(),
+        {
+            "ista_operation_exists": op_exe.exists(),
+            "test_automation_exists": ta_exe.exists(),
+        },
+        severity="warning",
+    )
+
+    # 4. ISTA Registry & ISPIDATA
+    reg_install = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\ISTA", "InstallLocation")
+    reg_ver = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\ISTA", "ProductVersion")
+    reg_prog = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.Enabled")
+    reg_psdz = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath")
+    ispidata = os.environ.get("ISPIDATA") or _read_reg_value(
+        winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "ISPIDATA"
+    )
+    prog_enabled = str(reg_prog or "").strip().lower() == "true"
+    data_swi_ok = cfg.paths.ista_data_swi.exists()
+    add(
+        "ista_registry_and_env",
+        bool(reg_install) and bool(ispidata) and (not prog_enabled or data_swi_ok),
+        {
+            "InstallLocation": reg_install,
+            "ProductVersion": reg_ver,
+            "ProgrammingEnabled": reg_prog,
+            "PsdzDataPath": reg_psdz,
+            "ISPIDATA": ispidata,
+            "data_swi_exists": data_swi_ok,
+        },
+    )
+
+    # 5. EDIABAS & SGBD (.prg / .grp) catalog
+    api64 = cfg.paths.ediabas_bin / "api64.dll"
+    ediabaslib_dir = cfg.paths.ista_home / "EdiabasLib"
+    ediabaslib_api64_ok = (ediabaslib_dir / "api64.dll").is_file() or (ediabaslib_dir / "Api64.dll").is_file()
+    prg_count = len(list(cfg.paths.ediabas_ecu.glob("*.prg"))) if cfg.paths.ediabas_ecu.is_dir() else 0
+    grp_count = len(list(cfg.paths.ediabas_ecu.glob("*.grp"))) if cfg.paths.ediabas_ecu.is_dir() else 0
+    tm_count = len(list(cfg.paths.ista_testmodules.glob("*.dll"))) if cfg.paths.ista_testmodules.is_dir() else 0
+    add(
+        "ediabas_and_testmodules",
+        api64.is_file() and prg_count > 100,
+        {
+            "api64_dll": str(api64),
+            "api64_exists": api64.is_file(),
+            "ediabaslib_dcan_exists": ediabaslib_api64_ok,
+            "sgbd_prg_count": prg_count,
+            "sgbd_grp_count": grp_count,
+            "abl_testmodule_dll_count": tm_count,
+        },
+    )
+    add(
+        "ista_abl_testmodules",
+        tm_count > 0,
+        {"ista_testmodules": str(cfg.paths.ista_testmodules), "abl_testmodule_dll_count": tm_count},
+        severity="warning",
+    )
+    add(
+        "ediabaslib_dcan",
+        ediabaslib_api64_ok,
+        {
+            "ediabaslib_dir": str(ediabaslib_dir),
+            "ediabaslib_dcan_exists": ediabaslib_api64_ok,
+        },
+        severity="warning",
+    )
+
+    # 6. Toolchains & Compiled Bridge Workers
+    import re as _re
+    java_exe = cfg.paths.java_home / "bin" / "java.exe"
+    if not java_exe.exists():
+        java_exe = Path(shutil.which("java") or "java")
+    java_ver = _run_version([str(java_exe), "-version"])
+    dotnet_ver = _run_version(["dotnet", "--version"])
+    dotnet_built = cfg.workers.ista_dotnet_exe.is_file()
+    java_class_path = cfg.workers.esys_java_classes / "EsysPsdzWorker.class"
+    java_built = java_class_path.is_file()
+    # Parse Java runtime feature version and .class bytecode major version (#242)
+    java_runtime_major: int | None = None
+    m_jv = _re.search(r'"(\d+)(?:\.(\d+))?', java_ver or "")
+    if m_jv:
+        v1 = int(m_jv.group(1))
+        java_runtime_major = int(m_jv.group(2)) if (v1 == 1 and m_jv.group(2)) else v1
+    class_major: int | None = None
+    class_compat = True
+    if java_built:
+        try:
+            hdr = java_class_path.read_bytes()[:8]
+            if len(hdr) == 8 and hdr[:4] == b"\xca\xfe\xba\xbe":
+                class_major = int.from_bytes(hdr[6:8], "big")
+                if java_runtime_major is not None and class_major > (44 + java_runtime_major):
+                    class_compat = False
+            else:
+                class_compat = False
+        except OSError:
+            class_compat = False
+    add(
+        "toolchains",
+        bool(java_ver) and (bool(dotnet_ver) or dotnet_built),
+        {"java": java_ver, "java_major": java_runtime_major, "dotnet_sdk": dotnet_ver},
+    )
+
+    add(
+        "compiled_workers",
+        dotnet_built and java_built and class_compat,
+        {
+            "ista_dotnet_exe": str(cfg.workers.ista_dotnet_exe),
+            "ista_dotnet_built": dotnet_built,
+            "esys_java_classes": str(cfg.workers.esys_java_classes),
+            "esys_java_built": java_built,
+            "esys_java_class_major": class_major,
+            "esys_java_runtime_compatible": class_compat,
+        },
+        severity="warning",
+    )
+
+    # 7. Dynamic Disk Space across all configured drives
+    drives: dict[str, float] = {}
+    for p in (cfg.paths.esys_home, cfg.paths.psdz_home, cfg.paths.ista_home, cfg.paths.data_dir):
+        anchor = p.resolve().anchor or "C:\\"
+        if anchor not in drives and Path(anchor).exists():
+            try:
+                drives[anchor] = round(shutil.disk_usage(anchor).free / (1024**3), 2)
+            except OSError:
+                pass
+    min_free = min(drives.values()) if drives else 0.0
+    add(
+        "disk_space",
+        min_free >= 20.0,
+        {"free_gb_by_drive": drives, "min_free_gb": min_free},
+        severity="warning",
+    )
+
+    # 8. OpenCAFDMap untrimmed CAFD name maps & offline SA/FA tables (informational)
+    from .opencafdmap import OpenCafdMapStore
+
+    ocm_info = OpenCafdMapStore(cfg.paths.opencafdmap_dir, cheatsheets_dir=cfg.paths.cheatsheets_dir).summary()
+    add(
+        "opencafdmap",
+        bool(ocm_info.get("available")),
+        ocm_info,
+        severity="info",
+    )
+
+    errors = [c for c in checks if not c["ok"] and c["severity"] == "error"]
+    warnings = [c for c in checks if not c["ok"] and c["severity"] == "warning"]
+    return {
+        "healthy": len(errors) == 0,
+        "ready_full": len(errors) == 0 and len(warnings) == 0,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "checks": checks,
+    }
+
+
+def _is_windows_junction_or_link(p: Path) -> bool:
+    """Cross-version (Python 3.11+) junction/symlink detector (#309)."""
+    if p.is_symlink():
+        return True
+    is_j = getattr(p, "is_junction", None)
+    if callable(is_j):
+        try:
+            if is_j():
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(p)
+        attrs = getattr(st, "st_file_attributes", 0)
+        return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    except OSError:
+        return False
+
+
+def run_setup(
+    cfg: BridgeConfig,
+    *,
+    enable_ista_programming: bool | None = None,
+    interface_mode: str | None = None,
+    link_data_swi: bool = False,
+) -> dict[str, Any]:
+    """Idempotent configuration helper for ISTA/E-Sys paths and MCP data folders."""
+    # Validate all inputs BEFORE performing any filesystem or registry mutation (#248)!
+    im_clean: str | None = None
+    if interface_mode is not None:
+        im_clean = interface_mode.strip().upper()
+        if im_clean not in ("ENET", "ICOM", "DCAN"):
+            return {"ok": False, "error": f"Invalid interface_mode '{interface_mode}'. Must be ENET, ICOM, or DCAN.", "actions": []}
+
+    actions: list[str] = []
+    cfg.ensure_data_dirs()
+    actions.append(f"Ensured data directories under {cfg.paths.data_dir}")
+
+    if link_data_swi:
+        if not cfg.paths.psdzdata_dir.is_dir():
+            return {
+                "ok": False,
+                "error": f"Cannot create data_swi junction: PSdZData directory '{cfg.paths.psdzdata_dir}' does not exist or is not a directory.",
+                "actions": actions,
+            }
+        is_link = _is_windows_junction_or_link(cfg.paths.ista_data_swi)
+        if not cfg.paths.ista_data_swi.exists() and not is_link:
+            try:
+                cfg.paths.ista_data_swi.parent.mkdir(parents=True, exist_ok=True)
+                env = dict(os.environ)
+                env["_BMW_JUNC_SRC"] = str(cfg.paths.ista_data_swi.resolve())
+                env["_BMW_JUNC_DST"] = str(cfg.paths.psdz_home.resolve())
+                subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "New-Item -ItemType Junction -Path $env:_BMW_JUNC_SRC -Target $env:_BMW_JUNC_DST | Out-Null",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                # Post-write on-disk verification (#247)
+                if not (_is_windows_junction_or_link(cfg.paths.ista_data_swi) and cfg.paths.ista_data_swi.is_dir()):
+                    return {
+                        "ok": False,
+                        "error": f"PowerShell reported success, but data_swi junction was NOT created on disk at '{cfg.paths.ista_data_swi}'.",
+                        "actions": actions,
+                    }
+                actual_created = os.path.normcase(str(cfg.paths.ista_data_swi.resolve()))
+                expected_created = os.path.normcase(str(cfg.paths.psdz_home.resolve()))
+                if actual_created != expected_created:
+                    return {
+                        "ok": False,
+                        "error": f"Created data_swi junction points to '{actual_created}', expected '{expected_created}'.",
+                        "actions": actions,
+                    }
+                actions.append(f"Created NTFS junction {cfg.paths.ista_data_swi} -> {cfg.paths.psdz_home}")
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                return {"ok": False, "error": f"Failed creating data_swi junction: {e}", "actions": actions}
+        else:
+            if not is_link:
+                return {
+                    "ok": False,
+                    "error": f"Existing data_swi path '{cfg.paths.ista_data_swi}' is not a junction or symlink; refusing to assume it points to '{cfg.paths.psdz_home}'.",
+                    "actions": actions,
+                }
+            if not cfg.paths.ista_data_swi.exists():
+                return {
+                    "ok": False,
+                    "error": f"Existing data_swi link '{cfg.paths.ista_data_swi}' is broken/dangling; remove or repair it manually.",
+                    "actions": actions,
+                }
+            try:
+                actual_target = os.path.normcase(str(cfg.paths.ista_data_swi.resolve()))
+                expected_target = os.path.normcase(str(cfg.paths.psdz_home.resolve()))
+            except OSError as e:
+                return {"ok": False, "error": f"Failed resolving existing data_swi target: {e}", "actions": actions}
+            if actual_target != expected_target:
+                return {
+                    "ok": False,
+                    "error": f"Existing data_swi link '{cfg.paths.ista_data_swi}' points to '{actual_target}', expected '{expected_target}'.",
+                    "actions": actions,
+                }
+            actions.append(f"Verified existing data_swi link {cfg.paths.ista_data_swi} -> {cfg.paths.psdz_home}")
+
+    if enable_ista_programming is not None:
+        val = "true" if enable_ista_programming else "false"
+        psdz_rel = r"..\..\..\PSdZ\data_swi" if enable_ista_programming else r"..\..\..\PSdZ\data"
+        written_subkeys: list[str] = []
+        try:
+            for subkey in (r"SOFTWARE\BMWGroup\ISPI\Rheingold", r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold"):
+                with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, subkey) as k:
+                    winreg.SetValueEx(k, "BMW.Rheingold.Programming.Enabled", 0, winreg.REG_SZ, val)
+                    winreg.SetValueEx(k, "BMW.Rheingold.Programming.ExpertMode", 0, winreg.REG_SZ, val)
+                    winreg.SetValueEx(k, "BMW.Rheingold.ISTAGUI.enableENETprogramming", 0, winreg.REG_SZ, val)
+                    winreg.SetValueEx(k, "BMW.Rheingold.Programming.PsdzDataPath", 0, winreg.REG_SZ, psdz_rel)
+                written_subkeys.append(subkey)
+                actions.append(f"Updated HKLM\\{subkey} (programming={val}, PsdzDataPath={psdz_rel})")
+        except PermissionError:
+            return {
+                "ok": False,
+                "error": "Administrator privileges required to modify HKLM BMWGroup\\ISPI\\Rheingold registry keys.",
+                "partial_registry_writes": written_subkeys,
+                "actions": actions,
+            }
+        except OSError as e:
+            return {
+                "ok": False,
+                "error": f"Failed writing HKLM BMWGroup\\ISPI\\Rheingold registry keys: {e}",
+                "partial_registry_writes": written_subkeys,
+                "actions": actions,
+            }
+
+    if im_clean is not None:
+        vci_val = "ediabas" if im_clean == "DCAN" else "ivm"
+        try:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\BMWGroup\ISPI\Rheingold") as k:
+                winreg.SetValueEx(k, "TesterGUI.xVM_VCI_DefaultInterfaceType", 0, winreg.REG_SZ, vci_val)
+            actions.append(f"Set ISTA VCI default interface to '{vci_val}' ({im_clean})")
+        except OSError as e:
+            return {"ok": False, "error": f"Failed writing HKCU ISTA VCI interface setting: {e}", "actions": actions}
+
+    return {
+        "ok": True,
+        "actions": actions,
+        "doctor": run_doctor(cfg),
+    }

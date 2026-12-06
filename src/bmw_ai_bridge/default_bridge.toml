@@ -1,0 +1,40 @@
+[paths]
+esys_home = "C:\\EC-APPS\\E-Sys2510"
+psdz_home = "C:\\Data"
+ista_home = "D:\\BMW\\ISPI\\TRIC\\ISTA"
+ediabas_bin = "D:\\BMW\\ISPI\\TRIC\\ISTA\\Ediabas\\BIN"
+ediabas_ecu = "D:\\BMW\\ISPI\\TRIC\\ISTA\\Ecu"
+ista_sqlitedbs = "D:\\BMW\\ISPI\\TRIC\\ISTA\\SQLiteDBs"
+ista_testmodules = "D:\\BMW\\ISPI\\TRIC\\ISTA\\Testmodule"
+java_home = "C:\\EC-APPS\\E-Sys2510\\jre"
+data_dir = "./data"
+
+[workers]
+ista_dotnet_exe = "./workers/ista-dotnet/bin/Release/net481/BmwIstaBridge.exe"
+esys_java_classes = "./workers/esys-java/build"
+java_heap_mb = 2048
+
+[vehicle]
+default_interface = "ENET"
+default_enet_ip = ""
+default_language = "ENGB"
+
+[safety]
+min_voltage_coding_v = 12.2
+min_voltage_flash_v = 13.2
+require_engine_off = true
+protect_dme_address_hex = "12"
+protect_dme_addresses_hex = ["12", "13"]
+require_golden_backup = true
+backup_max_age_hours = 168
+default_dry_run = true
+require_measured_telemetry_for_live_writes = true
+telemetry_max_age_seconds = 15.0
+
+# Optional explicitly validated PSdZ environment identity (leave empty to use native E-Sys defaults)
+[psdz]
+dealer_id = ""
+plant_id = ""
+tester_serial = ""
+tester_usage_code = ""
+programming_use_case = ""

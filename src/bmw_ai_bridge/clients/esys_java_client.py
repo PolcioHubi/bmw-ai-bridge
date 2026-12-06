@@ -1,0 +1,463 @@
+from __future__ import annotations
+
+import atexit
+import json
+import queue
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, TextIO
+
+from ..config import BridgeConfig
+from ._worker_ipc import (
+    BusGuardMixin,
+    close_proc_streams,
+    make_unknown_state_result,
+    read_log_tail as _read_log_tail,
+    rotate_log_if_large as _rotate_log_if_large,
+    terminate_and_reap_process,
+)
+
+
+class EsysJavaWorkerClient(BusGuardMixin):
+    """Persistent stdio NDJSON client for our Java 11/21 PSdZ 4.62 worker (`EsysPsdzWorker`).
+
+    Features:
+      - Real wall-clock timeouts via dedicated stdout reader thread + Queue
+      - `_req_id` request/response correlation preventing desynchronization
+      - Automatic zombie reaping, log rotation, and single crash-recovery restart
+      - Complete E-Sys 25.10 classpath (`PsdZ`, `3rd-party`, `UUID`, `environment`, `xml`, `estcm`, `fs`, `odxchecker`)
+    """
+
+    def __init__(self, cfg: BridgeConfig) -> None:
+        self.cfg = cfg
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._stdout_q: queue.Queue[str | None] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._detach_ev: threading.Event | None = None
+        self._stderr_file: TextIO | None = None
+        self._stderr_log_path: Path = self.cfg.paths.audit_dir / "esys_java_worker.log"
+        self._detached_procs: list[tuple[subprocess.Popen[str], TextIO | None]] = []
+        self._pre_live_guard: Callable[[str, dict[str, Any]], None] | None = None
+        self._on_unresolved_hook: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
+        self._closed = False
+        atexit.register(self.close)
+
+    def _java_exe(self) -> Path:
+        bundled = self.cfg.paths.java_home / "bin" / "java.exe"
+        if bundled.exists():
+            return bundled
+        found = shutil.which("java")
+        if found:
+            return Path(found)
+        raise FileNotFoundError("Java runtime not found")
+
+    def _classpath(self) -> str:
+        lib = self.cfg.paths.esys_home / "lib"
+        parts = [
+            str(self.cfg.workers.esys_java_classes),
+            str(lib / "PsdZ" / "*"),
+            str(lib / "3rd-party" / "*"),
+            str(lib / "UUID" / "*"),
+            str(lib / "environment" / "*"),
+            str(lib / "xml" / "*"),
+            str(lib / "estcm" / "*"),
+            str(lib / "fs" / "*"),
+            str(lib / "odxchecker" / "*"),
+            str(lib / "odxchecker" / "odx201" / "lib" / "*"),
+            str(lib / "*"),
+        ]
+        for entry in parts:
+            if ";" in entry:
+                raise ValueError(
+                    f"Java classpath path contains ';' which breaks Windows JVM classpath splitting: {entry!r}"
+                )
+        return ";".join(parts)
+
+    @staticmethod
+    def _stdout_pump(pipe: Any, q: queue.Queue[str | None], detach_ev: threading.Event | None = None) -> None:
+        try:
+            for line in pipe:
+                if detach_ev is not None and detach_ev.is_set():
+                    continue  # Drain pipe without unbounded memory growth after worker detach
+                q.put(line)
+        except Exception:
+            pass
+        finally:
+            if detach_ev is None or not detach_ev.is_set():
+                q.put(None)
+
+    def detach_active_or_last_worker(self) -> tuple[int | None, str]:
+        """Thread-safely captures & detaches the active Java PSdZ worker (or returns the most recent live detached JVM PID)."""
+        with self._lock:
+            proc = self._proc
+            if proc is not None and proc.poll() is None and isinstance(getattr(proc, "pid", None), int):
+                pid = int(proc.pid)
+                self._cleanup_handles(kill_if_alive=False)
+                return pid, "java.exe"
+            for dp, _dsf in reversed(self._detached_procs):
+                if dp.poll() is None and isinstance(getattr(dp, "pid", None), int):
+                    return int(dp.pid), "java.exe"
+            return None, "java.exe"
+
+    def _cleanup_handles(self, *, kill_if_alive: bool = True) -> None:
+        proc = self._proc
+        reader = self._reader_thread
+        det_ev = self._detach_ev
+        stderr_f = self._stderr_file
+        self._proc = None
+        self._stdout_q = None
+        self._reader_thread = None
+        self._detach_ev = None
+        self._stderr_file = None
+        if det_ev is not None:
+            det_ev.set()
+
+        # Prune previously detached Java workers that have since exited cleanly
+        still_detached: list[tuple[subprocess.Popen[str], TextIO | None]] = []
+        for dp, dsf in self._detached_procs:
+            if dp.poll() is not None:
+                close_proc_streams(dp, dsf)
+            else:
+                still_detached.append((dp, dsf))
+        self._detached_procs = still_detached
+
+        if proc is not None:
+            proc_alive = proc.poll() is None
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            if kill_if_alive and proc_alive:
+                terminate_and_reap_process(proc)
+            elif not proc_alive:
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+            else:
+                # Detached live worker: retain handle + stderr_f so OS handles are reaped once it exits
+                self._detached_procs.append((proc, stderr_f))
+                return
+            if kill_if_alive or proc.poll() is not None:
+                if reader is not None and reader.is_alive():
+                    try:
+                        reader.join(timeout=1.0)
+                    except Exception:
+                        pass
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                except Exception:
+                    pass
+
+        if stderr_f is not None:
+            try:
+                stderr_f.close()
+            except Exception:
+                pass
+
+    def _ensure_started(self) -> tuple[subprocess.Popen[str], queue.Queue[str | None]]:
+        if self._closed:
+            self._closed = False
+            atexit.register(self.close)
+        if self._proc is not None and self._proc.poll() is None and self._stdout_q is not None:
+            return self._proc, self._stdout_q
+
+        self._cleanup_handles(kill_if_alive=True)
+        cls_file = self.cfg.workers.esys_java_classes / "EsysPsdzWorker.class"
+        if not cls_file.exists():
+            raise FileNotFoundError(
+                f"EsysPsdzWorker.class not compiled at {cls_file}. Compile workers/esys-java first."
+            )
+
+        java_exe = self._java_exe()
+        psdz_root = self.cfg.paths.psdz_home
+        self.cfg.paths.audit_dir.mkdir(parents=True, exist_ok=True)
+        self._stderr_log_path = self.cfg.paths.audit_dir / "esys_java_worker.log"
+        _rotate_log_if_large(self._stderr_log_path)
+
+        heap_mb = max(512, min(int(getattr(self.cfg.workers, "java_heap_mb", 2048) or 2048), 16384))
+        cmd = [
+            str(java_exe),
+            f"-Xmx{heap_mb}m",
+            "-XX:ThreadStackSize=1024",
+            "-cp",
+            self._classpath(),
+            "EsysPsdzWorker",
+            "--psdz-root",
+            str(psdz_root),
+            "--write-root",
+            str(self.cfg.paths.exports_dir),
+            "--write-root",
+            str(self.cfg.paths.backups_dir),
+            "--stdio",
+        ]
+        # Pass explicitly configured, validated PSdZ developer/environment identity ONLY when configured
+        psdz_id = getattr(self.cfg, "psdz", None)
+        if psdz_id is not None:
+            if psdz_id.dealer_id:
+                cmd += ["--dealer-id", psdz_id.dealer_id]
+            if psdz_id.plant_id:
+                cmd += ["--plant-id", psdz_id.plant_id]
+            if psdz_id.tester_serial:
+                cmd += ["--tester-serial", psdz_id.tester_serial]
+            if psdz_id.tester_usage_code:
+                cmd += ["--tester-usage-code", psdz_id.tester_usage_code]
+            if psdz_id.programming_use_case:
+                cmd += ["--programming-use-case", psdz_id.programming_use_case]
+        try:
+            self._stderr_file = self._stderr_log_path.open("a", encoding="utf-8", errors="replace")
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr_file,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                cwd=str(self.cfg.paths.esys_home / "lib" / "environment"),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            self._cleanup_handles(kill_if_alive=True)
+            raise
+        q: queue.Queue[str | None] = queue.Queue()
+        det_ev = threading.Event()
+        t = threading.Thread(target=self._stdout_pump, args=(proc.stdout, q, det_ev), daemon=True, name="esys-java-stdout")
+        t.start()
+        self._proc = proc
+        self._stdout_q = q
+        self._reader_thread = t
+        self._detach_ev = det_ev
+        return proc, q
+
+    def call(
+        self,
+        cmd: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout_s: float = 120.0,
+        mutating: bool = False,
+    ) -> dict[str, Any]:
+        is_live_cmd = mutating or cmd.startswith("live_") or (
+            cmd == "idr_tal" and str((params or {}).get("mode", "")).strip().lower().endswith("_live")
+        )
+        with self._lock:
+            if is_live_cmd and self._pre_live_guard is not None:
+                self._pre_live_guard(cmd, dict(params or {}))
+            res = self._call_unlocked(
+                cmd,
+                params,
+                timeout_s=timeout_s,
+                mutating=mutating,
+            )
+            if is_live_cmd and isinstance(res, dict) and self._is_unresolved_result(res):
+                if self._on_unresolved_hook is not None:
+                    self._on_unresolved_hook(cmd, dict(params or {}), res)
+            return res
+
+    def _call_unlocked(
+        self,
+        cmd: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout_s: float = 120.0,
+        mutating: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            is_live_cmd = mutating or cmd.startswith("live_") or (
+                cmd == "idr_tal" and str((params or {}).get("mode", "")).strip().lower().endswith("_live")
+            )
+            last_err: Exception | None = None
+            total_deadline = time.monotonic() + max(5.0, float(timeout_s))
+            for attempt in range(2):
+                proc, q = self._ensure_started()
+                if time.monotonic() >= total_deadline:
+                    raise TimeoutError(
+                        f"E-Sys Java worker startup exceeded timeout ({timeout_s}s) before sending '{cmd}'."
+                    )
+                assert proc.stdin is not None
+                req_id = uuid.uuid4().hex[:10]
+                worker_pid = getattr(proc, "pid", None)
+                # Resolve relative file/directory paths against Python CWD before sending to Java worker (whose CWD is E-Sys lib\environment)
+                norm_params = dict(params or {})
+                for pk in (
+                    "fa_file", "fa_file_a", "fa_file_b", "fa_file_for_cps", "fa_soll_file",
+                    "svt_file", "svt_ist_file", "svt_soll_file", "svt_file_a", "svt_file_b",
+                    "ncd_file", "ncd_file_a", "ncd_file_b", "out_ncd_file", "fwl_file",
+                    "tal_file", "tal_filter_file", "out_tal_file", "backup_dir", "out_dir", "out_file",
+                ):
+                    raw_pv = norm_params.get(pk)
+                    if isinstance(raw_pv, str) and raw_pv.strip():
+                        s_pv = raw_pv.strip()
+                        if not s_pv.replace("/", "\\").startswith("\\\\") and not Path(s_pv).is_absolute():
+                            try:
+                                norm_params[pk] = str(Path(s_pv).resolve())
+                            except OSError:
+                                pass
+                for pk in ("target", "caf"):
+                    raw_pv = norm_params.get(pk)
+                    if isinstance(raw_pv, str) and raw_pv.strip():
+                        s_pv = raw_pv.strip()
+                        if not s_pv.replace("/", "\\").startswith("\\\\") and not Path(s_pv).is_absolute():
+                            p_cand = Path(s_pv)
+                            if "/" in s_pv or "\\" in s_pv or p_cand.is_file():
+                                try:
+                                    norm_params[pk] = str(p_cand.resolve())
+                                except OSError:
+                                    pass
+                # Construct with `cmd` and `_req_id` last so params cannot overwrite them
+                payload = {**norm_params, "cmd": cmd, "_req_id": req_id}
+                try:
+                    proc.stdin.write(json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n")
+                    proc.stdin.flush()
+                except (BrokenPipeError, OSError) as e:
+                    last_err = e
+                    alive = proc.poll() is None
+                    self._cleanup_handles(kill_if_alive=not mutating)
+                    if mutating:
+                        return {
+                            "ok": False,
+                            "execution_state": "UNKNOWN",
+                            "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                            "process_left_running": alive,
+                            "pid": worker_pid,
+                            "process_name": "java.exe",
+                            "error": f"EsysPsdzWorker pipe failed during mutating '{cmd}': {e}. Execution state is UNKNOWN.",
+                        }
+                    if attempt == 0 and not is_live_cmd:
+                        continue
+                    raise RuntimeError(f"EsysPsdzWorker pipe failed during '{cmd}': {e}") from e
+
+                unmatched_err: dict[str, Any] | None = None
+                try:
+                    while True:
+                        remaining = total_deadline - time.monotonic()
+                        if remaining <= 0:
+                            err_tail = _read_log_tail(self._stderr_log_path, 2048)
+                            if mutating:
+                                # Detach without killing a live mutating PSdZ JVM operation
+                                self._cleanup_handles(kill_if_alive=False)
+                                return make_unknown_state_result(
+                                    (
+                                        f"EsysPsdzWorker timed out after {timeout_s:.1f}s during mutating '{cmd}' (req_id={req_id}). "
+                                        f"Worker was NOT terminated. Execution state is UNKNOWN. stderr={err_tail[-500:]}"
+                                    ),
+                                    process_name="java.exe",
+                                    pid=worker_pid,
+                                    timed_out=True,
+                                )
+                            self._cleanup_handles(kill_if_alive=True)
+                            if is_live_cmd and proc.poll() is None:
+                                # Live PSdZ JVM failed to terminate after timeout -> latch UNKNOWN so ENET session cannot collide
+                                return make_unknown_state_result(
+                                    (
+                                        f"EsysPsdzWorker timed out after {timeout_s:.1f}s during live '{cmd}' (req_id={req_id}) "
+                                        f"and JVM process (pid={worker_pid}) did not terminate cleanly; bus latched UNKNOWN. stderr={err_tail[-500:]}"
+                                    ),
+                                    process_name="java.exe",
+                                    pid=worker_pid,
+                                    timed_out=True,
+                                )
+                            raise TimeoutError(
+                                f"EsysPsdzWorker timed out after {timeout_s:.1f}s waiting for '{cmd}' (req_id={req_id}). stderr={err_tail[-800:]}"
+                            )
+                        try:
+                            line = q.get(timeout=min(remaining, 1.0))
+                        except queue.Empty:
+                            if proc.poll() is not None:
+                                # Briefly drain any final response already flushed before exit
+                                try:
+                                    line = q.get(timeout=0.2)
+                                except queue.Empty:
+                                    err_tail = _read_log_tail(self._stderr_log_path, 2048)
+                                    rc = proc.returncode
+                                    self._cleanup_handles(kill_if_alive=True)
+                                    if mutating:
+                                        return {
+                                            "ok": False,
+                                            "execution_state": "UNKNOWN",
+                                            "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                                            "process_left_running": False,
+                                            "pid": worker_pid,
+                                            "process_name": "java.exe",
+                                            "error": f"EsysPsdzWorker exited ({rc}) during mutating '{cmd}'. Execution state is UNKNOWN. stderr={err_tail[-500:]}",
+                                        }
+                                    if attempt == 0 and not is_live_cmd:
+                                        last_err = RuntimeError(f"EsysPsdzWorker exited ({rc}) during '{cmd}'. stderr={err_tail[-800:]}")
+                                        break
+                                    raise RuntimeError(f"EsysPsdzWorker exited ({rc}) during '{cmd}'. stderr={err_tail[-1000:]}")
+                            else:
+                                continue
+
+                        if line is None:
+                            err_tail = _read_log_tail(self._stderr_log_path, 2048)
+                            still_alive = proc.poll() is None
+                            self._cleanup_handles(kill_if_alive=not mutating)
+                            if not mutating and unmatched_err is not None:
+                                return unmatched_err
+                            if mutating:
+                                return {
+                                    "ok": False,
+                                    "execution_state": "UNKNOWN",
+                                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                                    "process_left_running": still_alive,
+                                    "pid": worker_pid,
+                                    "process_name": "java.exe",
+                                    "error": f"EsysPsdzWorker EOF during mutating '{cmd}'. Execution state is UNKNOWN. stderr={err_tail[-500:]}",
+                                }
+                            if attempt == 0 and not is_live_cmd:
+                                last_err = RuntimeError(f"EsysPsdzWorker EOF during '{cmd}'. stderr={err_tail[-800:]}")
+                                break  # retry once for offline commands
+                            raise RuntimeError(f"EsysPsdzWorker exited during '{cmd}'. stderr={err_tail[-1000:]}")
+
+                        s = line.strip()
+                        if not s.startswith("{"):
+                            continue
+                        try:
+                            msg = json.loads(s)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(msg, dict):
+                            continue
+                        resp_id = msg.get("_req_id")
+                        if resp_id == req_id:
+                            msg.pop("_req_id", None)
+                            return msg
+                        if resp_id is None and msg.get("ok") is False:
+                            # Record unmatched protocol/process error but keep reading in case the real
+                            # response for `req_id` is already queued behind it (#104).
+                            if unmatched_err is None:
+                                unmatched_err = msg
+                            continue
+                except BaseException as exc:
+                    if not isinstance(exc, (TimeoutError, RuntimeError)):
+                        self._cleanup_handles(kill_if_alive=not mutating)
+                    raise
+            raise RuntimeError(f"EsysPsdzWorker failed during '{cmd}': {last_err}")
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                try:
+                    atexit.unregister(self.close)
+                except Exception:
+                    pass
+            proc = self._proc
+            if proc is not None and proc.poll() is None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write('{"cmd":"quit"}\n')
+                        proc.stdin.flush()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    pass
+            self._cleanup_handles(kill_if_alive=True)

@@ -1,0 +1,948 @@
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from .arbiter import VehicleBusArbiter
+from .config import BridgeConfig
+
+# Tools that actively talk to the vehicle bus (ENET / ICOM / K+DCAN)
+LIVE_BUS_TOOLS: frozenset[str] = frozenset({
+    "vehicle_discover_enet",
+    "vehicle_connect",
+    "vehicle_snapshot_backup",
+    "vehicle_safety_preflight",
+    "vehicle_health_report",
+    "vehicle_pre_purchase_audit",
+    "esys_read_vcm",
+    "esys_fa_edit",
+    "esys_svt_tal_calculate",
+    "esys_coding_execute",
+    "esys_tal_execute",
+    "esys_fsc_swt",
+    "esys_ecu_advanced",
+    "esys_secure_diagnostics",
+    "ista_vehicle_test",
+    "ista_calculate_test_plan",
+    "ista_abl_session",
+    "ista_test_automation_workflow",
+    "ista_measures_plan",
+    "ediabas_run_job",
+    "ediabas_live_telemetry",
+    "ediabas_clear_faults",
+})
+
+# High-risk mutating tools whose live execution engages the Coding/Flash Shield
+HIGH_RISK_MUTATING_TOOLS: frozenset[str] = frozenset({
+    "esys_coding_execute",
+    "esys_tal_execute",
+    "esys_fsc_swt",
+    "esys_ecu_advanced",
+    "esys_secure_diagnostics",
+    "esys_fa_edit",
+    "esys_read_vcm",
+    "esys_svt_tal_calculate",
+    "ista_abl_session",
+    "ista_test_automation_workflow",
+    "ediabas_clear_faults",
+    "ediabas_run_job",
+})
+
+_MAX_LOG_BYTES = 1_500_000
+_KEEP_TAIL_LINES = 300
+
+
+def _short_val(val: Any, max_len: int = 64) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "tak" if val else "nie"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, list):
+        if not val:
+            return "[]"
+        head = ", ".join(str(x) for x in val[:4])
+        return f"[{head}{', ...' if len(val) > 4 else ''}]"
+    s = str(val).strip()
+    if len(s) > max_len:
+        return s[: max_len - 3] + "..."
+    return s
+
+
+def _sanitize_kwargs_preview(kwargs: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in kwargs.items():
+        if v in (None, "", [], {}):
+            continue
+        if k == "confirm_plan_hash" and isinstance(v, str) and len(v) > 12:
+            out[k] = v[:12] + "..."
+        elif isinstance(v, (str, int, float, bool)):
+            out[k] = v if not isinstance(v, str) or len(v) <= 120 else v[:117] + "..."
+        elif isinstance(v, list):
+            out[k] = f"[{len(v)} items]"
+        elif isinstance(v, dict):
+            out[k] = f"{{{len(v)} keys}}"
+    return out
+
+
+def narrate_mcp_event(
+    tool_name: str,
+    kwargs: dict[str, Any],
+    *,
+    stage: str = "start",
+    result: dict[str, Any] | None = None,
+    duration_ms: float | None = None,
+) -> dict[str, Any]:
+    """Deterministic Polish Mission-Control narrator for all 40 MCP tools (zero LLM tokens, zero latency)."""
+    t = (tool_name or "").strip()
+    kw = kwargs or {}
+    res = result if isinstance(result, dict) else {}
+
+    dry_run = kw.get("dry_run")
+    if t == "esys_read_vcm":
+        is_live_write = (dry_run is False) and str(kw.get("vcm_target") or "").strip().upper().startswith("WRITE_")
+    elif t == "esys_svt_tal_calculate":
+        is_live_write = (dry_run is False) and str(kw.get("idr_mode") or "").strip().lower() in ("backup_live", "restore_live")
+    else:
+        is_live_write = (t in HIGH_RISK_MUTATING_TOOLS) and (dry_run is False)
+    vin = str(kw.get("vin") or res.get("vin") or "").strip().upper()
+    raw_sgbd_list = kw.get("sgbd_list")
+    sgbd_list_str = ",".join(str(x).strip() for x in raw_sgbd_list if str(x).strip()) if isinstance(raw_sgbd_list, list) else str(raw_sgbd_list or "").strip()
+    ecu = str(kw.get("sgbd") or kw.get("ecu") or kw.get("ecu_addr_hex") or kw.get("ecu_diag_hex") or sgbd_list_str or kw.get("caf_id") or "").strip()
+
+    phase = "SYSTEM"
+    badge = "READ"
+    severity = "info"
+    title_pl = f"AI wywołuje narzędzie {t}"
+    detail_pl = ""
+    auto_follow: dict[str, Any] | None = None
+
+    if t in ("bridge_doctor", "bridge_setup"):
+        phase = "SYSTEM"
+        title_pl = "Sprawdzanie kondycji mostka (E-Sys, PSdZData, ISTA+, EDIABAS)"
+        detail_pl = "Weryfikacja workerów, baz SQLite i konfiguracji interfejsu."
+    elif t == "vehicle_discover_enet":
+        phase = "CONNECT"
+        title_pl = "Wykrywanie interfejsu i pojazdu w sieci (ENET / ICOM / K+DCAN)"
+        detail_pl = "Skanowanie bramy ZGW/BDC i dostępnych portów diagnostycznych."
+    elif t == "vehicle_connect":
+        phase = "CONNECT"
+        title_pl = f"Łączenie z autem i odczyt telemetrii bazowej{f' ({vin})' if vin else ''}"
+        detail_pl = "Odczyt VIN, napięcia akumulatora KL30, obrotów silnika i prędkości."
+    elif t == "vehicle_safety_preflight":
+        phase = "SAFETY"
+        badge = "SAFETY"
+        title_pl = f"Weryfikacja warunków bezpieczeństwa (SafetyGate){f' dla {vin}' if vin else ''}"
+        detail_pl = "Sprawdzanie KL30, RPM=0, prędkości 0 km/h, backupu i ochrony DME."
+    elif t in ("vehicle_health_report", "vehicle_pre_purchase_audit"):
+        phase = "DIAGNOSIS"
+        title_pl = "Pełny skan zdrowia ECU i pamięci błędów DTC" if t == "vehicle_health_report" else "Audyt przedzakupowy pojazdu (DTC, przebiegi ECU, EDR/ACSM)"
+        detail_pl = "Odpytywanie sterowników i korelacja błędów z bazą ISTA+."
+        if stage == "end" and res.get("ok"):
+            raw_dtcs = McpUiEventBus._extract_snapshot_dtcs(res)
+            raw_ecus = res.get("ecus") or []
+            auto_follow = {
+                "type": "health_report",
+                "title": "Raport zdrowia pojazdu",
+                "vin": vin,
+                "export_path": res.get("export_json_path") or res.get("export_md_path") or res.get("export_path") or "",
+                "summary": {
+                    "dtc_count": (
+                        res.get("total_dtcs")
+                        if res.get("total_dtcs") is not None
+                        else (res.get("dtc_count") if res.get("dtc_count") is not None else len(raw_dtcs))
+                    ),
+                    "ecus_scanned": (
+                        res.get("responding_ecus")
+                        if res.get("responding_ecus") is not None
+                        else (res.get("ecus_scanned") if res.get("ecus_scanned") is not None else len(raw_ecus))
+                    ),
+                    "voltage_v": res.get("voltage_v"),
+                    "rpm": res.get("rpm"),
+                },
+                "dtcs": raw_dtcs[:40],
+                "ecus": raw_ecus[:40],
+            }
+    elif t in ("vehicle_snapshot_backup", "vehicle_backups_manage"):
+        phase = "BACKUP"
+        badge = "BACKUP"
+        title_pl = "Tworzenie kopii zapasowej pojazdu (FA, SVT, NCD, FSC, DTC)" if t == "vehicle_snapshot_backup" else "Przegląd i weryfikacja integralności kopii zapasowych"
+        detail_pl = f"Archiwizacja / kontrola SHA-256{f' dla VIN {vin}' if vin else ''}."
+    elif t == "ista_fault_lookup":
+        phase = "ISTA_RESEARCH"
+        fc = str(kw.get("fault_code") or kw.get("fault_hex") or "").strip().upper()
+        title_pl = f"Analiza błędu DTC {fc or '(zapytanie)'} w bazie ISTA+ 4.62"
+        detail_pl = "Wyszukiwanie opisu usterki, możliwych przyczyn i powiązanych dokumentów naprawczych."
+        if fc:
+            auto_follow = {"type": "fault", "fault_hex": fc, "title": f"ISTA+ DTC {fc}"}
+    elif t == "ista_get_document":
+        phase = "ISTA_RESEARCH"
+        doc_id = str(kw.get("doc_id") or "").strip()
+        title_pl = f"Otwieranie dokumentu naprawczego ISTA+ ({doc_id or 'doc'})"
+        detail_pl = "Ładowanie instrukcji krok-po-kroku, procedur serwisowych i grafik."
+        if doc_id:
+            auto_follow = {"type": "document", "doc_id": doc_id, "title": f"Dokument ISTA+ {doc_id}"}
+    elif t == "ista_wiring_diagram":
+        phase = "ISTA_RESEARCH"
+        w_ref = str(kw.get("export_stream_id") or kw.get("query") or "").strip()
+        title_pl = f"Analiza schematu elektrycznego SSP ({w_ref or 'szukanie'})"
+        detail_pl = "Przegląd pinoutów, połączeń magistrali i schematu SVG."
+        if kw.get("export_stream_id") is not None:
+            sid_str = str(kw["export_stream_id"]).strip()
+            auto_follow = {"type": "wiring", "stream_id": sid_str, "title": f"Schemat SSP stream {sid_str}"}
+        elif stage == "end" and res.get("ok"):
+            top_doc = ""
+            top_matches = res.get("matches") or res.get("results") or []
+            if isinstance(top_matches, list) and top_matches and isinstance(top_matches[0], dict):
+                top_doc = str(top_matches[0].get("doc_id") or top_matches[0].get("id") or "").strip()
+            if top_doc:
+                auto_follow = {"type": "wiring", "doc_id": top_doc, "title": f"Schemat SSP {top_doc}"}
+            elif w_ref:
+                auto_follow = {"type": "wiring", "query": w_ref, "title": f"Schemat SSP ({w_ref})"}
+        elif w_ref:
+            auto_follow = {"type": "wiring", "query": w_ref, "title": f"Schemat SSP ({w_ref})"}
+    elif t in ("ista_search_documents", "ista_component_lookup", "ista_torques_and_specs", "ista_vin_decode"):
+        phase = "ISTA_RESEARCH"
+        q = _short_val(kw.get("query") or kw.get("component_id") or kw.get("doc_id") or kw.get("vin") or "")
+        labels = {
+            "ista_search_documents": f"Przeszukiwanie bazy dokumentów ISTA+ («{q}»)",
+            "ista_component_lookup": f"Analiza komponentu / pinoutu ISTA+ ({q})",
+            "ista_torques_and_specs": f"Sprawdzanie momentów dokręcania i płynów ({q})",
+            "ista_vin_decode": f"Dekodowanie VIN offline ({q})",
+        }
+        title_pl = labels[t]
+        detail_pl = "Zapytanie do lokalnej bazy ISTA+ SQLite (zero ruchu na aucie)."
+        if t == "ista_component_lookup" and str(kw.get("mode") or "").strip().lower() == "inspect_svg" and kw.get("doc_id"):
+            did_str = str(kw["doc_id"]).strip()
+            auto_follow = {"type": "wiring", "doc_id": did_str, "title": f"Schemat SSP {did_str}"}
+    elif t in ("ista_vehicle_test", "ista_calculate_test_plan", "ista_measures_plan", "ista_service_functions_list"):
+        phase = "DIAGNOSIS"
+        title_pl = {
+            "ista_vehicle_test": "Test pojazdu ISTA+ (identyfikacja i odczyt błędów)",
+            "ista_calculate_test_plan": "Obliczanie planu testów ISTA+ dla wykrytych usterek",
+            "ista_measures_plan": "Analiza planu działań (Measures Plan / SVT)",
+            "ista_service_functions_list": "Przegląd katalogu procedur serwisowych i ABL",
+        }[t]
+        detail_pl = "Diagnostyka ekspercka ISTA+."
+    elif t in ("ista_abl_session", "ista_test_automation_workflow"):
+        act = str(kw.get("workflow") or kw.get("mode") or kw.get("action") or "workflow").strip()
+        if is_live_write:
+            phase = "SERVICE_LIVE"
+            badge = "LIVE WRITE"
+            severity = "warning"
+            title_pl = f"Wykonanie procedury serwisowej ISTA/ABL na żywo ({act})"
+            detail_pl = "Aktywna komunikacja serwisowa — nie przerywaj zasilania ani połączenia."
+        else:
+            phase = "DIAGNOSIS"
+            badge = "DRY-RUN" if dry_run is True else "READ"
+            title_pl = f"Przygotowanie / podgląd procedury ISTA ({act})"
+            detail_pl = "Tryb analizy lub symulacji (bez mutacji pojazdu)."
+    elif t == "esys_cafd_inspect_search":
+        mode = str(kw.get("mode") or "search").strip().lower()
+        q = _short_val(kw.get("query") or kw.get("caf_id") or "")
+        if mode in ("save_name", "delete_name"):
+            phase = "REVERSE_ENG"
+            badge = "RE / OCM"
+            title_pl = f"Zapisywanie odkrytej nazwy CAFD w OpenCAFDMap ({kw.get('caf_id') or ''})"
+            detail_pl = "Aktualizacja lokalnej bazy reverse-engineering my_names.tsv."
+        else:
+            phase = "CODING_RESEARCH"
+            badge = "E-SYS"
+            title_pl = f"Dekodowanie i przeszukiwanie CAFD przez OpenCAFDMap ({q})"
+            detail_pl = "Rozwiązywanie skróconych nazw ('.') i mapowanie opcji FDL offline."
+    elif t == "esys_fdl_patch_ncd":
+        phase = "CODING_PREP"
+        badge = "FDL / CHEAT"
+        if kw.get("search_cheatsheets"):
+            title_pl = f"Przeszukiwanie Cheat Sheetów FDL («{_short_val(kw.get('search_cheatsheets'))}»)"
+            detail_pl = "Dopasowywanie gotowych kodowań z 23 plików XML."
+        elif kw.get("save_cheatsheet"):
+            title_pl = "Zapisywanie zweryfikowanego kodu FDL (+ [UNDO]) do Cheat Sheet XML"
+            detail_pl = "Tworzenie trwałego przepisu kodowania zweryfikowanego przez PSdZ."
+        else:
+            title_pl = f"Patchowanie pliku NCD offline ({ecu or 'CAFD'})"
+            detail_pl = "Podgląd / generowanie zmodyfikowanego pliku NCD bez zapisu do auta."
+    elif t in ("esys_diff_compare", "esys_coding_plan_diff", "esys_kis_explorer"):
+        phase = "CODING_PREP"
+        badge = "DIFF / E-SYS"
+        title_pl = {
+            "esys_diff_compare": f"Porównywanie zmian przed/po ({kw.get('mode') or 'diff'})",
+            "esys_coding_plan_diff": "Obliczanie różnic planu kodowania (VO/FA vs aktualne NCD)",
+            "esys_kis_explorer": "Analiza bazy PSdZ KIS / I-Level / SWE",
+        }[t]
+        detail_pl = "Analiza offline plików E-Sys."
+        if t == "esys_diff_compare" and stage == "end" and res.get("ok"):
+            raw_diffs = res.get("diffs") or res.get("differences") or []
+            auto_follow = {
+                "type": "diff",
+                "title": f"Porównanie {kw.get('mode') or 'NCD/SVT'}",
+                "mode": kw.get("mode") or "",
+                "diff_count": res.get("diff_count") if res.get("diff_count") is not None else len(raw_diffs),
+                "differences": raw_diffs[:50],
+                "export_path": res.get("export_path") or "",
+            }
+    elif t == "esys_coding_execute":
+        if dry_run is False:
+            phase = "CODING_LIVE"
+            badge = "LIVE CODING"
+            severity = "warning"
+            title_pl = f"⚡ KODOWANIE ECU NA ŻYWO ({ecu or kw.get('coding_type') or 'NCD'})"
+            detail_pl = "Trwa zapis kodowania przez E-Sys — NIE wyłączaj zapłonu i NIE dotykaj kabla!"
+        else:
+            phase = "CODING_SIM"
+            badge = "DRY-RUN"
+            title_pl = f"Symulacja planu kodowania E-Sys ({ecu or kw.get('coding_type') or 'NCD'})"
+            detail_pl = "Sprawdzanie SafetyGate i rejestracja jednorazowego plan_hash (bez zapisu)."
+    elif t == "esys_tal_execute":
+        if dry_run is False:
+            phase = "FLASH_LIVE"
+            badge = "LIVE FLASH"
+            severity = "danger"
+            title_pl = "🔥 PROGRAMOWANIE / FLASH ECU (TAL) NA ŻYWO"
+            detail_pl = "Krytyczna operacja flashowania — wymagany zasilacz podtrzymujący i bezwzględny spokój na magistrali!"
+        else:
+            phase = "FLASH_SIM"
+            badge = "DRY-RUN"
+            title_pl = "Symulacja i weryfikacja planu flashowania TAL"
+            detail_pl = "Kontrola ochrony DME, napięcia, prędkości i sum kontrolnych TAL."
+    elif t in ("esys_read_vcm", "esys_fa_edit", "esys_svt_tal_calculate", "esys_fsc_swt", "esys_ecu_advanced", "esys_secure_diagnostics"):
+        phase = "CODING_LIVE" if is_live_write else "CODING_PREP"
+        badge = "LIVE WRITE" if is_live_write else ("DRY-RUN" if dry_run is True else "E-SYS")
+        if is_live_write:
+            severity = "warning"
+        labels_e = {
+            "esys_read_vcm": f"Odczyt / operacja VCM ({kw.get('vcm_target') or 'FA/SVT'})",
+            "esys_fa_edit": "Analiza / edycja zamówienia pojazdu FA (VO)",
+            "esys_svt_tal_calculate": f"Przetwarzanie SVT / obliczanie TAL ({kw.get('svt_action') or 'calculate'})",
+            "esys_fsc_swt": f"Obsługa certyfikatów FSC / SWT ({kw.get('action') or 'status'})",
+            "esys_ecu_advanced": f"Zaawansowana komenda E-Sys ({kw.get('batch_command') or 'batch'})",
+            "esys_secure_diagnostics": f"Diagnostyka Secure Feature Activation / SFA ({kw.get('action') or 'status'})",
+        }
+        title_pl = labels_e[t]
+        detail_pl = "Operacja E-Sys / PSdZData."
+    elif t == "ediabas_live_telemetry":
+        phase = "TELEMETRY"
+        badge = "TELEMETRY"
+        title_pl = f"Odczyt telemetrii live EDIABAS ({kw.get('preset') or ecu or 'multi'})"
+        detail_pl = "Zbieranie parametrów pracy sterowników (wyniki trafiają prosto do kokpitu)."
+    elif t == "ediabas_run_job":
+        job = str(kw.get("job") or "").strip().upper()
+        phase = "SERVICE_LIVE" if is_live_write else "DIAGNOSIS"
+        badge = "LIVE WRITE" if is_live_write else ("DRY-RUN" if dry_run is True else "EDIABAS")
+        if is_live_write:
+            severity = "warning"
+        title_pl = f"Zapytanie EDIABAS {ecu or 'ECU'}.{job or 'JOB'}"
+        detail_pl = "Bezpośrednia komunikacja diagnostyczna przez BmwIstaBridge."
+    elif t == "ediabas_clear_faults":
+        phase = "SERVICE_LIVE" if is_live_write else "DIAGNOSIS"
+        badge = "CLEAR DTC" if is_live_write else "DRY-RUN"
+        severity = "warning" if is_live_write else "info"
+        title_pl = f"Kasowanie pamięci błędów DTC ({ecu or 'ECU'})" if is_live_write else "Plan kasowania pamięci błędów (podgląd)"
+        detail_pl = "Operacja chroniona przez SafetyGate i plan_hash."
+    elif t in ("ediabas_sgbd_catalog", "ediabas_sgbd_inspect_deep"):
+        phase = "ISTA_RESEARCH"
+        badge = "SGBD"
+        title_pl = f"Inspekcja plików PRG/GRP EDIABAS ({_short_val(kw.get('sgbd') or kw.get('query') or '')})"
+        detail_pl = "Przegląd dostępnych jobów i parametrów SGBD offline."
+
+    # Stage & outcome overrides
+    if stage == "end" and res:
+        if res.get("bus_latched_unresolved"):
+            severity = "danger"
+            badge = "BUS LATCHED"
+            title_pl = f"⛔ ZATRZYMANIE: {title_pl} — nieznany stan operacji!"
+            detail_pl = str(res.get("error") or "Magistrala została trwale zablokowana do czasu weryfikacji operatora.")
+        elif res.get("blocked_by_safety") or res.get("error_code") == "ERR_SAFETY_BLOCKED":
+            severity = "warning"
+            badge = "SAFETY BLOCKED"
+            detail_pl = f"SafetyGate zatrzymał operację: {_short_val(res.get('error') or 'niespełnione warunki bezpieczeństwa', 160)}"
+        elif res.get("ok") is False:
+            severity = "danger"
+            badge = str(res.get("error_code") or "ERROR")
+            detail_pl = _short_val(res.get("error") or "Operacja zakończyła się błędem.", 180)
+        else:
+            severity = "success" if not is_live_write else "success"
+            if res.get("plan_registered") and res.get("plan_hash"):
+                badge = "PLAN READY"
+                detail_pl = f"Zarejestrowano plan_hash {str(res['plan_hash'])[:12]}… (gotowy do zatwierdzenia)."
+            elif duration_ms is not None:
+                detail_pl = f"{detail_pl} ({int(duration_ms)} ms)".strip()
+
+    return {
+        "phase": phase,
+        "badge": badge,
+        "severity": severity,
+        "title_pl": title_pl,
+        "detail_pl": detail_pl,
+        "target_ecu": ecu,
+        "vin": vin,
+        "auto_follow": auto_follow,
+    }
+
+
+class McpUiEventBus:
+    """Thread-safe, fail-silent event bus shared between the MCP server and the Zero-Write Cockpit UI."""
+
+    def __init__(self, audit_dir: Path, *, cooldown_s: float = 12.0) -> None:
+        self.audit_dir = Path(audit_dir)
+        self.events_file = self.audit_dir / "mcp_live_events.jsonl"
+        self.state_file = self.audit_dir / "ai_live_state.json"
+        self.cooldown_s = float(cooldown_s)
+        self._lock = threading.RLock()
+        self._inflight: dict[str, dict[str, Any]] = {}
+        self._tool_call_count = 0
+        self._last_auto_follow: dict[str, Any] | None = None
+        self._last_health_snapshot: dict[str, Any] | None = None
+        self._last_health_attempt: dict[str, Any] | None = None
+        self._last_telemetry_snapshot: dict[str, Any] | None = None
+        self._pending_plan_hash_prefix = ""
+        self._pending_plan_until = 0.0
+        self._pending_plan_tool = ""
+        self._cooldown_until = 0.0
+
+    def _ensure_dir(self) -> None:
+        self.audit_dir.mkdir(parents=True, exist_ok=True)
+
+    def _append_jsonl(self, rec: dict[str, Any]) -> None:
+        self._ensure_dir()
+        line = json.dumps(rec, ensure_ascii=False, default=str) + "\n"
+        with self._state_file_lock():
+            with self.events_file.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+            try:
+                if self.events_file.stat().st_size > _MAX_LOG_BYTES:
+                    lines = self.events_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                    trimmed = "\n".join(lines[-_KEEP_TAIL_LINES:]) + "\n"
+                    tmp = self.events_file.with_suffix(f".{os.getpid()}.{threading.get_ident()}.jsonl.tmp")
+                    tmp.write_text(trimmed, encoding="utf-8")
+                    os.replace(tmp, self.events_file)
+            except Exception:
+                pass
+
+    @classmethod
+    def _build_health_snapshot(cls, report: dict[str, Any], *, tool_name: str, now: float, vin_fallback: str = "") -> dict[str, Any]:
+        snap_dtcs = cls._extract_snapshot_dtcs(report)
+        all_ecus = report.get("ecus") or []
+        if not isinstance(all_ecus, list):
+            all_ecus = []
+        fault_ecu_ids = sorted({
+            str(d.get("sgbd") or d.get("ecu") or d.get("group") or "").strip().upper()
+            for d in snap_dtcs
+            if isinstance(d, dict) and str(d.get("sgbd") or d.get("ecu") or d.get("group") or "").strip()
+        })
+        return {
+            "ts": now,
+            "tool": tool_name,
+            "vin": report.get("vin") or vin_fallback or "",
+            "voltage_v": report.get("voltage_v"),
+            "rpm": report.get("rpm"),
+            "historical": False,
+            "total_dtcs": len(snap_dtcs),
+            "total_ecus": len(all_ecus),
+            "dtcs_truncated": len(snap_dtcs) > 60,
+            "ecus_truncated": len(all_ecus) > 60,
+            "fault_ecu_ids": fault_ecu_ids,
+            "dtcs": snap_dtcs[:60],
+            "ecus": all_ecus[:60],
+            "export_path": report.get("export_json_path") or report.get("export_md_path") or report.get("export_path") or "",
+        }
+
+    def _record_health_unlocked(
+        self,
+        report: dict[str, Any],
+        *,
+        tool_name: str,
+        now: float,
+        vin_fallback: str = "",
+        fail_vin_fallback: str = "",
+        respect_truncated: bool = False,
+    ) -> None:
+        """Single Source of Truth for updating `_last_health_attempt` and `_last_health_snapshot` under `self._lock`."""
+        self._last_health_attempt = {
+            "ts": now,
+            "tool": tool_name,
+            "ok": bool(report.get("ok")),
+            "vin": report.get("vin") or vin_fallback or "",
+            "error": str(report.get("error") or report.get("error_code") or ""),
+        }
+        if report.get("ok"):
+            if not (respect_truncated and report.get("truncated")):
+                self._last_health_snapshot = self._build_health_snapshot(
+                    report,
+                    tool_name=tool_name,
+                    now=now,
+                    vin_fallback=vin_fallback,
+                )
+        elif self._last_health_snapshot is not None:
+            snap_vin = str(self._last_health_snapshot.get("vin") or "").strip().upper()
+            fail_vin = str(report.get("vin") or fail_vin_fallback or vin_fallback or "").strip().upper()
+            if (not snap_vin) or (not fail_vin) or (snap_vin == fail_vin):
+                self._last_health_snapshot = {
+                    **self._last_health_snapshot,
+                    "historical": True,
+                    "superseded_by_failed_attempt_ts": now,
+                }
+
+    def _build_live_state_payload(
+        self,
+        *,
+        ai_active: bool,
+        ai_live_bus_active: bool,
+        ai_active_until: float,
+        current_tool: str,
+        narr: dict[str, Any],
+        now: float,
+    ) -> dict[str, Any]:
+        """Single Source of Truth for the persisted live-state JSON payload written on tool start/end."""
+        pending_active = now < self._pending_plan_until
+        return {
+            "ai_active": ai_active,
+            "ai_live_bus_active": ai_live_bus_active,
+            "ai_active_until": ai_active_until,
+            "current_tool": current_tool,
+            "current_phase": narr["phase"],
+            "badge": narr["badge"],
+            "severity": narr["severity"],
+            "narration_pl": narr["title_pl"],
+            "detail_pl": narr["detail_pl"],
+            "target_ecu": narr["target_ecu"],
+            "vin": narr["vin"],
+            "inflight_count": len(self._inflight),
+            "tool_call_count": self._tool_call_count,
+            "pending_plan_hash_prefix": self._pending_plan_hash_prefix if pending_active else "",
+            "pending_plan_until": self._pending_plan_until if pending_active else 0.0,
+            "pending_plan_tool": self._pending_plan_tool if pending_active else "",
+            "last_auto_follow": self._last_auto_follow,
+            "last_health_snapshot": self._last_health_snapshot,
+            "last_health_attempt": self._last_health_attempt,
+            "last_telemetry_snapshot": self._last_telemetry_snapshot,
+            "last_event_ts": now,
+            "mcp_pid": os.getpid(),
+        }
+
+    def record_health_snapshot(self, report: dict[str, Any], *, tool_name: str = "vehicle_health_report") -> None:
+        """Records full untruncated health/audit snapshot before MCP json_bounded truncation (#57, #142, #143)."""
+        if not isinstance(report, dict):
+            return
+        now = time.time()
+        with self._lock:
+            self._record_health_unlocked(report, tool_name=tool_name, now=now)
+
+    @staticmethod
+    def _extract_snapshot_dtcs(parsed: dict[str, Any]) -> list[dict[str, Any]]:
+        raw = parsed.get("faults_summary") or parsed.get("dtcs")
+        if isinstance(raw, list):
+            return raw
+        by_ecu = parsed.get("dtc_codes_by_ecu")
+        if isinstance(by_ecu, dict):
+            flat: list[dict[str, Any]] = []
+            for ecu_k, codes in by_ecu.items():
+                if isinstance(codes, list):
+                    for c in codes:
+                        flat.append({"sgbd": str(ecu_k), "fault_hex": str(c)})
+            return flat
+        return []
+
+    @contextmanager
+    def _state_file_lock(self) -> Any:
+        lock_path = self.state_file.with_suffix(".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                if fh.tell() == 0:
+                    fh.write(b"\x00")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                getattr(fcntl, "flock")(fh.fileno(), getattr(fcntl, "LOCK_EX"))
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    getattr(fcntl, "flock")(fh.fileno(), getattr(fcntl, "LOCK_UN"))
+            except Exception:
+                pass
+            fh.close()
+
+    def _write_state(self, state: dict[str, Any]) -> None:
+        self._ensure_dir()
+        with self._state_file_lock():
+            now = time.time()
+            my_pid = str(os.getpid())
+            existing: dict[str, Any] = {}
+            try:
+                if self.state_file.is_file():
+                    loaded = json.loads(self.state_file.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded, dict):
+                        existing = loaded
+            except Exception:
+                existing = {}
+
+            # Merge per-PID active operations so one MCP process finishing never hides another MCP's active op (#53, #186)
+            raw_by_pid = existing.get("active_by_pid")
+            active_by_pid: dict[str, dict[str, Any]] = dict(raw_by_pid) if isinstance(raw_by_pid, dict) else {}
+            # Prune stale entries (> 10 min old)
+            for pid_k in list(active_by_pid.keys()):
+                ent = active_by_pid.get(pid_k)
+                if not isinstance(ent, dict) or (now - float(ent.get("ts") or 0.0)) > 600.0:
+                    active_by_pid.pop(pid_k, None)
+            if state.get("ai_active"):
+                active_by_pid[my_pid] = {
+                    "ai_active": True,
+                    "ai_live_bus_active": bool(state.get("ai_live_bus_active")),
+                    "inflight_count": int(state.get("inflight_count") or 1),
+                    "current_tool": str(state.get("current_tool") or ""),
+                    "ts": now,
+                }
+            else:
+                active_by_pid.pop(my_pid, None)
+
+            merged = dict(state)
+            # Preserve prior persisted snapshots and monotonic tool_call_count when a new observer starts (#331)
+            for keep_k in ("last_auto_follow", "last_health_snapshot", "last_health_attempt", "last_telemetry_snapshot"):
+                if merged.get(keep_k) is None and existing.get(keep_k) is not None:
+                    merged[keep_k] = existing[keep_k]
+            prev_cnt = int(existing.get("tool_call_count") or 0)
+            cur_cnt = int(merged.get("tool_call_count") or 0)
+            if prev_cnt > cur_cnt:
+                merged["tool_call_count"] = prev_cnt + (1 if not state.get("ai_active") else 0)
+            merged["active_by_pid"] = active_by_pid
+            if active_by_pid:
+                merged["ai_active"] = True
+                merged["ai_live_bus_active"] = any(bool(v.get("ai_live_bus_active")) for v in active_by_pid.values())
+                merged["inflight_count"] = sum(int(v.get("inflight_count") or 0) for v in active_by_pid.values())
+                if my_pid not in active_by_pid:
+                    other = next(iter(active_by_pid.values()))
+                    merged["current_tool"] = other.get("current_tool") or merged.get("current_tool") or ""
+
+            tmp = self.state_file.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            os.replace(tmp, self.state_file)
+
+    def on_tool_start(self, tool_name: str, kwargs: dict[str, Any]) -> str:
+        call_id = uuid.uuid4().hex[:12]
+        now = time.time()
+        try:
+            narr = narrate_mcp_event(tool_name, kwargs, stage="start")
+            is_live_bus = tool_name in LIVE_BUS_TOOLS
+            with self._lock:
+                self._inflight[call_id] = {
+                    "tool": tool_name,
+                    "ts_start": now,
+                    "ts_mono_start": time.monotonic(),
+                    "is_live_bus": is_live_bus,
+                    "kwargs_preview": _sanitize_kwargs_preview(kwargs),
+                }
+                rec = {
+                    "id": call_id,
+                    "ts": now,
+                    "stage": "start",
+                    "tool": tool_name,
+                    "is_live_bus": is_live_bus,
+                    "kwargs": _sanitize_kwargs_preview(kwargs),
+                    **{k: v for k, v in narr.items() if k != "auto_follow"},
+                }
+                try:
+                    self._append_jsonl(rec)
+                except Exception:
+                    pass
+                if narr.get("auto_follow"):
+                    self._last_auto_follow = {"ts": now, **narr["auto_follow"]}
+                live_inflight = any(x.get("is_live_bus") for x in self._inflight.values())
+                if is_live_bus or live_inflight:
+                    self._cooldown_until = max(self._cooldown_until, now + self.cooldown_s)
+                self._write_state(
+                    self._build_live_state_payload(
+                        ai_active=True,
+                        ai_live_bus_active=live_inflight,
+                        ai_active_until=max(self._cooldown_until, now + 3.0),
+                        current_tool=tool_name,
+                        narr=narr,
+                        now=now,
+                    )
+                )
+        except Exception:
+            pass
+        return call_id
+
+    def on_tool_end(self, call_id: str, tool_name: str, kwargs: dict[str, Any], raw_result: Any) -> None:
+        now = time.time()
+        try:
+            parsed: dict[str, Any] = {}
+            if isinstance(raw_result, dict):
+                parsed = raw_result
+            elif isinstance(raw_result, str) and raw_result.lstrip().startswith("{"):
+                try:
+                    tmp_p = json.loads(raw_result)
+                    if isinstance(tmp_p, dict):
+                        parsed = tmp_p
+                except Exception:
+                    parsed = {}
+
+            with self._lock:
+                meta = self._inflight.pop(call_id, None)
+                if meta and "ts_mono_start" in meta:
+                    dur_ms = max(0.0, (time.monotonic() - float(meta["ts_mono_start"])) * 1000.0)
+                elif meta:
+                    dur_ms = max(0.0, (now - float(meta["ts_start"])) * 1000.0)
+                else:
+                    dur_ms = None
+                self._tool_call_count += 1
+
+                narr = narrate_mcp_event(tool_name, kwargs, stage="end", result=parsed, duration_ms=dur_ms)
+                is_live_bus = tool_name in LIVE_BUS_TOOLS
+
+                # Track pending plan_hash (engages Coding/Flash Shield in UI; honor full TTL & match plan_hash on clear, #48)
+                if parsed.get("plan_registered") and parsed.get("plan_hash"):
+                    ttl = float(parsed.get("plan_ttl_seconds") or 180.0)
+                    self._pending_plan_hash_prefix = str(parsed["plan_hash"])[:12]
+                    self._pending_plan_until = now + max(ttl, 30.0)
+                    self._pending_plan_tool = tool_name
+                elif kwargs.get("dry_run") is False and kwargs.get("confirm_plan_hash"):
+                    submitted_h = str(kwargs.get("confirm_plan_hash") or "").strip()
+                    matches_pending = bool(
+                        self._pending_plan_hash_prefix
+                        and submitted_h.startswith(self._pending_plan_hash_prefix)
+                    )
+                    if matches_pending and (parsed.get("ok") is True or not parsed.get("blocked_by_safety")):
+                        self._pending_plan_hash_prefix = ""
+                        self._pending_plan_until = 0.0
+                        self._pending_plan_tool = ""
+
+                if narr.get("auto_follow"):
+                    self._last_auto_follow = {"ts": now, **narr["auto_follow"]}
+
+                # Piggyback health / telemetry snapshots so UI updates with ZERO extra bus traffic!
+                # Do NOT overwrite a full untruncated snapshot with a truncated json_bounded summary (#57),
+                # preserve full counts/fault_ecu_ids before slicing (#143), and track failed attempts (#142).
+                if tool_name in ("vehicle_health_report", "vehicle_pre_purchase_audit"):
+                    self._record_health_unlocked(
+                        parsed,
+                        tool_name=tool_name,
+                        now=now,
+                        vin_fallback=str(kwargs.get("vin") or ""),
+                        fail_vin_fallback=str(kwargs.get("vin") or kwargs.get("vin_hint") or ""),
+                        respect_truncated=True,
+                    )
+                if tool_name == "ediabas_live_telemetry" and (parsed.get("latest_sample") is not None or parsed.get("data")):
+                    latest_sample = parsed.get("latest_sample")
+                    if latest_sample is None and isinstance(parsed.get("data"), list) and parsed["data"]:
+                        latest_sample = parsed["data"][-1]
+                    self._last_telemetry_snapshot = {
+                        "ts": now,
+                        "preset": parsed.get("preset") or "",
+                        "sgbd": parsed.get("sgbd") or "",
+                        "latest": latest_sample,
+                    }
+
+                rec = {
+                    "id": call_id,
+                    "ts": now,
+                    "stage": "end",
+                    "tool": tool_name,
+                    "ok": parsed.get("ok") if "ok" in parsed else True,
+                    "error_code": parsed.get("error_code") or "",
+                    "blocked_by_safety": bool(parsed.get("blocked_by_safety")),
+                    "plan_registered": bool(parsed.get("plan_registered")),
+                    "duration_ms": round(dur_ms, 1) if dur_ms is not None else None,
+                    "is_live_bus": is_live_bus,
+                    **{k: v for k, v in narr.items() if k != "auto_follow"},
+                }
+                try:
+                    self._append_jsonl(rec)
+                except Exception:
+                    pass
+
+                still_inflight = bool(self._inflight)
+                live_inflight = any(x.get("is_live_bus") for x in self._inflight.values())
+                # If another call is still running, report THAT tool as current_tool instead of the finished one (#329)
+                eff_current_tool = (
+                    str(next(iter(self._inflight.values())).get("tool") or tool_name)
+                    if still_inflight
+                    else tool_name
+                )
+                if is_live_bus or live_inflight:
+                    self._cooldown_until = max(self._cooldown_until, now + self.cooldown_s)
+                cooldown_until = self._cooldown_until if self._cooldown_until > now else 0.0
+                self._write_state(
+                    self._build_live_state_payload(
+                        ai_active=still_inflight,
+                        ai_live_bus_active=live_inflight,
+                        ai_active_until=cooldown_until,
+                        current_tool=eff_current_tool,
+                        narr=narr,
+                        now=now,
+                    )
+                )
+        except Exception:
+            pass
+
+    def read_live_state(self) -> dict[str, Any]:
+        default_state: dict[str, Any] = {
+            "ai_active": False,
+            "ai_live_bus_active": False,
+            "ai_active_until": 0.0,
+            "current_tool": "",
+            "current_phase": "IDLE",
+            "badge": "STANDBY",
+            "severity": "info",
+            "narration_pl": "Gotowy — AI w trybie czuwania (oczekiwanie na polecenie MCP)",
+            "detail_pl": "Kokpit nasłuchuje strumienia MCP w trybie pasywnym Zero-Write.",
+            "target_ecu": "",
+            "vin": "",
+            "inflight_count": 0,
+            "tool_call_count": 0,
+            "pending_plan_hash_prefix": "",
+            "pending_plan_until": 0.0,
+            "pending_plan_tool": "",
+            "last_auto_follow": None,
+            "last_health_snapshot": None,
+            "last_health_attempt": None,
+            "last_telemetry_snapshot": None,
+            "last_event_ts": 0.0,
+        }
+        try:
+            if self.state_file.exists():
+                data = json.loads(self.state_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    merged = {**default_state, **data}
+                    now = time.time()
+                    # Expire stale ai_active only after 600s without update (matching active_by_pid TTL, #332)
+                    # and keep inflight_count consistent with ai_active!
+                    if merged.get("ai_active") and (now - float(merged.get("last_event_ts") or 0.0)) > 600.0:
+                        merged["ai_active"] = False
+                        merged["ai_live_bus_active"] = False
+                        merged["inflight_count"] = 0
+                    if float(merged.get("pending_plan_until") or 0.0) <= now:
+                        merged["pending_plan_hash_prefix"] = ""
+                        merged["pending_plan_until"] = 0.0
+                        merged["pending_plan_tool"] = ""
+                    return merged
+        except Exception:
+            pass
+        return default_state
+
+    def read_recent_events(self, limit: int = 80) -> list[dict[str, Any]]:
+        cap = max(1, min(int(limit), 300))
+        try:
+            if not self.events_file.exists():
+                return []
+            lines = self.events_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            out: list[dict[str, Any]] = []
+            for ln in reversed(lines):
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                        if len(out) >= cap:
+                            break
+                except Exception:
+                    continue
+            return out
+        except Exception:
+            return []
+
+
+def check_ai_priority_shield(
+    cfg: BridgeConfig,
+    arbiter: VehicleBusArbiter,
+    event_bus: McpUiEventBus,
+    *,
+    arbiter_status: dict[str, Any] | None = None,
+    live_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Determines whether UI Read-Only Live Telemetry may poll EDIABAS without interfering with AI or vehicle safety."""
+    now = time.time()
+    arb_st = arbiter_status if isinstance(arbiter_status, dict) else arbiter.status(check_external=True)
+    ai_st = live_state if isinstance(live_state, dict) else event_bus.read_live_state()
+    if "external_bus_state" not in arb_st:
+        try:
+            ext_fresh = arbiter.external_bus_state()
+            arb_st = {**arb_st, "external_bus_state": ext_fresh}
+        except Exception:
+            arb_st = {**arb_st, "external_bus_state": {"state": "unknown", "processes": [], "error": "external_bus_state failed"}}
+
+    unres = arb_st.get("unresolved_operation") or arbiter.get_unresolved_operation()
+    corrupt_err = str(arb_st.get("state_corrupt_error") or "").strip()
+    if (isinstance(unres, dict) and unres.get("active")) or corrupt_err:
+        return {
+            "live_polling_allowed": False,
+            "shield_state": "UNRESOLVED_LATCH",
+            "reason_pl": "Magistrala zablokowana (stan UNKNOWN lub uszkodzony plik stanu szyny) — odczyt live zablokowany do czasu weryfikacji.",
+            "cooldown_remaining_s": 0.0,
+        }
+
+    ext = arb_st.get("external_bus_state")
+    if isinstance(ext, dict) and str(ext.get("state") or "").strip().lower() != "clear":
+        procs = ", ".join(ext.get("processes") or []) or "zewnętrzne narzędzie BMW"
+        return {
+            "live_polling_allowed": False,
+            "shield_state": "EXTERNAL_BMW_TOOL",
+            "reason_pl": f"Wykryto aktywny proces zewnętrzny ({procs}) — UI wstrzymało polling.",
+            "cooldown_remaining_s": 0.0,
+        }
+
+    owner_str = str(arb_st.get("owner") or "").strip()
+    is_locked = bool(arb_st.get("locked")) or (bool(owner_str) and owner_str.lower() != "none")
+    if is_locked or arb_st.get("esys_server_connection_open"):
+        holder = (owner_str if owner_str.lower() != "none" else "") or "esys_server"
+        return {
+            "live_polling_allowed": False,
+            "shield_state": "BUS_LOCKED",
+            "reason_pl": f"Magistrala zajęta przez {holder} — UI automatycznie ustępuje pierwszeństwa.",
+            "cooldown_remaining_s": 0.0,
+        }
+
+    if ai_st.get("pending_plan_hash_prefix") and float(ai_st.get("pending_plan_until") or 0.0) > now:
+        rem = round(float(ai_st["pending_plan_until"]) - now, 1)
+        return {
+            "live_polling_allowed": False,
+            "shield_state": "PLAN_PENDING",
+            "reason_pl": f"Tarcza Kodowania/Flash: AI zarejestrowało plan ({ai_st.get('pending_plan_tool') or 'mutacja'}, hash {ai_st['pending_plan_hash_prefix']}…) — polling wstrzymany.",
+            "cooldown_remaining_s": rem,
+        }
+
+    if ai_st.get("ai_live_bus_active") or ai_st.get("ai_active"):
+        return {
+            "live_polling_allowed": False,
+            "shield_state": "AI_ACTIVE",
+            "reason_pl": f"AI aktywnie wykonuje operację ({ai_st.get('current_tool') or 'MCP'}) — polling live wstrzymany.",
+            "cooldown_remaining_s": 0.0,
+        }
+
+    until = float(ai_st.get("ai_active_until") or 0.0)
+    if until > now:
+        rem = round(until - now, 1)
+        return {
+            "live_polling_allowed": False,
+            "shield_state": "AI_COOLDOWN",
+            "reason_pl": f"Okno ochronne po operacji AI ({rem:.1f} s) — automatyczny powrót po wyciszeniu.",
+            "cooldown_remaining_s": rem,
+        }
+
+    return {
+        "live_polling_allowed": True,
+        "shield_state": "CLEAR",
+        "reason_pl": "Magistrala wolna — odczyt Live Gauges (Read-Only) dozwolony.",
+        "cooldown_remaining_s": 0.0,
+    }

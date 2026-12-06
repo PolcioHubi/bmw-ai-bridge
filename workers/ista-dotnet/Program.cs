@@ -1,0 +1,475 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace BmwIstaBridge
+{
+    /// <summary>
+    /// NDJSON stdio worker bridging Python MCP server to native ISTA+ 4.62.11 .NET 4.8.1
+    /// assemblies (SQLiteDBs, IstaOperation, TestAutomation, 23,437 Testmodules) and genuine EDIABAS api64.dll.
+    /// </summary>
+    internal static class Program
+    {
+        private static string _istaHome = @"D:\BMW\ISPI\TRIC\ISTA";
+        private static string _istaBinDir = @"D:\BMW\ISPI\TRIC\ISTA\TesterGUI\bin\Release";
+        private static string _language = "ENGB";
+        private static string _ediabasBinDir = "";
+        private static string _ecuDir = "";
+        private static string _sqliteDbsDir = "";
+        private static string _testModulesDir = "";
+        private static string _exportsDir = "";
+
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            try { Console.InputEncoding = Encoding.UTF8; } catch (IOException) { } catch (ArgumentException) { }
+            try { Console.OutputEncoding = Encoding.UTF8; } catch (IOException) { } catch (ArgumentException) { }
+
+            // Isolate NDJSON protocol stdout from any accidental Console.WriteLine emitted by ISTA/third-party DLLs
+            TextWriter protoOut = Console.Out;
+            Console.SetOut(Console.Error);
+
+            bool allowDirectWrites = false;
+            bool isDcanWorker = false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                string flag = args[i];
+                if (flag == "--allow-direct-writes")
+                {
+#if DEBUG
+                    allowDirectWrites = true;
+#else
+                    Console.Error.WriteLine("[WorkerSafetyGuard] --allow-direct-writes is a DEBUG-only developer flag and is ignored in Release builds.");
+#endif
+                    continue;
+                }
+                if (flag == "--dcan-worker")
+                {
+                    isDcanWorker = true;
+                    continue;
+                }
+                if (i + 1 >= args.Length) break;
+                if (flag == "--ista-home")
+                {
+                    _istaHome = args[++i];
+                }
+                else if (flag == "--language")
+                {
+                    _language = args[++i];
+                }
+                else if (flag == "--ediabas-bin")
+                {
+                    _ediabasBinDir = args[++i];
+                }
+                else if (flag == "--ecu-dir")
+                {
+                    _ecuDir = args[++i];
+                }
+                else if (flag == "--sqlitedbs-dir")
+                {
+                    _sqliteDbsDir = args[++i];
+                }
+                else if (flag == "--testmodules-dir")
+                {
+                    _testModulesDir = args[++i];
+                }
+                else if (flag == "--exports-dir")
+                {
+                    _exportsDir = args[++i];
+                }
+            }
+
+            // Read per-session worker write-authorization token and clear it from environment so child processes never inherit it
+            string workerAuthToken = Environment.GetEnvironmentVariable("BMW_BRIDGE_WORKER_TOKEN") ?? "";
+            if (!string.IsNullOrEmpty(workerAuthToken))
+                Environment.SetEnvironmentVariable("BMW_BRIDGE_WORKER_TOKEN", null);
+            var safetyGuard = new WorkerSafetyGuard(workerAuthToken, allowDirectWrites);
+
+            _istaBinDir = Path.Combine(_istaHome, "TesterGUI", "bin", "Release");
+            if (string.IsNullOrWhiteSpace(_language)) _language = "ENGB";
+            if (string.IsNullOrWhiteSpace(_ediabasBinDir))
+                _ediabasBinDir = Path.Combine(_istaHome, "Ediabas", "BIN");
+            if (string.IsNullOrWhiteSpace(_ecuDir))
+                _ecuDir = Path.Combine(_istaHome, "Ecu");
+
+            AppDomain.CurrentDomain.AssemblyResolve += (sender, ev) =>
+            {
+                try
+                {
+                    var asmName = new AssemblyName(ev.Name).Name + ".dll";
+                    var p = Path.Combine(_istaBinDir, asmName);
+                    if (File.Exists(p)) return Assembly.LoadFrom(p);
+                }
+                catch { }
+                return null;
+            };
+
+            var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+            var x64Dir = Path.Combine(_istaBinDir, "x64");
+            if (path.IndexOf(_istaBinDir, StringComparison.OrdinalIgnoreCase) < 0)
+                Environment.SetEnvironmentVariable("PATH", _istaBinDir + ";" + x64Dir + ";" + path);
+
+            var ser = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+
+            using (var db = new ConWoyDbBridge(_istaHome, _language, _sqliteDbsDir))
+            using (var ediabas = new EdiabasBridge(_ediabasBinDir, _ecuDir, _istaHome, isDcanWorker))
+            {
+                var opBridge = new IstaOperationBridge(_istaHome, _exportsDir, _testModulesDir, _ecuDir);
+
+                if (!TryWriteProto(protoOut, ser, new Dictionary<string, object>
+                {
+                    ["event"] = "ready",
+                    ["ista_home"] = _istaHome,
+                    ["language"] = _language,
+                    ["ediabas_bin"] = _ediabasBinDir,
+                    ["ecu_dir"] = _ecuDir,
+                    ["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id
+                }))
+                {
+                    return 0;
+                }
+
+                string line;
+                while ((line = Console.In.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    string reqId = "";
+                    // Best-effort pre-extract request id so JSON deserialization errors still echo the matching id (prevents client hang)
+                    var idMatch = System.Text.RegularExpressions.Regex.Match(line, @"""id""\s*:\s*""([A-Za-z0-9_-]{1,64})""");
+                    if (idMatch.Success)
+                        reqId = idMatch.Groups[1].Value;
+                    try
+                    {
+                        var req = ser.Deserialize<Dictionary<string, object>>(line);
+                        if (req == null)
+                        {
+                            if (!TryWriteProto(protoOut, ser, new Dictionary<string, object>
+                            {
+                                ["id"] = reqId,
+                                ["ok"] = false,
+                                ["error"] = "Invalid JSON request (null or non-object)"
+                            }))
+                                break;
+                            continue;
+                        }
+
+                        reqId = GetStr(req, "id");
+                        string cmd = GetStr(req, "cmd");
+                        var p = req.ContainsKey("params") && req["params"] is Dictionary<string, object> pd
+                            ? pd
+                            : new Dictionary<string, object>();
+
+                        Dictionary<string, object> res;
+                        switch (cmd)
+                        {
+                            case "ping":
+                                res = new Dictionary<string, object> { ["ok"] = true, ["pong"] = true };
+                                break;
+                            case "db_health":
+                                res = db.HealthAndSchema();
+                                break;
+                            case "db_query":
+                                res = db.QuerySql(
+                                    GetStr(p, "database", "xml"),
+                                    GetStr(p, "sql"),
+                                    GetInt(p, "max_rows", 100));
+                                break;
+                            case "sgbd_catalog":
+                                res = ediabas.SearchSgbdCatalog(
+                                    GetStr(p, "query"),
+                                    GetStr(p, "inspect_sgbd"),
+                                    GetInt(p, "limit", 50),
+                                    GetBool(p, "include_groups", true),
+                                    GetStr(p, "job_query"),
+                                    GetInt(p, "job_limit", 200));
+                                break;
+                            case "sgbd_inspect_job":
+                                res = ediabas.InspectSgbdJob(
+                                    GetStr(p, "sgbd"),
+                                    GetStr(p, "job_filter"),
+                                    GetInt(p, "limit", 50));
+                                break;
+                            case "sgbd_inspect_table":
+                                res = ediabas.InspectSgbdTable(
+                                    GetStr(p, "sgbd"),
+                                    GetStr(p, "table_name"),
+                                    GetStr(p, "query"),
+                                    GetInt(p, "limit", 100));
+                                break;
+                            case "enet_discover":
+                                res = ediabas.DiscoverEnetVehicles(
+                                    GetInt(p, "timeout_ms", 1500));
+                                break;
+                            case "ediabas_lookup_dtc":
+                                res = ediabas.LookupDtcInPrgs(
+                                    GetStr(p, "fault_hex"),
+                                    GetStr(p, "sgbd_hint"),
+                                    GetInt(p, "limit", 20),
+                                    GetBool(p, "search_all", false));
+                                break;
+                            case "ediabas_init":
+                                res = ediabas.Init(
+                                    GetStr(p, "interface", "ENET"),
+                                    GetStr(p, "remote_host"));
+                                break;
+                            case "ediabas_job":
+                                {
+                                    string sgbdArg = GetStr(p, "sgbd");
+                                    string jobArg = GetStr(p, "job");
+                                    string argsArg = GetStr(p, "args");
+                                    var guardErr = safetyGuard.ValidateEdiabasJob(
+                                        reqId,
+                                        sgbdArg,
+                                        jobArg,
+                                        argsArg,
+                                        GetStr(p, "interface"),
+                                        GetStr(p, "remote_host"),
+                                        GetStr(p, "_worker_auth_sig"),
+                                        GetStr(p, "_worker_auth"),
+                                        GetStr(p, "_worker_plan_hash"),
+                                        GetBool(p, "allow_dme_write", false),
+                                        ediabas.ActiveInterface,
+                                        ediabas.ActiveRemoteHost);
+                                    res = guardErr ?? ediabas.RunJob(
+                                        sgbdArg,
+                                        jobArg,
+                                        argsArg,
+                                        GetStr(p, "result_filter"),
+                                        GetStr(p, "interface", ""),
+                                        GetStr(p, "remote_host", ""),
+                                        GetInt(p, "timeout_ms", 30000));
+                                }
+                                break;
+                            case "abl_catalog":
+                                res = opBridge.SearchAblModules(
+                                    GetStr(p, "query"),
+                                    GetInt(p, "limit", 50));
+                                break;
+                            case "abl_inspect":
+                                res = opBridge.InspectAblModule(
+                                    GetStr(p, "abl_name"));
+                                break;
+                            case "ista_op_inspect":
+                                res = opBridge.InspectIstaOperationContract();
+                                break;
+                            case "ista_read_sessions":
+                                res = opBridge.ReadRecentSessions(
+                                    GetInt(p, "limit", 15),
+                                    GetInt(p, "tail_lines", 40));
+                                break;
+                            case "ista_test_automation":
+                                {
+                                    string cfgPathArg = GetStr(p, "config_json_path");
+                                    bool dryRunArg = GetBool(p, "dry_run", true);
+                                    byte[] verifiedTaBytes;
+                                    bool isReadOnlyTa;
+                                    var guardErr = safetyGuard.ValidateTestAutomation(
+                                        reqId,
+                                        cfgPathArg,
+                                        dryRunArg,
+                                        GetStr(p, "_worker_auth_sig"),
+                                        GetStr(p, "_worker_auth"),
+                                        GetStr(p, "_worker_plan_hash"),
+                                        GetBool(p, "allow_mutating_ta", false),
+                                        out verifiedTaBytes,
+                                        out isReadOnlyTa,
+                                        GetStr(p, "_expected_config_sha256"),
+                                        opBridge.IsPathUnderAllowedWriteRoots,
+                                        opBridge.HasUnsafeConfigReparsePoint);
+                                    res = guardErr ?? opBridge.RunTestAutomation(
+                                        cfgPathArg,
+                                        dryRunArg,
+                                        GetInt(p, "timeout_sec", 300),
+                                        verifiedTaBytes,
+                                        isReadOnlyTa);
+                                }
+                                break;
+                            case "ista_build_ta_config":
+                                res = opBridge.BuildTestAutomationConfig(
+                                    GetStr(p, "workflow"),
+                                    GetStr(p, "vin"),
+                                    GetStr(p, "enet_ip"),
+                                    GetStr(p, "interface", "ENET"),
+                                    GetStr(p, "out_config_path"),
+                                    GetStr(p, "result_dir"),
+                                    GetObjList(p, "extra_actions"),
+                                    GetStr(p, "abl_name"),
+                                    GetDictList(p, "interaction_responses"),
+                                    GetBool(p, "default_response", true));
+                                break;
+                            case "ista_parse_ta_result":
+                                res = opBridge.ParseTestAutomationResult(
+                                    GetStr(p, "result_dir"));
+                                break;
+                            case "shutdown":
+                                TryWriteProto(protoOut, ser, new Dictionary<string, object>
+                                {
+                                    ["id"] = reqId,
+                                    ["ok"] = true,
+                                    ["bye"] = true
+                                });
+                                if (!WaitForDetachedEdiabasOnExit(ediabas, "Shutdown requested"))
+                                {
+                                    try { db.Dispose(); } catch { }
+                                    return 2;
+                                }
+                                try { ediabas.Dispose(); } catch { }
+                                try { db.Dispose(); } catch { }
+                                return 0;
+                            default:
+                                res = new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Unknown cmd: {cmd}" };
+                                break;
+                        }
+
+                        res["id"] = reqId;
+                        if (!TryWriteProto(protoOut, ser, res))
+                            break;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[BmwIstaBridge] Unhandled exception for reqId={reqId}: {ex}");
+                        if (!TryWriteProto(protoOut, ser, new Dictionary<string, object>
+                        {
+                            ["id"] = reqId,
+                            ["ok"] = false,
+                            ["error"] = ex.Message,
+                            ["error_type"] = ex.GetType().Name
+                        }))
+                            break;
+                    }
+                }
+                if (!WaitForDetachedEdiabasOnExit(ediabas, "Client disconnected"))
+                    return 2;
+            }
+            return 0;
+        }
+
+        private static bool WaitForDetachedEdiabasOnExit(EdiabasBridge ediabas, string contextLabel)
+        {
+            if (!ediabas.HasDetachedBusyHandle)
+                return true;
+            bool cleared = ediabas.WaitForDetachedBusyHandle(120000);
+            if (!cleared && ediabas.HasDetachedBusyHandle)
+            {
+                Console.Error.WriteLine($"[BmwIstaBridge] {contextLabel} while native EDIABAS handle is still APIBUSY; waiting for native completion.");
+                cleared = ediabas.WaitForDetachedBusyHandle(600000);
+                if (!cleared && ediabas.HasDetachedBusyHandle)
+                {
+                    Console.Error.WriteLine($"[BmwIstaBridge] Native EDIABAS handle remained APIBUSY ({contextLabel}); exiting with code 2 (unresolved bus state).");
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool TryWriteProto(TextWriter protoOut, JavaScriptSerializer ser, Dictionary<string, object> payload)
+        {
+            try
+            {
+                protoOut.WriteLine(ser.Serialize(payload));
+                protoOut.Flush();
+                return true;
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        private static string GetStr(Dictionary<string, object> d, string key, string def = "")
+        {
+            if (d == null || !d.TryGetValue(key, out object v) || v == null) return def;
+            return Convert.ToString(v, CultureInfo.InvariantCulture) ?? def;
+        }
+
+        private static int GetInt(Dictionary<string, object> d, string key, int def = 0)
+        {
+            if (d == null || !d.TryGetValue(key, out object v) || v == null) return def;
+            if (v is int iv) return iv;
+            if (v is long lv && lv >= int.MinValue && lv <= int.MaxValue) return (int)lv;
+            if (v is double dv && !double.IsNaN(dv) && !double.IsInfinity(dv) && dv >= int.MinValue && dv <= int.MaxValue)
+                return (int)Math.Round(dv);
+            if (v is decimal decv && decv >= int.MinValue && decv <= int.MaxValue)
+                return (int)Math.Round(decv);
+            string s = Convert.ToString(v, CultureInfo.InvariantCulture);
+            if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n))
+                return n;
+            if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double d2)
+                && !double.IsNaN(d2) && !double.IsInfinity(d2) && d2 >= int.MinValue && d2 <= int.MaxValue)
+                return (int)Math.Round(d2);
+            return def;
+        }
+
+        private static bool GetBool(Dictionary<string, object> d, string key, bool def = false)
+        {
+            if (d == null || !d.TryGetValue(key, out object v) || v == null) return def;
+            if (v is bool b) return b;
+            if (v is int iv) return iv != 0;
+            if (v is long lv) return lv != 0;
+            if (v is decimal decv) return decv != 0m;
+            if (v is double dv && !double.IsNaN(dv) && !double.IsInfinity(dv)) return dv != 0.0;
+            string s = Convert.ToString(v, CultureInfo.InvariantCulture).Trim();
+            if (bool.TryParse(s, out bool parsed)) return parsed;
+            if (s == "1") return true;
+            if (s == "0") return false;
+            return def;
+        }
+
+        private static List<object> GetObjList(Dictionary<string, object> d, string key)
+        {
+            var result = new List<object>();
+            if (d == null || !d.TryGetValue(key, out object v) || v == null) return result;
+            if (v is string s)
+            {
+                if (!string.IsNullOrWhiteSpace(s))
+                {
+                    foreach (var part in s.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        string t = part.Trim();
+                        if (t.Length > 0) result.Add(t);
+                    }
+                }
+                return result;
+            }
+            if (v is IEnumerable seq)
+            {
+                foreach (var item in seq)
+                {
+                    if (item == null) continue;
+                    if (item is Dictionary<string, object> dict)
+                        result.Add(dict);
+                    else
+                    {
+                        string t = item.ToString().Trim();
+                        if (t.Length > 0) result.Add(t);
+                    }
+                }
+            }
+            return result;
+        }
+
+        private static List<Dictionary<string, object>> GetDictList(Dictionary<string, object> d, string key)
+        {
+            var result = new List<Dictionary<string, object>>();
+            if (d == null || !d.TryGetValue(key, out object v) || v == null) return result;
+            if (v is IEnumerable seq && !(v is string))
+            {
+                foreach (var item in seq)
+                {
+                    if (item is Dictionary<string, object> dict)
+                        result.Add(dict);
+                }
+            }
+            return result;
+        }
+    }
+}

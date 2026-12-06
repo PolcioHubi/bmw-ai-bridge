@@ -1,0 +1,772 @@
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal
+
+from .arbiter import UnresolvedExecutionError
+from .mcp_helpers import extract_first_value, parse_dtc_hex
+
+COMPLETE_COVERAGE_THRESHOLD: float = 0.85
+
+CheckStatus = Literal["OK", "WARN", "FAIL", "UNAVAILABLE"]
+AuditVerdict = Literal["HIGH_RISK", "REVIEW", "PASS", "INCOMPLETE"]
+
+
+def is_unresolved_response(res: Any) -> bool:
+    """Single source of truth for detecting UNKNOWN / detached / left-running live execution outcomes."""
+    if not isinstance(res, dict):
+        return False
+    return (
+        res.get("process_left_running") is True
+        or res.get("detach_worker") is True
+        or (res.get("timed_out") is True and res.get("process_left_running") is not False)
+        or str(res.get("execution_state") or "").strip().upper() == "UNKNOWN"
+        or str(res.get("error_code") or "") in ("ERR_EXECUTION_STATE_UNKNOWN", "ERR_WORKER_TIMEOUT")
+    )
+
+
+def expand_powertrain_groups(
+    groups: list[str],
+    *,
+    is_eseries: bool = False,
+    is_motorrad: bool = False,
+) -> list[str]:
+    """Ensures dual-DME (g_motor2/d_motor2) and EV/PHEV (g_sme/g_eme/g_eme2) groups are canonically present."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for g in groups:
+        gl = str(g or "").strip().lower()
+        if gl and gl not in seen:
+            out.append(gl)
+            seen.add(gl)
+    if is_motorrad:
+        extras = ["g_mrmot", "g_mrsme"]
+    elif is_eseries:
+        extras = ["d_motor", "d_motor2"]
+    else:
+        extras = ["g_motor", "g_motor2", "g_sme", "g_eme", "g_eme2"]
+    for ex in extras:
+        if ex not in seen:
+            out.append(ex)
+            seen.add(ex)
+    return out
+
+
+def compute_scan_completeness(
+    *,
+    probed: int,
+    responding: int,
+    dtc_reads_ok: int,
+    dtc_reads_failed: int,
+    dtc_failed_ecus: list[str],
+    coverage_threshold: float = COMPLETE_COVERAGE_THRESHOLD,
+    read_dtcs: bool = True,
+) -> dict[str, Any]:
+    """Single canonical formula for scan completeness (85% threshold for 'complete', fail-closed on FS_LESEN failures)."""
+    coverage_ratio = round(responding / probed, 3) if probed > 0 else 0.0
+    min_ok_ecus = min(2, probed) if probed > 0 else 1
+    min_complete_ecus = max(2, math.ceil(probed * coverage_threshold)) if probed >= 4 else probed
+    warnings: list[str] = []
+
+    if responding >= min_ok_ecus:
+        if read_dtcs and dtc_reads_ok == 0:
+            scan_status = "dtc_read_failed"
+            ok = False
+            warnings.append(
+                f"FS_LESEN failed on ALL {responding} responding ECU(s) ({dtc_failed_ecus}); fault memory could NOT be verified."
+            )
+        elif read_dtcs and dtc_reads_failed > 0:
+            scan_status = "partial_dtc_errors"
+            ok = True
+            attempted = max(responding, dtc_reads_ok + dtc_reads_failed)
+            warnings.append(
+                f"FS_LESEN failed on {dtc_reads_failed}/{attempted} ECU(s) ({dtc_failed_ecus}); fault summary is INCOMPLETE."
+            )
+        else:
+            is_complete_cov = (probed == 0) or (responding >= min_complete_ecus)
+            scan_status = "complete" if is_complete_cov else "partial"
+            ok = True
+            if not is_complete_cov:
+                warnings.append(
+                    f"Partial vehicle health scan: {responding}/{probed} probed ECU(s) responded "
+                    f"(coverage {coverage_ratio:.0%}, <{int(round(coverage_threshold * 100))}% threshold for 'complete')."
+                )
+    elif responding > 0:
+        scan_status = "dtc_read_failed" if (read_dtcs and dtc_reads_ok == 0) else "incomplete"
+        ok = False
+        warnings.append(
+            f"Incomplete vehicle health scan: only {responding}/{probed} ECU(s) responded (minimum {min_ok_ecus} required for ok=True)."
+        )
+        if dtc_reads_failed > 0:
+            warnings.append(
+                f"FS_LESEN failed on {dtc_reads_failed}/{responding} responding ECU(s) ({dtc_failed_ecus})."
+            )
+    else:
+        scan_status = "failed"
+        ok = False
+
+    return {
+        "ok": ok,
+        "probed_ecus": probed,
+        "responding_ecus": responding,
+        "dtc_reads_ok": dtc_reads_ok,
+        "dtc_reads_failed": dtc_reads_failed,
+        "dtc_failed_ecus": list(dtc_failed_ecus),
+        "dtc_scan_complete": bool(read_dtcs and ok and scan_status == "complete" and dtc_reads_ok > 0 and dtc_reads_failed == 0),
+        "coverage_ratio": coverage_ratio,
+        "scan_status": scan_status,
+        "partial_scan": (responding > 0) and (scan_status != "complete"),
+        "warnings": warnings,
+    }
+
+
+@dataclass
+class EcuScanEntry:
+    group: str
+    sgbd: str
+    responding: bool
+    ident: dict[str, Any] | None = None
+    fs_lesen: dict[str, Any] | None = None
+    dtc_read_ok: bool | None = None
+    dtc_read_error: str = ""
+    faults: list[dict[str, Any]] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ScanSummary:
+    ok: bool
+    init_ok: bool
+    init_result: dict[str, Any] | None
+    probed_ecus: int
+    responding_ecus: int
+    dtc_reads_ok: int
+    dtc_reads_failed: int
+    dtc_failed_ecus: list[str]
+    dtc_scan_complete: bool
+    coverage_ratio: float
+    scan_status: str
+    partial_scan: bool
+    discovered_ecus: dict[str, str]
+    ecus: list[EcuScanEntry]
+    faults_summary: list[dict[str, Any]]
+    warnings: list[str]
+    budget_exceeded: bool
+    elapsed_s: float
+
+
+class EdiabasScanner:
+    """Unified, fail-closed EDIABAS ECU & DTC scanner shared across health report, vehicle test, pre-purchase audit, and DTC backup.
+
+    Guarantees ONE consistent implementation for:
+      - `ediabas_init` validation
+      - Monotonic lease time budget (`max_duration_s`)
+      - Immediate fail-fast + bus latching on ANY `UNKNOWN` / `process_left_running` / `detach_worker` response
+      - Canonical `IDENT` -> `VARIANTE` -> `FS_LESEN` -> optional `FS_LESEN_DETAIL` & DTC decoding
+      - Single 85% completeness formula (`compute_scan_completeness`)
+    """
+
+    def __init__(
+        self,
+        ista_net: Any,
+        *,
+        ista_kb: Any | None = None,
+        latch_fn: Callable[[dict[str, Any], str], dict[str, Any] | None] | None = None,
+    ) -> None:
+        self._ista_net = ista_net
+        self._ista_kb = ista_kb
+        self._latch_fn = latch_fn
+
+    def _call_checked(self, op_tag: str, cmd: str, params: dict[str, Any]) -> dict[str, Any]:
+        res = self._ista_net.call(cmd, params)
+        if is_unresolved_response(res):
+            latch: dict[str, Any] | None = None
+            if (
+                isinstance(res, dict)
+                and res.get("bus_latched_unresolved") is True
+                and isinstance(res.get("unresolved_operation"), dict)
+            ):
+                latch = dict(res["unresolved_operation"])
+            elif self._latch_fn is not None:
+                latch = self._latch_fn(res, op_tag)
+            elif isinstance(res, dict) and isinstance(res.get("unresolved_operation"), dict):
+                latch = dict(res["unresolved_operation"])
+            raise UnresolvedExecutionError(
+                f"EDIABAS scan aborted immediately because '{op_tag}' returned UNKNOWN/process_left_running; bus latched safely.",
+                latch=latch,
+                result=res if isinstance(res, dict) else {"raw": res},
+                operation=op_tag,
+            )
+        return res if isinstance(res, dict) else {"ok": False, "raw": res}
+
+    def scan_ecus(
+        self,
+        targets: list[str],
+        *,
+        interface: str,
+        remote_host: str,
+        op_prefix: str = "ediabas_scan",
+        init_first: bool = False,
+        run_ident: bool = True,
+        read_dtcs: bool = True,
+        include_freeze_frames: bool = False,
+        decode_prg_dtcs: bool = False,
+        decode_kb_dtcs: bool = False,
+        model_filter: str = "",
+        max_duration_s: float | None = 120.0,
+        on_ident_hook: Callable[[str, str, dict[str, Any]], dict[str, Any] | None] | None = None,
+    ) -> ScanSummary:
+        t0 = time.monotonic()
+        deadline = (t0 + max(1.0, float(max_duration_s))) if max_duration_s is not None else None
+        init_res: dict[str, Any] | None = None
+
+        if init_first:
+            init_res = self._call_checked(
+                f"{op_prefix}_init",
+                "ediabas_init",
+                {"interface": interface, "remote_host": remote_host},
+            )
+            if not init_res.get("ok"):
+                return ScanSummary(
+                    ok=False,
+                    init_ok=False,
+                    init_result=init_res,
+                    probed_ecus=len(targets),
+                    responding_ecus=0,
+                    dtc_reads_ok=0,
+                    dtc_reads_failed=0,
+                    dtc_failed_ecus=[],
+                    dtc_scan_complete=False,
+                    coverage_ratio=0.0,
+                    scan_status="init_failed",
+                    partial_scan=False,
+                    discovered_ecus={},
+                    ecus=[],
+                    faults_summary=[],
+                    warnings=[f"EDIABAS init failed: {init_res.get('error_text') or init_res.get('error') or 'init_failed'}"],
+                    budget_exceeded=False,
+                    elapsed_s=round(time.monotonic() - t0, 3),
+                )
+
+        ecus: list[EcuScanEntry] = []
+        faults_summary: list[dict[str, Any]] = []
+        discovered: dict[str, str] = {}
+        responding = 0
+        dtc_reads_ok = 0
+        dtc_reads_failed = 0
+        dtc_failed_ecus: list[str] = []
+        budget_exceeded = False
+        extra_warnings: list[str] = []
+
+        if not run_ident and not read_dtcs:
+            raise ValueError("EdiabasScanner.scan_ecus requires at least one of run_ident=True or read_dtcs=True")
+
+        # Deduplicate target list case-insensitively while preserving order (#467)
+        dedup_targets: list[str] = []
+        seen_target_names: set[str] = set()
+        for t in targets:
+            t_norm = str(t or "").strip()
+            if not t_norm:
+                continue
+            t_key = t_norm.lower()
+            if t_key in seen_target_names:
+                continue
+            seen_target_names.add(t_key)
+            dedup_targets.append(t_norm)
+        targets = dedup_targets
+        seen_ecu_identities: set[tuple[str, str]] = set()
+        skipped_alias_count = 0
+
+        for idx, sgbd in enumerate(targets):
+            # Check deadline BEFORE idx == 0 as well so init overrun never starts IDENT past budget (#468)
+            if deadline is not None and time.monotonic() >= deadline:
+                budget_exceeded = True
+                extra_warnings.append(
+                    f"Scan lease time budget ({max_duration_s:.0f}s) exceeded after {idx}/{len(targets)} ECU(s); remaining ECUs were not probed."
+                )
+                break
+
+            real_prg = ""
+            ident_res: dict[str, Any] | None = None
+            hook_extra: dict[str, Any] = {}
+            if run_ident:
+                ident_res = self._call_checked(
+                    f"{op_prefix}_ident_{sgbd}",
+                    "ediabas_job",
+                    {"sgbd": sgbd, "job": "IDENT", "interface": interface, "remote_host": remote_host},
+                )
+                if not ident_res.get("ok"):
+                    ecus.append(
+                        EcuScanEntry(
+                            group=sgbd,
+                            sgbd=sgbd,
+                            responding=False,
+                            ident=ident_res,
+                            extra={"error": str(ident_res.get("error_text") or ident_res.get("error") or "")},
+                        )
+                    )
+                    continue
+                real_prg = str(extract_first_value(ident_res, ("VARIANTE", "ECU_SGBD")) or "").strip().lower()
+                raw_adr_obj = extract_first_value(ident_res, ("ID_SG_ADR", "ADR", "ECU_ADR"))
+                ecu_addr_raw = (
+                    f"0x{raw_adr_obj:02x}"
+                    if isinstance(raw_adr_obj, int) and not isinstance(raw_adr_obj, bool)
+                    else str(raw_adr_obj or "").strip().lower()
+                )
+                # Deduplicate alias targets ONLY when both real_prg and diag address identify the exact same physical ECU
+                # (preserves dual-ECU setups like g_motor/g_motor2 when ID_SG_ADR is absent, and adjusts probed denominator)
+                if real_prg and ecu_addr_raw:
+                    ecu_id_key = (real_prg, ecu_addr_raw)
+                    if ecu_id_key in seen_ecu_identities:
+                        discovered[sgbd.lower()] = real_prg
+                        skipped_alias_count += 1
+                        continue
+                    seen_ecu_identities.add(ecu_id_key)
+                responding += 1
+                if real_prg:
+                    discovered[sgbd.lower()] = real_prg
+                if on_ident_hook is not None:
+                    ext = on_ident_hook(sgbd, real_prg, ident_res)
+                    if isinstance(ext, dict):
+                        hook_extra.update(ext)
+
+            if not read_dtcs:
+                if deadline is not None and time.monotonic() >= deadline:
+                    budget_exceeded = True
+                    extra_warnings.append(
+                        f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during IDENT on {sgbd}."
+                    )
+                ecus.append(
+                    EcuScanEntry(
+                        group=sgbd,
+                        sgbd=real_prg or sgbd,
+                        responding=True,
+                        ident=ident_res,
+                        extra=hook_extra,
+                    )
+                )
+                continue
+
+            if deadline is not None and time.monotonic() >= deadline:
+                budget_exceeded = True
+                extra_warnings.append(
+                    f"Scan lease time budget ({max_duration_s:.0f}s) exceeded before FS_LESEN on {sgbd}; remaining ECUs/DTC reads skipped."
+                )
+                if run_ident:
+                    dtc_reads_failed += 1
+                    dtc_failed_ecus.append(real_prg or sgbd)
+                    ecus.append(
+                        EcuScanEntry(
+                            group=sgbd,
+                            sgbd=real_prg or sgbd,
+                            responding=True,
+                            ident=ident_res,
+                            dtc_read_ok=False,
+                            dtc_read_error="budget_exceeded",
+                            extra=hook_extra,
+                        )
+                    )
+                break
+
+            fs_res = self._call_checked(
+                f"{op_prefix}_fs_{sgbd}",
+                "ediabas_job",
+                {"sgbd": sgbd, "job": "FS_LESEN", "interface": interface, "remote_host": remote_host},
+            )
+            if deadline is not None and time.monotonic() >= deadline:
+                budget_exceeded = True
+                extra_warnings.append(
+                    f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during FS_LESEN on {sgbd}."
+                )
+            fs_partial_loss = bool(
+                fs_res.get("partial_ecu_errors")
+                or int(fs_res.get("unread_sets_count") or 0) > 0
+                or int(fs_res.get("unread_fields_count") or 0) > 0
+            )
+            if not fs_res.get("ok"):
+                dtc_reads_failed += 1
+                dtc_failed_ecus.append(sgbd if not run_ident else (real_prg or sgbd))
+                if not run_ident:
+                    ecus.append(
+                        EcuScanEntry(
+                            group=sgbd,
+                            sgbd=sgbd,
+                            responding=False,
+                            fs_lesen=fs_res,
+                            dtc_read_ok=False,
+                            dtc_read_error=str(fs_res.get("error_text") or fs_res.get("error") or "FS_LESEN failed"),
+                        )
+                    )
+                    continue
+                ecus.append(
+                    EcuScanEntry(
+                        group=sgbd,
+                        sgbd=real_prg or sgbd,
+                        responding=True,
+                        ident=ident_res,
+                        fs_lesen=fs_res,
+                        dtc_read_ok=False,
+                        dtc_read_error=str(fs_res.get("error_text") or fs_res.get("error") or "FS_LESEN failed"),
+                        extra=hook_extra,
+                    )
+                )
+                continue
+
+            if not run_ident:
+                responding += 1
+            if fs_partial_loss:
+                dtc_reads_failed += 1
+                dtc_failed_ecus.append(real_prg or sgbd)
+                extra_warnings.append(
+                    f"Partial EDIABAS result loss during FS_LESEN on {real_prg or sgbd} "
+                    f"(unread_sets={fs_res.get('unread_sets_count', 0)}, unread_fields={fs_res.get('unread_fields_count', 0)})."
+                )
+            else:
+                dtc_reads_ok += 1
+            dtc_hint = real_prg if real_prg else ("" if sgbd.lower().startswith(("g_", "d_")) else sgbd)
+            ecu_faults: list[dict[str, Any]] = []
+            ff_budget_warned = False
+            decode_budget_warned = False
+            for row in (fs_res.get("sets") or [])[1:]:
+                if not isinstance(row, dict):
+                    continue
+                row_u = {str(k).upper(): v for k, v in row.items()}
+                code_hex = parse_dtc_hex(row)
+                if not code_hex:
+                    # Preserve unrecognized/malformed stored fault rows instead of silently dropping them!
+                    # Only skip pure status/header-only rows that carry no fault fields at all.
+                    non_meta_keys = {
+                        k: v
+                        for k, v in row_u.items()
+                        if k not in ("JOB_STATUS", "VARIANTE", "ECU_SGBD", "SAETZE", "SET")
+                        and v not in (None, "")
+                    }
+                    has_fault_indicator = any(
+                        k.startswith("F_") or "ORT" in k or "DTC" in k or "FAULT" in k or "FEHLER" in k
+                        for k in non_meta_keys
+                    )
+                    if not has_fault_indicator:
+                        continue
+                    unparsed_entry: dict[str, Any] = {
+                        "sgbd": real_prg or sgbd,
+                        "group": sgbd,
+                        "fault_hex": "",
+                        "unparsed_dtc": True,
+                        "raw_code": str(
+                            row_u.get("F_ORT_NR")
+                            or row_u.get("F_ORT")
+                            or row_u.get("F_HEX_CODE")
+                            or row_u.get("F_ORT_HEX")
+                            or row_u.get("DTC")
+                            or ""
+                        ),
+                        "ecu_text": str(row_u.get("F_ORT_TEXT") or ""),
+                        "status": row_u.get("F_VORHANDEN_TEXT", row_u.get("F_VORHANDEN_NR", "")),
+                    }
+                    ecu_faults.append(unparsed_entry)
+                    faults_summary.append(unparsed_entry)
+                    extra_warnings.append(
+                        f"Unrecognized stored fault row on {real_prg or sgbd} (raw_code={unparsed_entry['raw_code']!r}); preserved as unparsed_dtc."
+                    )
+                    continue
+                entry: dict[str, Any] = {
+                    "sgbd": real_prg or sgbd,
+                    "group": sgbd,
+                    "fault_hex": code_hex,
+                    "ecu_text": row_u.get("F_ORT_TEXT", ""),
+                    "status": row_u.get("F_VORHANDEN_TEXT", row_u.get("F_VORHANDEN_NR", "")),
+                }
+                if include_freeze_frames:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        budget_exceeded = True
+                        if not ff_budget_warned:
+                            ff_budget_warned = True
+                            extra_warnings.append(
+                                f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during FS_LESEN_DETAIL on {sgbd}; remaining freeze frames skipped."
+                            )
+                        entry["freeze_frame"] = None
+                    else:
+                        ff = self._call_checked(
+                            f"{op_prefix}_ff_{sgbd}",
+                            "ediabas_job",
+                            {"sgbd": sgbd, "job": "FS_LESEN_DETAIL", "args": f"0x{code_hex}", "interface": interface, "remote_host": remote_host},
+                        )
+                        if ff.get("ok"):
+                            entry["freeze_frame"] = ff.get("sets")
+                        else:
+                            entry["freeze_frame"] = None
+                            ff_err = str(ff.get("error_text") or ff.get("error") or "FS_LESEN_DETAIL failed")
+                            entry["freeze_frame_error"] = ff_err
+                            extra_warnings.append(
+                                f"Freeze frame read (FS_LESEN_DETAIL) failed for DTC {code_hex} on {real_prg or sgbd}: {ff_err}"
+                            )
+                        if deadline is not None and time.monotonic() >= deadline:
+                            budget_exceeded = True
+                            if not ff_budget_warned:
+                                ff_budget_warned = True
+                                extra_warnings.append(
+                                    f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during FS_LESEN_DETAIL on {sgbd}."
+                                )
+                if decode_prg_dtcs:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        budget_exceeded = True
+                        if not decode_budget_warned:
+                            decode_budget_warned = True
+                            extra_warnings.append(
+                                f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during DTC decoding on {sgbd}; remaining PRG/KB lookups skipped."
+                            )
+                        entry["prg_hits"] = []
+                    else:
+                        try:
+                            prg_hit = self._call_checked(
+                                f"{op_prefix}_dtc_lookup_{sgbd}",
+                                "ediabas_lookup_dtc",
+                                {"fault_hex": code_hex, "sgbd_hint": dtc_hint, "limit": 3},
+                            )
+                            if isinstance(prg_hit, dict) and prg_hit.get("ok") is False:
+                                entry["prg_hits"] = []
+                                p_err = str(prg_hit.get("error") or prg_hit.get("error_text") or "ediabas_lookup_dtc returned ok=False")
+                                entry["prg_lookup_error"] = p_err
+                                extra_warnings.append(
+                                    f"PRG DTC enrichment failed for {code_hex} on {real_prg or sgbd}: {p_err}"
+                                )
+                            else:
+                                entry["prg_hits"] = (prg_hit.get("hits") or [])[:2] if isinstance(prg_hit, dict) else []
+                        except UnresolvedExecutionError:
+                            raise
+                        except Exception as prg_err:  # noqa: BLE001
+                            entry["prg_hits"] = []
+                            entry["prg_lookup_error"] = f"{type(prg_err).__name__}: {prg_err}"
+                            extra_warnings.append(
+                                f"PRG DTC enrichment failed for {code_hex} on {real_prg or sgbd}: {type(prg_err).__name__}: {prg_err}"
+                            )
+                        if deadline is not None and time.monotonic() >= deadline:
+                            budget_exceeded = True
+                            if not decode_budget_warned:
+                                decode_budget_warned = True
+                                extra_warnings.append(
+                                    f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during PRG DTC decoding on {sgbd}."
+                                )
+                if decode_kb_dtcs and self._ista_kb is not None:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        budget_exceeded = True
+                        if not decode_budget_warned:
+                            decode_budget_warned = True
+                            extra_warnings.append(
+                                f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during DTC decoding on {sgbd}; remaining PRG/KB lookups skipped."
+                            )
+                        entry["ista_kb_top"] = []
+                    else:
+                        try:
+                            kb_hit = self._ista_kb.lookup_fault_in_kb(code_hex, model_filter=model_filter, limit=2)
+                            if isinstance(kb_hit, dict) and kb_hit.get("ok") is False:
+                                entry["ista_kb_top"] = []
+                                k_err = str(kb_hit.get("error") or "lookup_fault_in_kb returned ok=False")
+                                entry["ista_kb_error"] = k_err
+                                extra_warnings.append(
+                                    f"ISTA KB enrichment failed for DTC {code_hex} on {real_prg or sgbd}: {k_err}"
+                                )
+                            else:
+                                entry["ista_kb_top"] = [
+                                    {"doc_id": r["doc_id"], "doc_type": r["doc_type"], "title": r["title"]}
+                                    for r in (kb_hit.get("results") or [])[:2]
+                                ]
+                        except Exception as kb_err:  # noqa: BLE001
+                            entry["ista_kb_top"] = []
+                            entry["ista_kb_error"] = f"{type(kb_err).__name__}: {kb_err}"
+                            extra_warnings.append(
+                                f"ISTA KB enrichment failed for DTC {code_hex} on {real_prg or sgbd}: {type(kb_err).__name__}: {kb_err}"
+                            )
+                        if deadline is not None and time.monotonic() >= deadline:
+                            budget_exceeded = True
+                            if not decode_budget_warned:
+                                decode_budget_warned = True
+                                extra_warnings.append(
+                                    f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during ISTA KB decoding on {sgbd}."
+                                )
+                ecu_faults.append(entry)
+                faults_summary.append(entry)
+
+            ecus.append(
+                EcuScanEntry(
+                    group=sgbd,
+                    sgbd=real_prg or sgbd,
+                    responding=True,
+                    ident=ident_res,
+                    fs_lesen=fs_res,
+                    dtc_read_ok=not fs_partial_loss,
+                    dtc_read_error="partial_worker_read_loss" if fs_partial_loss else "",
+                    faults=ecu_faults,
+                    extra=hook_extra,
+                )
+            )
+
+        effective_probed = max(0, len(targets) - skipped_alias_count)
+        comp = compute_scan_completeness(
+            probed=effective_probed,
+            responding=responding,
+            dtc_reads_ok=dtc_reads_ok,
+            dtc_reads_failed=dtc_reads_failed,
+            dtc_failed_ecus=dtc_failed_ecus,
+            read_dtcs=read_dtcs,
+        )
+        all_warnings = list(comp["warnings"]) + extra_warnings
+        scan_status = comp["scan_status"]
+        partial_scan = comp["partial_scan"]
+        if budget_exceeded and scan_status == "complete":
+            scan_status = "partial"
+            partial_scan = True
+
+        return ScanSummary(
+            ok=bool(comp["ok"]),
+            init_ok=True,
+            init_result=init_res,
+            probed_ecus=comp["probed_ecus"],
+            responding_ecus=comp["responding_ecus"],
+            dtc_reads_ok=comp["dtc_reads_ok"],
+            dtc_reads_failed=comp["dtc_reads_failed"],
+            dtc_failed_ecus=comp["dtc_failed_ecus"],
+            dtc_scan_complete=comp["dtc_scan_complete"] and not budget_exceeded,
+            coverage_ratio=comp["coverage_ratio"],
+            scan_status=scan_status,
+            partial_scan=partial_scan,
+            discovered_ecus=discovered,
+            ecus=ecus,
+            faults_summary=faults_summary,
+            warnings=all_warnings,
+            budget_exceeded=budget_exceeded,
+            elapsed_s=round(time.monotonic() - t0, 3),
+        )
+
+
+@dataclass(frozen=True)
+class AuditCheck:
+    name: str
+    status: CheckStatus
+    message: str = ""
+    required_for_pass: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "status": self.status,
+            "message": self.message,
+            "required_for_pass": self.required_for_pass,
+        }
+
+
+class AuditVerdictBuilder:
+    """Fail-closed forensic audit verdict aggregator.
+
+    Mathematical by-construction invariant:
+      `verdict == "PASS"` is IMPOSSIBLE unless:
+        1. `vehicle_responded` is True
+        2. `red_flags` is empty (no FAIL checks)
+        3. `warnings` is empty (no WARN or UNAVAILABLE checks)
+        4. At least ONE `required_for_pass=True` check was recorded
+        5. EVERY `required_for_pass=True` check AND every declared `required_checks` name
+           was explicitly recorded with `status == "OK"` (omitted branches CANNOT slip into PASS!)
+    """
+
+    def __init__(self, *, required_checks: list[str] | tuple[str, ...] | None = None) -> None:
+        self._checks: list[AuditCheck] = []
+        self._red_flags: list[str] = []
+        self._warnings: list[str] = []
+        self._expected_required: list[str] = list(dict.fromkeys(str(c).strip() for c in (required_checks or []) if str(c).strip()))
+
+    def add_required(self, *names: str) -> None:
+        """Declares additional mandatory check names that MUST be explicitly recorded as OK before PASS is allowed."""
+        for n in names:
+            ns = str(n or "").strip()
+            if ns and ns not in self._expected_required:
+                self._expected_required.append(ns)
+
+    def ok(self, name: str, message: str = "", *, required_for_pass: bool = True) -> None:
+        self._checks.append(AuditCheck(name=name, status="OK", message=message, required_for_pass=required_for_pass))
+
+    def warn(self, name: str, message: str, *, required_for_pass: bool = True) -> None:
+        eff_msg = message or f"Audit check '{name}' reported a warning."
+        self._checks.append(AuditCheck(name=name, status="WARN", message=eff_msg, required_for_pass=required_for_pass))
+        self._warnings.append(eff_msg)
+
+    def unavailable(self, name: str, message: str, *, required_for_pass: bool = True) -> None:
+        eff_msg = message or f"Audit check '{name}' was unavailable."
+        self._checks.append(AuditCheck(name=name, status="UNAVAILABLE", message=eff_msg, required_for_pass=required_for_pass))
+        self._warnings.append(eff_msg)
+
+    def fail(self, name: str, message: str, *, required_for_pass: bool = True) -> None:
+        eff_msg = message or f"Audit check '{name}' failed."
+        self._checks.append(AuditCheck(name=name, status="FAIL", message=eff_msg, required_for_pass=required_for_pass))
+        self._red_flags.append(eff_msg)
+
+    def require(
+        self,
+        name: str,
+        passed: bool,
+        *,
+        ok_message: str = "",
+        fail_message: str = "",
+        is_red_flag: bool = False,
+        unavailable_on_fail: bool = False,
+    ) -> None:
+        if passed:
+            self.ok(name, ok_message, required_for_pass=True)
+        elif is_red_flag:
+            self.fail(name, fail_message, required_for_pass=True)
+        elif unavailable_on_fail:
+            self.unavailable(name, fail_message, required_for_pass=True)
+        else:
+            self.warn(name, fail_message, required_for_pass=True)
+
+    @property
+    def red_flags(self) -> list[str]:
+        return list(self._red_flags)
+
+    @property
+    def warnings(self) -> list[str]:
+        return list(self._warnings)
+
+    def build(self, *, vehicle_responded: bool = True) -> dict[str, Any]:
+        checks = list(self._checks)
+        red_flags = list(self._red_flags)
+        warnings = list(self._warnings)
+
+        # Fail-closed enforcement: any declared mandatory check omitted by skipped `if` branches (or marked non-required) becomes UNAVAILABLE!
+        recorded_required_names = {c.name for c in checks if c.required_for_pass}
+        if vehicle_responded:
+            for req_name in self._expected_required:
+                if req_name not in recorded_required_names:
+                    msg = f"Mandatory audit check '{req_name}' was not completed; refusing to emit PASS (fail-closed)."
+                    checks.append(AuditCheck(name=req_name, status="UNAVAILABLE", message=msg, required_for_pass=True))
+                    warnings.append(msg)
+
+        req_checks = [c for c in checks if c.required_for_pass]
+        unmet_required = [c for c in req_checks if c.status != "OK"]
+
+        verdict: AuditVerdict
+        if red_flags:
+            verdict = "HIGH_RISK"
+        elif not vehicle_responded:
+            verdict = "INCOMPLETE"
+        elif warnings:
+            verdict = "REVIEW"
+        elif req_checks and not unmet_required:
+            verdict = "PASS"
+        else:
+            verdict = "INCOMPLETE"
+            if not req_checks:
+                warnings.append("No required audit checks were completed; refusing to emit PASS (fail-closed).")
+            elif unmet_required:
+                names = [c.name for c in unmet_required]
+                warnings.append(f"Required audit check(s) not OK ({names}); refusing to emit PASS (fail-closed).")
+
+        return {
+            "verdict": verdict,
+            "red_flags": red_flags,
+            "warnings": warnings,
+            "audit_checks": [c.to_dict() for c in checks],
+            "required_checks_total": len(req_checks),
+            "required_checks_ok": sum(1 for c in req_checks if c.status == "OK"),
+        }

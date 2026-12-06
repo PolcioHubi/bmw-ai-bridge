@@ -1,0 +1,338 @@
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "bridge.toml"
+
+
+@dataclass
+class PathsConfig:
+    esys_home: Path
+    psdz_home: Path
+    ista_home: Path
+    ediabas_bin: Path
+    ediabas_ecu: Path
+    ista_sqlitedbs: Path
+    ista_testmodules: Path
+    java_home: Path
+    data_dir: Path
+
+    @property
+    def esys_bat(self) -> Path:
+        return self.esys_home / "E-Sys.bat"
+
+    @property
+    def psdzdata_dir(self) -> Path:
+        return self.psdz_home / "psdzdata"
+
+    @property
+    def ista_release_bin(self) -> Path:
+        return self.ista_home / "TesterGUI" / "bin" / "Release"
+
+    @property
+    def ista_data_swi(self) -> Path:
+        return self.ista_home / "PSdZ" / "data_swi"
+
+    @property
+    def backups_dir(self) -> Path:
+        return self.data_dir / "backups"
+
+    @property
+    def exports_dir(self) -> Path:
+        return self.data_dir / "exports"
+
+    @property
+    def audit_dir(self) -> Path:
+        return self.data_dir / "audit"
+
+    @property
+    def cheatsheets_dir(self) -> Path:
+        return self.data_dir / "cheatsheets"
+
+    @property
+    def opencafdmap_dir(self) -> Path:
+        return self.data_dir / "opencafdmap"
+
+
+@dataclass
+class WorkersConfig:
+    ista_dotnet_exe: Path
+    esys_java_classes: Path
+    java_heap_mb: int = 2048
+
+    def __post_init__(self) -> None:
+        if isinstance(self.java_heap_mb, bool) or not isinstance(self.java_heap_mb, int):
+            raise ValueError(f"workers.java_heap_mb must be an integer (MB), got {self.java_heap_mb!r}")
+        if not (512 <= self.java_heap_mb <= 16384):
+            raise ValueError(f"workers.java_heap_mb={self.java_heap_mb} is outside safe bounds [512, 16384] MB")
+
+
+@dataclass
+class VehicleConfig:
+    default_interface: str = "ENET"
+    default_enet_ip: str = ""
+    default_language: str = "ENGB"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.default_interface, str) or not self.default_interface.strip():
+            raise ValueError(f"vehicle.default_interface must be a non-empty string, got {self.default_interface!r}")
+        self.default_interface = self.default_interface.strip().upper()
+        allowed_ifaces = {
+            "ENET",
+            "ETHERNET",
+            "ICOM",
+            "ICOM_ENET",
+            "ICOM_DIRECT",
+            "ICOM_DOIP",
+            "ICOM_VCPI",
+            "ICOM_DCAN",
+            "DCAN",
+            "K+DCAN",
+            "KDCAN",
+            "STD:OBD",
+            "OBD",
+            "OMITEC",
+        }
+        if self.default_interface not in allowed_ifaces:
+            raise ValueError(
+                f"vehicle.default_interface='{self.default_interface}' is invalid "
+                f"(allowed: {sorted(allowed_ifaces)})"
+            )
+        if not isinstance(self.default_enet_ip, str):
+            raise ValueError(f"vehicle.default_enet_ip must be a string, got {self.default_enet_ip!r}")
+        self.default_enet_ip = self.default_enet_ip.strip()
+        if any(ord(c) < 32 or c in ("\r", "\n", "\0") for c in self.default_enet_ip):
+            raise ValueError("vehicle.default_enet_ip contains invalid control characters")
+        if not isinstance(self.default_language, str) or not self.default_language.strip():
+            raise ValueError(f"vehicle.default_language must be a non-empty string, got {self.default_language!r}")
+        self.default_language = self.default_language.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9]{2,8}", self.default_language):
+            raise ValueError(
+                f"vehicle.default_language='{self.default_language}' is invalid (expected 2-8 ASCII alphanumeric chars, e.g. ENGB, PLPL, DEDE)"
+            )
+
+
+@dataclass
+class PsdzIdentityConfig:
+    """Optional, explicitly validated PSdZ caller/environment identifiers.
+
+    Leave all fields empty in standard/diagnostic setups so PSdZ uses its native
+    E-Sys defaults instead of fabricated DealerID/PlantID/tester values.
+    """
+    dealer_id: str = ""
+    plant_id: str = ""
+    tester_serial: str = ""
+    tester_usage_code: str = ""
+    programming_use_case: str = ""
+
+    def __post_init__(self) -> None:
+        def _norm_psdz_str(val: Any, field_name: str, *, upper: bool = False) -> str:
+            if val is None:
+                return ""
+            if isinstance(val, bool):
+                raise ValueError(f"Invalid psdz.{field_name}: expected string, not bool ({val!r})")
+            if isinstance(val, int):
+                s = str(val)
+            elif isinstance(val, str):
+                s = val.strip()
+            else:
+                raise ValueError(f"Invalid psdz.{field_name}: expected string, got {type(val).__name__}")
+            return s.upper() if upper else s
+
+        self.dealer_id = _norm_psdz_str(self.dealer_id, "dealer_id")
+        self.plant_id = _norm_psdz_str(self.plant_id, "plant_id", upper=True)
+        self.tester_serial = _norm_psdz_str(self.tester_serial, "tester_serial")
+        self.tester_usage_code = _norm_psdz_str(self.tester_usage_code, "tester_usage_code", upper=True)
+        self.programming_use_case = _norm_psdz_str(self.programming_use_case, "programming_use_case", upper=True)
+
+        if self.dealer_id and not re.fullmatch(r"[0-9]{1,6}", self.dealer_id):
+            raise ValueError(f"Invalid psdz.dealer_id '{self.dealer_id}' (expected 1-6 digits)")
+        if self.plant_id and not re.fullmatch(r"[A-Z0-9]{1,6}", self.plant_id):
+            raise ValueError(f"Invalid psdz.plant_id '{self.plant_id}' (expected 1-6 alphanumeric chars)")
+        if self.tester_serial and not re.fullmatch(r"[0-9]{1,10}", self.tester_serial):
+            raise ValueError(f"Invalid psdz.tester_serial '{self.tester_serial}' (expected 1-10 digits)")
+        if self.tester_usage_code and not re.fullmatch(r"[A-Z]", self.tester_usage_code):
+            raise ValueError(f"Invalid psdz.tester_usage_code '{self.tester_usage_code}' (expected single uppercase A-Z letter)")
+        if self.programming_use_case and self.programming_use_case not in {"DEVELOPMENT", "SERVICE", "PLANT", "AFTERMARKET"}:
+            raise ValueError(
+                f"Invalid psdz.programming_use_case '{self.programming_use_case}' "
+                "(allowed: DEVELOPMENT, SERVICE, PLANT, AFTERMARKET)"
+            )
+
+
+@dataclass
+class SafetyConfig:
+    min_voltage_coding_v: float = 12.2
+    min_voltage_flash_v: float = 13.2
+    require_engine_off: bool = True
+    protect_dme_address_hex: str = "12"
+    protect_dme_addresses_hex: list[str] = field(default_factory=lambda: ["12", "13"])
+    require_golden_backup: bool = True
+    backup_max_age_hours: int = 168
+    default_dry_run: bool = True
+    require_measured_telemetry_for_live_writes: bool = True
+    telemetry_max_age_seconds: float = 15.0
+    # Block live vehicle writes while ISTAGUI/IstaOperation/E-Sys GUI may hold the bus; unknown detection state also blocks
+    block_writes_on_external_bus_holders: bool = True
+    allow_unknown_external_bus_state: bool = False
+    # Host-wide cross-session Windows Global\ mutex & shared %PROGRAMDATA%\bmw-ai-bridge\bus_state.json across ALL accounts/sessions
+    bus_mutex_name: str = r"Global\BmwAiBridge_VehicleBus"
+    bus_state_file: str = ""
+
+    def __post_init__(self) -> None:
+        import math
+
+        for bname in (
+            "require_engine_off",
+            "require_golden_backup",
+            "default_dry_run",
+            "require_measured_telemetry_for_live_writes",
+            "block_writes_on_external_bus_holders",
+            "allow_unknown_external_bus_state",
+        ):
+            bval = getattr(self, bname)
+            if not isinstance(bval, bool):
+                raise ValueError(f"safety.{bname} must be a boolean (true/false), got {bval!r}")
+        if not isinstance(self.bus_mutex_name, str) or not self.bus_mutex_name.strip():
+            raise ValueError("safety.bus_mutex_name must be a non-empty string (cannot disable cross-process bus mutex)")
+        if not isinstance(self.bus_state_file, str):
+            raise ValueError(f"safety.bus_state_file must be a string, got {self.bus_state_file!r}")
+
+        if isinstance(self.protect_dme_addresses_hex, str):
+            raise ValueError("safety.protect_dme_addresses_hex must be a list of hex ECU addresses, not a string")
+        for fname, lo, hi in (
+            ("min_voltage_coding_v", 11.5, 15.8),
+            ("min_voltage_flash_v", 12.5, 15.8),
+        ):
+            val = getattr(self, fname)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"safety.{fname} must be a finite number, got {val!r}")
+            if not (lo <= float(val) <= hi):
+                raise ValueError(f"safety.{fname}={val} is outside safe bounds [{lo}, {hi}]")
+        if float(self.min_voltage_flash_v) < float(self.min_voltage_coding_v):
+            raise ValueError(
+                f"safety.min_voltage_flash_v ({self.min_voltage_flash_v}) must be >= safety.min_voltage_coding_v ({self.min_voltage_coding_v})"
+            )
+        if (
+            isinstance(self.backup_max_age_hours, bool)
+            or not isinstance(self.backup_max_age_hours, (int, float))
+            or not math.isfinite(float(self.backup_max_age_hours))
+            or float(self.backup_max_age_hours) < 1
+        ):
+            raise ValueError(f"safety.backup_max_age_hours must be >= 1, got {self.backup_max_age_hours!r}")
+        if (
+            isinstance(self.telemetry_max_age_seconds, bool)
+            or not isinstance(self.telemetry_max_age_seconds, (int, float))
+            or not math.isfinite(float(self.telemetry_max_age_seconds))
+            or not (0.5 <= float(self.telemetry_max_age_seconds) <= 30.0)
+        ):
+            raise ValueError(
+                f"safety.telemetry_max_age_seconds={self.telemetry_max_age_seconds!r} is outside safe freshness bounds [0.5, 30.0]"
+            )
+
+        def _norm_dme_hex(raw: Any, fname: str) -> str:
+            if isinstance(raw, bool):
+                raise ValueError(f"Invalid {fname} entry {raw!r}")
+            tok = (str(raw) if raw is not None else "").strip().lower().removeprefix("0x")
+            if not tok:
+                return ""
+            if not re.fullmatch(r"[0-9a-f]+", tok) or not (0 <= int(tok, 16) <= 0xFF):
+                raise ValueError(f"Invalid hex ECU address {raw!r} in {fname} (expected 0x00..0xFF)")
+            return f"{int(tok, 16):02x}"
+
+        primary = _norm_dme_hex(self.protect_dme_address_hex, "safety.protect_dme_address_hex")
+        raw_list = list(self.protect_dme_addresses_hex) if self.protect_dme_addresses_hex else []
+        if not raw_list:
+            raw_list = [primary, "13"] if primary else ["12", "13"]
+        seen: list[str] = []
+        for raw in ([primary] if primary else []) + raw_list:
+            tok = _norm_dme_hex(raw, "safety.protect_dme_addresses_hex")
+            if tok and tok not in seen:
+                seen.append(tok)
+        self.protect_dme_addresses_hex = seen or ["12", "13"]
+
+
+@dataclass
+class BridgeConfig:
+    paths: PathsConfig
+    workers: WorkersConfig
+    vehicle: VehicleConfig = field(default_factory=VehicleConfig)
+    safety: SafetyConfig = field(default_factory=SafetyConfig)
+    psdz: PsdzIdentityConfig = field(default_factory=PsdzIdentityConfig)
+    config_path: Path = DEFAULT_CONFIG_PATH
+
+    def ensure_data_dirs(self) -> None:
+        for d in (
+            self.paths.data_dir,
+            self.paths.backups_dir,
+            self.paths.exports_dir,
+            self.paths.audit_dir,
+            self.paths.cheatsheets_dir,
+            self.paths.opencafdmap_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+
+def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> BridgeConfig:
+    explicit = path or os.environ.get("BMW_AI_BRIDGE_CONFIG")
+    if explicit:
+        cfg_path = Path(explicit).resolve()
+        cfg_base = cfg_path.parent
+        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    elif DEFAULT_CONFIG_PATH.is_file():
+        cfg_path = DEFAULT_CONFIG_PATH.resolve()
+        cfg_base = cfg_path.parent
+        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    else:
+        bundled = Path(__file__).resolve().parent / "default_bridge.toml"
+        if not bundled.is_file():
+            raise FileNotFoundError(f"Default config not found at {DEFAULT_CONFIG_PATH} or {bundled}")
+        cfg_path = bundled
+        cfg_base = Path.cwd().resolve()
+        raw = tomllib.loads(bundled.read_text(encoding="utf-8-sig"))
+
+    def _resolve_cfg_path(raw_val: Any) -> Path:
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            raise ValueError(f"Config path value must be a non-empty string, got {raw_val!r}")
+        cand = Path(raw_val.strip())
+        return cand if cand.is_absolute() else (cfg_base / cand).resolve()
+    p = raw["paths"]
+    w = raw["workers"]
+    v = raw.get("vehicle", {})
+    s = dict(raw.get("safety", {}) or {})
+    if isinstance(s.get("bus_state_file"), str) and s["bus_state_file"].strip():
+        s["bus_state_file"] = str(_resolve_cfg_path(s["bus_state_file"]))
+    ps = raw.get("psdz", {})
+    env_heap = os.environ.get("BMW_AI_BRIDGE_JAVA_HEAP_MB")
+    heap_val: Any = int(env_heap) if env_heap else w.get("java_heap_mb", 2048)
+    cfg = BridgeConfig(
+        paths=PathsConfig(
+            esys_home=_resolve_cfg_path(p["esys_home"]),
+            psdz_home=_resolve_cfg_path(p["psdz_home"]),
+            ista_home=_resolve_cfg_path(p["ista_home"]),
+            ediabas_bin=_resolve_cfg_path(p["ediabas_bin"]),
+            ediabas_ecu=_resolve_cfg_path(p["ediabas_ecu"]),
+            ista_sqlitedbs=_resolve_cfg_path(p["ista_sqlitedbs"]),
+            ista_testmodules=_resolve_cfg_path(p["ista_testmodules"]),
+            java_home=_resolve_cfg_path(p["java_home"]),
+            data_dir=_resolve_cfg_path(p["data_dir"]),
+        ),
+        workers=WorkersConfig(
+            ista_dotnet_exe=_resolve_cfg_path(w["ista_dotnet_exe"]),
+            esys_java_classes=_resolve_cfg_path(w["esys_java_classes"]),
+            java_heap_mb=heap_val,
+        ),
+        vehicle=VehicleConfig(**v),
+        safety=SafetyConfig(**s),
+        psdz=PsdzIdentityConfig(**ps),
+        config_path=cfg_path,
+    )
+    if ensure_dirs:
+        cfg.ensure_data_dirs()
+    return cfg

@@ -1,0 +1,152 @@
+"""Shared file I/O safety primitives: cross-process locks, atomic writes, safe child paths, and XML tag helper."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import threading
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+
+def xml_local_tag(tag: str) -> str:
+    """Strips optional XML namespace `{uri}Tag` and returns lowercase local tag name."""
+    return tag.split("}")[-1].lower()
+
+
+@contextlib.contextmanager
+def cross_process_file_lock(lock_path: Path, timeout_s: float = 10.0) -> Iterator[None]:
+    """Advisory cross-process file lock using `msvcrt` (Windows) or `fcntl` (POSIX) (#149)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    deadline = time.monotonic() + max(0.5, timeout_s)
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    getattr(fcntl, "flock")(fd, getattr(fcntl, "LOCK_EX") | getattr(fcntl, "LOCK_NB"))
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for file lock '{lock_path}'")
+                time.sleep(0.02)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    getattr(fcntl, "flock")(fd, getattr(fcntl, "LOCK_UN"))
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def atomic_write_file(
+    target_path: Path,
+    write_fn: Callable[[Path], Any],
+    *,
+    validate_fn: Callable[[Path], Any] | None = None,
+    max_bytes: int | None = None,
+) -> None:
+    """Writes to a unique sibling temp file, optionally validates size/content, and atomically replaces `target_path`."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_suffix(
+        f"{target_path.suffix}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}"
+    )
+    try:
+        write_fn(tmp_path)
+        if max_bytes is not None:
+            tmp_size = tmp_path.stat().st_size
+            if tmp_size > max_bytes:
+                raise ValueError(
+                    f"Resulting file '{target_path.name}' ({tmp_size} bytes) exceeds {max_bytes} byte safety limit; write aborted."
+                )
+        if validate_fn is not None:
+            validate_fn(tmp_path)
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def atomic_write_bytes(target_path: Path, data: bytes, *, max_bytes: int | None = None) -> None:
+    """Atomically writes raw bytes to `target_path`."""
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ValueError(
+            f"Resulting file '{target_path.name}' ({len(data)} bytes) exceeds {max_bytes} byte safety limit; write aborted."
+        )
+    atomic_write_file(target_path, lambda p: p.write_bytes(data), max_bytes=max_bytes)
+
+
+def atomic_write_text(
+    target_path: Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    max_bytes: int | None = None,
+) -> None:
+    """Atomically writes UTF-8 text to `target_path`."""
+    atomic_write_file(target_path, lambda p: p.write_text(text, encoding=encoding), max_bytes=max_bytes)
+
+
+def atomic_write_xml(
+    target_path: Path,
+    tree: ET.ElementTree[Any],
+    *,
+    max_bytes: int | None = None,
+    verify_parse: bool = True,
+    indent_space: str | None = None,
+) -> None:
+    """Atomically writes an ElementTree XML document with optional indentation, size limit, and round-trip parse check."""
+    if indent_space is not None:
+        ET.indent(tree, space=indent_space)
+    atomic_write_file(
+        target_path,
+        lambda p: tree.write(p, encoding="utf-8", xml_declaration=True),
+        validate_fn=(lambda p: ET.parse(p)) if verify_parse else None,
+        max_bytes=max_bytes,
+    )
+
+
+def resolve_safe_child_path(
+    base_dir: Path,
+    raw_filename: str,
+    *,
+    ensure_dir: bool = False,
+    label: str = "file",
+) -> Path:
+    """Validates a plain filename (no traversal, separators, drive letters, ADS, or NUL) directly inside `base_dir`."""
+    raw = (raw_filename or "").strip()
+    if not raw or any(sep in raw for sep in ("/", "\\", ":", "..")) or "\x00" in raw:
+        raise ValueError(
+            f"Invalid {label} filename '{raw_filename}': provide a plain filename, not a path."
+        )
+    if ensure_dir:
+        base_dir.mkdir(parents=True, exist_ok=True)
+    base_resolved = base_dir.resolve()
+    target = (base_resolved / raw).resolve()
+    if not target.is_relative_to(base_resolved) or target.parent != base_resolved:
+        raise ValueError(f"{label.capitalize()} target path '{raw_filename}' escapes '{base_resolved}'.")
+    return target

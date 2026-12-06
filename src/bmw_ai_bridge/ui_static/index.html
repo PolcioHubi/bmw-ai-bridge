@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BMW AI COCKPIT (ZERO-WRITE)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- TOP INSTRUMENT BAR -->
+  <header class="chrome-bar">
+    <div class="brand-lockup">
+      <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2" y="2" width="20" height="20" rx="4" stroke="currentColor" stroke-width="1.75" />
+        <path d="M12 2v20M2 12h20" stroke="currentColor" stroke-width="1.35" opacity="0.55" />
+        <rect x="12" y="2" width="10" height="10" fill="currentColor" opacity="0.28" />
+        <rect x="2" y="12" width="10" height="10" fill="currentColor" opacity="0.28" />
+      </svg>
+      <div class="brand-copy">
+        <span class="brand-name">BMW Bridge</span>
+        <span class="readonly-tag" data-i18n="readonly_tag" title="Serwer UI nie zawiera żadnych endpointów zapisu do pojazdu">Tylko odczyt</span>
+      </div>
+    </div>
+
+    <div class="vehicle-strip" aria-label="Bieżący stan pojazdu">
+      <div class="v-cell">
+        <span class="v-label">VIN</span>
+        <span class="v-value mono" id="top-vin" data-i18n="no_session">Brak sesji</span>
+      </div>
+      <div class="v-cell">
+        <span class="v-label" data-i18n="lbl_connection">Połączenie</span>
+        <span class="v-value mono" id="top-iface">ENET</span>
+      </div>
+      <div class="v-cell">
+        <span class="v-label">KL30</span>
+        <span class="v-value mono" id="top-volt">0.00 V</span>
+      </div>
+      <div class="v-cell">
+        <span class="v-label" data-i18n="lbl_rpm">Obroty</span>
+        <span class="v-value mono" id="top-rpm">0 rpm</span>
+      </div>
+      <div class="v-cell">
+        <span class="v-label" data-i18n="lbl_speed">Prędkość</span>
+        <span class="v-value mono" id="top-speed">0 km/h</span>
+      </div>
+    </div>
+
+    <div class="chrome-actions">
+      <div class="shield-indicator state-ok" id="shield-pill" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="shield-text" data-i18n="bus_free">Magistrala wolna</span>
+      </div>
+      <div class="segmented" role="group" aria-label="Tryb komunikacji UI">
+        <button id="btn-mode-observer" class="seg-btn active" type="button" aria-pressed="true" data-i18n="mode_observer">Obserwator</button>
+        <button id="btn-mode-live" class="seg-btn" type="button" aria-pressed="false" data-i18n="mode_live">Odczyt live</button>
+      </div>
+      <div class="segmented" role="group" aria-label="Language / Język">
+        <button id="btn-lang-pl" class="seg-btn active" type="button" aria-pressed="true">PL</button>
+        <button id="btn-lang-en" class="seg-btn" type="button" aria-pressed="false">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- AI PRIORITY YIELD NOTICE -->
+  <div class="yield-bar hidden" id="yield-banner" role="alert">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.75" />
+      <path d="M10 9v6M14 9v6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+    </svg>
+    <span id="yield-banner-text">Odczyt live wstrzymany. AI przejęło magistralę pojazdu.</span>
+  </div>
+
+  <!-- WORKBENCH SHELL -->
+  <div class="workbench">
+    <!-- PRIMARY NAVIGATION RAIL -->
+    <nav class="rail" aria-label="Sekcje stanowiska">
+      <div class="rail-group">
+        <button class="rail-btn active" data-tab="overview" type="button" aria-current="page">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.65" />
+            <rect x="14" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.65" />
+            <rect x="3" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.65" />
+            <rect x="14" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.65" />
+          </svg>
+          <span data-i18n="nav_overview">Przegląd</span>
+          <kbd>1</kbd>
+        </button>
+
+        <button class="rail-btn" data-tab="ista" type="button">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" />
+            <path d="M14 2v6h6M8 13h8M8 17h5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" />
+          </svg>
+          <span data-i18n="nav_ista">ISTA+ Baza</span>
+          <kbd>2</kbd>
+        </button>
+
+        <button class="rail-btn" data-tab="telemetry" type="button">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M3 17l5-5 4 3 6-8 3 2" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M3 21h18" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" />
+          </svg>
+          <span data-i18n="nav_telemetry">Telemetria</span>
+          <kbd>3</kbd>
+        </button>
+
+        <button class="rail-btn" data-tab="esys" type="button">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h10" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" />
+            <circle cx="18" cy="17" r="2.5" stroke="currentColor" stroke-width="1.65" />
+          </svg>
+          <span data-i18n="nav_esys">E-Sys Offline</span>
+          <kbd>4</kbd>
+        </button>
+
+        <button class="rail-btn" data-tab="safety" type="button">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" />
+            <path d="M9.5 12l1.8 1.8 3.5-3.6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span data-i18n="nav_safety">Bezpieczeństwo</span>
+          <kbd>5</kbd>
+        </button>
+      </div>
+
+      <div class="rail-footer">
+        <div class="conn-line" id="sse-status">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span data-i18n="sse_connecting">Łączenie strumienia</span>
+        </div>
+        <p class="rail-caption" data-i18n="rail_caption">Lokalny interfejs 127.0.0.1 bez możliwości zapisu do ECU. Wszystkie zmiany wykonuje MCP z weryfikacją SafetyGate.</p>
+      </div>
+    </nav>
+
+    <!-- MAIN CONTENT AREA -->
+    <main class="stage">
+
+      <!-- ==================================================================
+           VIEW 1: PRZEGLĄD (AI ACTIVITY + ECU MATRIX + AUTO-FOLLOW + STREAM)
+           ================================================================== -->
+      <section class="view active" id="view-overview" aria-labelledby="h1-overview">
+        <div class="view-bar">
+          <div>
+            <h1 id="h1-overview" data-i18n="h1_overview">Stanowisko diagnostyczne AI</h1>
+            <p class="view-lead" id="ai-detail" data-i18n="lead_overview">Nasłuch strumienia MCP w trybie pasywnym. Wywołania narzędzi pojawiają się na żywo.</p>
+          </div>
+          <div class="view-bar-meta">
+            <span class="tag tag-neutral mono" id="ai-call-count">0 wywołań</span>
+            <span class="tag tag-danger mono" id="hero-dme-lock" data-i18n="dme_protected">DME 0x12 / 0x13 chronione</span>
+            <label class="check-inline">
+              <input type="checkbox" id="chk-autofollow" checked />
+              <span data-i18n="follow_ai">Śledź kontekst AI</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- COMPACT LIVE AI STATUS BAR (NOT A BLOATED HERO CARD) -->
+        <div class="ai-strip" id="ai-strip" role="status" aria-live="polite">
+          <div class="ai-strip-main">
+            <span class="phase-tag" id="ai-phase">IDLE</span>
+            <span class="ai-headline" id="ai-narration">Gotowy. Oczekiwanie na polecenie MCP.</span>
+          </div>
+          <div class="ai-strip-right">
+            <span class="tag tag-neutral mono" id="ai-tool">brak narzędzia</span>
+            <span class="tag tag-info" id="ai-badge">Czuwanie</span>
+            <span class="tag tag-warn mono hidden" id="ai-plan-badge">Plan: brak</span>
+          </div>
+        </div>
+
+        <!-- SPLIT WORKBENCH: LEFT (ECU MATRIX + AUTO-FOLLOW) | RIGHT (MCP STREAM) -->
+        <div class="split-overview">
+          <div class="pane-stack">
+            <div class="pane">
+              <div class="pane-head">
+                <h2 data-i18n="h2_ecu_topology">Topologia sterowników ECU</h2>
+                <div class="key-row">
+                  <span class="key-item"><i class="dot-ok"></i><span data-i18n="key_ok">Odpowiada</span></span>
+                  <span class="key-item"><i class="dot-warn"></i><span data-i18n="key_dtc">Błąd DTC</span></span>
+                  <span class="key-item"><i class="dot-danger"></i><span data-i18n="key_dme">Chroniony DME</span></span>
+                  <span class="key-item"><i class="dot-idle"></i><span data-i18n="key_idle">Brak odczytu</span></span>
+                </div>
+              </div>
+              <div class="ecu-matrix" id="ecu-topology-grid"></div>
+            </div>
+
+            <div class="pane pane-grow">
+              <div class="pane-head">
+                <h2 data-i18n="h2_spotlight">Podgląd kontekstu AI</h2>
+                <span class="tag tag-accent" id="spotlight-type" data-i18n="waiting">Oczekiwanie</span>
+              </div>
+              <div class="pane-body" id="spotlight-body">
+                <div class="empty-box">
+                  <p data-i18n="empty_spotlight">Gdy AI sprawdzi błąd DTC, dokument naprawczy ISTA+, schemat elektryczny SVG, raport zdrowia lub różnice NCD, podgląd pojawi się tutaj automatycznie.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="pane stream-pane" aria-label="Strumień zdarzeń MCP">
+            <div class="pane-head">
+              <h2 data-i18n="h2_mcp_stream">Strumień MCP</h2>
+              <span class="tag tag-neutral mono" id="timeline-count">0 zdarzeń</span>
+            </div>
+            <div class="stream-list" id="mcp-timeline">
+              <div class="empty-box">
+                <p>Brak zarejestrowanych wywołań w tej sesji. Uruchom narzędzie MCP w czacie, aby zobaczyć jego przebieg i czas wykonania.</p>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           VIEW 2: ISTA+ BAZA (DTC, REPAIR MANUALS WITH IMAGES, SVG WIRING)
+           ================================================================== -->
+      <section class="view" id="view-ista" aria-labelledby="h1-ista">
+        <div class="view-bar">
+          <div>
+            <h1 id="h1-ista" data-i18n="h1_ista">Baza serwisowa ISTA+ 4.62</h1>
+            <p class="view-lead" data-i18n="lead_ista">Przeszukiwanie lokalnej bazy SQLite offline: kody błędów, instrukcje krok po kroku ze zdjęciami, schematy SVG i momenty dokręcania.</p>
+          </div>
+        </div>
+
+        <form class="query-bar" id="ista-search-form" autocomplete="off">
+          <label class="sr-only" for="ista-mode">Typ zapytania ISTA+</label>
+          <select id="ista-mode" class="field">
+            <option value="fault" data-i18n="ista_opt_fault">Kod błędu DTC</option>
+            <option value="docs" data-i18n="ista_opt_docs">Instrukcje i procedury</option>
+            <option value="wiring" data-i18n="ista_opt_wiring">Schematy elektryczne SVG</option>
+            <option value="torques" data-i18n="ista_opt_torques">Momenty dokręcania i płyny</option>
+            <option value="vin" data-i18n="ista_opt_vin">Dekoder VIN</option>
+          </select>
+          <label class="sr-only" for="ista-query">Szukana fraza</label>
+          <input id="ista-query" class="field field-grow" type="search" data-i18n-placeholder="ista_query_ph" placeholder="Wpisz kod hex (np. 8041B6), hasło (np. spark plug, BDC) lub 17-znakowy VIN..." />
+          <label class="sr-only" for="ista-model">Filtr modelu</label>
+          <input id="ista-model" class="field field-sm" type="text" data-i18n-placeholder="ista_model_ph" placeholder="Model (np. F48)" />
+          <button id="btn-ista-search" class="btn btn-primary" type="submit" data-i18n="btn_search">Szukaj</button>
+        </form>
+
+        <div class="shortcut-row" aria-label="Przykładowe wyszukiwania">
+          <span class="shortcut-label">Przykłady:</span>
+          <button class="link-chip" data-ista-q="8041B6" data-ista-m="fault" type="button">DTC 8041B6</button>
+          <button class="link-chip" data-ista-q="spark plug" data-ista-m="docs" type="button">Świece zapłonowe</button>
+          <button class="link-chip" data-ista-q="brake pad" data-ista-m="torques" type="button">Momenty hamulców</button>
+          <button class="link-chip" data-ista-q="BDC" data-ista-m="wiring" type="button">Schemat BDC</button>
+          <button class="link-chip" data-ista-q="WBXHT3C30G5E48324" data-ista-m="vin" type="button">Dekoder VIN F48</button>
+        </div>
+
+        <div class="split-master-detail">
+          <div class="pane">
+            <div class="pane-head">
+              <h2>Wyniki</h2>
+              <span class="tag tag-neutral mono" id="ista-results-count">0</span>
+            </div>
+            <div class="list-scroll" id="ista-results-list">
+              <div class="empty-box">
+                <p>Wpisz zapytanie powyżej lub wybierz przykład. Kliknięcie wyniku otworzy pełną instrukcję ze zdjęciami lub interaktywny schemat SVG.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="pane">
+            <div class="pane-head">
+              <h2 id="ista-doc-title">Podgląd dokumentu</h2>
+              <div class="btn-group hidden" id="svg-controls">
+                <button class="btn btn-sm" id="btn-svg-zoom-in" type="button" aria-label="Powiększ schemat">+</button>
+                <button class="btn btn-sm" id="btn-svg-zoom-out" type="button" aria-label="Pomniejsz schemat">−</button>
+                <button class="btn btn-sm" id="btn-svg-reset" type="button">100%</button>
+              </div>
+            </div>
+            <div class="pane-body detail-scroll" id="ista-viewer-body">
+              <div class="empty-box">
+                <p>Wybierz dokument z listy po lewej. Ilustracje naprawcze otwierają się w powiększeniu, a schematy SSP obsługują zoom rolką i przeciąganie.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           VIEW 3: TELEMETRIA LIVE (PRECISION INSTRUMENTS & CHARTS)
+           ================================================================== -->
+      <section class="view" id="view-telemetry" aria-labelledby="h1-telemetry">
+        <div class="view-bar">
+          <div>
+            <h1 id="h1-telemetry" data-i18n="h1_telemetry">Telemetria i wykresy parametrów</h1>
+            <p class="view-lead" data-i18n="lead_telemetry">Odczyt wyłącznie bez zapisu (EDIABAS Read-Only). Gdy AI przejmie magistralę, próbkowanie zatrzymuje się automatycznie.</p>
+          </div>
+          <div class="btn-group">
+            <button id="btn-gauge-reset" class="btn btn-sm" type="button" data-i18n="btn_reset_peaks">Zeruj maksima</button>
+            <button id="btn-gauge-csv" class="btn btn-sm" type="button" data-i18n="btn_export_csv">Eksportuj CSV</button>
+          </div>
+        </div>
+
+        <div class="query-bar">
+          <label class="sr-only" for="gauge-preset">Zestaw parametrów EDIABAS</label>
+          <select id="gauge-preset" class="field field-grow"></select>
+          <label class="sr-only" for="gauge-interval">Interwał próbkowania</label>
+          <select id="gauge-interval" class="field field-sm">
+            <option value="500">500 ms</option>
+            <option value="1000" selected>1000 ms</option>
+            <option value="2000">2000 ms</option>
+          </select>
+          <button id="btn-gauge-start" class="btn btn-primary" type="button" data-i18n="btn_start_live">Rozpocznij odczyt</button>
+          <button id="btn-gauge-stop" class="btn btn-danger hidden" type="button" data-i18n="btn_stop_live">Zatrzymaj odczyt</button>
+          <button id="btn-gauge-demo" class="btn" type="button" data-i18n="btn_demo">Symulacja biurkowa</button>
+        </div>
+
+        <!-- 5 PRECISION INSTRUMENT CELLS (FLAT WORKBENCH STRIP, INLINE PEAKS) -->
+        <div class="instrument-strip" aria-label="Wskaźniki bieżące">
+          <div class="inst-cell" id="inst-rpm"></div>
+          <div class="inst-cell" id="inst-speed"></div>
+          <div class="inst-cell" id="inst-boost"></div>
+          <div class="inst-cell" id="inst-volt"></div>
+          <div class="inst-cell" id="inst-temp"></div>
+        </div>
+
+        <!-- COMPACT PERFORMANCE SUMMARY LINE -->
+        <div class="summary-bar" aria-label="Wartości szczytowe sesji">
+          <div class="sum-item"><span>Maks. obroty</span><strong class="mono" id="pk-rpm">0 rpm</strong></div>
+          <div class="sum-item"><span>Maks. prędkość</span><strong class="mono" id="pk-speed">0 km/h</strong></div>
+          <div class="sum-item"><span>Maks. doładowanie</span><strong class="mono" id="pk-boost">0.00 bar</strong></div>
+          <div class="sum-item"><span>Maks. olej</span><strong class="mono" id="pk-oil">brak</strong></div>
+          <div class="sum-item"><span>Min. KL30</span><strong class="mono" id="pk-volt">brak</strong></div>
+          <div class="sum-item sum-accent"><span>Czas 0–100 km/h</span><strong class="mono" id="pk-0100">brak</strong></div>
+        </div>
+
+        <!-- TWO REAL-TIME CANVAS CHARTS WITH DISTINCT LINE STYLES -->
+        <div class="charts-pair">
+          <div class="pane">
+            <div class="pane-head">
+              <h2>Prędkość i obroty silnika</h2>
+              <div class="key-row">
+                <span class="key-item"><i class="line-solid-violet"></i>Obroty (rpm)</span>
+                <span class="key-item"><i class="line-dashed-cyan"></i>Prędkość (km/h)</span>
+              </div>
+            </div>
+            <div class="chart-wrap">
+              <canvas id="chart-speed-rpm" width="600" height="230" aria-label="Wykres prędkości i obrotów w czasie"></canvas>
+            </div>
+          </div>
+
+          <div class="pane">
+            <div class="pane-head">
+              <h2>Doładowanie i temperatury</h2>
+              <div class="key-row">
+                <span class="key-item"><i class="line-solid-violet"></i>Doładowanie (bar)</span>
+                <span class="key-item"><i class="line-dashed-amber"></i>Olej (°C)</span>
+                <span class="key-item"><i class="line-dotted-ok"></i>Ciecz (°C)</span>
+              </div>
+            </div>
+            <div class="chart-wrap">
+              <canvas id="chart-boost-temp" width="600" height="230" aria-label="Wykres doładowania i temperatur w czasie"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <!-- RAW READINGS TABLE -->
+        <div class="pane">
+          <div class="pane-head">
+            <h2>Ostatnia próbka EDIABAS</h2>
+            <span class="tag tag-neutral mono" id="gauge-sample-meta">0 próbek</span>
+          </div>
+          <div class="pane-body" id="raw-readings-grid">
+            <div class="empty-box">
+              <p>Uruchom odczyt z podłączonego samochodu albo włącz Symulację biurkową, aby przetestować wskaźniki i wykresy bez pojazdu.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           VIEW 4: E-SYS OFFLINE (SVT, CHEAT SHEETS, OPENCAFDMAP, FILES, FSC)
+           ================================================================== -->
+      <section class="view" id="view-esys" aria-labelledby="h1-esys">
+        <div class="view-bar">
+          <div>
+            <h1 id="h1-esys" data-i18n="h1_esys">E-Sys Offline i baza kodowania</h1>
+            <p class="view-lead" data-i18n="lead_esys">Podgląd drzewa sterowników SVT, 23 plików Cheat Sheets XML, definicji OpenCAFDMap, kopii zapasowych oraz słowników FSC i SFA.</p>
+          </div>
+          <button id="btn-esys-refresh" class="btn btn-sm" type="button" data-i18n="btn_refresh">Odśwież dane</button>
+        </div>
+
+        <div class="subnav" role="tablist" aria-label="Moduły E-Sys Offline">
+          <button class="subnav-btn active" data-sub="svt" type="button" role="tab" aria-selected="true" data-i18n="sub_svt">Drzewo SVT</button>
+          <button class="subnav-btn" data-sub="cheats" type="button" role="tab" aria-selected="false">Cheat Sheets XML</button>
+          <button class="subnav-btn" data-sub="ocm" type="button" role="tab" aria-selected="false" data-i18n="sub_ocm">OpenCAFDMap i RE</button>
+          <button class="subnav-btn" data-sub="files" type="button" role="tab" aria-selected="false" data-i18n="sub_files">Kopie i pliki Diff</button>
+          <button class="subnav-btn" data-sub="dicts" type="button" role="tab" aria-selected="false" data-i18n="sub_dicts">Słownik FSC i SFA</button>
+        </div>
+
+        <div class="subview active" id="sub-svt">
+          <div class="pane">
+            <div class="pane-head">
+              <h2>Moduły w pliku SVT</h2>
+              <span class="tag tag-neutral mono" id="svt-source">Brak pliku SVT</span>
+            </div>
+            <div class="pane-body" id="svt-tree-container">
+              <div class="empty-box"><p>Ładowanie drzewa SVT...</p></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="subview" id="sub-cheats">
+          <div class="pane">
+            <div class="pane-head">
+              <h2>Katalog kodowań FDL (XML)</h2>
+              <form class="inline-form" id="cs-search-form" autocomplete="off">
+                <input id="cs-query" class="field" type="search" placeholder="Szukaj (np. start stop, carplay, mirror)..." />
+                <input id="cs-caf" class="field field-sm" type="text" placeholder="CAFD (opcjonalnie)" />
+                <button id="btn-cs-search" class="btn btn-primary btn-sm" type="submit">Filtruj</button>
+              </form>
+            </div>
+            <div class="table-scroll" id="cs-list-container"></div>
+          </div>
+        </div>
+
+        <div class="subview" id="sub-ocm">
+          <div class="summary-bar" id="ocm-summary-grid"></div>
+          <div class="pane">
+            <div class="pane-head">
+              <h2>Własne definicje reverse-engineering (my_names.tsv)</h2>
+              <span class="tag tag-accent" id="ocm-badge">Sprawdzanie</span>
+            </div>
+            <div class="table-scroll" id="ocm-custom-table"></div>
+          </div>
+        </div>
+
+        <div class="subview" id="sub-files">
+          <div class="split-master-detail">
+            <div class="pane">
+              <div class="pane-head">
+                <h2>Kopie zapasowe i eksporty</h2>
+                <span class="tag tag-neutral mono" id="esys-files-count">0</span>
+              </div>
+              <div class="list-scroll" id="esys-files-list"></div>
+            </div>
+            <div class="pane">
+              <div class="pane-head">
+                <h2 id="esys-file-title">Podgląd pliku</h2>
+              </div>
+              <div class="pane-body detail-scroll" id="esys-file-viewer">
+                <div class="empty-box"><p>Wybierz kopię zapasową lub eksport z listy, aby wyświetlić zawartość w trybie tylko do odczytu.</p></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="subview" id="sub-dicts">
+          <div class="query-bar">
+            <label class="sr-only" for="dict-filter">Filtruj kody FSC i SFA</label>
+            <input id="dict-filter" class="field field-grow" type="search" placeholder="Filtruj kod hex lub opis (np. 0143, CarPlay, 011F, KAFAS)..." />
+          </div>
+          <div class="charts-pair">
+            <div class="pane">
+              <div class="pane-head"><h2>Kody FSC / SWT (AppID)</h2></div>
+              <div class="table-scroll" id="dict-fsc-table"></div>
+            </div>
+            <div class="pane">
+              <div class="pane-head"><h2>Tokeny SFA (Secure Feature Activation)</h2></div>
+              <div class="table-scroll" id="dict-sfa-table"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           VIEW 5: BEZPIECZEŃSTWO (ARBITER, SAFETYGATE, AUDIT LOG)
+           ================================================================== -->
+      <section class="view" id="view-safety" aria-labelledby="h1-safety">
+        <div class="view-bar">
+          <div>
+            <h1 id="h1-safety" data-i18n="h1_safety">Bezpieczeństwo magistrali i dziennik audytu</h1>
+            <p class="view-lead" data-i18n="lead_safety">Stan blokady VehicleBusArbiter, aktywne progi ochronne SafetyGate oraz historia zapisów bezpieczeństwa.</p>
+          </div>
+        </div>
+
+        <div class="charts-pair">
+          <div class="pane">
+            <div class="pane-head">
+              <h2>VehicleBusArbiter</h2>
+              <span class="tag tag-ok" id="arb-state-badge" data-i18n="state_free">Wolna</span>
+            </div>
+            <div class="pane-body" id="arbiter-details"></div>
+          </div>
+
+          <div class="pane">
+            <div class="pane-head">
+              <h2 data-i18n="h2_safety_limits">Limity SafetyGate</h2>
+              <span class="tag tag-accent" data-i18n="state_active">Aktywne</span>
+            </div>
+            <div class="pane-body" id="safety-details"></div>
+          </div>
+        </div>
+
+        <div class="pane">
+          <div class="pane-head">
+            <h2 data-i18n="h2_audit_log">Dziennik audytu bezpieczeństwa</h2>
+            <span class="tag tag-neutral mono" id="audit-count">0 wpisów</span>
+          </div>
+          <div class="table-scroll" id="audit-log-table"></div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- NATIVE DIALOG FOR ISTA+ ILLUSTRATION ZOOM (NO EMPTY <img> TAG IN INITIAL DOM) -->
+  <dialog class="media-dialog" id="media-dialog" aria-labelledby="media-dialog-cap">
+    <div class="dialog-head">
+      <span id="media-dialog-cap">Podgląd grafiki ISTA+</span>
+      <button class="btn btn-sm" id="media-dialog-close" type="button">Zamknij</button>
+    </div>
+    <div class="dialog-stage" id="media-dialog-stage"></div>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
