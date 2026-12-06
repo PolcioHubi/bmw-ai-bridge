@@ -170,6 +170,22 @@ cd bmw-ai-bridge
 ## Zero-Write Web UI Cockpit
 
 Launch `bmw_ai_bridge.cli ui` and open `http://127.0.0.1:8765` for a 100% offline, **Zero-Write** companion workbench with a **PL / EN language switcher** in the top bar:
+
+![BMW AI Bridge — Overview Cockpit](docs/screenshots/cockpit-overview.png)
+
+<details>
+<summary><strong>More Screenshots (Live Telemetry &amp; E-Sys XML Cheat Sheets)</strong></summary>
+
+<br/>
+
+**Live Telemetry Gauges &amp; Real-Time Charts (Desk Simulation / Read-Only EDIABAS)**
+![BMW AI Bridge — Live Telemetry](docs/screenshots/cockpit-telemetry.png)
+
+**E-Sys Offline — 23 Searchable XML Cheat Sheets &amp; OpenCAFDMap**
+![BMW AI Bridge — E-Sys Offline Cheat Sheets](docs/screenshots/cockpit-esys-cheatsheets.png)
+
+</details>
+
 - **Overview:** Live AI activity stream, ECU topology matrix, and automatic AI context spotlight.
 - **ISTA+ KB:** Instant offline DTC lookup, repair manuals with zoomable photos, and interactive SVG wiring diagrams.
 - **Telemetry:** Live read-only gauges, dual real-time charts, 0–100 km/h timer, desk simulation mode, and CSV export.

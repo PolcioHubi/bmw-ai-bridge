@@ -170,6 +170,22 @@ Skrypt `setup.ps1` automatycznie wykrywa ścieżki BMW, tworzy `.venv`, kompiluj
 ## Kokpit Web UI Zero-Write
 
 Uruchom `bmw_ai_bridge.cli ui` i otwórz `http://127.0.0.1:8765`, aby korzystać z lokalnego, w 100% offline panelu **Zero-Write** z przełącznikiem języka **PL / EN** w górnym menu:
+
+![BMW AI Bridge — Przegląd Kokpitu](docs/screenshots/cockpit-overview.png)
+
+<details>
+<summary><strong>Więcej zrzutów ekranu (Telemetria Live i Katalog Cheat Sheets XML)</strong></summary>
+
+<br/>
+
+**Telemetria Live i wykresy w czasie rzeczywistym (Symulacja biurkowa / EDIABAS Read-Only)**
+![BMW AI Bridge — Telemetria Live](docs/screenshots/cockpit-telemetry.png)
+
+**E-Sys Offline — 23 przeszukiwalne pliki Cheat Sheets XML i OpenCAFDMap**
+![BMW AI Bridge — E-Sys Offline Cheat Sheets](docs/screenshots/cockpit-esys-cheatsheets.png)
+
+</details>
+
 - **Przegląd:** Strumień wywołań AI na żywo, topologia sterowników ECU i automatyczny podgląd kontekstu AI.
 - **ISTA+ Baza:** Wyszukiwarka DTC, instrukcje napraw ze zdjęciami i interaktywne schematy elektryczne SVG.
 - **Telemetria:** Wskaźniki na żywo, dwa wykresy w czasie rzeczywistym, stoper 0–100 km/h, symulacja biurkowa i eksport CSV.
