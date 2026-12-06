@@ -1074,7 +1074,19 @@ class EsysClient(BusGuardMixin):
             "EVENT = all",
         ]
         if ncd_list:
-            lines.append("NCD_LIST = " + ";".join(_prop_path(n, reject_semicolon=True) for n in ncd_list))
+            clean_ncds = [str(n).strip() for n in ncd_list if str(n or "").strip()]
+            if clean_ncds:
+                def _ncd_item_prop(item: str) -> str:
+                    if ";" in item:
+                        raise ValueError(f"Semicolon not allowed in NCD_LIST entry: {item!r}")
+                    # Bare filename (no directory/drive): resolve relative to path_ncd if provided, or keep basename (never resolve against arbitrary CWD)
+                    p_it = Path(item)
+                    if not p_it.is_absolute() and p_it.parent == Path("."):
+                        if path_ncd:
+                            return _prop_path(str(Path(path_ncd) / item), reject_semicolon=True)
+                        return item
+                    return _prop_path(item, reject_semicolon=True)
+                lines.append("NCD_LIST = " + ";".join(_ncd_item_prop(n) for n in clean_ncds))
         if path_ncd:
             lines.append(f"PATH_NCD = {_prop_path(path_ncd)}")
 
@@ -1145,7 +1157,7 @@ class EsysClient(BusGuardMixin):
         non_ecu_lower = (
             {c.lower() for c in READ_ONLY_BATCH_COMMANDS}
             | OFFLINE_LOCAL_BATCH_COMMANDS
-            | {"-check", "-version", "-help", "-properties", "-openconnection", "-closeconnection", "-stop"}
+            | {"-check", "-version", "-help", "-properties", "-openconnection", "-closeconnection", "-stop", "-aborttalexecution"}
         )
         if mutating is None:
             primary_cmd = str(args[0]).strip().lower() if args else ""
@@ -1217,6 +1229,21 @@ class EsysClient(BusGuardMixin):
             except subprocess.TimeoutExpired:
                 timed_out = True
                 process_left_running = True
+            except BaseException as exc:
+                if self._on_unresolved_hook is not None:
+                    self._on_unresolved_hook(
+                        str(args[0]).strip().lower() if args else "esys_batch",
+                        {"args": list(args), "use_server": use_server, "mutating": True},
+                        {
+                            "ok": False,
+                            "execution_state": "UNKNOWN",
+                            "process_left_running": True,
+                            "pid": getattr(proc, "pid", None),
+                            "process_name": "E-Sys.bat",
+                            "error": f"Interrupted while waiting for mutating E-Sys batch ({type(exc).__name__}: {exc})",
+                        },
+                    )
+                raise
             if not timed_out:
                 try:
                     stdout = stdout_path.read_text(encoding="cp850", errors="replace")

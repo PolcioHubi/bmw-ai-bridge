@@ -9,6 +9,7 @@ import threading
 import weakref
 import xml.etree.ElementTree as ET
 import zlib
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -841,10 +842,11 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
 
 _CHASSIS_CODE_RE = re.compile(r"\b([EFGIUKRJ]0?\d{2}|RR0?\d{2})\b", re.IGNORECASE)
 _CHASSIS_FAMILY_RE = re.compile(r"\b((?:[EFGIUKRJ]\d|RR\d)X)\b", re.IGNORECASE)
-# BMW engine codes only: excludes SA option codes (S205A, S02TB, S0544) and metric bolt threads (M10/M12/M14/M16),
-# while matching 3-, 4-, 6-, 7-, and 8-char codes (B48, B48A20O0, N20B20A, N55B30A, S55B30, S63B44B, W10, P65)
+# BMW engine codes only: excludes SA option codes (S205A, S02TB, S0544), Baureihenverbunde (S15A/S15C/S18A),
+# and metric bolt threads (M10/M12/M14/M16 or M20x1.5), while matching 3-, 4-, 6-, 7-, and 8-char codes
+# (B48, B48A20O0, N20B20A, N55B30A, S55B30, S63B44B, W10, P65)
 _ENGINE_CODE_RE = re.compile(
-    r"\b((?:B[3456]\d|N[1-7]\d|M[2-8]\d|S[1-8]\d)(?:[A-Z]\d{2}[A-Z]\d?|[A-Z]\d{0,2})?|W\d{2}|P\d{2})\b",
+    r"\b(?!S1[58][AC]\b)((?:B[3456]\d|N[1-7]\d|M[2-8]\d|S[1-8]\d)(?:[A-Z]\d{2}[A-Z]\d?|[A-Z]\d{0,2})?|W\d{2}|P\d{2})\b(?![ \t]*[x×]\s*\d)",
     re.IGNORECASE,
 )
 # Handle both "excl. F48" (dot followed by space — no \b after dot!) and "excl F48".
@@ -938,6 +940,8 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
             return "mismatch"
         if req_engines and val_engines and not any(_engine_matches(re_eng, e) for re_eng in req_engines for e in val_engines):
             return "mismatch"
+        if req_engines and not val_engines and title_engines and not any(_engine_matches(re_eng, e) for re_eng in req_engines for e in title_engines):
+            return "mismatch"
         val_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(val_clean)}
         val_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(val_clean)}
         if val_codes or val_fams:
@@ -1026,13 +1030,24 @@ def _extract_torques_from_xml(
     q_low = [t.lower() for t in query_tokens if len(t) >= 2]
     m_low = [t.lower() for t in model_tokens if len(t) >= 2]
 
-    # Format A: Modern Tightening_Mod (<*:INCLUDE_TIGHTENING> / <*:TIGHTENING> blocks with any namespace prefix, #263, #264)
+    # Format A: Modern Tightening_Mod (<*:INCLUDE_TIGHTENING> / standalone <*:TIGHTENING> blocks with any namespace prefix, #263, #264)
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?(?:INCLUDE_TIGHTENING|TIGHTENING)\b", xml_text, re.IGNORECASE):
-        for m_inc in re.finditer(
-            r"<(?:[A-Za-z0-9_-]+:)?INCLUDE_TIGHTENING\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?INCLUDE_TIGHTENING>",
-            xml_text,
-            re.IGNORECASE | re.DOTALL,
-        ):
+        inc_matches = list(
+            re.finditer(
+                r"<(?:[A-Za-z0-9_-]+:)?INCLUDE_TIGHTENING\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?INCLUDE_TIGHTENING>",
+                xml_text,
+                re.IGNORECASE | re.DOTALL,
+            )
+        )
+        if not inc_matches:
+            inc_matches = list(
+                re.finditer(
+                    r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING>",
+                    xml_text,
+                    re.IGNORECASE | re.DOTALL,
+                )
+            )
+        for m_inc in inc_matches:
             attrs = m_inc.group(1)
             inc_body = m_inc.group(2)
             m_lid = re.search(r'LINKID\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', attrs, re.IGNORECASE)
@@ -1267,7 +1282,7 @@ def _extract_fluid_specs_from_xml(
 
     # 2. Classic <TECHNICALDATA> table rows anywhere in document (#268, #269, #270)
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?TECHNICALDATA\b", xml_text, re.IGNORECASE):
-        doc_val = _tag_text(xml_text[:4000], "VALIDITY")
+        doc_val = _tag_text(xml_text[:4000], "VALIDITY") or _tag_text(xml_text[:4000], "VALIDITYINFO")
         td_rows: list[dict[str, Any]] = []
         for m_row in re.finditer(r"<ROW\b([^>]*)>(.*?)</ROW>", xml_text, re.IGNORECASE | re.DOTALL):
             rattrs = m_row.group(1)
@@ -1356,6 +1371,7 @@ def _extract_fluid_specs_from_xml(
                 + (2 if capacities else 0)
                 + sum(2 for t in m_low if t in plain.lower())
             )
+            doc_val_s3 = _tag_text(xml_text[:4000], "VALIDITY") or _tag_text(xml_text[:4000], "VALIDITYINFO")
             specs.append(
                 {
                     "doc_id": doc_id,
@@ -1363,6 +1379,7 @@ def _extract_fluid_specs_from_xml(
                     "doc_title": doc_title,
                     "parameter": doc_title or "Operating fluid specification",
                     "value": " | ".join(summary_parts) if summary_parts else matched_lines[0],
+                    "validity": doc_val_s3[:200],
                     "approvals": approvals[:10],
                     "viscosities": viscosities[:10],
                     "capacities": capacities[:10],
@@ -1689,7 +1706,7 @@ class IstaKnowledgeBase:
                             continue
                         nr = con.execute(
                             "SELECT substr(data, 1, 8000), "
-                            "CASE WHEN data IS NULL OR data = '' THEN compressed_data ELSE NULL END "
+                            "CASE WHEN data IS NULL OR trim(data) = '' THEN compressed_data ELSE NULL END "
                             "FROM xmlvalueprimitive WHERE rowid = ?",
                             (win_rid,),
                         ).fetchone()
@@ -1786,7 +1803,7 @@ class IstaKnowledgeBase:
             return missing_err
 
         raw_type = info_type.strip().upper()
-        want_type = raw_type
+        want_type = "" if raw_type == "ALL" else raw_type
         if want_type == "FKB":
             want_type = "FEB"
         elif want_type == "TED":
@@ -2434,12 +2451,14 @@ class IstaKnowledgeBase:
             year_candidates = [y_early, y_late] if 1980 <= y_early <= 2009 else [base_year]
             chassis_u = str((type_info or {}).get("chassis") or "").upper()
             is_modern_series = bool(chassis_u and chassis_u[0] in ("F", "G", "U", "I", "J", "R", "K"))
+            max_plausible_year = datetime.now().year + 1
             if is_modern_series:
-                # Known modern BMW Group series (F/G/U/I/J/R/K, incl. digit-ending type codes like HT33/HT31/JG93) -> 2010-2039 cycle
-                eff_year = y_late
+                # Known modern BMW Group series (F/G/U/I/J/R/K): pick 2010-2039 cycle unless y_late is in the distant future
+                # (prevents 2001-2009 R50/R53/R56/K-series from being mapped to 2031-2039!).
+                eff_year = y_late if y_late <= max_plausible_year else y_early
             elif v[6].isalpha():
                 # Keep 1997-2000 for V/W/X/Y unless known modern series confirms 2027-2030 cycle
-                eff_year = y_early if year_char in ("V", "W", "X", "Y") else y_late
+                eff_year = y_early if (year_char in ("V", "W", "X", "Y") or y_late > max_plausible_year) else y_late
             elif v[6].isdigit():
                 eff_year = y_early
 
@@ -2507,11 +2526,19 @@ class IstaKnowledgeBase:
                 out.append(item)
             return out
 
+        def _filter_relaxed_model(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not model_filter:
+                return hits
+            return [
+                h for h in hits
+                if _assess_model_validity(str(h.get("validity") or ""), str(h.get("title") or ""), model_filter) != "mismatch"
+            ]
+
         # 1. Wiring diagrams (SSP across ENGB + OTHER)
         ssp_res = self.search_documents(comp, info_type="SSP", model_filter=model_filter, limit=lim)
         wiring_diagrams = ssp_res.get("results") or []
         if not wiring_diagrams and model_filter:
-            wiring_diagrams = self.search_documents(comp, info_type="SSP", limit=lim).get("results") or []
+            wiring_diagrams = _filter_relaxed_model(self.search_documents(comp, info_type="SSP", limit=lim).get("results") or [])
 
         # 2. Pinouts (PIB in ENGB) — prefer the component's OWN pinout sheet first
         pib_candidates: list[dict[str, Any]] = []
@@ -2626,7 +2653,7 @@ class IstaKnowledgeBase:
             if model_filter:
                 locations = self.search_documents(base_comp, info_type="EBO", model_filter=model_filter, limit=lim).get("results") or []
             if not locations:
-                locations = self.search_documents(base_comp, info_type="EBO", limit=lim).get("results") or []
+                locations = _filter_relaxed_model(self.search_documents(base_comp, info_type="EBO", limit=lim).get("results") or [])
 
         # 4. Connector views (CON / PLUGIMAGE across ENGB + OTHER)
         con_res = self.search_documents(comp, info_type="CON", model_filter=model_filter, limit=lim)
@@ -2635,13 +2662,13 @@ class IstaKnowledgeBase:
             if model_filter:
                 connector_views = self.search_documents(base_comp, info_type="CON", model_filter=model_filter, limit=lim).get("results") or []
             if not connector_views:
-                connector_views = self.search_documents(base_comp, info_type="CON", limit=lim).get("results") or []
+                connector_views = _filter_relaxed_model(self.search_documents(base_comp, info_type="CON", limit=lim).get("results") or [])
 
         # 5. Functional descriptions (FUB in ENGB)
         fub_res = self.search_documents(comp, info_type="FUB", model_filter=model_filter, limit=lim)
         functional_descriptions = fub_res.get("results") or []
         if not functional_descriptions and model_filter:
-            functional_descriptions = self.search_documents(comp, info_type="FUB", limit=lim).get("results") or []
+            functional_descriptions = _filter_relaxed_model(self.search_documents(comp, info_type="FUB", limit=lim).get("results") or [])
         if not functional_descriptions and pinouts:
             # Discover English component name from top PIB title (e.g. 'A258 Body Domain Controller' -> 'Body Domain Controller')
             top_title = pinouts[0].get("title") or ""
@@ -2649,8 +2676,7 @@ class IstaKnowledgeBase:
             if len(eng_name) >= 4:
                 functional_descriptions = (
                     self.search_documents(eng_name, info_type="FUB", model_filter=model_filter, limit=lim).get("results")
-                    or self.search_documents(eng_name, info_type="FUB", limit=lim).get("results")
-                    or []
+                    or _filter_relaxed_model(self.search_documents(eng_name, info_type="FUB", limit=lim).get("results") or [])
                 )
 
         out_comp: dict[str, Any] = {
@@ -3045,7 +3071,8 @@ class IstaKnowledgeBase:
                     t["source_db"] = doc["source_db"]
                 # Check model validity BEFORE deduplication so an excluded model row never evicts a matching model row (#261)!
                 if model_filter:
-                    m_status = _assess_model_validity(str(t.get("validity") or ""), str(t.get("doc_title") or ""), model_filter)
+                    eff_t_val = str(t.get("validity") or doc.get("validity") or "")
+                    m_status = _assess_model_validity(eff_t_val, str(t.get("doc_title") or ""), model_filter)
                     t["model_match"] = m_status
                     if m_status == "mismatch":
                         excluded_other_models.append({k: v for k, v in t.items() if k != "_score"})
@@ -3106,11 +3133,16 @@ class IstaKnowledgeBase:
         if missing_err is not None:
             return missing_err
         m_tokens = re.findall(r"[\w-]+", model_filter, flags=re.UNICODE)
+        explicit_engines = [e.upper() for e in _ENGINE_CODE_RE.findall(model_filter or "")]
         engine_fams: list[str] = []
-        for mt in list(m_tokens):
-            for fam in _CHASSIS_ENGINE_FAMILIES.get(mt.upper(), []):
-                if fam not in engine_fams:
-                    engine_fams.append(fam)
+        if explicit_engines:
+            engine_fams = list(dict.fromkeys(explicit_engines))
+        else:
+            for mt in list(m_tokens):
+                mt_norm = _norm_chassis_code(mt.upper())
+                for fam in _CHASSIS_ENGINE_FAMILIES.get(mt_norm, []):
+                    if fam not in engine_fams:
+                        engine_fams.append(fam)
         m_tokens.extend(engine_fams)
 
         merged_docs: list[dict[str, Any]] = []
@@ -3186,7 +3218,8 @@ class IstaKnowledgeBase:
             )
             for sp in parsed:
                 if model_filter:
-                    m_status = _assess_model_validity(str(sp.get("validity") or ""), str(sp.get("doc_title") or ""), model_filter)
+                    eff_sp_val = str(sp.get("validity") or doc.get("validity") or "")
+                    m_status = _assess_model_validity(eff_sp_val, str(sp.get("doc_title") or ""), model_filter)
                     sp["model_match"] = m_status
                     if m_status == "mismatch":
                         excluded_other_models.append({k: v for k, v in sp.items() if k != "_score"})

@@ -463,13 +463,14 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
                         if n:
                             candidates.add(n)
                     else:
+                        n_hex = normalize_ecu_hex(txt)
                         dec_txt = _parse_ascii_dec_byte(txt)
-                        if dec_txt:
+                        if n_hex and n_hex in candidates:
+                            candidates.add(n_hex)
+                        elif dec_txt:
                             candidates.add(dec_txt)
-                        else:
-                            n = normalize_ecu_hex(txt)
-                            if n:
-                                candidates.add(n)
+                        elif n_hex:
+                            candidates.add(n_hex)
         elif tag in ("diagaddress", "diagaddr"):
             txt = (child.text or "").strip()
             if txt:
@@ -656,7 +657,7 @@ def edit_svt_xml(
             if not norm_a:
                 raise ValueError(f"Invalid ECU hex address in keep_ecus_hex: {a!r} (expected 0x00..0xFF).")
             keep_set.add(norm_a)
-        if len(keep_ecus_hex) > 0 and not keep_set:
+        if not keep_set:
             raise ValueError("keep_ecus_hex contained no valid ECU addresses (refusing to disable filter silently).")
     rem_pclasses = {str(pc).strip().upper() for pc in (remove_process_classes or []) if str(pc).strip()}
     vin_clean = (set_vin or "").strip().upper()
@@ -774,7 +775,8 @@ def edit_svt_xml(
                     el.set(ak, vin_clean)
                     updated_any = True
             if ltag == "header":
-                if not any(ak.split("}")[-1].lower() == "vinlong" for ak in el.attrib):
+                has_vin_child = any(ch.tag.split("}")[-1].lower() in ("vin", "vinlong", "vin17") for ch in list(el))
+                if not has_vin_child and not any(ak.split("}")[-1].lower() in ("vinlong", "vin", "vin17") for ak in el.attrib):
                     el.set("vinLong", vin_clean)
                 updated_any = True
             elif ltag in ("vin", "vinlong", "vin17"):

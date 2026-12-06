@@ -725,14 +725,17 @@ class IstaDotNetClient(BusGuardMixin):
             last_err: Exception | None = None
             total_deadline: float | None = None
             for attempt in range(2):
-                proc, q = self._ensure_started(dcan=dcan)
-                if total_deadline is None:
+                if total_deadline is not None:
+                    rem_startup = max(1.0, total_deadline - time.monotonic())
+                    if total_deadline <= time.monotonic():
+                        raise TimeoutError(
+                            f"BmwIstaBridge timed out after {timeout_s:.1f}s before retry of '{cmd}'"
+                        )
+                    proc, q = self._ensure_started(dcan=dcan, startup_timeout_s=min(30.0, rem_startup))
+                else:
+                    proc, q = self._ensure_started(dcan=dcan)
                     # Start command timeout budget AFTER cold worker startup succeeds
                     total_deadline = time.monotonic() + max(5.0, float(timeout_s))
-                elif total_deadline <= time.monotonic():
-                    raise TimeoutError(
-                        f"BmwIstaBridge timed out after {timeout_s:.1f}s before retry of '{cmd}'"
-                    )
                 log_path = self._dcan_stderr_log_path if dcan else self._stderr_log_path
                 auth_tok = self._dcan_worker_auth_token if dcan else self._worker_auth_token
                 assert proc.stdin is not None
@@ -963,6 +966,19 @@ class IstaDotNetClient(BusGuardMixin):
                         continue
                 except BaseException as exc:
                     if not isinstance(exc, (TimeoutError, RuntimeError)):
+                        if authorize_write and self._on_unresolved_hook is not None:
+                            self._on_unresolved_hook(
+                                cmd,
+                                {"params": dict(params or {}), "authorize_write": True},
+                                {
+                                    "ok": False,
+                                    "execution_state": "UNKNOWN",
+                                    "process_left_running": True,
+                                    "pid": getattr(proc, "pid", None),
+                                    "process_name": "BmwIstaBridge.exe",
+                                    "error": f"Interrupted during authorized ISTA/EDIABAS write '{cmd}' ({type(exc).__name__}: {exc})",
+                                },
+                            )
                         try:
                             self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan, close_stdin=not authorize_write)
                         except TypeError:
