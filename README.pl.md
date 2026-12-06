@@ -15,6 +15,7 @@ Podłącz **Claude Desktop, Cursor, Codex, Antigravity** lub dowolnego klienta *
 [![MCP Tools](https://img.shields.io/badge/MCP-40%20Narzędzi%20%7C%2010%20Zasobów%20%7C%206%20Promptów-10B981?style=flat-square)](#macierz-funkcji)
 [![Tests](https://img.shields.io/badge/Testy%20automatyczne-73%2F73%20OK-22C55E?style=flat-square)](#szybka-instalacja-1-komenda)
 [![UI Cockpit](https://img.shields.io/badge/Web%20UI-Zero--Write%20(PL%20%2F%20EN)-6366F1?style=flat-square)](#kokpit-web-ui-zero-write)
+[![License](https://img.shields.io/badge/Licencja-PolyForm%20Noncommercial%201.0.0-F59E0B?style=flat-square)](LICENSE)
 
 [Macierz funkcji](#-macierz-funkcji) • [Architektura](#-architektura) • [Zabezpieczenia](#-jak-działają-zabezpieczenia) • [Szybka instalacja](#-szybka-instalacja-1-komenda) • [Obsługiwane auta i presety](#-obsługiwane-pojazdy-i-presety) • [Roadmapa](#-roadmapa-i-znane-ograniczenia)
 
@@ -190,6 +191,15 @@ Uruchom `bmw_ai_bridge.cli ui` i otwórz `http://127.0.0.1:8765`, aby korzystać
 Repozytorium zawiera wyłącznie otwarte, społecznościowe definicje kodowania (bez żadnych binariów BMW):
 - **OpenCAFDMap** (`data/opencafdmap/`) — tabele mapowania CAFD oraz metadane FA/SA z projektu open-source [OpenCAFDMap](https://github.com/d00m2k/OpenCAFDMap) (licencja w `data/opencafdmap/LICENSE`).
 - **BMW E-Sys XML Cheat Sheets** (`data/cheatsheets/`) — społecznościowe pliki XML FDL (Almaretto oraz społeczność E-Sys Launcher / BimmerUtility / Bimmerpost — autorzy każdego pliku są zachowani w nagłówkach XML).
+
+---
+
+## Licencja
+
+Projekt jest udostępniany na licencji **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`).
+- Możesz swobodnie używać, pobierać, forkować i modyfikować kod **do celów prywatnych, edukacyjnych i niekomercyjnych**.
+- **Użytek komercyjny / zarobkowy jest zabroniony** bez pisemnej zgody autora (np. płatne usługi kodowania w warsztacie, sprzedaż narzędzia lub płatny SaaS).
+- Dołączone społecznościowe dane w `data/opencafdmap/` zachowują swoją oryginalną licencję z pliku `data/opencafdmap/LICENSE`.
 
 ---
 

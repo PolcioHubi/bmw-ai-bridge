@@ -15,6 +15,7 @@ Connect **Claude Desktop, Cursor, Codex, Antigravity**, or any **Model Context P
 [![MCP Tools](https://img.shields.io/badge/MCP-40%20Tools%20%7C%2010%20Resources%20%7C%206%20Prompts-10B981?style=flat-square)](#feature-matrix)
 [![Tests](https://img.shields.io/badge/Automated%20Tests-73%2F73%20Passing-22C55E?style=flat-square)](#quick-setup-one-command)
 [![UI Cockpit](https://img.shields.io/badge/Web%20UI-Zero--Write%20(PL%20%2F%20EN)-6366F1?style=flat-square)](#zero-write-web-ui-cockpit)
+[![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-F59E0B?style=flat-square)](LICENSE)
 
 [Feature Matrix](#-feature-matrix) • [Architecture](#-architecture) • [Safety Model](#-how-safety-works) • [Quick Setup](#-quick-setup-one-command) • [Supported Vehicles](#-supported-vehicles--presets) • [Roadmap](#-roadmap--known-limitations)
 
@@ -190,6 +191,15 @@ Launch `bmw_ai_bridge.cli ui` and open `http://127.0.0.1:8765` for a 100% offlin
 This repository includes only open community coding metadata (no proprietary BMW binaries):
 - **OpenCAFDMap** (`data/opencafdmap/`) — untrimmed CAFD mapping tables and FA/SA metadata from the open-source [OpenCAFDMap](https://github.com/d00m2k/OpenCAFDMap) project (see `data/opencafdmap/LICENSE`).
 - **BMW E-Sys XML Cheat Sheets** (`data/cheatsheets/`) — community FDL cheat sheet XMLs authored by Almaretto and the BMW coding community (E-Sys Launcher / BimmerUtility / Bimmerpost contributors; individual author credits are preserved inside each XML file).
+
+---
+
+## License
+
+This project is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`).
+- You are free to use, study, fork, and modify this software for **personal, educational, and non-commercial purposes**.
+- **Commercial use is not permitted** without explicit written permission from the author (e.g., paid workshops, commercial coding services, or selling derivative products).
+- Bundled third-party community data under `data/opencafdmap/` remains subject to its own upstream license in `data/opencafdmap/LICENSE`.
 
 ---
 
