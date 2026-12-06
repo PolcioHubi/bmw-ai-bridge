@@ -16,25 +16,27 @@ def main(argv: list[str] | None = None) -> int:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+    common_cfg = argparse.ArgumentParser(add_help=False)
+    common_cfg.add_argument("--config", default=argparse.SUPPRESS, help="Optional path to bridge.toml")
     parser = argparse.ArgumentParser(
         prog="bmw-bridge",
         description="bmw-ai-bridge: 100% Native MCP Bridge for BMW E-Sys 25.10 + ISTA+ 4.62.11 + EDIABAS",
     )
-    parser.add_argument("--config", help="Optional path to bridge.toml")
+    parser.add_argument("--config", default=None, help="Optional path to bridge.toml")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("doctor", help="Check E-Sys, PSdZData, ISTA+, EDIABAS, workers, and disk health")
+    sub.add_parser("doctor", parents=[common_cfg], help="Check E-Sys, PSdZData, ISTA+, EDIABAS, workers, and disk health")
 
-    sp = sub.add_parser("setup", help="Configure ISTA programming flags, interface mode, and data_swi junction")
+    sp = sub.add_parser("setup", parents=[common_cfg], help="Configure ISTA programming flags, interface mode, and data_swi junction")
     prog_group = sp.add_mutually_exclusive_group()
     prog_group.add_argument("--enable-programming", action="store_true", default=False)
     prog_group.add_argument("--disable-programming", action="store_true", default=False)
     sp.add_argument("--interface", choices=["ENET", "ICOM", "DCAN"], default=None)
     sp.add_argument("--link-data-swi", action="store_true")
 
-    sub.add_parser("serve", help="Run the MCP stdio server")
+    sub.add_parser("serve", parents=[common_cfg], help="Run the MCP stdio server")
 
-    ui_p = sub.add_parser("ui", help="Run the local Zero-Write Black & Purple BMW AI Cockpit Web UI (127.0.0.1 only)")
+    ui_p = sub.add_parser("ui", parents=[common_cfg], help="Run the local Zero-Write Black & Purple BMW AI Cockpit Web UI (127.0.0.1 only)")
     ui_p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
     ui_p.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
     ui_p.add_argument("--open", dest="open_browser", action="store_true", help="Automatically open Cockpit in default browser")

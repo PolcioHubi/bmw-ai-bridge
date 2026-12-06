@@ -429,7 +429,7 @@ class _CafdTable:
         """Checks whether an official/verified non-local source already names this exact group/function/value."""
         a = norm_did_addr(addr)
         if start is None:
-            return self._resolve_official_tier(
+            hit = self._resolve_official_tier(
                 a,
                 (a, lhash) if lhash else None,
                 ver_comm=self.ver_comm_groups,
@@ -439,14 +439,26 @@ class _CafdTable:
                 caf_version=caf_version,
                 bmw_fallback_key=(a, "*"),
             )
+            if hit is not None:
+                return hit
+            if caf_version is None:
+                for vk, _vspec, vhit in self.ver_comm_groups:
+                    if vk == a:
+                        return vhit
+            if not lhash:
+                for bgk, bname in self.bmw_groups.items():
+                    if bgk[0] == a:
+                        return NameHit(bname, "bmw_untrimmed", True)
+            return None
 
         st = int(start)
         en = int(end if end is not None else start)
         mk = norm_mask_bin(mask_bin)
         vh_norm = norm_value_hex(value_hex)
         if not vh_norm:
-            return self._resolve_official_tier(
-                (a, st, en, mk),
+            fkey = (a, st, en, mk)
+            hit = self._resolve_official_tier(
+                fkey,
                 (a, lhash, st, en, mk) if lhash else None,
                 ver_comm=self.ver_comm_funcs,
                 comm=self.comm_funcs,
@@ -454,9 +466,21 @@ class _CafdTable:
                 xml=self.xml_funcs,
                 caf_version=caf_version,
             )
+            if hit is not None:
+                return hit
+            if caf_version is None:
+                for vfk, _vspec, vhit in self.ver_comm_funcs:
+                    if vfk == fkey:
+                        return vhit
+            if not lhash:
+                for bfk, bname in self.bmw_funcs.items():
+                    if bfk[0] == a and bfk[2] == st and bfk[3] == en and bfk[4] == mk:
+                        return NameHit(bname, "bmw_untrimmed", True)
+            return None
 
-        return self._resolve_official_tier(
-            (a, st, en, mk, vh_norm),
+        vkey = (a, st, en, mk, vh_norm)
+        hit = self._resolve_official_tier(
+            vkey,
             (a, lhash, st, en, mk, vh_norm) if lhash else None,
             ver_comm=self.ver_comm_vals,
             comm=self.comm_vals,
@@ -464,6 +488,17 @@ class _CafdTable:
             xml=self.xml_vals,
             caf_version=caf_version,
         )
+        if hit is not None:
+            return hit
+        if caf_version is None:
+            for vvk, _vspec, vhit in self.ver_comm_vals:
+                if vvk == vkey:
+                    return vhit
+        if not lhash:
+            for bvk, bname in self.bmw_vals.items():
+                if bvk[0] == a and bvk[2] == st and bvk[3] == en and bvk[4] == mk and bvk[5] == vh_norm:
+                    return NameHit(bname, "bmw_untrimmed", True)
+        return None
 
     def resolve_group(self, addr: str, lhash: str, caf_version: tuple[int, int, int] | None = None) -> NameHit | None:
         a = norm_did_addr(addr)
@@ -844,41 +879,45 @@ class OpenCafdMapStore:
         c = (code or "").strip().upper().lstrip("$+-")
         if not c:
             return None
-        if c in self._sa_codes:
-            return dict(self._sa_codes[c])
-        if len(c) == 4 and c[0] in ("S", "0") and c[1:] in self._sa_codes:
-            return dict(self._sa_codes[c[1:]])
-        if len(c) == 5 and c.startswith("SA") and c[2:] in self._sa_codes:
-            return dict(self._sa_codes[c[2:]])
-        return None
+        with self._lock:
+            if c in self._sa_codes:
+                return dict(self._sa_codes[c])
+            if len(c) == 4 and c[0] in ("S", "0") and c[1:] in self._sa_codes:
+                return dict(self._sa_codes[c[1:]])
+            if len(c) == 5 and c.startswith("SA") and c[2:] in self._sa_codes:
+                return dict(self._sa_codes[c[2:]])
+            return None
 
     def lookup_typekey(self, typekey: str) -> dict[str, str] | None:
         self._ensure_meta()
         tk = (typekey or "").strip().upper()
-        row = self._typekeys.get(tk)
-        return dict(row) if row else None
+        with self._lock:
+            row = self._typekeys.get(tk)
+            return dict(row) if row else None
 
     def lookup_ecu_for_cafd(self, caf_id: str) -> list[str]:
         self._ensure_meta()
         cid = extract_cafd_id(caf_id)
-        return list(self._ecu_by_cafd.get(cid, []))
+        with self._lock:
+            return list(self._ecu_by_cafd.get(cid, []))
 
     def check_code_for_series(self, series: str, code: str, kind: str = "SA") -> bool | None:
         """Checks whether `code` is listed for `series` (`SA`, `E`, `HO`, `TK`). Returns None if series unknown."""
         self._ensure_meta()
         ser = (series or "").strip().upper()
-        if not ser or ser not in self._series_codes:
-            return None
-        k = (kind or "SA").strip().upper()
-        bucket = self._series_codes[ser].get(k)
-        if not bucket:
-            return None
-        c = (code or "").strip().upper().lstrip("$+-")
-        if k == "SA" and len(c) == 5 and c.startswith("SA"):
-            c = c[2:]
-        elif k == "SA" and len(c) == 4 and c[0] in ("S", "0"):
-            c = c[1:]
-        return c in bucket
+        with self._lock:
+            if not ser or ser not in self._series_codes:
+                return None
+            k = (kind or "SA").strip().upper()
+            bucket = self._series_codes[ser].get(k)
+            if not bucket:
+                return None
+            c = (code or "").strip().upper().lstrip("$+-")
+            if k == "SA" and len(c) == 5 and c.startswith("SA"):
+                c = c[2:]
+            elif k == "SA" and len(c) == 4 and c[0] in ("S", "0"):
+                c = c[1:]
+            return c in bucket
 
     def annotate_rule_sa_titles(self, series_rules: dict[str, Any] | str) -> dict[str, str]:
         """Extracts referenced SA codes from CAFD `series_rules` and maps them to offline English titles."""
@@ -1430,6 +1469,8 @@ class OpenCafdMapStore:
                     )
                 if not name and st_v is None:
                     raise ValueError(f"Entry #{idx_e}: group entry requires a non-empty 'name'.")
+                if not name and vh_s:
+                    raise ValueError(f"Entry #{idx_e}: value entry (value_hex={vh_s!r}) requires a non-empty 'name'.")
 
                 verified = _parse_strict_bool(raw.get("verified", False), "verified", idx_e)
                 if not verified and not _is_unverified_comment(comment_raw):
@@ -1743,7 +1784,9 @@ class OpenCafdMapStore:
                     row["datagroup_source"] = ghit.source
             st = row.get("start")
             en = row.get("end")
-            mk = norm_mask_bin(row.get("mask") or row.get("mask_hex"), row.get("mask_bin"))
+            raw_mh = row.get("mask_hex")
+            mh_pref = (f"0x{str(raw_mh).strip()}" if (raw_mh is not None and str(raw_mh).strip() and not str(raw_mh).strip().lower().startswith("0x")) else raw_mh)
+            mk = norm_mask_bin(row.get("mask") or mh_pref, row.get("mask_bin"))
             if st is None or en is None:
                 return
             fname_key = "function_name" if "function_name" in row else "name"
@@ -1877,8 +1920,13 @@ class OpenCafdMapStore:
                 resolved_out.append(raw_patch)
                 continue
             p = dict(raw_patch)
-            has_coords = (p.get("start") is not None) and bool(p.get("did_hex") or p.get("group") or p.get("did"))
+            has_start_val = p.get("start") is not None and str(p.get("start")).strip() != ""
+            has_end_val = p.get("end") is not None and str(p.get("end")).strip() != ""
+            has_coords = has_start_val and bool(p.get("did_hex") or p.get("group") or p.get("did"))
             req_did = norm_did_addr(p.get("did_hex") or p.get("group") or p.get("did") or "")
+            raw_p_mh = p.get("mask_hex")
+            p_mh_pref = (f"0x{str(raw_p_mh).strip()}" if (raw_p_mh is not None and str(raw_p_mh).strip() and not str(raw_p_mh).strip().lower().startswith("0x")) else raw_p_mh)
+            p_mask_arg = p.get("mask") if (p.get("mask") is not None and str(p.get("mask")).strip() != "") else p_mh_pref
             req_fname = str(p.get("function_name") or "").strip()
             req_opt = str(p.get("option_name") or "").strip()
             has_val_hex = bool(str(p.get("value_hex") or "").strip())
@@ -1937,14 +1985,14 @@ class OpenCafdMapStore:
                     continue
             elif has_coords:
                 st_v = _parse_int_coord(p.get("start"))
-                en_v = _parse_int_coord(p.get("end")) if p.get("end") is not None else st_v
+                en_v = _parse_int_coord(p.get("end")) if has_end_val else st_v
                 if st_v is None or en_v is None or st_v < 0 or en_v < st_v:
                     errors.append(
                         f"Patch #{idx_p} has invalid byte coordinates start={p.get('start')!r}, end={p.get('end')!r}."
                     )
                     resolved_out.append(p)
                     continue
-                mk_v = norm_mask_bin(p.get("mask"), p.get("mask_bin"))
+                mk_v = norm_mask_bin(p_mask_arg, p.get("mask_bin"))
                 matched_rec = by_coord.get((req_did, st_v, en_v, mk_v))
 
             # 2. Resolve symbolic option_name -> value_hex when value_hex is missing
@@ -1952,9 +2000,9 @@ class OpenCafdMapStore:
                 addr_for_opt = matched_rec["addr"] if matched_rec else req_did
                 st_for_opt = matched_rec["start"] if matched_rec else _parse_int_coord(p.get("start"))
                 en_for_opt = matched_rec["end"] if matched_rec else (
-                    _parse_int_coord(p.get("end")) if p.get("end") is not None else st_for_opt
+                    _parse_int_coord(p.get("end")) if has_end_val else st_for_opt
                 )
-                mk_for_opt = matched_rec["mask_bin"] if matched_rec else norm_mask_bin(p.get("mask"), p.get("mask_bin"))
+                mk_for_opt = matched_rec["mask_bin"] if matched_rec else norm_mask_bin(p_mask_arg, p.get("mask_bin"))
                 opt_norm = re.sub(r"[\s_-]+", "_", req_opt.strip().lower())
 
                 # 2a. Check native PSdZ CAFD ground-truth options FIRST (never let stale OpenCAFDMap override untrimmed PSdZ options!)

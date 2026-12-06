@@ -150,7 +150,7 @@ def normalize_hex_bytes(raw: Any, *, strict_even: bool = True) -> str:
         hx = f"{raw:X}"
         return ("0" + hx) if (len(hx) % 2 == 1) else hx
     s = str(raw).strip()
-    if not s:
+    if not s or s.startswith("-"):
         return ""
     sep_pat = r"[\s,;]+" if strict_even else r"[\s,;_-]+"
     toks = [t for t in re.split(sep_pat, s) if t]
@@ -162,9 +162,9 @@ def normalize_hex_bytes(raw: Any, *, strict_even: bool = True) -> str:
         if not hx or not re.fullmatch(r"[0-9a-f]+", hx):
             return ""
         if len(hx) % 2 == 1:
-            if len(toks) > 1 or t.lower().startswith("0x"):
+            if not strict_even or len(toks) > 1 or t.lower().startswith("0x"):
                 hx = "0" + hx
-            elif strict_even:
+            else:
                 return ""
         parts.append(hx.upper())
     joined = "".join(parts)

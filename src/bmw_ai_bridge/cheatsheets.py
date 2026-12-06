@@ -200,18 +200,15 @@ def _build_patch_signature(patches: list[CheatsheetPatch]) -> str:
 
 
 def _iter_direct_codes_under_cafd(cafd_el: ET.Element) -> Iterator[tuple[ET.Element, ET.Element]]:
-    """Yields `(parent_el, code_el)` owned by `cafd_el` without crossing into nested `<cafd>` blocks (#635, #637)."""
-    stack: list[ET.Element] = [cafd_el]
-    while stack:
-        cur = stack.pop()
-        for ch in reversed(list(cur)):
-            ct = _local_tag(ch.tag)
-            if ct == "cafd":
-                continue  # Nested <cafd> owns its own <code> entries
-            if ct == "code":
-                yield (cur, ch)
-            else:
-                stack.append(ch)
+    """Yields `(parent_el, code_el)` owned by `cafd_el` in document order without crossing into nested `<cafd>` blocks (#635, #637)."""
+    for ch in list(cafd_el):
+        ct = _local_tag(ch.tag)
+        if ct == "cafd":
+            continue  # Nested <cafd> owns its own <code> entries
+        if ct == "code":
+            yield (cafd_el, ch)
+        else:
+            yield from _iter_direct_codes_under_cafd(ch)
 
 
 def _iter_cheatsheet_code_nodes(
@@ -696,12 +693,17 @@ class CheatsheetCatalog:
                 raise ValueError(f"Patch #{idx} requires at least `start` (byte offset) or `function_name`.")
 
             mask_val_obj: Any = None
+            mask_src_key = ""
             for mk_k in ("mask", "mask_bin", "mask_hex"):
                 if mk_k in raw_p and raw_p[mk_k] is not None and str(raw_p[mk_k]).strip() != "":
                     mask_val_obj = raw_p[mk_k]
+                    mask_src_key = mk_k
                     break
             mask_raw = str(mask_val_obj).strip() if mask_val_obj is not None else ""
+            if mask_src_key == "mask_hex" and mask_raw and not mask_raw.lower().startswith("0x"):
+                mask_raw = f"0x{mask_raw}"
             mask_bin = ""
+            mask_int: int | None = None
             if mask_val_obj is not None:
                 if isinstance(mask_val_obj, bool):
                     raise ValueError(f"Patch #{idx}: mask cannot be a bool.")
@@ -712,15 +714,27 @@ class CheatsheetCatalog:
             val_hex_raw = str(raw_p.get("value_hex") or "").strip()
             opt_name_raw = str(raw_p.get("option_name") or "").strip()
             raw_val_fallback = str(raw_p.get("value") or "").strip()
-            if val_hex_raw and opt_name_raw:
-                raise ValueError(
-                    f"Patch #{idx}: specify either value_hex or option_name, not both conflicting values ({val_hex_raw!r} vs {opt_name_raw!r})."
-                )
             is_explicit_opt = False
             if val_hex_raw:
                 cleaned_hex = _normalize_hex_bytes(val_hex_raw)
                 if not cleaned_hex:
                     raise ValueError(f"Patch #{idx}: invalid value_hex '{val_hex_raw}' (expected even-length hex bytes like '01', '00, 01', or '0x00, 0x01').")
+                if start_int is not None and end_int is not None:
+                    exp_bytes = end_int - start_int + 1
+                    act_bytes = len(cleaned_hex) // 2
+                    if act_bytes > exp_bytes:
+                        raise ValueError(f"Patch #{idx}: value_hex '{val_hex_raw}' ({act_bytes} byte(s)) exceeds coordinate span {start_int}..{end_int} ({exp_bytes} byte(s)).")
+                    if mask_int is not None and mask_int > 0:
+                        full_span = (1 << (exp_bytes * 8)) - 1
+                        is_multi_full = exp_bytes > 1 and (mask_int == full_span or (mask_int == 0xFF and len(mask_bin) <= 8))
+                        if is_multi_full:
+                            if act_bytes != exp_bytes:
+                                raise ValueError(f"Patch #{idx}: value_hex '{val_hex_raw}' ({act_bytes} byte(s)) must match full multi-byte span {exp_bytes} byte(s).")
+                        else:
+                            shift = (mask_int & -mask_int).bit_length() - 1
+                            iv = int(cleaned_hex, 16)
+                            if ((iv << shift) & ~mask_int) != 0:
+                                raise ValueError(f"Patch #{idx}: value_hex 0x{cleaned_hex.upper()} sets bit(s) outside mask {mask_bin}b.")
                 # Format multi-byte hex as comma-separated byte pairs ("00, 01") per E-Sys XML convention
                 byte_pairs = [cleaned_hex[i : i + 2].upper() for i in range(0, len(cleaned_hex), 2)]
                 text_val = ", ".join(byte_pairs)
@@ -751,10 +765,9 @@ class CheatsheetCatalog:
 
         # Serialize full read-modify-write-verify cycle under thread + cross-process lock (#149)
         with self._lock, _cheatsheet_file_lock(target_path.with_suffix(".xml.lock")):
-            prev_file_bytes: bytes | None = None
+            prev_file_bytes: bytes | None = target_path.read_bytes() if target_path.exists() else None
             # Load existing XML tree or create a fresh <FDL> document
             if target_path.exists() and eff_mode != "overwrite_file":
-                prev_file_bytes = target_path.read_bytes()
                 try:
                     tree = ET.parse(target_path)
                     root = tree.getroot()
@@ -860,22 +873,22 @@ class CheatsheetCatalog:
             parsed_entries, parse_warns = parse_cheatsheet_xml(target_path)
             created_entry: CheatsheetEntry | None = None
             for e in reversed(parsed_entries):
-                if e.cafd_id == cafd_hex and e.cafd_version == cafd_ver and e.description.lower() == desc_clean.lower():
-                    if _build_patch_signature(e.patches) == expected_patch_sig:
-                        created_entry = e
-                        break
-            if created_entry is None:
-                for e in reversed(parsed_entries):
-                    if e.cafd_id == cafd_hex and e.cafd_version == cafd_ver and e.description.lower() == desc_clean.lower():
-                        created_entry = e
-                        break
+                if (
+                    e.cafd_id == cafd_hex
+                    and e.cafd_version == cafd_ver
+                    and e.description.lower() == desc_clean.lower()
+                    and not e.incomplete
+                    and _build_patch_signature(e.patches) == expected_patch_sig
+                ):
+                    created_entry = e
+                    break
             if created_entry is None:
                 # Roll back file on disk if round-trip verification failed (#638)
                 if prev_file_bytes is not None:
                     target_path.write_bytes(prev_file_bytes)
                 else:
                     target_path.unlink(missing_ok=True)
-                raise RuntimeError(f"Saved XML to '{target_path.name}', but round-trip verification could not locate the new entry (reverted).")
+                raise RuntimeError(f"Saved XML to '{target_path.name}', but round-trip verification failed (missing, incomplete, or mismatched patch signature; reverted).")
 
             ET.indent(code_el, space="  ")
             xml_snippet = ET.tostring(code_el, encoding="unicode")
@@ -1007,7 +1020,11 @@ def patches_from_diff_ncd(
         if not did_hex or start is None:
             skipped.append(f"Skipped diff without did_hex/start: {d}")
             continue
-        mask_bin, _ = parse_bitmask(str(d.get("mask_bin") or d.get("mask_hex") or ""))
+        raw_mb = str(d.get("mask_bin") or "").strip()
+        raw_mh = str(d.get("mask_hex") or "").strip()
+        if not raw_mb and raw_mh and not raw_mh.lower().startswith("0x"):
+            raw_mh = f"0x{raw_mh}"
+        mask_bin, _ = parse_bitmask(raw_mb or raw_mh)
         fn_name = str(d.get("function_name") or "").strip()
         if fn_name == ".":
             fn_name = ""
@@ -1099,14 +1116,18 @@ def validate_and_enrich_patches_with_caf(
             errors.append(f"Patch #{idx}: invalid start/end coordinate ({exc}).")
             continue
         raw_mask_obj: Any = None
+        raw_mask_key = ""
         for mk_k in ("mask", "mask_bin", "mask_hex"):
             if mk_k in p and p[mk_k] is not None and str(p[mk_k]).strip() != "":
                 raw_mask_obj = p[mk_k]
+                raw_mask_key = mk_k
                 break
         if isinstance(raw_mask_obj, bool):
             errors.append(f"Patch #{idx}: invalid boolean bitmask {raw_mask_obj!r}.")
             continue
         req_mask_raw = str(raw_mask_obj).strip() if raw_mask_obj is not None else ""
+        if raw_mask_key == "mask_hex" and req_mask_raw and not req_mask_raw.lower().startswith("0x"):
+            req_mask_raw = f"0x{req_mask_raw}"
         req_mask_bin, req_mask_int = parse_bitmask(req_mask_raw)
         if req_mask_raw and (req_mask_int is None or req_mask_int <= 0):
             errors.append(f"Patch #{idx}: invalid or zero bitmask '{req_mask_raw}'.")
@@ -1281,13 +1302,22 @@ def merge_cheatsheet_entries(
             return a.function_name.strip().lower() == b.function_name.strip().lower()
         return False
 
+    def _eff_single_byte_mask(p: CheatsheetPatch) -> int | None:
+        if p.mask_int is not None:
+            return p.mask_int
+        if p.start is not None and (p.end is None or p.end == p.start):
+            return 0xFF
+        return None
+
     def _masked_bits_agree(a: CheatsheetPatch, b: CheatsheetPatch) -> bool:
         """Returns True if two single-byte overlapping masked patches agree on all shared mask bits."""
+        ma = _eff_single_byte_mask(a)
+        mb = _eff_single_byte_mask(b)
         if (
             a.start is None
             or b.start is None
-            or a.mask_int is None
-            or b.mask_int is None
+            or ma is None
+            or mb is None
             or not a.value_hex
             or not b.value_hex
         ):
@@ -1296,7 +1326,7 @@ def merge_cheatsheet_entries(
         b_end = b.end if b.end is not None else b.start
         if not (a.start == a_end == b.start == b_end):
             return False
-        shared = a.mask_int & b.mask_int
+        shared = ma & mb
         if shared == 0:
             return True
         try:
@@ -1304,10 +1334,10 @@ def merge_cheatsheet_entries(
             vb_raw = int(b.value_hex, 16)
         except ValueError:
             return False
-        lsb_a = (a.mask_int & -a.mask_int).bit_length() - 1
-        lsb_b = (b.mask_int & -b.mask_int).bit_length() - 1
-        bits_a = (va_raw << lsb_a) & a.mask_int
-        bits_b = (vb_raw << lsb_b) & b.mask_int
+        lsb_a = (ma & -ma).bit_length() - 1
+        lsb_b = (mb & -mb).bit_length() - 1
+        bits_a = (va_raw << lsb_a) & ma
+        bits_b = (vb_raw << lsb_b) & mb
         return (bits_a & shared) == (bits_b & shared)
 
     for entry in entries:
@@ -1319,7 +1349,7 @@ def merge_cheatsheet_entries(
                 if (
                     prev_patch.start == patch.start
                     and prev_patch.end == patch.end
-                    and prev_patch.mask_int == patch.mask_int
+                    and _eff_single_byte_mask(prev_patch) == _eff_single_byte_mask(patch)
                     and _val_sig(prev_patch) == _val_sig(patch)
                 ):
                     fn_a = (prev_patch.function_name or "").strip().lower()
