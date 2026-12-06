@@ -129,7 +129,7 @@ TYPE_CODE_MAP: dict[str, dict[str, str]] = {
     "2A51": {"chassis": "F45", "model": "220i Active Tourer", "market": "EU", "engine": "B48A20M0", "drive": "FWD"},
     "2A71": {"chassis": "F45", "model": "225i Active Tourer", "market": "EU", "engine": "B48A20O0", "drive": "FWD"},
     "2C11": {"chassis": "F45", "model": "218d Active Tourer", "market": "EU", "engine": "B47C20U0", "drive": "FWD"},
-    "2C31": {"chassis": "F46", "model": "220i Gran Tourer", "market": "EU", "engine": "B48A20M0", "drive": "FWD"},
+    "2C31": {"chassis": "F45", "model": "220d Active Tourer", "market": "EU", "engine": "B47C20O0", "drive": "FWD"},
     # F56 / F55 / F60 MINI (UKL1 / UKL2)
     "XM51": {"chassis": "F56", "model": "MINI Cooper", "market": "EU", "engine": "B38A15M0", "drive": "FWD"},
     "XM53": {"chassis": "F56", "model": "MINI Cooper", "market": "US", "engine": "B38A15M0", "drive": "FWD"},
@@ -668,6 +668,17 @@ def _expand_model_filter_fts(model_filter: str) -> str:
         return ""
     clauses: list[str] = []
     for tok in tokens:
+        m_fam = re.match(r"^([EFGURIJK])(\d)X$", tok, re.IGNORECASE)
+        if m_fam:
+            # Expand chassis family (e.g. F4X -> F4X OR F40 OR F040 ... F49 OR F049) (#599)
+            ltr = m_fam.group(1).upper()
+            dec = m_fam.group(2)
+            fam_terms = [f'"{ltr}{dec}X"']
+            for d2 in "0123456789":
+                fam_terms.append(f'"{ltr}{dec}{d2}"')
+                fam_terms.append(f'"{ltr}0{dec}{d2}"')
+            clauses.append("(" + " OR ".join(fam_terms) + ")")
+            continue
         m4 = re.match(r"^([EFGURIJK])0(\d{2})$", tok, re.IGNORECASE)
         if m4:
             short_u = f"{m4.group(1).upper()}{m4.group(2)}"
@@ -675,11 +686,15 @@ def _expand_model_filter_fts(model_filter: str) -> str:
             fam = f"{m4.group(1).upper()}{m4.group(2)[0]}x"
             clauses.append(f'("{short_u}" OR "{long_u}" OR "{fam}")')
             continue
-        m = re.match(r"^([EFGURIJK])(\d)\d$", tok, re.IGNORECASE)
+        m = re.match(r"^([EFGURIJK])(\d)(\d)$", tok, re.IGNORECASE)
         if m:
-            code_u = tok.upper()
-            fam = f"{m.group(1).upper()}{m.group(2)}x"
-            clauses.append(f'("{code_u}" OR "{fam}")')
+            # Symmetrically include 4-char padded chassis code (e.g. F48 -> F48 OR F048 OR F4x, #598)
+            ltr = m.group(1).upper()
+            d1, d2 = m.group(2), m.group(3)
+            code_u = f"{ltr}{d1}{d2}"
+            long_u = f"{ltr}0{d1}{d2}"
+            fam = f"{ltr}{d1}x"
+            clauses.append(f'("{code_u}" OR "{long_u}" OR "{fam}")')
         elif re.match(r"^RR\d{2}$", tok, re.IGNORECASE):
             code_u = tok.upper()
             clauses.append(f'("{code_u}" OR "{code_u[:3]}x")')
@@ -896,7 +911,9 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     if not mf:
         return "unverified"
     m_req = _CHASSIS_CODE_RE.search(mf)
+    m_req_fam = _CHASSIS_FAMILY_RE.search(mf) if m_req is None else None
     req_engines = [e.upper() for e in _ENGINE_CODE_RE.findall(mf)]
+    req_lci = bool(re.search(r"\bLCI\b", mf))
     val_txt = validity_text or ""
     title_txt = doc_title or ""
 
@@ -906,6 +923,34 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     title_clean = _EXCLUSION_CLAUSE_RE.sub(" ", title_txt)
     val_engines = {e.upper() for e in _ENGINE_CODE_RE.findall(val_clean)}
     title_engines = {e.upper() for e in _ENGINE_CODE_RE.findall(title_clean)}
+    # Detect unresolved date/production cutoffs when caller filters by LCI (#600)
+    has_date_restriction = bool(
+        re.search(r"\b(?:only\s+)?(?:before|after|until|from|up\s+to|bis|ab|vor|nach)\s+\d{1,2}[./-]\d{2,4}\b", val_txt, re.IGNORECASE)
+    )
+
+    if m_req is None and m_req_fam is not None:
+        # Chassis family filter (e.g. F4X -> matches F4X AND concrete members F40..F49, #599)
+        req_fam_only = m_req_fam.group(1).upper()
+        fam_prefix = req_fam_only[:-1]  # e.g. 'F4' or 'RR0'
+        if req_fam_only in ex_f_val or req_fam_only in ex_f_t:
+            return "mismatch"
+        if req_engines and any(_engine_matches(re_eng, e) for re_eng in req_engines for e in (ex_e_val | ex_e_t)):
+            return "mismatch"
+        if req_engines and val_engines and not any(_engine_matches(re_eng, e) for re_eng in req_engines for e in val_engines):
+            return "mismatch"
+        val_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(val_clean)}
+        val_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(val_clean)}
+        if val_codes or val_fams:
+            fam_hit = (req_fam_only in val_fams) or any(c.startswith(fam_prefix) for c in val_codes)
+            if not fam_hit:
+                return "mismatch"
+            return "unverified" if (req_lci and has_date_restriction and not re.search(r"\bLCI\b", val_txt, re.IGNORECASE)) else "match"
+        title_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(title_clean)}
+        title_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(title_clean)}
+        if title_codes or title_fams:
+            fam_hit = (req_fam_only in title_fams) or any(c.startswith(fam_prefix) for c in title_codes)
+            return "match" if fam_hit else "mismatch"
+        return "unverified"
 
     if m_req is None:
         # Non-chassis filter (e.g. engine code B48/B58/N55/B47): honor exclusions (#257) and row-level restrictions (#258)!
@@ -954,6 +999,9 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
             return "mismatch"
 
     if val_chassis_matched:
+        # When filter requests LCI but row has a date-based cutoff without explicit LCI confirmation, return 'unverified' (#600)
+        if req_lci and has_date_restriction and not re.search(r"\bLCI\b", val_txt, re.IGNORECASE):
+            return "unverified"
         return "match"
     row_excluded_others_only = bool(ex_c_val or ex_f_val or (req_engines and ex_e_val))
 
@@ -2317,12 +2365,63 @@ class IstaKnowledgeBase:
         if manufacturer is None:
             manufacturer = "Unknown / Non-BMW WMI"
 
-        # Only resolve BMW type_code_info for recognized BMW Group WMIs (#409)
-        type_info = None
+        # Only resolve BMW type_code_info for recognized BMW Group WMIs (#409), enforcing WMI brand vs model family (#603),
+        # OpenCAFDMap fallback (#602), explicit fallback disclosure (#604), and returning an independent copy (#605).
+        type_info: dict[str, Any] | None = None
+        type_code_fallback = False
+        matched_type_code = ""
         if known_bmw_wmi:
-            type_info = TYPE_CODE_MAP.get(type_code)
-            if type_info is None and len(type_code) == 4 and type_code.endswith("C"):
-                type_info = TYPE_CODE_MAP.get(type_code[:3] + "3")
+            raw_ti = TYPE_CODE_MAP.get(type_code)
+            if raw_ti is not None:
+                type_info = dict(raw_ti)
+                matched_type_code = type_code
+            elif len(type_code) == 4 and type_code.endswith("C"):
+                fb_code = type_code[:3] + "3"
+                raw_fb = TYPE_CODE_MAP.get(fb_code)
+                if raw_fb is not None:
+                    type_info = dict(raw_fb)
+                    type_info["matched_type_code"] = fb_code
+                    type_info["fallback_match"] = True
+                    type_code_fallback = True
+                    matched_type_code = fb_code
+            if type_info is None:
+                # Fallback to local OpenCAFDMap typekeys.tsv.gz when installed (#602)
+                try:
+                    ocm = getattr(self, "_ocm_store", None)
+                    if ocm is None:
+                        from ..opencafdmap import OpenCafdMapStore
+
+                        ocm = OpenCafdMapStore(self.cfg.paths.opencafdmap_dir)
+                        self._ocm_store = ocm
+                    ocm_row = ocm.lookup_typekey(type_code)
+                    if ocm_row:
+                        type_info = {
+                            "chassis": ocm_row.get("series") or ocm_row.get("chassis") or "",
+                            "model": ocm_row.get("model") or ocm_row.get("sales_designation") or ocm_row.get("typekey") or "",
+                            "market": ocm_row.get("market") or "",
+                            "engine": ocm_row.get("engine") or "",
+                            "drive": ocm_row.get("drive") or "",
+                            "source": "opencafdmap",
+                        }
+                        matched_type_code = type_code
+                except Exception:
+                    pass
+            # Enforce WMI brand vs type_info compatibility (#603)
+            if type_info is not None:
+                mfg_l = manufacturer.lower()
+                ch_u = str(type_info.get("chassis") or "").strip().upper()
+                mod_l = str(type_info.get("model") or "").lower()
+                if "motorrad" in mfg_l and ch_u and not ch_u.startswith(("K", "X", "A")):
+                    type_info = None
+                elif "rolls-royce" in mfg_l and ch_u and not ch_u.startswith("RR"):
+                    type_info = None
+                elif "mini" in mfg_l and ch_u and ("mini" not in mod_l and not ch_u.startswith(("R5", "R6", "F54", "F55", "F56", "F57", "F60", "U25", "J01"))):
+                    type_info = None
+                elif ("motorrad" not in mfg_l and "rolls-royce" not in mfg_l and "mini" not in mfg_l) and ("mini" in mod_l or ch_u.startswith("RR")):
+                    type_info = None
+                if type_info is None:
+                    type_code_fallback = False
+                    matched_type_code = ""
 
         # 49 CFR § 565.15 Table VII 30-year model year cycle: pos 7 (v[6]) letter => 2010-2039, digit => 1980-2009 (#407)
         base_year = YEAR_CODE_MAP.get(year_char)
@@ -2354,6 +2453,7 @@ class IstaKnowledgeBase:
             "manufacturer": manufacturer,
             "type_code_hint": type_code,
             "type_code_info": type_info,
+            **({"matched_type_code": matched_type_code, "type_code_fallback": True} if type_code_fallback else {}),
             "vds": vds,
             "check_digit": check_char,
             "check_digit_expected": check_digit_expected,

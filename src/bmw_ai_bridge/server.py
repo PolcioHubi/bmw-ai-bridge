@@ -7617,10 +7617,16 @@ def create_server(
         """Universal BMW KIS & PSdZ Intelligence Explorer (all 23 installed Baureihenverbunde): offline `list_isteps`, `update_horizon`, `istep_swes`, `potential_cafds`, `potential_swes`, `check_missing_swes`, `decode_fa_fp`, `odx_inspect` (OdxDataAccess: VCM address, HV support ECUs, RSU/PSdZ/MGU protocol map), OR live read-only `live_ecu_health`."""
         act = action.strip().lower()
         if act == "odx_inspect":
+            # Never inherit stale series from a different VIN or when explicit project/vehicle_info is provided (#608)
+            ctx_series_odx = (
+                ""
+                if (project.strip() or vehicle_info.strip())
+                else str(_fresh_vehicle_ctx(arbiter, vin=vin).get("series") or "")
+            )
             eff_series = (
                 series.strip()
                 or _extract_series_from_fa(fa_xml_path)
-                or str(_fresh_vehicle_ctx(arbiter).get("series") or "")
+                or ctx_series_odx
             )
             odx_p: dict[str, Any] = {}
             if project:
@@ -7683,10 +7689,16 @@ def create_server(
                     return err_response("ERR_INVALID_INPUT", f"Invalid ECU hex address in diag_addrs: {raw_addr!r}")
                 norm_diag_addrs.append(f"0x{n_addr}")
 
+        # Never inherit stale series from a different VIN or when explicit project/vehicle_info is provided (#608)
+        ctx_series_kis = (
+            ""
+            if (project.strip() or vehicle_info.strip())
+            else str(_fresh_vehicle_ctx(arbiter, vin=vin).get("series") or "")
+        )
         eff_series = (
             series.strip()
             or _extract_series_from_fa(fa_xml_path)
-            or str(_fresh_vehicle_ctx(arbiter).get("series") or "")
+            or ctx_series_kis
         )
         p: dict[str, Any] = {
             "action": act,

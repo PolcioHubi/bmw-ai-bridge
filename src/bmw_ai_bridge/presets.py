@@ -48,16 +48,19 @@ BMW_SERIES_TO_VERBUND: dict[str, str] = {
     "I20": "I020",
     "J01": "J001", "J03": "J001", "J05": "J001",
     "RR21": "RR21", "RR22": "RR21", "RR25": "RR21", "RX01": "RR21",
+    "RR40": "RR45", "RR45": "RR45",
     "NA0": "NA00", "NA1": "NA00", "NB0": "NA00", "NB5": "NA00", "ZA0": "NA00", "ZA1": "NA00",
     "NA2": "NA05", "NA3": "NA05", "NA5": "NA05", "NA7": "NA05", "ZA2": "NA05", "ZA3": "NA05", "ZA5": "NA05", "ZA7": "NA05",
+    "NA8": "NA06",
     # BMW Motorrad (verified against PSdZData mapping/brref.xml)
+    "AK01": "K024",
     "K01": "K001", "K10": "K001", "K18": "K001", "K19": "K001", "K21": "K001", "K22": "K001", "K23": "K001",
     "K32": "K001", "K33": "K001", "K34": "K001", "K35": "K001", "K45": "K001",
     "K46": "K001", "K47": "K001", "K48": "K001", "K49": "K001", "K50": "K001", "K51": "K001",
     "K52": "K001", "K53": "K001", "K54": "K001", "K61": "K001", "K63": "K001", "K66": "K001",
     "K67": "K001", "K69": "K001", "K80": "K001", "K81": "K001", "K82": "K001", "K83": "K001", "K84": "K001",
     "KM03": "K001", "KM09": "K001",
-    "K07": "KE01", "K17": "KE01",
+    "K07": "KE01", "K17": "KE01", "KE01": "XE01",
     "K02": "KS01", "K03": "KS01", "K08": "KS01", "K09": "KS01", "K60": "KS01",
     "K06": "XS01", "KD01": "XS01", "KD02": "XS01", "KD03": "XS01", "KD4": "XS01", "KD5": "XS01", "KD6": "XS01",
     "KA01": "X001", "KA02": "X001", "KA03": "X001", "KA04": "X001", "KA05": "X001",
@@ -77,8 +80,8 @@ BMW_SERIES_TO_VERBUND: dict[str, str] = {
 
 KNOWN_MAINSERIES: set[str] = {
     "F001", "F010", "F020", "F025", "F056", "G045", "G065", "G070",
-    "I001", "I020", "J001", "K001", "KE01", "KS01", "NA00", "NA05",
-    "RR21", "S15A", "S15C", "S18A", "U006", "X001", "XS01",
+    "I001", "I020", "J001", "K001", "K024", "KE01", "KS01", "NA00", "NA05", "NA06",
+    "RR21", "RR45", "S15A", "S15C", "S18A", "U006", "X001", "XE01", "XS01",
 }
 
 
@@ -118,7 +121,7 @@ def resolve_bmw_platform(series_or_verbund: str, *, prefer_chassis: bool = False
         or verbund == "RR01"
         or short in ("RR01", "RR02", "RR03")
     )
-    is_motorrad = verbund in ("K001", "KE01", "KS01", "X001", "XS01") or bool(re.fullmatch(r"K[A-Z0-9]{2,3}", short))
+    is_motorrad = verbund in ("K001", "K024", "KE01", "KS01", "X001", "XE01", "XS01") or bool(re.fullmatch(r"K[A-Z0-9]{2,3}", short))
     if is_eseries:
         func_prg = (
             "rr1" if (verbund == "RR01" or short in ("RR01", "RR02", "RR03"))
@@ -156,7 +159,7 @@ def resolve_bmw_platform(series_or_verbund: str, *, prefer_chassis: bool = False
         }
     arch = (
         "BN2020_SP21_SP25"
-        if verbund in ("G045", "G065", "G070", "U006", "I020", "J001", "RR21", "NA00", "NA05")
+        if verbund in ("G045", "G065", "G070", "U006", "I020", "J001", "RR21", "RR45", "NA00", "NA05", "NA06")
         else "BN2020_F_G_I"
     )
     return {
