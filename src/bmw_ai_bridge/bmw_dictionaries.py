@@ -409,14 +409,28 @@ def lookup_ecu_description(diag_addr_hex: Any, base_variant: str = "") -> dict[s
     }
 
 
+def _parse_ascii_dec_byte(raw: str) -> str:
+    """Safely parses an ASCII decimal byte 0..255 into 2-char lowercase hex (rejects superscript digits like '²', #570)."""
+    s = (raw or "").strip()
+    if s and s.isascii() and s.isdigit():
+        iv = int(s, 10)
+        if 0 <= iv <= 0xFF:
+            return f"{iv:02x}"
+    return ""
+
+
 def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
-    """Extracts canonical lowercase 2-hex diagnostic address (0x00..0xFF) from a BMW SVT <ecu> XML node per svt.xsd."""
+    """Extracts canonical lowercase 2-hex diagnostic address (0x00..0xFF) from a BMW SVT <ecu> XML node per svt.xsd.
+
+    Detects conflicts between attribute and child <diagnosticAddress> forms (#569) and handles non-ASCII digits safely (#570).
+    """
+    candidates: set[str] = set()
     for attr_name in ("diagAddress", "diagaddress", "diagAddr", "diagaddr", "diagnosticAddress", "diagnosticaddress"):
         raw_attr = (ecu_el.attrib.get(attr_name) or "").strip()
         if raw_attr:
             n = normalize_ecu_hex(raw_attr)
             if n:
-                return n
+                candidates.add(n)
     for child in ecu_el.iter():
         tag = child.tag.split("}")[-1].lower()
         if tag == "diagnosticaddress":
@@ -430,39 +444,40 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
                         hex_val = n
                         break
             for attr_dec in ("physicalOffset", "offset"):
-                off = (child.get(attr_dec) or "").strip()
-                if off.isdigit():
-                    iv = int(off, 10)
-                    if 0 <= iv <= 0xFF:
-                        dec_val = f"{iv:02x}"
-                        break
+                dec_cand = _parse_ascii_dec_byte(child.get(attr_dec) or "")
+                if dec_cand:
+                    dec_val = dec_cand
+                    break
             # Detect conflicting hex vs decimal diagnosticAddress attributes (#355)
             if hex_val and dec_val and hex_val != dec_val:
                 return ""
             if hex_val:
-                return hex_val
-            if dec_val:
-                return dec_val
-            txt = (child.text or "").strip()
-            if txt:
-                if txt.lower().startswith("0x"):
-                    n = normalize_ecu_hex(txt)
-                    if n:
-                        return n
-                elif txt.isdigit():
-                    iv = int(txt, 10)
-                    if 0 <= iv <= 0xFF:
-                        return f"{iv:02x}"
-                else:
-                    n = normalize_ecu_hex(txt)
-                    if n:
-                        return n
+                candidates.add(hex_val)
+            elif dec_val:
+                candidates.add(dec_val)
+            else:
+                txt = (child.text or "").strip()
+                if txt:
+                    if txt.lower().startswith("0x"):
+                        n = normalize_ecu_hex(txt)
+                        if n:
+                            candidates.add(n)
+                    else:
+                        dec_txt = _parse_ascii_dec_byte(txt)
+                        if dec_txt:
+                            candidates.add(dec_txt)
+                        else:
+                            n = normalize_ecu_hex(txt)
+                            if n:
+                                candidates.add(n)
         elif tag in ("diagaddress", "diagaddr"):
             txt = (child.text or "").strip()
             if txt:
                 n = normalize_ecu_hex(txt)
                 if n:
-                    return n
+                    candidates.add(n)
+    if len(candidates) == 1:
+        return next(iter(candidates))
     return ""
 
 
@@ -502,7 +517,11 @@ def _extract_ecu_swes(ecu_el: ET.Element) -> list[dict[str, str]]:
                     v_patch = txt
             if pclass and ident:
                 has_any_ver = bool(v_main or v_sub or v_patch)
-                ver_valid = bool(v_main.isdigit() and v_sub.isdigit() and v_patch.isdigit())
+                ver_valid = bool(
+                    v_main.isascii() and v_main.isdigit()
+                    and v_sub.isascii() and v_sub.isdigit()
+                    and v_patch.isascii() and v_patch.isdigit()
+                )
                 ver = f"{v_main.zfill(3)}_{v_sub.zfill(3)}_{v_patch.zfill(3)}" if ver_valid else ""
                 swe_rec: dict[str, Any] = {
                     "process_class": pclass,
@@ -530,6 +549,7 @@ def describe_svt_xml(svt_xml_path: Path | str, *, include_swes: bool = True) -> 
     vins = extract_svt_xml_vins(root)
     ecus: list[dict[str, Any]] = []
     pclass_totals: dict[str, int] = {}
+    skipped_ecus: list[dict[str, Any]] = []
 
     for el in root.iter():
         if el.tag.split("}")[-1].lower() != "ecu":
@@ -537,6 +557,12 @@ def describe_svt_xml(svt_xml_path: Path | str, *, include_swes: bool = True) -> 
         norm_addr = _extract_ecu_diag_from_element(el)
         bv = _extract_ecu_basevariant(el)
         if not norm_addr and not bv:
+            swes_skipped = _extract_ecu_swes(el)
+            skipped_ecus.append({
+                "reason": "missing_or_conflicting_address_and_basevariant",
+                "swe_count": len(swes_skipped),
+                "cafd_ids": [s["id"] for s in swes_skipped if s["process_class"] == "CAFD"],
+            })
             continue
         desc = lookup_ecu_description(norm_addr, bv)
         swes = _extract_ecu_swes(el)
@@ -557,7 +583,7 @@ def describe_svt_xml(svt_xml_path: Path | str, *, include_swes: bool = True) -> 
             rec["swes"] = swes
         ecus.append(rec)
 
-    return {
+    out_desc: dict[str, Any] = {
         "ok": True,
         "svt_file": str(p),
         "embedded_vins": vins,
@@ -565,6 +591,14 @@ def describe_svt_xml(svt_xml_path: Path | str, *, include_swes: bool = True) -> 
         "process_class_counts": pclass_totals,
         "ecus": ecus,
     }
+    if skipped_ecus:
+        out_desc["skipped_ecu_count"] = len(skipped_ecus)
+        out_desc["skipped_ecus"] = skipped_ecus
+        out_desc["warnings"] = [
+            f"Skipped {len(skipped_ecus)} <ecu> element(s) with missing or conflicting address/baseVariant "
+            f"(containing {sum(s['swe_count'] for s in skipped_ecus)} SWE(s))."
+        ]
+    return out_desc
 
 
 def edit_svt_xml(
@@ -629,20 +663,28 @@ def edit_svt_xml(
     if vin_clean and not is_valid_vin(vin_clean):
         raise ValueError(f"Invalid set_vin '{set_vin}' (must be 17 alphanumeric characters).")
 
-    # Preserve namespace prefixes from source XML (including prefixes referenced only in xsi:type values, #359)
+    # Preserve namespace prefixes from source XML (including alias prefixes in xsi:type and avoiding global collisions on locally redefined prefixes, #359, #573)
     ns_map: dict[str, str] = {}
+    prefix_uris: dict[str, set[str]] = {}
+    uri_to_registered_prefix: dict[str, str] = {}
     for _, elem_ns in ET.iterparse(src, events=("start-ns",)):
         prefix, uri = elem_ns
         if re.fullmatch(r"ns\d+", prefix or ""):
             continue
+        prefix_uris.setdefault(prefix, set()).add(uri)
         if prefix not in ns_map:
             ns_map[prefix] = uri
-            ET.register_namespace(prefix, uri)
+    for pfx, uris in prefix_uris.items():
+        if len(uris) == 1:
+            uri = next(iter(uris))
+            if uri not in uri_to_registered_prefix:
+                uri_to_registered_prefix[uri] = pfx
+                ET.register_namespace(pfx, uri)
 
     tree = ET.parse(src)
     root = tree.getroot()
-    # Explicitly re-attach xmlns:<prefix> declarations ONLY for URIs referenced in xsi:type values
-    # that are NOT already used in any element tag or attribute name (ElementTree auto-emits those -> duplicate attr!)
+    # Explicitly re-attach xmlns:<prefix> declarations for prefixes referenced in xsi:type values
+    # when either the URI is unused in tags/attrs OR a different alias prefix was registered for that URI (#573).
     used_uris: set[str] = set()
     xsi_prefixes: set[str] = set()
     for el_ns in root.iter():
@@ -655,8 +697,10 @@ def edit_svt_xml(
                 if isinstance(av, str) and ":" in av:
                     xsi_prefixes.add(av.split(":", 1)[0].strip())
     for xp in sorted(xsi_prefixes):
-        if xp and xp in ns_map and ns_map[xp] not in used_uris and f"xmlns:{xp}" not in root.attrib:
-            root.set(f"xmlns:{xp}", ns_map[xp])
+        if xp and xp in ns_map and f"xmlns:{xp}" not in root.attrib:
+            uri = ns_map[xp]
+            if uri not in used_uris or uri_to_registered_prefix.get(uri) != xp:
+                root.set(f"xmlns:{xp}", uri)
     root_local = root.tag.split("}")[-1].lower()
     if root_local not in ("svt", "standardsvt"):
         raise ValueError(f"Not an SVT XML document: unexpected root element <{root_local}> in {src.name}")
@@ -673,10 +717,18 @@ def edit_svt_xml(
         norm_addr = _extract_ecu_diag_from_element(ecu_el)
         bv = _extract_ecu_basevariant(ecu_el)
         if not norm_addr and not bv:
+            ecus_before.append("<unnamed>")
             if keep_set:
                 par = parent_map.get(ecu_el)
                 if par is not None:
                     par.remove(ecu_el)
+                    ecus_removed.append({
+                        "diag_hex": "",
+                        "base_variant": "",
+                        "description": "Unnamed/unaddressed ECU",
+                    })
+            else:
+                ecus_kept.append("<unnamed>")
             continue
         hex_lbl = f"0x{norm_addr.upper()}" if norm_addr else bv
         ecus_before.append(hex_lbl)

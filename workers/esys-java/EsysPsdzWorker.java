@@ -3463,22 +3463,94 @@ public final class EsysPsdzWorker {
         return res;
     }
 
+    private static List<String> extractAllXmlVins(String rawXml) {
+        Set<String> found = new LinkedHashSet<>();
+        if (rawXml == null || rawXml.isBlank()) return new ArrayList<>();
+        try {
+            Document doc = parseXmlSafely(stripBom(rawXml));
+            NodeList all = doc.getElementsByTagName("*");
+            for (int i = 0; i < all.getLength(); i++) {
+                Node nd = all.item(i);
+                if (!(nd instanceof Element)) continue;
+                Element el = (Element) nd;
+                String ln = el.getLocalName() != null ? el.getLocalName() : el.getNodeName();
+                if (ln != null) {
+                    int colon = ln.indexOf(':');
+                    if (colon >= 0) ln = ln.substring(colon + 1);
+                }
+                if (ln != null && (ln.equalsIgnoreCase("vin") || ln.equalsIgnoreCase("vinLong") || ln.equalsIgnoreCase("vin17"))) {
+                    String txt = el.getTextContent() != null ? el.getTextContent().trim().toUpperCase(Locale.ROOT) : "";
+                    if (StandardFA.isValidVin(txt)) found.add(txt);
+                }
+                org.w3c.dom.NamedNodeMap attrs = el.getAttributes();
+                if (attrs != null) {
+                    for (int j = 0; j < attrs.getLength(); j++) {
+                        Node a = attrs.item(j);
+                        String an = a.getLocalName() != null ? a.getLocalName() : a.getNodeName();
+                        if (an != null) {
+                            int c = an.indexOf(':');
+                            if (c >= 0) an = an.substring(c + 1);
+                        }
+                        if (an != null && (an.equalsIgnoreCase("vin") || an.equalsIgnoreCase("vinLong") || an.equalsIgnoreCase("vin17"))) {
+                            String av = a.getNodeValue() != null ? a.getNodeValue().trim().toUpperCase(Locale.ROOT) : "";
+                            if (StandardFA.isValidVin(av)) found.add(av);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new ArrayList<>(found);
+    }
+
+    private static String extractRawHeaderCreated(String rawXml) {
+        if (rawXml == null || rawXml.isBlank()) return null;
+        try {
+            Document doc = parseXmlSafely(stripBom(rawXml));
+            Element hdr = findFirstByLocalName(doc.getDocumentElement(), "header");
+            if (hdr == null) return null;
+            String d = hdr.getAttribute("date");
+            String t = hdr.getAttribute("time");
+            if (d != null && !d.isBlank()) {
+                d = d.trim();
+                if (t != null && !t.isBlank()) {
+                    return d + "T" + t.trim();
+                }
+                return d;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     private static Map<String, Object> handleDecodeFaFp(JsonObject req) throws Exception {
         String faFile = reqString(req, "fa_file");
         String faXml = readXmlFileSafely(faFile);
         FA fa = loadFaFromXml(faXml, false);
+        List<String> allVinsA = extractAllXmlVins(faXml);
+        boolean vinConflictA = allVinsA.size() > 1;
         String rawVin = extractRawHeaderVin(faXml);
-        String effVin = (fa.getVIN() != null && !fa.getVIN().isBlank()) ? fa.getVIN() : rawVin;
+        String effVin = vinConflictA ? "" : ((fa.getVIN() != null && !fa.getVIN().isBlank()) ? fa.getVIN() : rawVin);
         Map<String, Object> validation = validateFaDetails(fa);
-        if (effVin != null && StandardFA.isValidVin(effVin)) {
+        if (vinConflictA) {
+            validation.put("valid_vin", false);
+            validation.put("vin_conflict", true);
+            validation.put("embedded_vins", allVinsA);
+        } else if (effVin != null && StandardFA.isValidVin(effVin)) {
             validation.put("valid_vin", true);
         }
         FpDecodeResult fpRes = decodeFpForFa(fa);
 
+        String rawCreatedA = extractRawHeaderCreated(faXml);
+        String effCreatedA = rawCreatedA != null ? rawCreatedA : formatDateIso(fa.getCreated());
         Map<String, Object> header = new LinkedHashMap<>();
         header.put("vin", effVin);
+        if (vinConflictA) {
+            header.put("vin_conflict", true);
+            header.put("embedded_vins", allVinsA);
+        }
         header.put("created_by", fa.getCreatedBy());
-        header.put("created", formatDateIso(fa.getCreated()));
+        header.put("created", effCreatedA);
         header.put("version", fa.getVersion());
 
         Map<String, Object> stdFa = new LinkedHashMap<>();
@@ -3495,7 +3567,7 @@ public final class EsysPsdzWorker {
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
-        out.put("valid", fa.isValid());
+        out.put("valid", fa.isValid() && !vinConflictA);
         out.put("validation", validation);
         out.put("header", header);
         out.put("standard_fa", stdFa);
@@ -3509,18 +3581,30 @@ public final class EsysPsdzWorker {
         if (faFileB != null && !faFileB.isBlank()) {
             String faXmlB = readXmlFileSafely(faFileB);
             FA faB = loadFaFromXml(faXmlB, false);
+            List<String> allVinsB = extractAllXmlVins(faXmlB);
+            boolean vinConflictB = allVinsB.size() > 1;
             String rawVinB = extractRawHeaderVin(faXmlB);
-            String effVinB = (faB.getVIN() != null && !faB.getVIN().isBlank()) ? faB.getVIN() : rawVinB;
+            String effVinB = vinConflictB ? "" : ((faB.getVIN() != null && !faB.getVIN().isBlank()) ? faB.getVIN() : rawVinB);
             Map<String, Object> valB = validateFaDetails(faB);
-            if (effVinB != null && StandardFA.isValidVin(effVinB)) {
+            if (vinConflictB) {
+                valB.put("valid_vin", false);
+                valB.put("vin_conflict", true);
+                valB.put("embedded_vins", allVinsB);
+            } else if (effVinB != null && StandardFA.isValidVin(effVinB)) {
                 valB.put("valid_vin", true);
             }
-            out.put("valid_b", faB.isValid());
+            out.put("valid_b", faB.isValid() && !vinConflictB);
             out.put("validation_b", valB);
+            String rawCreatedB = extractRawHeaderCreated(faXmlB);
+            String effCreatedB = rawCreatedB != null ? rawCreatedB : formatDateIso(faB.getCreated());
             Map<String, Object> headerB = new LinkedHashMap<>();
             headerB.put("vin", effVinB);
+            if (vinConflictB) {
+                headerB.put("vin_conflict", true);
+                headerB.put("embedded_vins", allVinsB);
+            }
             headerB.put("created_by", faB.getCreatedBy());
-            headerB.put("created", formatDateIso(faB.getCreated()));
+            headerB.put("created", effCreatedB);
             headerB.put("version", faB.getVersion());
             Map<String, Object> stdFaB = new LinkedHashMap<>();
             stdFaB.put("version", faB.getVersion());
@@ -3547,8 +3631,9 @@ public final class EsysPsdzWorker {
             addDiffField(headerChanges, "time_criteria", fa.getZeitkriterium(), faB.getZeitkriterium());
             addDiffField(headerChanges, "colour_code", fa.getLackcode(), faB.getLackcode());
             addDiffField(headerChanges, "fabric_code", fa.getPolstercode(), faB.getPolstercode());
-            addDiffField(headerChanges, "vin", effVin, effVinB);
+            addDiffField(headerChanges, "vin", vinConflictA ? String.join(",", allVinsA) : effVin, vinConflictB ? String.join(",", allVinsB) : effVinB);
             addDiffField(headerChanges, "created_by", fa.getCreatedBy(), faB.getCreatedBy());
+            addDiffField(headerChanges, "created", effCreatedA, effCreatedB);
 
             Set<String> saA = new LinkedHashSet<>();
             if (fa.getSALAPAs() != null) for (String s : fa.getSALAPAs()) saA.add(normalizeSalapaCode(s));
@@ -3936,6 +4021,12 @@ public final class EsysPsdzWorker {
         SVT svtA = loadSvtFromFile(svtFileA);
         SVT svtB = loadSvtFromFile(svtFileB);
 
+        List<String> vinsA = extractAllXmlVins(readXmlFileSafely(svtFileA));
+        List<String> vinsB = extractAllXmlVins(readXmlFileSafely(svtFileB));
+        String vinA = vinsA.size() == 1 ? vinsA.get(0) : (vinsA.isEmpty() ? "" : String.join(",", vinsA));
+        String vinB = vinsB.size() == 1 ? vinsB.get(0) : (vinsB.isEmpty() ? "" : String.join(",", vinsB));
+        boolean vinChanged = !Objects.equals(vinA, vinB);
+
         Map<String, Map<String, Object>> mapA = indexSvtByAddr(svtA);
         Map<String, Map<String, Object>> mapB = indexSvtByAddr(svtB);
 
@@ -3964,7 +4055,10 @@ public final class EsysPsdzWorker {
                 String bvA = (String) ea.get("base_variant");
                 String bvB = (String) eb.get("base_variant");
                 boolean bvChanged = (bvA == null ? bvB != null : !bvA.equals(bvB));
-                if (changesByClass.isEmpty() && !bvChanged) {
+                Object svkVerA = ea.get("svk_version");
+                Object svkVerB = eb.get("svk_version");
+                boolean svkVerChanged = !Objects.equals(svkVerA, svkVerB);
+                if (changesByClass.isEmpty() && !bvChanged && !svkVerChanged) {
                     unchangedCount++;
                 } else {
                     Map<String, Object> ch = new LinkedHashMap<>();
@@ -3974,14 +4068,28 @@ public final class EsysPsdzWorker {
                         ch.put("base_variant_a", bvA);
                         ch.put("base_variant_b", bvB);
                     }
+                    if (svkVerChanged) {
+                        ch.put("svk_version_a", svkVerA);
+                        ch.put("svk_version_b", svkVerB);
+                    }
                     ch.put("changes_by_class", changesByClass);
                     changedEcus.add(ch);
                 }
             }
         }
 
+        boolean hasComparedEcus = !(mapA.isEmpty() && mapB.isEmpty());
+        String compStatus = !hasComparedEcus
+            ? "empty"
+            : (addedEcus.isEmpty() && removedEcus.isEmpty() && changedEcus.isEmpty() && !vinChanged ? "identical" : "different");
+
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
+        out.put("comparison_status", compStatus);
+        out.put("has_compared_ecus", hasComparedEcus);
+        out.put("vin_a", vinA);
+        out.put("vin_b", vinB);
+        out.put("vin_changed", vinChanged);
         out.put("ecu_count_a", mapA.size());
         out.put("ecu_count_b", mapB.size());
         out.put("added_ecus", addedEcus);
@@ -3989,6 +4097,31 @@ public final class EsysPsdzWorker {
         out.put("changed_ecus", changedEcus);
         out.put("unchanged_count", unchangedCount);
         return out;
+    }
+
+    private static Object extractEcuSvkVersion(ECU ecu) {
+        try {
+            Object svk = null;
+            for (String svkGetter : new String[] { "getStandardSvk", "getStandardSVK", "getSvk", "getSVK" }) {
+                try {
+                    java.lang.reflect.Method gm = ecu.getClass().getMethod(svkGetter);
+                    svk = gm.invoke(ecu);
+                    if (svk != null) break;
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+            if (svk == null) return null;
+            for (String mname : new String[] { "getSVKVersion", "getSvkVersion", "getVersion" }) {
+                try {
+                    java.lang.reflect.Method m = svk.getClass().getMethod(mname);
+                    Object v = m.invoke(svk);
+                    if (v != null) return v;
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static Map<String, Map<String, Object>> indexSvtByAddr(SVT svt) {
@@ -4004,6 +4137,10 @@ public final class EsysPsdzWorker {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("diag_addr", da);
             row.put("base_variant", bv);
+            Object svkVer = extractEcuSvkVersion(ecu);
+            if (svkVer != null) {
+                row.put("svk_version", svkVer);
+            }
             row.put("sgbmids", ids);
             indexed.put(da, row);
         }
@@ -8738,6 +8875,17 @@ public final class EsysPsdzWorker {
         String faXml = stripBom(rawXml);
         // XXE defense FIRST — before any PSdZ direct.parseXML call!
         Document doc = parseXmlSafely(faXml);
+
+        // Enforce BMW FA root element (reject foreign wrappers like <envelope>, #566)
+        Element rootEl = doc.getDocumentElement();
+        String rootLocal = rootEl != null ? (rootEl.getLocalName() != null ? rootEl.getLocalName() : rootEl.getNodeName()) : "";
+        if (rootLocal != null) {
+            int rColon = rootLocal.indexOf(':');
+            if (rColon >= 0) rootLocal = rootLocal.substring(rColon + 1);
+        }
+        if (rootLocal == null || !(rootLocal.equalsIgnoreCase("faList") || rootLocal.equalsIgnoreCase("fa") || rootLocal.equalsIgnoreCase("standardFA"))) {
+            throw new IllegalArgumentException("Invalid BMW FA XML: unexpected root element <" + rootLocal + ">");
+        }
 
         // Reject ambiguous multi-entry FAList files instead of silently ignoring 2nd+ <fa> entries (#232)
         int faCount = 0;

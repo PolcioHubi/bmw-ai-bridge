@@ -810,7 +810,17 @@ class SafetyGate:
                 else:
                     alt = backup_dir / p_raw.name
                     alt_ncd = backup_dir / "ncds" / p_raw.name
-                    if alt.exists():
+                    nested_hit: Path | None = None
+                    # Support relocated backups with nested subdirectories such as inputs/FA.xml (#553)
+                    raw_parts = [pt for pt in p_raw.parts if pt not in (p_raw.anchor, "", ".", "..")]
+                    for depth in range(min(len(raw_parts), 5), 1, -1):
+                        cand_nested = backup_dir.joinpath(*raw_parts[-depth:])
+                        if cand_nested.exists():
+                            nested_hit = cand_nested
+                            break
+                    if nested_hit is not None:
+                        p = nested_hit
+                    elif alt.exists():
                         p = alt
                     elif alt_ncd.exists():
                         p = alt_ncd
@@ -982,8 +992,19 @@ class SafetyGate:
         age_hours = round(max(mtime_age_h, created_age_h if created_age_h is not None else 0.0), 2)
 
         ok = bool(verified_files) and provenance_ok and not hash_errors and not xml_errors
+        is_partial = bool(
+            data.get("partial")
+            or data.get("ncd_partial_failure")
+            or data.get("extras_partial_failure")
+            or data.get("isteps_partial")
+            or data.get("svt_direct_read_failed")
+        )
         return {
             "ok": ok,
+            "partial": is_partial,
+            "ncd_partial_failure": bool(data.get("ncd_partial_failure")),
+            "backup_warnings": list(data.get("backup_warnings") or []),
+            **({"svt_ist_source": data["svt_ist_source"]} if data.get("svt_ist_source") else {}),
             "path": str(backup_dir),
             "name": backup_dir.name,
             "vin": m_vin,
@@ -1050,8 +1071,24 @@ class SafetyGate:
             return []
         for p in entries:
             try:
-                if p.is_dir():
-                    raw_dirs.append(p)
+                if not p.is_dir():
+                    continue
+                # Exclude non-Golden-Backup IDR (Instant Data Restore) archive directories from Golden Backup lists (#560)
+                if not (p / "golden_manifest.json").is_file():
+                    if (p / "idr_manifest.json").is_file() or p.name.lower().startswith("idr_"):
+                        continue
+                    alt_m = p / "manifest.json"
+                    if alt_m.is_file():
+                        try:
+                            am_data = json.loads(alt_m.read_text(encoding="utf-8"))
+                            if isinstance(am_data, dict) and (
+                                str(am_data.get("kind") or am_data.get("type") or "").strip().lower() == "idr"
+                                or "idr_files" in am_data
+                            ):
+                                continue
+                        except Exception:
+                            pass
+                raw_dirs.append(p)
             except OSError:
                 continue
         verified_pairs = [(c, self.verify_backup_dir(c, expected_vin=vin_clean)) for c in raw_dirs]

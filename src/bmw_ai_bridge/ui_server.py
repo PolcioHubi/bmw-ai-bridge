@@ -313,7 +313,29 @@ def _scan_backups(backups_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
     try:
         if not backups_dir.is_dir():
             return []
-        candidates: list[tuple[float, str, Path]] = []
+        candidates: list[tuple[tuple[int, float, float, str], float, str, Path]] = []
+
+        def _backup_cand_sort_key(d_path: Path, mt: float) -> tuple[int, float, float, str]:
+            created_ts = -1.0
+            has_valid = 0
+            mp = d_path / "golden_manifest.json"
+            if not mp.is_file():
+                mp = d_path / "manifest.json"
+            if mp.is_file():
+                try:
+                    md = json.loads(mp.read_text(encoding="utf-8"))
+                    if isinstance(md, dict):
+                        raw_c = str(md.get("created_utc") or "").strip()
+                        if raw_c:
+                            c_dt = datetime.fromisoformat(raw_c.replace("Z", "+00:00"))
+                            if c_dt.tzinfo is None:
+                                c_dt = c_dt.replace(tzinfo=timezone.utc)
+                            created_ts = c_dt.timestamp()
+                            has_valid = 1
+                except Exception:
+                    pass
+            return (has_valid, created_ts, mt, d_path.name)
+
         for top in backups_dir.iterdir():
             try:
                 if not top.is_dir():
@@ -321,24 +343,25 @@ def _scan_backups(backups_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
                 if (top / "golden_manifest.json").is_file() or (top / "manifest.json").is_file():
                     mt = _safe_path_mtime(top)
                     if mt is not None:
-                        candidates.append((mt, top.name, top))
-                else:
-                    # Standard layout: backups/<VIN>/<timestamp>/golden_manifest.json
-                    for sub in top.iterdir():
-                        try:
-                            if sub.is_dir() and ((sub / "golden_manifest.json").is_file() or (sub / "manifest.json").is_file()):
-                                mt = _safe_path_mtime(sub)
-                                if mt is not None:
-                                    candidates.append((mt, f"{top.name}/{sub.name}", sub))
-                        except OSError:
-                            continue
+                        candidates.append((_backup_cand_sort_key(top, mt), mt, top.name, top))
+                # Always also inspect nested subdirectories so nested backups inside a flat dir are discovered (#557)
+                for sub in top.iterdir():
+                    try:
+                        if sub.is_dir() and ((sub / "golden_manifest.json").is_file() or (sub / "manifest.json").is_file()):
+                            mt = _safe_path_mtime(sub)
+                            if mt is not None:
+                                candidates.append((_backup_cand_sort_key(sub, mt), mt, f"{top.name}/{sub.name}", sub))
+                    except OSError:
+                        continue
             except OSError:
                 continue
+        # Sort by manifest created_utc first, matching SafetyGate._backup_sort_key (#558)
         candidates.sort(key=lambda item: item[0], reverse=True)
-        for cand_mtime, rel_dir, d in candidates:
+        for _skey, cand_mtime, rel_dir, d in candidates:
             if len(rows) >= limit:
                 break
             try:
+                d_res = d.resolve()
                 manifest_p = d / "golden_manifest.json"
                 if not manifest_p.is_file():
                     manifest_p = d / "manifest.json"
@@ -354,17 +377,38 @@ def _scan_backups(backups_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
                     except Exception:
                         manifest_corrupt = True
                 files = sorted(p.name for p in d.iterdir() if p.is_file())
-                svt_rel = ""
-                # Prefer manifest-declared SVT_ist / SVT_vcm over alphabetical fallback (which could pick 01_svt_soll.xml, #360)
                 raw_m_files = manifest.get("files")
                 m_files: dict[str, Any] = raw_m_files if isinstance(raw_m_files, dict) else {}
+
+                def _resolve_manifest_rel(raw_mp: str) -> str:
+                    if not raw_mp:
+                        return ""
+                    p_raw = Path(raw_mp)
+                    cands: list[Path] = []
+                    if not p_raw.is_absolute():
+                        cands.append(d / p_raw)
+                    else:
+                        cands.append(p_raw)
+                        raw_pts = [pt for pt in p_raw.parts if pt not in (p_raw.anchor, "", ".", "..")]
+                        for depth in range(min(len(raw_pts), 5), 0, -1):
+                            cands.append(d.joinpath(*raw_pts[-depth:]))
+                    for cp in cands:
+                        try:
+                            if cp.is_file():
+                                rel_sub = cp.resolve().relative_to(d_res).as_posix()
+                                return f"{rel_dir}/{rel_sub}"
+                        except (ValueError, OSError):
+                            continue
+                    return ""
+
+                # Resolve manifest-declared FA & SVT (including nested subdirs & custom filenames, #556)
+                fa_rel = _resolve_manifest_rel(str(m_files.get("fa_xml") or "").strip())
+                svt_rel = ""
+                svt_soll_rel = ""
                 for m_key in ("svt_ist_xml", "svt_vcm_xml"):
-                    raw_mp = str(m_files.get(m_key) or "").strip()
-                    if raw_mp:
-                        mp_name = Path(raw_mp).name
-                        if mp_name in files:
-                            svt_rel = f"{rel_dir}/{mp_name}"
-                            break
+                    svt_rel = _resolve_manifest_rel(str(m_files.get(m_key) or "").strip())
+                    if svt_rel:
+                        break
                 if not svt_rel:
                     for f in files:
                         fl = f.lower()
@@ -372,13 +416,17 @@ def _scan_backups(backups_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
                             svt_rel = f"{rel_dir}/{f}"
                             break
                 if not svt_rel:
+                    # Distinguish target/planned SVT_soll from actual read SVT (#559)
                     for f in files:
-                        if f.lower().endswith(".xml") and "svt" in f.lower():
-                            svt_rel = f"{rel_dir}/{f}"
+                        fl = f.lower()
+                        if fl.endswith(".xml") and "svt" in fl and "soll" in fl:
+                            svt_soll_rel = f"{rel_dir}/{f}"
                             break
-                has_fa = any("fa" in f.lower() and f.lower().endswith(".xml") for f in files)
+                has_fa = bool(fa_rel) or any("fa" in f.lower() and f.lower().endswith(".xml") for f in files)
                 has_svt = bool(svt_rel)
-                has_ncd_files = any(f.lower().endswith(".ncd") for f in files)
+                has_ncd_files = any(f.lower().endswith(".ncd") for f in files) or any(
+                    k.startswith("ncd_") for k in m_files
+                )
                 if not has_ncd_files and (d / "ncds").is_dir():
                     try:
                         has_ncd_files = any(
@@ -390,6 +438,7 @@ def _scan_backups(backups_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
                 rows.append({
                     "name": rel_dir,
                     "mtime": cand_mtime,
+                    "created_utc": manifest.get("created_utc", ""),
                     "vin": manifest.get("vin") or (rel_dir.split("/")[0] if "/" in rel_dir else ""),
                     "ok": False if (manifest_corrupt or not (has_fa and has_svt)) else None,
                     "declared_ok": manifest.get("ok") if not manifest_corrupt else False,
@@ -398,6 +447,7 @@ def _scan_backups(backups_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
                     "file_count": len(files),
                     "files": files[:25],
                     "svt_rel": svt_rel,
+                    **({"svt_soll_rel": svt_soll_rel, "has_svt_soll": True, "svt_kind": "soll_only"} if (svt_soll_rel and not svt_rel) else {}),
                     "manifest_rel": f"{rel_dir}/{manifest_p.name}" if manifest_p.is_file() else "",
                     "has_ncds": has_ncd_files,
                     "has_fa": has_fa,

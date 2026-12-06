@@ -117,6 +117,7 @@ from .safety import (
     extract_fa_xml_vin,
     extract_fa_xml_vins,
     extract_svt_xml_vins,
+    fa_vins_match_target,
     is_dme_sgbd,
     is_valid_sgbd_name,
     is_valid_vin,
@@ -1651,14 +1652,46 @@ def _resolve_esys_target(
             except OSError:
                 sub_dirs = []
             for bd in sub_dirs:
-                b_fa = bd / "FA.xml"
-                if b_fa.is_file():
-                    bkp_ser = _extract_series_from_fa(str(b_fa))
-                    if bkp_ser:
-                        ms = resolve_bmw_platform(bkp_ser, prefer_chassis=True).get("mainseries", "")
-                        if ms:
-                            return resolve_installed_esys_project(eff_psdz, project=ms, vehicle_info=ms)
-                    break
+                # Require a valid, matching Golden Backup manifest & FA SHA-256 + VIN binding (#554)
+                man_p = bd / "golden_manifest.json"
+                if not man_p.is_file():
+                    continue
+                try:
+                    man = json.loads(man_p.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(man, dict) or man.get("ok") is not True:
+                    continue
+                if str(man.get("vin") or "").strip().upper() != vin_u:
+                    continue
+                if str(man.get("provenance_source") or "").strip() != "vehicle_snapshot_backup" or not str(man.get("manifest_hmac") or "").strip():
+                    continue
+                raw_mf = man.get("files")
+                man_files: dict[str, Any] = raw_mf if isinstance(raw_mf, dict) else {}
+                raw_ms = man.get("sha256")
+                man_shas: dict[str, Any] = raw_ms if isinstance(raw_ms, dict) else {}
+                raw_fa = str(man_files.get("fa_xml") or "").strip()
+                if not raw_fa:
+                    continue
+                b_fa = Path(raw_fa) if Path(raw_fa).is_absolute() else (bd / raw_fa)
+                if not b_fa.is_file():
+                    b_fa = bd / Path(raw_fa).name
+                if not b_fa.is_file():
+                    continue
+                try:
+                    b_fa.resolve().relative_to(bd.resolve())
+                except (ValueError, OSError):
+                    continue
+                if man_shas.get("fa_xml") and sha256_file(b_fa) != man_shas.get("fa_xml"):
+                    continue
+                if fa_vins_match_target(extract_fa_xml_vins(b_fa), vin_u) is not None:
+                    continue
+                bkp_ser = _extract_series_from_fa(str(b_fa))
+                if bkp_ser:
+                    ms = resolve_bmw_platform(bkp_ser, prefer_chassis=True).get("mainseries", "")
+                    if ms:
+                        return resolve_installed_esys_project(eff_psdz, project=ms, vehicle_info=ms)
+                # Continue checking older verified backups if this FA series was unrecognized (#555)
     return "", ""
 
 
@@ -2903,12 +2936,21 @@ def create_server(
                                 svt_vcm.write_text(str(live["vcm_svt_xml"]), encoding="utf-8")
                                 manifest["files"]["svt_vcm_xml"] = str(svt_vcm)
                                 manifest["sha256"]["svt_vcm_xml"] = sha256_file(svt_vcm)
-                            ecu_svt_raw = live.get("ecu_svt_xml") or live.get("vcm_svt_xml")
+                            ecu_svt_direct = live.get("ecu_svt_xml")
+                            ecu_svt_raw = ecu_svt_direct or live.get("vcm_svt_xml")
+                            svt_ist_source = "ecu_direct" if ecu_svt_direct else ("vcm_fallback" if ecu_svt_raw else "")
                             if ecu_svt_raw and (("svt_ist_xml" not in manifest["files"]) or eff_inc_ncds):
                                 svt_ist = out_dir / "SVT_ist.xml"
                                 svt_ist.write_text(str(ecu_svt_raw), encoding="utf-8")
                                 manifest["files"]["svt_ist_xml"] = str(svt_ist)
                                 manifest["sha256"]["svt_ist_xml"] = sha256_file(svt_ist)
+                                manifest["svt_ist_source"] = svt_ist_source
+                                if svt_ist_source == "vcm_fallback":
+                                    manifest["svt_direct_read_failed"] = True
+                                    manifest["partial"] = True
+                                    manifest.setdefault("backup_warnings", []).append(
+                                        "Direct ECU SVT read failed; SVT_ist.xml was populated from VCM fallback (topology unconfirmed from live ECUs)."
+                                    )
 
                             vcm_json_p = out_dir / "live_vcm.json"
                             vcm_json_p.write_text(_json(live), encoding="utf-8")
@@ -2956,6 +2998,8 @@ def create_server(
                                 "count": saved_ncd_verified,
                                 "worker_reported_count": reported_ncd_count,
                                 "errors": ncd_errors_all,
+                                **({"svt_source": manifest["svt_ist_source"]} if manifest.get("svt_ist_source") else {}),
+                                **({"topology_unconfirmed": True} if manifest.get("svt_direct_read_failed") else {}),
                             }
                             manifest["ncd_count"] = saved_ncd_verified
                             if saved_ncd_verified == 0 or not ncd_res.get("ok") or ncd_count_mismatch:
@@ -2973,6 +3017,7 @@ def create_server(
                                     )
                                 manifest["ok"] = True
                                 manifest["ncd_partial_failure"] = manifest["ncd_count"] > 0
+                                manifest["partial"] = True
                                 safety.sign_backup_manifest(manifest)
                                 manifest_path = out_dir / "golden_manifest.json"
                                 manifest_path.write_text(_json(manifest), encoding="utf-8")
@@ -3037,23 +3082,69 @@ def create_server(
             if eff_inc_isteps and isinstance(live_vcm_data, dict):
                 raw_ist_trip = live_vcm_data.get("istep_triple")
                 ist_trip: dict[str, Any] = raw_ist_trip if isinstance(raw_ist_trip, dict) else {}
-                ist_ship = ist_trip.get("shipment") or live_vcm_data.get("istep_shipment")
-                ist_last = ist_trip.get("last") or live_vcm_data.get("istep_last")
-                ist_curr = ist_trip.get("current") or live_vcm_data.get("istep_current")
-                if any(v for v in (ist_ship, ist_last, ist_curr)):
+                ist_ship_raw = str(ist_trip.get("shipment") or live_vcm_data.get("istep_shipment") or "").strip()
+                ist_last_raw = str(ist_trip.get("last") or live_vcm_data.get("istep_last") or "").strip()
+                ist_curr_raw = str(ist_trip.get("current") or live_vcm_data.get("istep_current") or "").strip()
+                _istep_re = re.compile(r"^[A-Z0-9]{4}-\d{2}-\d{2}-\d{3}$", re.IGNORECASE)
+
+                def _valid_istep(val: str) -> str:
+                    return val.upper() if (val and _istep_re.match(val)) else ""
+
+                ist_ship = _valid_istep(ist_ship_raw)
+                ist_last = _valid_istep(ist_last_raw)
+                ist_curr = _valid_istep(ist_curr_raw)
+                invalid_istep_fields = [
+                    name
+                    for name, raw_v, valid_v in (
+                        ("istep_shipment", ist_ship_raw, ist_ship),
+                        ("istep_last", ist_last_raw, ist_last),
+                        ("istep_current", ist_curr_raw, ist_curr),
+                    )
+                    if raw_v and not valid_v
+                ]
+                missing_istep_fields = [
+                    name
+                    for name, valid_v in (
+                        ("istep_shipment", ist_ship),
+                        ("istep_last", ist_last),
+                        ("istep_current", ist_curr),
+                    )
+                    if not valid_v
+                ]
+                if any((ist_ship, ist_last, ist_curr)):
+                    isteps_complete = not invalid_istep_fields and bool(ist_ship and ist_curr)
                     isteps_obj = {
                         "vin": vin_clean,
-                        "istep_shipment": ist_ship,
-                        "istep_last": ist_last,
-                        "istep_current": ist_curr,
+                        "istep_shipment": ist_ship or None,
+                        "istep_last": ist_last or None,
+                        "istep_current": ist_curr or None,
+                        "complete": isteps_complete,
+                        "invalid_fields": invalid_istep_fields,
+                        "missing_fields": missing_istep_fields,
                     }
                     ist_p = out_dir / "ISteps.json"
                     ist_p.write_text(_json(isteps_obj), encoding="utf-8")
                     manifest["files"]["isteps_json"] = str(ist_p)
                     manifest["sha256"]["isteps_json"] = sha256_file(ist_p)
+                    manifest["isteps_status"] = {
+                        "complete": isteps_complete,
+                        "shipment_valid": bool(ist_ship),
+                        "last_valid": bool(ist_last),
+                        "current_valid": bool(ist_curr),
+                        "invalid_fields": invalid_istep_fields,
+                        "missing_fields": missing_istep_fields,
+                    }
+                    if not isteps_complete:
+                        manifest["isteps_partial"] = True
+                        manifest["partial"] = True
+                        manifest.setdefault("backup_warnings", []).append(
+                            f"ISteps.json is incomplete or had invalid I-Step values (invalid={invalid_istep_fields}, missing={missing_istep_fields})."
+                        )
                 else:
                     manifest["isteps_backup_ok"] = False
-                    manifest.setdefault("backup_warnings", []).append("I-Step data was empty/null in live VCM response (ISteps.json not written).")
+                    manifest.setdefault("backup_warnings", []).append(
+                        f"I-Step data was empty or invalid in live VCM response (invalid={invalid_istep_fields}; ISteps.json not written)."
+                    )
 
             if eff_inc_fsc and isinstance(live_vcm_data, dict):
                 swt_entries = live_vcm_data.get("swt_entries")
@@ -3233,6 +3324,15 @@ def create_server(
 
             manifest["ok"] = True
             manifest["dtc_partial_failure"] = bool(dtc_backup_failed_err)
+            if (
+                manifest.get("fp_decode_ok") is False
+                or manifest.get("isteps_backup_ok") is False
+                or manifest.get("fsc_backup_ok") is False
+                or manifest.get("isteps_partial") is True
+                or manifest.get("svt_direct_read_failed") is True
+            ):
+                manifest["extras_partial_failure"] = True
+                manifest["partial"] = True
             safety.sign_backup_manifest(manifest)
             manifest_path = out_dir / "golden_manifest.json"
             manifest_path.write_text(_json(manifest), encoding="utf-8")
@@ -5299,6 +5399,22 @@ def create_server(
 
         fa_ns = "http://bmw.com/2005/psdz.data.fa"
         ET.register_namespace("fa", fa_ns)
+        # Preserve source XML namespace prefixes (including prefixes used only in xsi:type values, #565)
+        fa_ns_map: dict[str, str] = {}
+        fa_uri_to_prefix: dict[str, str] = {}
+        fa_prefix_uris: dict[str, set[str]] = {}
+        for _, elem_ns in ET.iterparse(src, events=("start-ns",)):
+            pfx, uri = elem_ns
+            if re.fullmatch(r"ns\d+", pfx or ""):
+                continue
+            fa_prefix_uris.setdefault(pfx, set()).add(uri)
+            if pfx not in fa_ns_map:
+                fa_ns_map[pfx] = uri
+            if uri not in fa_uri_to_prefix:
+                fa_uri_to_prefix[uri] = pfx
+        for pfx, uris in fa_prefix_uris.items():
+            if len(uris) == 1:
+                ET.register_namespace(pfx, next(iter(uris)))
         tree = ET.parse(src)
         root = tree.getroot()
         root_local_fa = root.tag.split("}")[-1].lower()
@@ -5309,9 +5425,12 @@ def create_server(
             return err_response("ERR_INVALID_XML", f"Ambiguous FAList XML contains {len(fa_els)} <fa> entries; provide a single-vehicle FA XML.")
         changes: list[str] = []
 
-        std_fa = next((e for e in root.iter() if e.tag.split("}")[-1] == "standardFA"), None)
-        if std_fa is None:
+        std_fa_els = [e for e in root.iter() if e.tag.split("}")[-1] == "standardFA"]
+        if not std_fa_els:
             return err_response("ERR_INVALID_XML", "Invalid BMW FA XML: missing <standardFA> element")
+        if len(std_fa_els) > 1:
+            return err_response("ERR_INVALID_XML", f"Ambiguous FA XML contains {len(std_fa_els)} <standardFA> blocks; provide a single <standardFA>.")
+        std_fa = std_fa_els[0]
 
         # Update <header vinLong="..."> (creating <header> if missing, #412, and syncing all VIN elements consistently, #413)
         eff_vin, eff_v, eff_rpm, eff_ip = _resolve_live_ctx(arbiter, vin=vin, voltage_v=voltage_v, rpm=rpm, enet_ip=enet_ip)
@@ -5338,13 +5457,14 @@ def create_server(
                 if old_vin != new_vin:
                     header_el.set("vinLong", new_vin)
                     changes.append(f"vinLong: {old_vin} -> {new_vin}")
-            # Synchronize any additional <vin>/<vinLong> elements/attributes in the same FA so conflicting VINs never remain (#413)
+            # Synchronize any additional <vin>/<vinLong> elements/attributes (including namespaced attributes, #561)
             for el_v in root.iter():
                 loc_v = el_v.tag.split("}")[-1].lower()
-                if loc_v in ("vin", "vinlong") and el_v.text and el_v.text.strip().upper() != new_vin:
+                if loc_v in ("vin", "vinlong", "vin17") and el_v.text and el_v.text.strip().upper() != new_vin:
                     el_v.text = new_vin
-                for ak in ("vinLong", "vin", "VIN"):
-                    if ak in el_v.attrib and el_v.attrib[ak].strip().upper() != new_vin:
+                for ak in list(el_v.attrib.keys()):
+                    al = ak.split("}")[-1].lower()
+                    if al in ("vinlong", "vin", "vin17") and el_v.attrib[ak].strip().upper() != new_vin:
                         el_v.attrib[ak] = new_vin
 
         def _norm_sa(code: str) -> str:
@@ -5374,8 +5494,8 @@ def create_server(
         def _edit_code_list(container_local: str, item_local: str, add_list: list[str] | None, rem_list: list[str] | None, norm_fn=lambda x: x.strip().upper().lstrip("+-")) -> None:
             if not add_list and not rem_list:
                 return
-            container = next((c for c in std_fa if c.tag.split("}")[-1] == container_local), None)
-            if container is None:
+            containers = [c for c in std_fa if c.tag.split("}")[-1] == container_local]
+            if not containers:
                 if not add_list:
                     return
                 container = ET.Element(f"{ns_prefix}{container_local}")
@@ -5387,30 +5507,52 @@ def create_server(
                         insert_pos = idx
                         break
                 std_fa.insert(insert_pos, container)
+                containers = [container]
 
-            existing: dict[str, list[ET.Element]] = {}
-            for el in list(container):
-                if el.tag.split("}")[-1] == item_local and el.text:
-                    norm_k = norm_fn(el.text)
-                    if norm_k:
-                        existing.setdefault(norm_k, []).append(el)
+            # Track codes across ALL matching containers so remove/add never miss a second container (#563)
+            existing: dict[str, list[tuple[ET.Element, ET.Element]]] = {}
+            for cont in containers:
+                for el in list(cont):
+                    if el.tag.split("}")[-1] == item_local and el.text:
+                        norm_k = norm_fn(el.text)
+                        if norm_k:
+                            existing.setdefault(norm_k, []).append((cont, el))
             for raw in rem_list or []:
                 c = norm_fn(raw)
                 if c in existing:
-                    for el_rem in existing.pop(c):
-                        container.remove(el_rem)
+                    for cont_rem, el_rem in existing.pop(c):
+                        cont_rem.remove(el_rem)
                     changes.append(f"remove {item_local} {c}")
+            primary_container = containers[0]
             for raw in add_list or []:
                 c = norm_fn(raw)
                 if c and c not in existing:
-                    el = ET.SubElement(container, f"{ns_prefix}{item_local}")
+                    el = ET.SubElement(primary_container, f"{ns_prefix}{item_local}")
                     el.text = c
-                    existing[c] = [el]
+                    existing[c] = [(primary_container, el)]
                     changes.append(f"add {item_local} {c}")
 
         _edit_code_list("eCodes", "eCode", add_e_codes, remove_e_codes)
         _edit_code_list("saCodes", "saCode", add_salapa, remove_salapa, norm_fn=_norm_sa)
         _edit_code_list("hoCodes", "hoCode", add_ho_codes, remove_ho_codes)
+
+        # Re-attach xmlns:<prefix> declarations needed by xsi:type QName values (#565)
+        used_fa_uris: set[str] = set()
+        xsi_fa_prefixes: set[str] = set()
+        for el_ns in root.iter():
+            if el_ns.tag.startswith("{") and "}" in el_ns.tag:
+                used_fa_uris.add(el_ns.tag[1 : el_ns.tag.index("}")])
+            for ak, av in el_ns.attrib.items():
+                if ak.startswith("{") and "}" in ak:
+                    used_fa_uris.add(ak[1 : ak.index("}")])
+                if ak.endswith("}type") or ak.lower() == "xsi:type":
+                    if isinstance(av, str) and ":" in av:
+                        xsi_fa_prefixes.add(av.split(":", 1)[0].strip())
+        for xp in sorted(xsi_fa_prefixes):
+            if xp and xp in fa_ns_map and f"xmlns:{xp}" not in root.attrib:
+                uri = fa_ns_map[xp]
+                if uri not in used_fa_uris or fa_uri_to_prefix.get(uri) != xp:
+                    root.set(f"xmlns:{xp}", uri)
 
         ET.indent(tree, space="  ")
         fa_xml_bytes = b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(tree.getroot(), encoding="utf-8")
@@ -5440,13 +5582,18 @@ def create_server(
                 psdz_validation = {"ok": False, "warning": f"PSdZ FA validation failed: {e}"}
 
         def _extract_codes(container_local: str, item_local: str, norm_fn=lambda x: x.strip().upper()) -> list[str]:
-            cont = next((c for c in std_fa if c.tag.split("}")[-1] == container_local), None)
-            if cont is None:
-                return []
-            return [norm_fn(el.text) for el in cont if el.tag.split("}")[-1] == item_local and el.text and el.text.strip()]
+            codes_out: list[str] = []
+            for cont in std_fa:
+                if cont.tag.split("}")[-1] != container_local:
+                    continue
+                for el in cont:
+                    if el.tag.split("}")[-1] == item_local and el.text and el.text.strip():
+                        codes_out.append(norm_fn(el.text))
+            return codes_out
 
+        hdr_vin = (header_el.get("vinLong", "") or "").strip().upper() if header_el is not None else ""
         edited_standard_fa: dict[str, Any] = {
-            "vin": (header_el.get("vinLong", "") or "").strip().upper() if header_el is not None else "",
+            "vin": hdr_vin or extract_fa_xml_vin(root),
             "series": (std_fa.get("series", "") or "").strip().upper(),
             "type_key": (std_fa.get("typeKey", "") or "").strip().upper(),
             "time_criteria": (std_fa.get("timeCriteria", "") or "").strip().upper(),
@@ -5710,16 +5857,19 @@ def create_server(
                 return err_response("ERR_INVALID_INPUT", str(exc))
             except Exception as exc:
                 return err_response("ERR_INVALID_XML", f"SVT edit failed: {exc}")
-            safety.write_audit(
-                "esys_svt_edit",
-                {
-                    "source_svt": target_svt,
-                    "out_svt": str(out_svt_p),
-                    "removed_count": len(ed_res.get("ecus_removed") or []),
-                    "swes_removed": ed_res.get("swes_removed_count", 0),
-                    "ok": True,
-                },
-            )
+            try:
+                safety.write_audit(
+                    "esys_svt_edit",
+                    {
+                        "source_svt": target_svt,
+                        "out_svt": str(out_svt_p),
+                        "removed_count": len(ed_res.get("ecus_removed") or []),
+                        "swes_removed": ed_res.get("swes_removed_count", 0),
+                        "ok": True,
+                    },
+                )
+            except OSError as audit_exc:
+                ed_res["audit_warning"] = f"Audit log write failed (edited SVT preserved at {out_svt_p}): {audit_exc}"
             return _bounded(ed_res, prefix="svt_edit")
 
         if idr_mode.strip():
