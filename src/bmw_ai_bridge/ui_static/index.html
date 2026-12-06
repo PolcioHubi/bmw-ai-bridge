@@ -317,22 +317,22 @@
 
         <!-- COMPACT PERFORMANCE SUMMARY LINE -->
         <div class="summary-bar" aria-label="Wartości szczytowe sesji">
-          <div class="sum-item"><span>Maks. obroty</span><strong class="mono" id="pk-rpm">0 rpm</strong></div>
-          <div class="sum-item"><span>Maks. prędkość</span><strong class="mono" id="pk-speed">0 km/h</strong></div>
-          <div class="sum-item"><span>Maks. doładowanie</span><strong class="mono" id="pk-boost">0.00 bar</strong></div>
-          <div class="sum-item"><span>Maks. olej</span><strong class="mono" id="pk-oil">brak</strong></div>
-          <div class="sum-item"><span>Min. KL30</span><strong class="mono" id="pk-volt">brak</strong></div>
-          <div class="sum-item sum-accent"><span>Czas 0–100 km/h</span><strong class="mono" id="pk-0100">brak</strong></div>
+          <div class="sum-item"><span data-i18n="pk_rpm">Maks. obroty</span><strong class="mono" id="pk-rpm">0 rpm</strong></div>
+          <div class="sum-item"><span data-i18n="pk_speed">Maks. prędkość</span><strong class="mono" id="pk-speed">0 km/h</strong></div>
+          <div class="sum-item"><span data-i18n="pk_boost">Maks. doładowanie</span><strong class="mono" id="pk-boost">0.00 bar</strong></div>
+          <div class="sum-item"><span data-i18n="pk_oil">Maks. olej</span><strong class="mono" id="pk-oil">brak</strong></div>
+          <div class="sum-item"><span data-i18n="pk_volt">Min. KL30</span><strong class="mono" id="pk-volt">brak</strong></div>
+          <div class="sum-item sum-accent"><span data-i18n="pk_0100">Czas 0–100 km/h</span><strong class="mono" id="pk-0100">brak</strong></div>
         </div>
 
         <!-- TWO REAL-TIME CANVAS CHARTS WITH DISTINCT LINE STYLES -->
         <div class="charts-pair">
           <div class="pane">
             <div class="pane-head">
-              <h2>Prędkość i obroty silnika</h2>
+              <h2 data-i18n="ch_speed_rpm">Prędkość i obroty silnika</h2>
               <div class="key-row">
-                <span class="key-item"><i class="line-solid-violet"></i>Obroty (rpm)</span>
-                <span class="key-item"><i class="line-dashed-cyan"></i>Prędkość (km/h)</span>
+                <span class="key-item"><i class="line-solid-violet"></i><span data-i18n="leg_rpm">Obroty (rpm)</span></span>
+                <span class="key-item"><i class="line-dashed-cyan"></i><span data-i18n="leg_speed">Prędkość (km/h)</span></span>
               </div>
             </div>
             <div class="chart-wrap">
@@ -342,11 +342,11 @@
 
           <div class="pane">
             <div class="pane-head">
-              <h2>Doładowanie i temperatury</h2>
+              <h2 data-i18n="ch_boost_temp">Doładowanie i temperatury</h2>
               <div class="key-row">
-                <span class="key-item"><i class="line-solid-violet"></i>Doładowanie (bar)</span>
-                <span class="key-item"><i class="line-dashed-amber"></i>Olej (°C)</span>
-                <span class="key-item"><i class="line-dotted-ok"></i>Ciecz (°C)</span>
+                <span class="key-item"><i class="line-solid-violet"></i><span data-i18n="leg_boost">Doładowanie (bar)</span></span>
+                <span class="key-item"><i class="line-dashed-amber"></i><span data-i18n="leg_oil">Olej (°C)</span></span>
+                <span class="key-item"><i class="line-dotted-ok"></i><span data-i18n="leg_coolant">Ciecz (°C)</span></span>
               </div>
             </div>
             <div class="chart-wrap">
@@ -358,7 +358,7 @@
         <!-- RAW READINGS TABLE -->
         <div class="pane">
           <div class="pane-head">
-            <h2>Ostatnia próbka EDIABAS</h2>
+            <h2 data-i18n="h2_last_sample">Ostatnia próbka EDIABAS</h2>
             <span class="tag tag-neutral mono" id="gauge-sample-meta">0 próbek</span>
           </div>
           <div class="pane-body" id="raw-readings-grid">
@@ -404,11 +404,11 @@
         <div class="subview" id="sub-cheats">
           <div class="pane">
             <div class="pane-head">
-              <h2>Katalog kodowań FDL (XML)</h2>
+              <h2 data-i18n="h2_cs_catalog">Katalog kodowań FDL (XML)</h2>
               <form class="inline-form" id="cs-search-form" autocomplete="off">
-                <input id="cs-query" class="field" type="search" placeholder="Szukaj (np. start stop, carplay, mirror)..." />
-                <input id="cs-caf" class="field field-sm" type="text" placeholder="CAFD (opcjonalnie)" />
-                <button id="btn-cs-search" class="btn btn-primary btn-sm" type="submit">Filtruj</button>
+                <input id="cs-query" class="field" type="search" data-i18n-placeholder="cs_query_ph" placeholder="Szukaj (np. start stop, carplay, mirror)..." />
+                <input id="cs-caf" class="field field-sm" type="text" data-i18n-placeholder="cs_caf_ph" placeholder="CAFD (opcjonalnie)" />
+                <button id="btn-cs-search" class="btn btn-primary btn-sm" type="submit" data-i18n="btn_filter">Filtruj</button>
               </form>
             </div>
             <div class="table-scroll" id="cs-list-container"></div>

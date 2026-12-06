@@ -60,13 +60,40 @@
     return { rpm: 0, speed: 0, boost: null, oil: null, minVolt: null, zero100: null };
   }
 
+  function L(pl, en) {
+    return state.lang === "en" ? en : pl;
+  }
+
+  function localizeNarration(plText, toolName) {
+    if (state.lang !== "en") return cleanUiCopy(plText || "");
+    const raw = cleanUiCopy(plText || "");
+    const map = [
+      ["Obliczanie różnic planu kodowania (VO/FA vs aktualne NCD)", "Computing coding plan diff (VO/FA vs current NCD)"],
+      ["Dekodowanie i przeszukiwanie CAFD przez OpenCAFDMap", "Decoding & searching CAFD via OpenCAFDMap"],
+      ["Analiza bazy PSdZ KIS / I-Level / SWE", "Inspecting PSdZ KIS / I-Level / SWE database"],
+      ["Analiza offline plików E-Sys.", "Offline E-Sys file analysis."],
+      ["Rozwiązywanie skróconych nazw ('.') i mapowanie opcji FDL offline.", "Resolving trimmed names ('.') and mapping FDL options offline."],
+      ["Gotowy. Oczekiwanie na polecenie MCP.", "Ready. Waiting for MCP command."],
+      ["Nasłuch strumienia MCP w trybie pasywnym.", "Passive MCP event stream monitor."],
+    ];
+    let out = raw;
+    for (const [p, e] of map) {
+      if (out.includes(p)) out = out.replace(p, e);
+    }
+    if (out === raw && /[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]/.test(out) && toolName) {
+      return `MCP tool: ${toolName}`;
+    }
+    return out;
+  }
+
   function renderPeaks() {
+    const na = L("brak", "N/A");
     $("#pk-rpm").textContent = `${Math.round(state.peaks.rpm)} rpm`;
     $("#pk-speed").textContent = `${Math.round(state.peaks.speed)} km/h`;
-    $("#pk-boost").textContent = state.peaks.boost != null ? `${state.peaks.boost.toFixed(2)} bar` : "brak";
-    $("#pk-oil").textContent = state.peaks.oil != null ? `${Math.round(state.peaks.oil)} °C` : "brak";
-    $("#pk-volt").textContent = state.peaks.minVolt != null ? `${state.peaks.minVolt.toFixed(2)} V` : "brak";
-    $("#pk-0100").textContent = state.peaks.zero100 != null ? `${state.peaks.zero100.toFixed(2)} s` : "brak";
+    $("#pk-boost").textContent = state.peaks.boost != null ? `${state.peaks.boost.toFixed(2)} bar` : na;
+    $("#pk-oil").textContent = state.peaks.oil != null ? `${Math.round(state.peaks.oil)} °C` : na;
+    $("#pk-volt").textContent = state.peaks.minVolt != null ? `${state.peaks.minVolt.toFixed(2)} V` : na;
+    $("#pk-0100").textContent = state.peaks.zero100 != null ? `${state.peaks.zero100.toFixed(2)} s` : na;
   }
 
   function resetPeaks() {
@@ -228,8 +255,9 @@
     const scfg = st.safety_config || {};
 
     // Top instrument bar
+    const na = L("brak", "N/A");
     const vin = vctx.vin || ai.vin || "";
-    $("#top-vin").textContent = vin || "Brak sesji";
+    $("#top-vin").textContent = vin || L("Brak sesji", "No session");
     if (state.telemetryMode === "live" && state.lastLiveVin && vin && vin !== state.lastLiveVin) {
       resetTelemetryBuffer("live", true);
     }
@@ -237,9 +265,9 @@
     const iface = vctx.interface || scfg.default_interface || "ENET";
     const ip = vctx.target_ip || scfg.default_enet_ip || "";
     $("#top-iface").textContent = ip ? `${iface} ${ip}` : iface;
-    $("#top-volt").textContent = vctx.voltage_v != null ? `${Number(vctx.voltage_v).toFixed(2)} V` : "brak";
-    $("#top-rpm").textContent = vctx.rpm != null ? `${Math.round(Number(vctx.rpm))} rpm` : "brak";
-    $("#top-speed").textContent = vctx.vehicle_speed_kmh != null ? `${Math.round(Number(vctx.vehicle_speed_kmh))} km/h` : "brak";
+    $("#top-volt").textContent = vctx.voltage_v != null ? `${Number(vctx.voltage_v).toFixed(2)} V` : na;
+    $("#top-rpm").textContent = vctx.rpm != null ? `${Math.round(Number(vctx.rpm))} rpm` : na;
+    $("#top-speed").textContent = vctx.vehicle_speed_kmh != null ? `${Math.round(Number(vctx.vehicle_speed_kmh))} km/h` : na;
 
     // Shield pill
     const sp = $("#shield-pill");
@@ -247,19 +275,19 @@
     sp.classList.remove("state-ok", "state-warn", "state-danger");
     if (shState === "CLEAR") {
       sp.classList.add("state-ok");
-      $("#shield-text").textContent = "Magistrala wolna";
+      $("#shield-text").textContent = L("Magistrala wolna", "Bus free");
     } else if (shState === "UNRESOLVED_LATCH") {
       sp.classList.add("state-danger");
-      $("#shield-text").textContent = "Blokada UNKNOWN";
+      $("#shield-text").textContent = L("Blokada UNKNOWN", "UNKNOWN Latch");
     } else {
       sp.classList.add("state-warn");
       const rem = shield.cooldown_remaining_s ? ` (${shield.cooldown_remaining_s} s)` : "";
       const labels = {
-        AI_ACTIVE: "AI aktywne",
-        AI_COOLDOWN: "Wyciszanie po AI",
-        PLAN_PENDING: "Aktywny plan_hash",
-        BUS_LOCKED: "Magistrala zajęta",
-        EXTERNAL_BMW_TOOL: "Zewnętrzne narzędzie BMW",
+        AI_ACTIVE: L("AI aktywne", "AI active"),
+        AI_COOLDOWN: L("Wyciszanie po AI", "AI cooldown"),
+        PLAN_PENDING: L("Aktywny plan_hash", "Pending plan_hash"),
+        BUS_LOCKED: L("Magistrala zajęta", "Bus locked"),
+        EXTERNAL_BMW_TOOL: L("Zewnętrzne narzędzie BMW", "External BMW tool"),
       };
       $("#shield-text").textContent = `${labels[shState] || shState}${rem}`;
     }
@@ -268,7 +296,7 @@
     // AI-Priority Yield banner
     if (state.pollingActive && !shield.live_polling_allowed) {
       state.pollingYielded = true;
-      $("#yield-banner-text").textContent = shield.reason_pl || "Odczyt live wstrzymany. AI przejęło magistralę.";
+      $("#yield-banner-text").textContent = L(shield.reason_pl || "Odczyt live wstrzymany. AI przejęło magistralę.", "Live read paused. AI acquired the vehicle bus.");
       $("#yield-banner").classList.remove("hidden");
     } else if (state.pollingActive && shield.live_polling_allowed && state.pollingYielded) {
       state.pollingYielded = false;
@@ -282,16 +310,19 @@
     strip.classList.toggle("is-active", Boolean(ai.ai_active));
     strip.classList.toggle("is-danger", ai.severity === "danger" || shState === "UNRESOLVED_LATCH");
     $("#ai-phase").textContent = ai.current_phase || "IDLE";
-    $("#ai-narration").textContent = cleanUiCopy(ai.narration_pl || "Gotowy. Oczekiwanie na polecenie MCP.");
-    $("#ai-detail").textContent = cleanUiCopy(ai.detail_pl || "Nasłuch strumienia MCP w trybie pasywnym.");
-    $("#ai-tool").textContent = ai.current_tool || "brak narzędzia";
+    $("#ai-narration").textContent = localizeNarration(ai.narration_pl || "Gotowy. Oczekiwanie na polecenie MCP.", ai.current_tool);
+    $("#ai-detail").textContent = localizeNarration(ai.detail_pl || "Nasłuch strumienia MCP w trybie pasywnym.", "");
+    $("#ai-tool").textContent = ai.current_tool || L("brak narzędzia", "no tool");
     const badge = $("#ai-badge");
-    badge.textContent = ai.badge || "Czuwanie";
+    badge.textContent = ai.badge || L("Czuwanie", "Standby");
     badge.className = `tag tag-${ai.severity || "info"}`;
-    $("#ai-call-count").textContent = `${ai.tool_call_count || 0} wywołań`;
+    const callsN = ai.tool_call_count || 0;
+    $("#ai-call-count").textContent = L(`${callsN} wywołań`, `${callsN} calls`);
 
     const dmes = (scfg.protected_dme_addresses || ["0x12", "0x13"]).join(" / ");
-    $("#hero-dme-lock").textContent = scfg.dme_protection_enabled ? `DME ${dmes} chronione` : "Ochrona DME wyłączona";
+    $("#hero-dme-lock").textContent = scfg.dme_protection_enabled
+      ? L(`DME ${dmes} chronione`, `DME ${dmes} protected`)
+      : L("Ochrona DME wyłączona", "DME protection disabled");
 
     const planBadge = $("#ai-plan-badge");
     if (ai.pending_plan_hash_prefix) {
@@ -396,10 +427,10 @@
     const el = $("#mcp-timeline");
     const visible = events.slice(0, 50);
     $("#timeline-count").textContent = events.length > 50
-      ? `50 z ${events.length} zdarzeń`
-      : `${events.length} zdarzeń`;
+      ? L(`50 z ${events.length} zdarzeń`, `50 of ${events.length} events`)
+      : L(`${events.length} zdarzeń`, `${events.length} events`);
     if (!events.length) {
-      el.innerHTML = `<div class="empty-box"><p>Brak zarejestrowanych wywołań w tej sesji. Uruchom narzędzie MCP w czacie, aby zobaczyć jego przebieg i czas wykonania.</p></div>`;
+      el.innerHTML = `<div class="empty-box"><p>${esc(L("Brak zarejestrowanych wywołań w tej sesji. Uruchom narzędzie MCP w czacie, aby zobaczyć jego przebieg i czas wykonania.", "No recorded tool calls in this session yet. Invoke an MCP tool in chat to watch its progress and latency."))}</p></div>`;
       return;
     }
     const endedIds = new Set(events.filter((e) => e && e.stage === "end" && e.id).map((e) => e.id));
@@ -407,15 +438,15 @@
       const sev = ev.severity || "info";
       const dur = ev.duration_ms != null
         ? `${Math.round(ev.duration_ms)} ms`
-        : (ev.stage === "start" ? (endedIds.has(ev.id) ? "zakończone" : "w toku") : "");
+        : (ev.stage === "start" ? (endedIds.has(ev.id) ? L("zakończone", "completed") : L("w toku", "running")) : "");
       return `
         <div class="stream-row">
           <div class="stream-top">
             <span class="tag tag-${esc(sev)}">${esc(ev.badge || ev.phase || "MCP")}</span>
             <span class="mono" style="font-size:11.5px;color:var(--fg-muted);">${esc(fmtTime(ev.ts))}${dur ? ` (${esc(dur)})` : ""}</span>
           </div>
-          <div class="stream-title">${esc(cleanUiCopy(ev.title_pl || ev.tool))}</div>
-          ${ev.detail_pl ? `<div class="stream-detail">${esc(cleanUiCopy(ev.detail_pl))}</div>` : ""}
+          <div class="stream-title">${esc(localizeNarration(ev.title_pl || ev.tool, ev.tool))}</div>
+          ${ev.detail_pl ? `<div class="stream-detail">${esc(localizeNarration(ev.detail_pl, ev.tool))}</div>` : ""}
           <div class="stream-meta mono">
             <span>${esc(ev.tool || "")}</span>
             ${ev.target_ecu ? `<span>ECU ${esc(ev.target_ecu)}</span>` : ""}
@@ -846,11 +877,11 @@
   // VIEW 3: PRECISION INSTRUMENTS & MULTI-SERIES CANVAS CHARTS
   // ------------------------------------------------------------------------
   const INSTRUMENTS = {
-    "inst-rpm":   { label: "Obroty silnika", unit: "rpm",  min: 0,    max: 7500, warn: 6000, danger: 6700, cls: "" },
-    "inst-speed": { label: "Prędkość",       unit: "km/h", min: 0,    max: 280,  warn: 220,  danger: 260,  cls: "zone-cyan" },
-    "inst-boost": { label: "Doładowanie",    unit: "bar",  min: -0.8, max: 2.2,  warn: 1.7,  danger: 2.0,  cls: "" },
-    "inst-volt":  { label: "Napięcie KL30",  unit: "V",    min: 10.0, max: 15.5, warnLow: 12.2, dangerLow: 11.8, cls: "zone-ok" },
-    "inst-temp":  { label: "Temp. oleju",    unit: "°C",   min: 40,   max: 140,  warn: 115,  danger: 128,  cls: "zone-warn" },
+    "inst-rpm":   { label: "Obroty silnika", labelEn: "Engine RPM",   unit: "rpm",  min: 0,    max: 7500, warn: 6000, danger: 6700, cls: "" },
+    "inst-speed": { label: "Prędkość",       labelEn: "Speed",        unit: "km/h", min: 0,    max: 280,  warn: 220,  danger: 260,  cls: "zone-cyan" },
+    "inst-boost": { label: "Doładowanie",    labelEn: "Boost",        unit: "bar",  min: -0.8, max: 2.2,  warn: 1.7,  danger: 2.0,  cls: "" },
+    "inst-volt":  { label: "Napięcie KL30",  labelEn: "KL30 Voltage", unit: "V",    min: 10.0, max: 15.5, warnLow: 12.2, dangerLow: 11.8, cls: "zone-ok" },
+    "inst-temp":  { label: "Temp. oleju",    labelEn: "Oil Temp",     unit: "°C",   min: 40,   max: 140,  warn: 115,  danger: 128,  cls: "zone-warn" },
   };
 
   function initInstruments() {
@@ -859,7 +890,7 @@
       if (!el) return;
       el.innerHTML = `
         <div class="inst-head">
-          <span>${esc(cfg.label)}</span>
+          <span>${esc(L(cfg.label, cfg.labelEn))}</span>
           <span class="mono" id="status-${id}" style="font-size:11.5px;color:var(--fg-muted);">OK</span>
         </div>
         <div class="inst-reading">
@@ -938,7 +969,7 @@
     }
 
     renderPeaks();
-    $("#gauge-sample-meta").textContent = `${state.samples.length} próbek`;
+    $("#gauge-sample-meta").textContent = L(`${state.samples.length} próbek`, `${state.samples.length} samples`);
 
     drawAllCharts();
   }
@@ -1068,7 +1099,7 @@
     if (state.demoTimer) {
       clearInterval(state.demoTimer);
       state.demoTimer = null;
-      $("#btn-gauge-demo").textContent = "Symulacja biurkowa";
+      $("#btn-gauge-demo").textContent = L("Symulacja biurkowa", "Desk Simulation");
     }
   }
 
@@ -1076,7 +1107,7 @@
     if (force || (state.telemetryMode && state.telemetryMode !== newMode)) {
       state.samples = [];
       resetPeaks();
-      $("#gauge-sample-meta").textContent = "0 próbek";
+      $("#gauge-sample-meta").textContent = L("0 próbek", "0 samples");
       drawAllCharts();
     }
     state.telemetryMode = newMode;
@@ -1090,7 +1121,7 @@
     stopLivePolling();
     resetTelemetryBuffer("demo");
     state.demoTick = 0;
-    $("#btn-gauge-demo").textContent = "Zatrzymaj symulację";
+    $("#btn-gauge-demo").textContent = L("Zatrzymaj symulację", "Stop Simulation");
     state.demoTimer = setInterval(() => {
       state.demoTick += 1;
       const t = state.demoTick;
@@ -1120,13 +1151,13 @@
       pushTelemetryPoint({ ts: Date.now() / 1000, rpm, speed, boost, volt, oil, coolant });
 
       const rows = [
-        ["Źródło", "Symulacja biurkowa (0 pakietów na magistrali)"],
-        ["Bieg (ZF 8HP)", gear],
-        ["Obroty silnika", `${Math.round(rpm)} rpm`],
-        ["Prędkość", `${Math.round(speed)} km/h`],
-        ["Doładowanie", `${boost.toFixed(2)} bar`],
-        ["Temperatura oleju / cieczy", `${oil.toFixed(1)} °C / ${coolant.toFixed(1)} °C`],
-        ["Napięcie KL30", `${volt.toFixed(2)} V`],
+        [L("Źródło", "Source"), L("Symulacja biurkowa (0 pakietów na magistrali)", "Desk Simulation (0 bus packets)")],
+        [L("Bieg (ZF 8HP)", "Gear (ZF 8HP)"), gear],
+        [L("Obroty silnika", "Engine RPM"), `${Math.round(rpm)} rpm`],
+        [L("Prędkość", "Speed"), `${Math.round(speed)} km/h`],
+        [L("Doładowanie", "Boost Pressure"), `${boost.toFixed(2)} bar`],
+        [L("Temperatura oleju / cieczy", "Oil / Coolant Temp"), `${oil.toFixed(1)} °C / ${coolant.toFixed(1)} °C`],
+        [L("Napięcie KL30", "KL30 Voltage"), `${volt.toFixed(2)} V`],
       ];
       $("#raw-readings-grid").innerHTML = renderKvTable(rows);
     }, 220);
@@ -1427,11 +1458,11 @@
     }
     el.innerHTML = `
       <table class="grid-table">
-        <thead><tr><th>ECU i CAFD</th><th>Opis kodowania</th><th>Źródło</th><th>Parametry FDL</th></tr></thead>
+        <thead><tr><th>${esc(L("ECU i CAFD", "ECU & CAFD"))}</th><th>${esc(L("Opis kodowania", "Coding Description"))}</th><th>${esc(L("Źródło", "Source"))}</th><th>${esc(L("Parametry FDL", "FDL Parameters"))}</th></tr></thead>
         <tbody>
           ${entries.slice(0, 150).map((e) => `
             <tr>
-              <td class="mono"><span class="tag tag-accent">${esc(e.ecu_name || e.ecu || "ECU")}</span>${e.incomplete ? ` <span class="tag tag-warn" title="Pominięto ${esc(e.skipped_functions_count || 1)} funkcji">Niepełny</span>` : ""}<div style="font-size:11.5px;color:var(--fg-muted);margin-top:3px;">${esc(e.cafd_id || e.caf_id || "")}</div></td>
+              <td class="mono"><span class="tag tag-accent">${esc(e.ecu_name || e.ecu || "ECU")}</span>${e.incomplete ? ` <span class="tag tag-warn" title="${esc(L(`Pominięto ${e.skipped_functions_count || 1} funkcji`, `Skipped ${e.skipped_functions_count || 1} functions`))}">${esc(L("Niepełny", "Incomplete"))}</span>` : ""}<div style="font-size:11.5px;color:var(--fg-muted);margin-top:3px;">${esc(e.cafd_id || e.caf_id || "")}</div></td>
               <td style="font-weight:500;">${esc(e.description || e.name || "")}</td>
               <td style="font-size:12px;color:var(--fg-secondary);">${esc(e.author || "")}<div class="mono" style="font-size:11px;color:var(--fg-muted);">${esc(e.source_file || e.file || "")}</div></td>
               <td class="mono" style="font-size:11.5px;">${(e.patches || []).slice(0, 4).map((p) => `${esc(p.function_name || p.function || p.did_hex || "")} = ${esc(p.option_name || p.value_hex || p.value || "")}`).join("<br/>")}</td>
@@ -1591,18 +1622,18 @@
       try {
         const parsed = JSON.parse(ev.data);
         el.classList.add("connected");
-        el.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>Strumień SSE aktywny</span>`;
+        el.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(L("Strumień SSE aktywny", "SSE stream active"))}</span>`;
         applyStateSnapshot(parsed);
       } catch (_) {}
     });
     es.onerror = () => {
       el.classList.remove("connected");
-      el.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>Ponawianie strumienia</span>`;
+      el.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(L("Ponawianie strumienia", "Reconnecting stream"))}</span>`;
       const sp = $("#shield-pill");
       if (sp) {
         sp.classList.remove("state-ok", "state-danger");
         sp.classList.add("state-warn");
-        $("#shield-text").textContent = "Status magistrali nieznany (brak SSE)";
+        $("#shield-text").textContent = L("Status magistrali nieznany (brak SSE)", "Bus status unknown (no SSE)");
       }
     };
   }
@@ -1670,6 +1701,24 @@
       h2_safety_limits: "Limity SafetyGate",
       state_active: "Aktywne",
       h2_audit_log: "Dziennik audytu bezpieczeństwa",
+      pk_rpm: "Maks. obroty",
+      pk_speed: "Maks. prędkość",
+      pk_boost: "Maks. doładowanie",
+      pk_oil: "Maks. olej",
+      pk_volt: "Min. KL30",
+      pk_0100: "Czas 0–100 km/h",
+      ch_speed_rpm: "Prędkość i obroty silnika",
+      leg_rpm: "Obroty (rpm)",
+      leg_speed: "Prędkość (km/h)",
+      ch_boost_temp: "Doładowanie i temperatury",
+      leg_boost: "Doładowanie (bar)",
+      leg_oil: "Olej (°C)",
+      leg_coolant: "Ciecz (°C)",
+      h2_last_sample: "Ostatnia próbka EDIABAS",
+      h2_cs_catalog: "Katalog kodowań FDL (XML)",
+      cs_query_ph: "Szukaj (np. start stop, carplay, mirror)...",
+      cs_caf_ph: "CAFD (opcjonalnie)",
+      btn_filter: "Filtruj",
     },
     en: {
       readonly_tag: "Read-Only",
@@ -1730,6 +1779,24 @@
       h2_safety_limits: "SafetyGate Limits",
       state_active: "Active",
       h2_audit_log: "Security Audit Log",
+      pk_rpm: "Peak RPM",
+      pk_speed: "Peak Speed",
+      pk_boost: "Peak Boost",
+      pk_oil: "Peak Oil",
+      pk_volt: "Min KL30",
+      pk_0100: "0–100 km/h",
+      ch_speed_rpm: "Vehicle Speed & Engine RPM",
+      leg_rpm: "RPM",
+      leg_speed: "Speed (km/h)",
+      ch_boost_temp: "Boost Pressure & Temperatures",
+      leg_boost: "Boost (bar)",
+      leg_oil: "Oil (°C)",
+      leg_coolant: "Coolant (°C)",
+      h2_last_sample: "Latest EDIABAS Sample",
+      h2_cs_catalog: "FDL Coding Catalog (XML)",
+      cs_query_ph: "Search (e.g. start stop, carplay, mirror)...",
+      cs_caf_ph: "CAFD (optional)",
+      btn_filter: "Filter",
     },
   };
 
@@ -1755,6 +1822,14 @@
       bEn.classList.toggle("active", eff === "en");
       bEn.setAttribute("aria-pressed", String(eff === "en"));
     }
+    initInstruments();
+    renderPeaks();
+    const sseEl = $("#sse-status");
+    if (sseEl && sseEl.classList.contains("connected")) {
+      sseEl.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(L("Strumień SSE aktywny", "SSE stream active"))}</span>`;
+    }
+    if (state.latest) applyStateSnapshot(state.latest);
+    if (state.esysData?.cheatsheets) renderCheatSheets(state.esysData.cheatsheets);
   }
 
   $("#btn-lang-pl")?.addEventListener("click", () => applyUiLang("pl"));
