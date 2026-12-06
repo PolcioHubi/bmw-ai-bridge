@@ -1566,6 +1566,8 @@ def _validate_batch_output_args(extras: list[str], exports_dir: Path, *, cmd_low
 
 
 def _protected_dme_addrs(cfg: BridgeConfig) -> list[str]:
+    if not getattr(cfg.safety, "protect_dme", True):
+        return []
     raw = getattr(cfg.safety, "protect_dme_addresses_hex", None) or [cfg.safety.protect_dme_address_hex, "13"]
     out: list[str] = []
     for a in raw:

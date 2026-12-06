@@ -1591,11 +1591,15 @@ class SafetyGate:
                 })
 
         # Universal DME/DDE protection (0x12 DME + 0x13 V8/V12 DME2 + Diesel DDE d40*-d95* + EV/REx + broadcast + dynamically discovered engine PRG)
-        protected_dme_set = {
-            normalize_ecu_hex(a)
-            for a in (getattr(s, "protect_dme_addresses_hex", None) or [s.protect_dme_address_hex, "13"])
-            if normalize_ecu_hex(a)
-        } or {"12", "13"}
+        dme_prot_enabled = bool(getattr(s, "protect_dme", True))
+        if dme_prot_enabled:
+            protected_dme_set = {
+                normalize_ecu_hex(a)
+                for a in (getattr(s, "protect_dme_addresses_hex", None) or [s.protect_dme_address_hex, "13"])
+                if normalize_ecu_hex(a)
+            } or {"12", "13"}
+        else:
+            protected_dme_set = set()
         protected_labels = [f"0x{a.upper()}" for a in sorted(protected_dme_set)]
         norm_targets: set[str] = set()
         invalid_ecu_targets: list[str] = []
@@ -1630,7 +1634,8 @@ class SafetyGate:
             and (all_jobs_safe_dme or bool(safe_dme_maintenance))
         )
         targets_dme_sgbd = (
-            risk in ("service_actuation", "coding", "flash", "fsc", "security_lifecycle")
+            dme_prot_enabled
+            and risk in ("service_actuation", "coding", "flash", "fsc", "security_lifecycle")
             and any_dme_sgbd
             and not is_safe_dme_maint_allowed
         )

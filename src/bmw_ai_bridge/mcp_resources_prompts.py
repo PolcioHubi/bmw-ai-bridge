@@ -65,12 +65,18 @@ def register_resources_and_prompts(
     )
     def res_safety() -> str:
         s = cfg.safety
-        protected = [f"0x{normalize_ecu_hex(a).upper()}" for a in (s.protect_dme_addresses_hex or [s.protect_dme_address_hex])]
+        dme_on = bool(getattr(s, "protect_dme", True))
+        protected = (
+            [f"0x{normalize_ecu_hex(a).upper()}" for a in (s.protect_dme_addresses_hex or [s.protect_dme_address_hex]) if normalize_ecu_hex(a)]
+            if dme_on
+            else []
+        )
         return json_dumps({
             "min_voltage_coding_v": s.min_voltage_coding_v,
             "min_voltage_flash_v": s.min_voltage_flash_v,
             "require_engine_off": s.require_engine_off,
-            "protect_dme_address_hex": f"0x{normalize_ecu_hex(s.protect_dme_address_hex).upper()}",
+            "protect_dme": dme_on,
+            "protect_dme_address_hex": (f"0x{normalize_ecu_hex(s.protect_dme_address_hex).upper()}" if (dme_on and normalize_ecu_hex(s.protect_dme_address_hex)) else ""),
             "protect_dme_addresses_hex": protected,
             "require_golden_backup": s.require_golden_backup,
             "backup_max_age_hours": s.backup_max_age_hours,

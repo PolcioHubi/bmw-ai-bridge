@@ -171,6 +171,7 @@ class SafetyConfig:
     min_voltage_coding_v: float = 12.2
     min_voltage_flash_v: float = 13.2
     require_engine_off: bool = True
+    protect_dme: bool = True
     protect_dme_address_hex: str = "12"
     protect_dme_addresses_hex: list[str] = field(default_factory=lambda: ["12", "13"])
     require_golden_backup: bool = True
@@ -190,6 +191,7 @@ class SafetyConfig:
 
         for bname in (
             "require_engine_off",
+            "protect_dme",
             "require_golden_backup",
             "default_dry_run",
             "require_measured_telemetry_for_live_writes",
@@ -250,6 +252,11 @@ class SafetyConfig:
             if not re.fullmatch(r"[0-9a-f]+", tok) or not (0 <= int(tok, 16) <= 0xFF):
                 raise ValueError(f"Invalid hex ECU address {raw!r} in {fname} (expected 0x00..0xFF)")
             return f"{int(tok, 16):02x}"
+
+        if not self.protect_dme:
+            self.protect_dme_addresses_hex = []
+            self.protect_dme_address_hex = ""
+            return
 
         primary = _norm_dme_hex(self.protect_dme_address_hex, "safety.protect_dme_address_hex")
         raw_list = list(self.protect_dme_addresses_hex) if self.protect_dme_addresses_hex else []

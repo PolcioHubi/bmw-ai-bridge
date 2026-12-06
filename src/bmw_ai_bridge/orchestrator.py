@@ -478,6 +478,8 @@ class ExecutionOrchestrator:
         return lt
 
     def protected_dme_addrs(self) -> list[str]:
+        if not getattr(self.cfg.safety, "protect_dme", True):
+            return []
         raw = getattr(self.cfg.safety, "protect_dme_addresses_hex", None) or [
             self.cfg.safety.protect_dme_address_hex,
             "13",

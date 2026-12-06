@@ -686,7 +686,11 @@ def create_ui_app(
         arb_st = eff_arbiter.status(check_external=True)
         shield = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=arb_st, live_state=ai_st)
         vctx = arb_st.get("last_vehicle") or {}
-        dme_addrs = [f"0x{str(a).lower().removeprefix('0x')}" for a in (cfg.safety.protect_dme_addresses_hex or [cfg.safety.protect_dme_address_hex])]
+        dme_addrs = (
+            [f"0x{str(a).lower().removeprefix('0x')}" for a in (cfg.safety.protect_dme_addresses_hex or [cfg.safety.protect_dme_address_hex]) if str(a or "").strip()]
+            if getattr(cfg.safety, "protect_dme", True)
+            else []
+        )
         return {
             "ok": True,
             "ts": time.time(),
