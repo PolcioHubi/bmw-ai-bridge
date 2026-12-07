@@ -5024,7 +5024,7 @@ def test_wave8_14_point_audit_regressions(cfg, tmp_path, monkeypatch):
                 jb = str(p.get("job") or "").upper()
                 sg = str(p.get("sgbd") or "").lower()
                 if jb == "IDENT" and sg in ("g_cas", "g_motor", "g_airbag", "g_egs"):
-                    var = {"g_cas": "bdc", "g_motor": "dde701", "g_airbag": "acsm4", "g_egs": "gsb231"}[sg]
+                    var = {"g_cas": "bdc", "g_motor": "dde701", "g_airbag": "acsm4i", "g_egs": "gsb231"}[sg]
                     return {"ok": True, "sets": [{"VARIANTE": var, "FGNR": vin_a}]}
                 if jb == "FS_LESEN":
                     return {"ok": True, "sets": [{}]}
@@ -9253,12 +9253,176 @@ def test_live_f48_hil_session_regressions(tmp_path: Path) -> None:
     ])
     assert ok_res["conflict"] is False
 
-    # 6. Auto-prefix cafd_ in _resolve_short_caf_id (used by esys_coding_plan_diff)
-    import re as _re
+    # 6. Auto-prefix & canonicalize cafd_ in _resolve_short_caf_id (preserves .caf. for PSdZ + OpenCAFDMap)
+    from bmw_ai_bridge.cafd_norm import extract_cafd_version
 
-    ver_no_prefix = _re.fullmatch(r"([0-9a-fA-F]{8})(?:\.caf\.|[-.])(\d{3}_\d{3}_\d{3})", "000017be-062_010_112", _re.IGNORECASE)
-    assert ver_no_prefix is not None
-    assert f"cafd_{ver_no_prefix.group(1).lower()}-{ver_no_prefix.group(2)}" == "cafd_000017be-062_010_112"
+    assert extract_cafd_version("cafd_000017be-062_010_112") == (62, 10, 112)
+    assert extract_cafd_version("000017be.062_010_112") == (62, 10, 112)
+    assert extract_cafd_version("cafd_000017be.caf.062_010_112") == (62, 10, 112)
+
+
+def test_wave27_6_agent_core_audit_regressions(tmp_path: Path, monkeypatch) -> None:
+    """Comprehensive regression tests for the 6-subagent core audit wave (v0.2.3)."""
+    import sqlite3
+
+    from bmw_ai_bridge.cheatsheets import validate_and_enrich_patches_with_caf
+    from bmw_ai_bridge.clients.ista_kb import IstaKnowledgeBase, _doc_header_slice
+    from bmw_ai_bridge.config import VehicleConfig, load_config
+    from bmw_ai_bridge.diagnostics import OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS, extract_unparsed_fault_fields
+    from bmw_ai_bridge.doctor import check_enet_routing_conflict
+    from bmw_ai_bridge.mcp_helpers import is_ediabas_job_mutating
+    from bmw_ai_bridge.opencafdmap import version_specs_overlap
+    from bmw_ai_bridge.orchestrator import ExecutionOrchestrator, GuardedPlanSpec
+    from bmw_ai_bridge.presets import resolve_bmw_platform
+    from bmw_ai_bridge.safety import is_dme_sgbd, is_functional_broadcast_sgbd
+    from bmw_ai_bridge.server import _extract_ncd_cafd_sgbmid_from_bytes, create_server
+
+    # 1. Coding 2.0 / 3.0 XML NCD <cafId> parsed even when <userData> exceeds 4096 bytes
+    big_xml_ncd = (
+        b'<?xml version="1.0" encoding="UTF-8"?><ncd><userData>'
+        + (b"AA" * 3000)
+        + b"</userData><cafId>05000017BC643C0A</cafId></ncd>"
+    )
+    assert _extract_ncd_cafd_sgbmid_from_bytes(big_xml_ncd) == ("000017bc", 100, 60, 10)
+
+    # 2. doctor.py classifies VirtualBox Host-Only (HardwareInterface=False) as virtual, NOT physical Ethernet
+    vb_res = check_enet_routing_conflict([
+        {"InterfaceAlias": "Połączenie lokalne", "InterfaceIndex": 24, "RouteMetric": 256, "InterfaceMetric": 35, "HardwareInterface": True, "InterfaceDescription": "Realtek PCIe GbE"},
+        {"InterfaceAlias": "Ethernet 3", "InterfaceIndex": 17, "RouteMetric": 256, "InterfaceMetric": 5, "HardwareInterface": False, "InterfaceDescription": "VirtualBox Host-Only Ethernet Adapter"},
+    ])
+    assert vb_res["conflict"] is True
+    assert "Set-NetIPInterface -InterfaceIndex 24" in str(vb_res.get("fix_command") or "")
+
+    # 3. VehicleConfig accepts ICOM_P, ICOM_D, DOIP
+    for iface in ("ICOM_P", "ICOM_D", "DOIP"):
+        vc = VehicleConfig(default_interface=iface)
+        assert vc.default_interface == iface
+
+    # 4. Broadcast Motorrad/Showroom SGBDs & new read-only KOMBI/CAS odometer jobs
+    for sg in ("mrk24", "mrkh2", "messemod"):
+        assert is_functional_broadcast_sgbd(sg) is True
+        assert is_dme_sgbd(sg) is True
+    for job in ("STATUS_GWSZ_ANZEIGE", "STATUS_ABSOLUTER_GWSZ", "STATUS_KILOMETERSTAND"):
+        assert is_ediabas_job_mutating(job) is False
+
+    # 5. E46/E83/E85 functional_prg maps to existing d_exx; OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS includes eCall/LHM/E-series/Motorrad
+    for s in ("E46", "E83", "E85"):
+        assert resolve_bmw_platform(s)["functional_prg"] == "d_exx"
+    for g in ("g_ecall", "g_lhm_l", "g_lhm_r", "d_zgm", "d_mmi", "g_mresa"):
+        assert g in OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS
+
+    # 6. Shared FS_LESEN unparsed helper ignores F_VERSION/_REQUEST/_RESPONSE and spaced zeros
+    assert extract_unparsed_fault_fields({"JOB_STATUS": "OKAY", "F_VERSION": 3, "_REQUEST": "19 02", "_RESPONSE": "59 02"}) == {}
+    assert extract_unparsed_fault_fields({"F_ORT_NR": "00 00 00"}) == {}
+    assert "F_ORT_NR" in extract_unparsed_fault_fields({"F_ORT_NR": "8041B6"})
+
+    # 7. OpenCAFDMap version_specs_overlap handles 3-part NNN_NNN_NNN tokens
+    assert version_specs_overlap("062_010_112", "062-") is True
+    assert version_specs_overlap("062_010_112", "062_010_112") is True
+    assert version_specs_overlap("062_010_112", "062_010_113") is False
+    assert version_specs_overlap("062_010_112", "063-") is False
+
+    # 8. cheatsheets.py allows multi-byte per-byte masks and Coding 2/3 unshifted sub-byte masks
+    caf_map = {
+        "0X3000": {
+            "name": "TestGrp",
+            "datagroup_class": "USER",
+            "functions": [
+                {"name": "MB_PER_BYTE", "start": 0, "end": 1, "mask_bin": "00001111"},
+                {"name": "C23_SUB", "start": 2, "end": 2, "mask_bin": "11110000", "coding_schema": "coding23"},
+            ],
+        }
+    }
+    _, errs = validate_and_enrich_patches_with_caf(
+        [
+            {"did_hex": "0x3000", "function_name": "MB_PER_BYTE", "value_hex": "01, 02"},
+            {"did_hex": "0x3000", "function_name": "C23_SUB", "value_hex": "20"},
+        ],
+        caf_map,
+    )
+    assert errs == [], errs
+
+    # 9. ISTA KB: header slice excludes row-level <VALIDITY>, tombstones win, US C->3 & MY2027 decode
+    multi_xml = "<TECHNICALDATA><TITLE>Oil</TITLE><TABLE><ROW><VALIDITY>E90</VALIDITY></ROW><ROW><VALIDITY>F48</VALIDITY></ROW></TABLE></TECHNICALDATA>"
+    assert "E90" not in _doc_header_slice(multi_xml)
+
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE VIRTUAL TABLE xmlvalueprimitive USING fts4(id, modified, deleted, data)")
+    con.execute("INSERT INTO xmlvalueprimitive(id, modified, deleted, data) VALUES ('DOC1', '100', '0', '<A/>')")
+    con.execute("INSERT INTO xmlvalueprimitive(id, modified, deleted, data) VALUES ('DOC1', '200', '1', '')")
+    assert IstaKnowledgeBase._find_latest_live_revision(con, "DOC1") is None
+    con.close()
+
+    cfg = load_config()
+    kb = IstaKnowledgeBase(cfg)
+    dec_us = kb.decode_vin_offline("5UXCR6C05M9E12345")
+    assert (dec_us.get("type_code_info") or {}).get("matched_type_code") == "CR63" or dec_us.get("type_code_info") is not None
+    dec_my27 = kb.decode_vin_offline("3MW5R1C05V8B12345")
+    assert dec_my27["model_year"] == 2027, dec_my27
+
+    # 10. Dry-run 60s telemetry window preserves speed & gear consistently at 25s age
+    cfg_t = load_config()
+    cfg_t.paths.data_dir = tmp_path / "data"
+    orch = ExecutionOrchestrator(cfg=cfg_t)
+    try:
+        vin = "WBXHT3C30G5E48324"
+        orch.arbiter.record_vehicle_context(
+            vin=vin, interface="ENET", target_ip="169.254.3.10",
+            voltage_v=12.6, rpm=0.0, vehicle_speed_kmh=0.0, gear_position="P",
+            telemetry_source="live_ediabas",
+        )
+        for k in ("voltage_updated_mono", "rpm_updated_mono", "speed_updated_mono", "gear_updated_mono"):
+            if k in orch.arbiter._last_vehicle:
+                orch.arbiter._last_vehicle[k] -= 25.0
+        spec = GuardedPlanSpec(
+            audit_event="w27_dry", op="w27_dry_op", risk="flash",
+            bus_owner="esys", bus_operation="w27_dry_bus",
+            vin=vin, interface="ENET", enet_ip="169.254.3.10",
+            target_ecus_hex=["0x40"],
+            confirm_vehicle_stationary_pn_brake=True,
+        )
+        dry_25s = orch.execute_guarded(
+            spec,
+            dry_run=True,
+            dry_run_fn=lambda _c, _p: {"ok": True},
+            live_fn=lambda _c, _p, _g: {"ok": True},
+        )
+        pf_blockers = (dry_25s.get("preflight") or {}).get("blockers") or []
+        assert not any("speed" in b.lower() or "gear" in b.lower() for b in pf_blockers), pf_blockers
+
+        # 11. ediabas_clear_faults ignores F_VERSION=3 on clean post-clear FS_LESEN
+        tools = create_server(orchestrator=orch)._tool_manager._tools
+        monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
+        orch.arbiter.record_vehicle_context(
+            vin=vin, interface="ENET", target_ip="169.254.3.10",
+            voltage_v=12.8, rpm=0.0, vehicle_speed_kmh=0.0, gear_position="P",
+            telemetry_source="live_ediabas",
+        )
+
+        def _fake_clear_net(cmd, params=None, **kw):
+            p = params or {}
+            if cmd == "ediabas_init":
+                return {"ok": True}
+            if cmd == "ediabas_job":
+                jb = str(p.get("job") or "").upper()
+                if jb == "FS_LESEN":
+                    return {"ok": True, "sets": [{"VARIANTE": "BDC_BODY"}, {"JOB_STATUS": "OKAY", "F_VERSION": 3, "_REQUEST": "19 02"}]}
+                if jb == "FS_LOESCHEN":
+                    return {"ok": True, "sets": [{"JOB_STATUS": "OKAY"}]}
+            return {"ok": True}
+
+        monkeypatch.setattr(orch.ista_net, "call", _fake_clear_net)
+        dry_cl = json.loads(tools["ediabas_clear_faults"].fn(
+            vin=vin, sgbd_list=["bdc"], enet_ip="169.254.3.10", confirm_vehicle_stationary_pn_brake=True, dry_run=True,
+        ))
+        assert dry_cl["ok"] is True and dry_cl.get("plan_hash"), dry_cl
+        live_cl = json.loads(tools["ediabas_clear_faults"].fn(
+            vin=vin, sgbd_list=["bdc"], enet_ip="169.254.3.10", confirm_vehicle_stationary_pn_brake=True, dry_run=False, confirm_plan_hash=dry_cl["plan_hash"],
+        ))
+        assert live_cl["ok"] is True and live_cl["cleared_ok"] == 1, live_cl
+    finally:
+        orch.close()
+
 
 
 

@@ -153,12 +153,29 @@ _VIRTUAL_VPN_ADAPTER_TOKENS = (
 
 
 def check_enet_routing_conflict(routes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Detect Windows 169.254.0.0/16 link-local route conflicts where a VPN/virtual adapter (e.g. Tailscale)
-    has lower or equal total metric than a physical Ethernet adapter, which breaks E-Sys/PSdZ TCP 6801 ENET links."""
+    """Detect Windows 169.254.0.0/16 link-local route conflicts where a VPN/virtual adapter (e.g. Tailscale,
+    VirtualBox Host-Only) has lower or equal total metric than a physical Ethernet adapter, which breaks
+    E-Sys/PSdZ TCP 6801 ENET links."""
     parsed_routes: list[dict[str, Any]] = []
     if routes is not None:
         parsed_routes = [dict(r) for r in routes if isinstance(r, dict)]
     elif os.name == "nt":
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$ad = @{}; "
+            "Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { $ad[$_.ifIndex] = $_ }; "
+            "Get-NetRoute -DestinationPrefix 169.254.0.0/16 -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { "
+            "$a = $ad[$_.InterfaceIndex]; "
+            "[PSCustomObject]@{ "
+            "InterfaceAlias = $_.InterfaceAlias; "
+            "InterfaceIndex = $_.InterfaceIndex; "
+            "RouteMetric = $_.RouteMetric; "
+            "InterfaceMetric = $_.InterfaceMetric; "
+            "HardwareInterface = if ($null -ne $a) { [bool]$a.HardwareInterface } else { $null }; "
+            "InterfaceDescription = if ($null -ne $a) { [string]$a.InterfaceDescription } else { '' }; "
+            "MediaType = if ($null -ne $a) { [string]$a.NdisPhysicalMedium } else { '' } "
+            "} } | ConvertTo-Json -Compress"
+        )
         try:
             res = subprocess.run(
                 [
@@ -166,18 +183,19 @@ def check_enet_routing_conflict(routes: list[dict[str, Any]] | None = None) -> d
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "Get-NetRoute -DestinationPrefix 169.254.0.0/16 -ErrorAction SilentlyContinue "
-                    "| Select-Object InterfaceAlias,InterfaceIndex,RouteMetric,InterfaceMetric "
-                    "| ConvertTo-Json -Compress",
+                    ps_script,
                 ],
                 capture_output=True,
                 text=True,
-                timeout=3.0,
+                timeout=8.0,
                 encoding="utf-8",
                 errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            if res.returncode != 0:
+                return {"checked": False, "conflict": False, "routes_count": 0}
             raw = (res.stdout or "").strip()
-            if res.returncode == 0 and raw:
+            if raw:
                 import json as _json
 
                 obj = _json.loads(raw)
@@ -195,6 +213,19 @@ def check_enet_routing_conflict(routes: list[dict[str, Any]] | None = None) -> d
 
     eth_adapters: list[dict[str, Any]] = []
     vpn_adapters: list[dict[str, Any]] = []
+    extra_virtual_tokens = _VIRTUAL_VPN_ADAPTER_TOKENS + (
+        "virtualbox",
+        "vmware",
+        "vbox",
+        "nordlynx",
+        "warp",
+        "cloudflare",
+        "wintun",
+        "tap-windows",
+        "host-only",
+        "hyper-v",
+    )
+    wifi_tokens = ("wi-fi", "wifi", "wireless", "wlan", "802.11", "bluetooth")
     for r in parsed_routes:
         alias = str(r.get("InterfaceAlias") or "").strip()
         if not alias:
@@ -205,6 +236,9 @@ def check_enet_routing_conflict(routes: list[dict[str, Any]] | None = None) -> d
             i_met = int(r.get("InterfaceMetric") or 0)
         except (TypeError, ValueError):
             continue
+        hw_flag = r.get("HardwareInterface")
+        desc = str(r.get("InterfaceDescription") or "").strip()
+        media = str(r.get("MediaType") or "").strip().lower()
         entry = {
             "interface_alias": alias,
             "interface_index": if_idx,
@@ -212,10 +246,19 @@ def check_enet_routing_conflict(routes: list[dict[str, Any]] | None = None) -> d
             "interface_metric": i_met,
             "total_metric": r_met + i_met,
         }
+        if desc:
+            entry["interface_description"] = desc
         al_low = alias.lower()
-        if any(tok in al_low for tok in _VIRTUAL_VPN_ADAPTER_TOKENS):
+        desc_low = desc.lower()
+        combined_low = f"{al_low} {desc_low}"
+        if any(tok in combined_low for tok in extra_virtual_tokens) or hw_flag is False:
             vpn_adapters.append(entry)
-        elif any(tok in al_low for tok in ("ethernet", "enet", "lan", "realtek", "intel", "usb")):
+        elif hw_flag is True:
+            # Exclude wireless/Bluetooth hardware adapters from wired ENET Ethernet candidates
+            if "802.11" in media or "bluetooth" in media or any(wt in combined_low for wt in wifi_tokens):
+                continue
+            eth_adapters.append(entry)
+        elif any(tok in combined_low for tok in ("ethernet", "enet", "lan", "realtek", "intel", "usb", "local area", "lokalne")):
             eth_adapters.append(entry)
 
     if not eth_adapters or not vpn_adapters:

@@ -745,14 +745,23 @@ class CheatsheetCatalog:
                         raise ValueError(f"Patch #{idx}: value_hex '{val_hex_raw}' ({act_bytes} byte(s)) exceeds coordinate span {start_int}..{end_int} ({exp_bytes} byte(s)).")
                     if mask_int is not None and mask_int > 0:
                         full_span = (1 << (exp_bytes * 8)) - 1
-                        is_multi_full = exp_bytes > 1 and (mask_int == full_span or (mask_int == 0xFF and len(mask_bin) <= 8))
+                        is_per_byte_mask = exp_bytes > 1 and mask_int <= 0xFF and len(mask_bin) <= 8
+                        is_multi_full = exp_bytes > 1 and mask_int == full_span
                         if is_multi_full:
                             if act_bytes != exp_bytes:
                                 raise ValueError(f"Patch #{idx}: value_hex '{val_hex_raw}' ({act_bytes} byte(s)) must match full multi-byte span {exp_bytes} byte(s).")
+                        elif is_per_byte_mask:
+                            if act_bytes != exp_bytes:
+                                raise ValueError(f"Patch #{idx}: value_hex '{val_hex_raw}' ({act_bytes} byte(s)) must match full multi-byte span {exp_bytes} byte(s) for per-byte mask {mask_bin}b.")
+                            shift = (mask_int & -mask_int).bit_length() - 1
+                            for b_i in range(act_bytes):
+                                bv = int(cleaned_hex[b_i * 2 : b_i * 2 + 2], 16)
+                                if ((bv << shift) & ~mask_int) != 0 and (bv & ~mask_int) != 0:
+                                    raise ValueError(f"Patch #{idx}: byte #{b_i} (0x{bv:02X}) in value_hex '{val_hex_raw}' sets bit(s) outside mask {mask_bin}b.")
                         else:
                             shift = (mask_int & -mask_int).bit_length() - 1
                             iv = int(cleaned_hex, 16)
-                            if ((iv << shift) & ~mask_int) != 0:
+                            if ((iv << shift) & ~mask_int) != 0 and (iv & ~mask_int) != 0:
                                 raise ValueError(f"Patch #{idx}: value_hex 0x{cleaned_hex.upper()} sets bit(s) outside mask {mask_bin}b.")
                 # Format multi-byte hex as comma-separated byte pairs ("00, 01") per E-Sys XML convention
                 byte_pairs = [cleaned_hex[i : i + 2].upper() for i in range(0, len(cleaned_hex), 2)]
@@ -1272,15 +1281,48 @@ def validate_and_enrich_patches_with_caf(
                 )
                 continue
             mask_full = int(f_mask_bin, 2) if (f_mask_bin and re.fullmatch(r"[01]+", f_mask_bin)) else f_mask_int
+            is_coding23 = (
+                str(mfn.get("coding_schema") or "").strip().lower() == "coding23"
+                or str(dg.get("datagroup_class") or "").strip().upper() == "CODING23_GROUP"
+            )
+            ncd_data_type = str(mfn.get("ncd_data_type") or "").strip().lower()
             if mask_full > 0:
                 full_span_mask = (1 << (expected_bytes * 8)) - 1
-                is_canonical_multibyte_full = expected_bytes > 1 and (
-                    mask_full == full_span_mask or (mask_full == 0xFF and len(f_mask_bin) <= 8)
-                )
+                is_per_byte_mask = expected_bytes > 1 and mask_full <= 0xFF and len(f_mask_bin) <= 8
+                is_canonical_multibyte_full = expected_bytes > 1 and mask_full == full_span_mask
                 if is_canonical_multibyte_full:
                     if actual_bytes != expected_bytes:
                         errors.append(
                             f"Patch #{idx}: value_hex '{val_hex_raw}' is {actual_bytes} byte(s) but full-width multi-byte function {did_norm}@{f_start}..{f_end} requires {expected_bytes} byte(s)."
+                        )
+                        continue
+                elif is_per_byte_mask:
+                    if actual_bytes != expected_bytes:
+                        errors.append(
+                            f"Patch #{idx}: value_hex '{val_hex_raw}' is {actual_bytes} byte(s) but multi-byte per-byte-masked function {did_norm}@{f_start}..{f_end} requires {expected_bytes} byte(s)."
+                        )
+                        continue
+                    shift = (mask_full & -mask_full).bit_length() - 1
+                    bad_byte_err = ""
+                    for b_i in range(actual_bytes):
+                        bv = int(cleaned[b_i * 2 : b_i * 2 + 2], 16)
+                        if is_coding23:
+                            if (bv & ~mask_full) != 0:
+                                bad_byte_err = f"Patch #{idx}: byte #{b_i} (0x{bv:02X}) sets bit(s) outside Coding 2/3 mask {f_mask_bin}b (0x{mask_full:X})."
+                                break
+                        elif ((bv << shift) & ~mask_full) != 0:
+                            bad_byte_err = f"Patch #{idx}: byte #{b_i} (0x{bv:02X}) sets bit(s) outside mask {f_mask_bin}b (0x{mask_full:X})."
+                            break
+                    if bad_byte_err:
+                        errors.append(bad_byte_err)
+                        continue
+                elif is_coding23:
+                    iv = int(cleaned, 16)
+                    # Coding 2/3 masks are unshifted except single-byte boolean where 0x01 expands to 0xFF
+                    is_c23_bool_one = expected_bytes == 1 and ncd_data_type == "boolean" and iv in (0, 1)
+                    if not is_c23_bool_one and (iv & ~mask_full) != 0:
+                        errors.append(
+                            f"Patch #{idx}: value_hex 0x{cleaned.upper()} ({iv}) sets bit(s) outside Coding 2/3 mask {f_mask_bin}b (0x{mask_full:X})."
                         )
                         continue
                 else:

@@ -166,7 +166,7 @@ $BuildEsysHome = $EsysHome
 $BuildJavaHome = $JavaHome
 if ((Test-Path -LiteralPath $cfgPath) -and (-not $ForceConfig)) {
     # Keep build targets consistent with the preserved config/bridge.toml (#511, #760: support both double and single-quoted TOML strings)
-    try:
+    try {
         $existingToml = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8
         if ($existingToml -match '(?m)^\s*ista_home\s*=\s*(?:"([^"]+)"|''([^'']+)'')') {
             $cfgIsta = if ($matches[1]) { $matches[1] -replace '\\\\', '\' } else { $matches[2] }

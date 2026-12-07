@@ -91,7 +91,7 @@ _READ_ONLY_EXACT_JOBS = frozenset({
     "STATUS_GLUEHSTEUERGERAET",
     "STATUS_EDR_READ_PUBLIC_DATA_1",
     "STATUS_EDR_READ_PUBLIC_DATA_2",
-    # Verified E-series (BN2000) PRG read-only measurement jobs (komb60/87, dsc_87/e65, gs19*, msv/msd/dde)
+    # Verified E-series (BN2000) & universal KOMBI/CAS PRG read-only measurement jobs
     "STATUS_KLEMMENSPANNUNG",
     "STATUS_BATTERIESPANNUNG",
     "STATUS_RADGESCHWINDIGKEIT",
@@ -100,6 +100,9 @@ _READ_ONLY_EXACT_JOBS = frozenset({
     "STATUS_DREHZAHL",
     "STATUS_KUEHLMITTELTEMPERATUR",
     "STATUS_OELTEMPERATUR",
+    "STATUS_GWSZ_ANZEIGE",
+    "STATUS_ABSOLUTER_GWSZ",
+    "STATUS_KILOMETERSTAND",
 })
 
 # Strict allowlist of read-only BMW TestAutomation.exe actions (100% synced with C# WorkerSafetyGuard!)

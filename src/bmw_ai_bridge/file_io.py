@@ -83,6 +83,11 @@ def atomic_write_file(
                 )
         if validate_fn is not None:
             validate_fn(tmp_path)
+        try:
+            with tmp_path.open("rb+") as f_sync:
+                os.fsync(f_sync.fileno())
+        except OSError:
+            pass
         for attempt in range(5):
             try:
                 os.replace(tmp_path, target_path)

@@ -19,7 +19,7 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[attr-defined, no-redef]
 
 from .arbiter import UnresolvedExecutionError, VehicleBusArbiter
-from .diagnostics import AuditVerdictBuilder, expand_powertrain_groups
+from .diagnostics import AuditVerdictBuilder, expand_powertrain_groups, extract_unparsed_fault_fields
 from .bmw_dictionaries import (
     FSC_DESCRIPTIONS,
     SFA_TOKEN_DESCRIPTIONS,
@@ -1096,10 +1096,34 @@ def _decode_ncd_header_text(raw_head: bytes) -> str:
     return "\n".join(parts)
 
 
+_XML_NCD_CAFID_RE = re.compile(r"<(?:[A-Za-z0-9_-]+:)?cafId>\s*([0-9A-Fa-f]{16})\s*</(?:[A-Za-z0-9_-]+:)?cafId>", re.IGNORECASE)
+
+
+def _read_ncd_bytes_for_id(path: Path, max_xml_bytes: int = 4 * 1024 * 1024) -> bytes:
+    """Reads initial bytes for Coding 1 S0/ASCII NCDs, or full bytes (up to max_xml_bytes) for Coding 2/3 XML NCDs whose <cafId> follows <userData>."""
+    with path.open("rb") as fh:
+        head = fh.read(4096)
+        if head.lstrip().startswith(b"<") and len(head) == 4096:
+            rest = fh.read(max(0, max_xml_bytes - len(head)))
+            return head + rest
+        return head
+
+
 def _extract_ncd_cafd_sgbmid_from_bytes(data: bytes) -> tuple[str, int, int, int] | None:
-    """Extracts full (cafd8_lower, main, sub, patch) from Coding 1 Motorola S0 binary payload or NCD ASCII/XML header (RT-2)."""
+    """Extracts full (cafd8_lower, main, sub, patch) from Coding 1 Motorola S0, Coding 2/3 XML <cafId>, or ASCII header (RT-2)."""
     if not data:
         return None
+    if data.lstrip().startswith(b"<"):
+        xml_txt = data.decode("utf-8", errors="ignore")
+        m_caf = _XML_NCD_CAFID_RE.search(xml_txt)
+        if m_caf:
+            try:
+                raw_id = bytes.fromhex(m_caf.group(1))
+                if len(raw_id) == 8 and raw_id[0] == 0x05:
+                    cafd8 = raw_id[1:5].hex().lower()
+                    return (cafd8, int(raw_id[5]), int(raw_id[6]), int(raw_id[7]))
+            except ValueError:
+                pass
     head_txt = data[:4096].decode("latin-1", errors="ignore")
     for line in head_txt.splitlines()[:4]:
         ls = line.strip()
@@ -1162,8 +1186,7 @@ def _stage_ncd_files_for_esys(
         raw_head = b""
         if resolved is None and p.is_file():
             try:
-                with p.open("rb") as fh:
-                    raw_head = fh.read(4096)
+                raw_head = _read_ncd_bytes_for_id(p)
                 resolved = _extract_ncd_cafd_sgbmid_from_bytes(raw_head)
             except OSError:
                 raw_head = b""
@@ -1765,16 +1788,57 @@ def create_server(
     ocm_store = OpenCafdMapStore(cfg.paths.opencafdmap_dir, cheatsheets_dir=cfg.paths.cheatsheets_dir)
     _ocm_caf_struct_cache: dict[str, dict[str, Any]] = {}
 
+    _VER_CAFD_RE = re.compile(
+        r"^(?:cafd[_-]?)?([0-9a-fA-F]{8})(?:\.caf\.|[_.\-])(\d{1,3})[_.](\d{1,3})[_.](\d{1,3})$",
+        re.IGNORECASE,
+    )
+
+    def _normalize_versioned_caf_id(raw_caf: str) -> str:
+        """Canonicalizes explicit versioned CAFD IDs (e.g. '000017be-062_010_112', 'cafd_000017be-062_010_112',
+        'CAFD-000017BE-062.010.112') to 'cafd_000017be.caf.062_010_112' without guessing versions for bare 8-hex IDs."""
+        eff = (raw_caf or "").strip()
+        vm = _VER_CAFD_RE.fullmatch(eff)
+        if vm:
+            return f"cafd_{vm.group(1).lower()}.caf.{int(vm.group(2)):03d}_{int(vm.group(3)):03d}_{int(vm.group(4)):03d}"
+        return eff
+
+    def _is_confirmed_non_hybrid_single_dme_ice(vin_str: str, tci: dict[str, Any]) -> bool:
+        """True ONLY when VIN + typekey confirm a single-bank ICE engine with NO PHEV/EV hybrid drive."""
+        v_u = (vin_str or "").strip().upper()
+        if v_u.startswith("WBY"):
+            return False
+        ch_u = str(tci.get("chassis") or "").strip().upper().split(" ")[0]
+        if ch_u in ("I01", "I12", "I15", "I20", "J01", "J03", "J05"):
+            return False
+        eng_u = str(tci.get("engine") or "").strip().upper()
+        if not eng_u.startswith(("B37", "B38", "B46", "B47", "B48", "B57", "B58", "N20", "N26", "N47", "N55", "N57")):
+            return False
+        mdl_l = str(tci.get("model") or "").strip().lower()
+        if not mdl_l:
+            return False
+        if re.search(
+            r"(?:edrive|phev|hybrid|electric|iperformance|\bi[34578x]\b|(?:cooper|countryman|clubman|aceman)\s+s\s*e\b|\bm?\d{2,3}x?l?e\b)",
+            mdl_l,
+        ):
+            return False
+        return True
+
+    def _is_usable_svt_xml(xml_raw: Any, ecus_list: Any = None) -> bool:
+        if not isinstance(xml_raw, str) or not xml_raw.strip():
+            return False
+        if ecus_list is not None:
+            return isinstance(ecus_list, list) and len(ecus_list) > 0
+        return "<ecu" in xml_raw.lower()
+
     def _resolve_short_caf_id(raw_caf: str) -> tuple[str, dict[str, Any]]:
         """Resolves a short 8-hex CAFD ID (e.g. '000017BE' or 'cafd_000017be') to latest installed PSdZData CAFD,
-        and auto-prefixes versioned IDs missing 'cafd_' (e.g. '000017be-062_010_112' -> 'cafd_000017be-062_010_112')."""
+        and canonicalizes versioned CAFD IDs to 'cafd_<8hex>.caf.<MMM>_<SSS>_<PPP>'."""
         eff = (raw_caf or "").strip()
         meta: dict[str, Any] = {}
-        ver_no_prefix = re.fullmatch(r"([0-9a-fA-F]{8})(?:\.caf\.|[-.])(\d{3}_\d{3}_\d{3})", eff, re.IGNORECASE)
-        if ver_no_prefix:
-            eff = f"cafd_{ver_no_prefix.group(1).lower()}-{ver_no_prefix.group(2)}"
-            return eff, {"normalized_from": raw_caf.strip(), "resolved_caf_id": eff}
-        short_m = re.fullmatch(r"(?:cafd[_-])?([0-9a-fA-F]{8})", eff)
+        canon_ver = _normalize_versioned_caf_id(eff)
+        if canon_ver != eff:
+            return canon_ver, {"normalized_from": eff, "resolved_caf_id": canon_ver}
+        short_m = re.fullmatch(r"(?:cafd[_-])?([0-9a-fA-F]{8})", eff, re.IGNORECASE)
         if short_m:
             cid_low = short_m.group(1).lower()
             swe_cafd_dir = cfg.paths.psdzdata_dir / "swe" / "cafd"
@@ -3016,6 +3080,11 @@ def create_server(
                 _, _, _, eff_ip_bkp = _resolve_live_ctx(arbiter, vin=vin_clean, enet_ip=enet_ip, interface=interface)
                 if needs_live_vcm or eff_inc_ncds:
                     with arbiter.acquire("esys", "vehicle_snapshot_backup", interface=interface, target_ip=eff_ip_bkp, vin=vin_clean, use_esys_server=False):
+                        if hasattr(ista_net, "release_enet_session"):
+                            try:
+                                ista_net.release_enet_session()
+                            except Exception:
+                                pass
                         if needs_live_vcm:
                             live = esys_java.call(
                                 "live_read_vcm",
@@ -3044,13 +3113,23 @@ def create_server(
                             # When include_ncds=True, ALWAYS require a freshly read live SVT from the connected vehicle
                             # so a stale offline SVT can NEVER drive live NCD backup or be certified as current topology (#71)!
                             need_svt_from_live = ("svt_ist_xml" not in manifest["files"]) or eff_inc_ncds
+                            ecu_svt_usable = (
+                                live.get("ecu_svt_xml")
+                                if _is_usable_svt_xml(live.get("ecu_svt_xml"), live.get("ecu_svt_ecus") if "ecu_svt_ecus" in live else None)
+                                else None
+                            )
+                            vcm_svt_usable = (
+                                live.get("vcm_svt_xml")
+                                if _is_usable_svt_xml(live.get("vcm_svt_xml"), live.get("vcm_svt_ecus") if "vcm_svt_ecus" in live else None)
+                                else None
+                            )
                             has_vcm_data = bool(
                                 (not need_fa_from_live or live.get("fa_xml"))
-                                and (not need_svt_from_live or live.get("ecu_svt_xml") or live.get("vcm_svt_xml"))
+                                and (not need_svt_from_live or ecu_svt_usable or vcm_svt_usable)
                                 and (
                                     live.get("fa_xml")
-                                    or live.get("ecu_svt_xml")
-                                    or live.get("vcm_svt_xml")
+                                    or ecu_svt_usable
+                                    or vcm_svt_usable
                                     or live.get("swt_status") is not None
                                     or live.get("fsc_status") is not None
                                     or live.get("swt_entries") is not None
@@ -3059,15 +3138,16 @@ def create_server(
                                     or live.get("istep_shipment")
                                 )
                             )
-                            if not live.get("ok") or not has_vcm_data:
+                            if not live.get("ok"):
                                 shutil.rmtree(out_dir, ignore_errors=True)
                                 return err_response(
                                     "ERR_BACKUP_FAILED",
-                                    "Live VCM backup failed or omitted required FA.xml / SVT_ist.xml — incomplete backup directory discarded.",
+                                    "Live VCM backup failed — incomplete backup directory discarded.",
                                     extra={"live_vcm": live},
                                 )
 
-                            # CRITICAL: Verify live connected car's VIN was actually read AND matches requested VIN!
+                            # CRITICAL: Verify live connected car's VIN BEFORE checking SVT/FA completeness
+                            # so wrong-vehicle / missing-VIN connections always report ERR_VIN_MISMATCH / ERR_VIN_UNVERIFIED!
                             live_vin = str(live.get("vin") or "").strip().upper()
                             if not live_vin:
                                 shutil.rmtree(out_dir, ignore_errors=True)
@@ -3091,20 +3171,26 @@ def create_server(
                                     f"Connected vehicle VIN '{live_vin}' does NOT match requested backup VIN '{vin_clean}' — aborted to prevent cross-vehicle backup corruption.",
                                 )
 
+                            if not has_vcm_data:
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                return err_response(
+                                    "ERR_BACKUP_FAILED",
+                                    "Live VCM backup omitted required FA.xml / non-empty SVT_ist.xml — incomplete backup directory discarded.",
+                                    extra={"live_vcm": live},
+                                )
+
                             if live.get("fa_xml") and "fa_xml" not in manifest["files"]:
                                 fa_p = out_dir / "FA.xml"
                                 fa_p.write_text(str(live["fa_xml"]), encoding="utf-8")
                                 manifest["files"]["fa_xml"] = str(fa_p)
                                 manifest["sha256"]["fa_xml"] = sha256_file(fa_p)
-                            if live.get("vcm_svt_xml") and (live.get("vcm_svt_ecus") or []):
+                            if vcm_svt_usable:
                                 svt_vcm = out_dir / "SVT_vcm.xml"
-                                svt_vcm.write_text(str(live["vcm_svt_xml"]), encoding="utf-8")
+                                svt_vcm.write_text(str(vcm_svt_usable), encoding="utf-8")
                                 manifest["files"]["svt_vcm_xml"] = str(svt_vcm)
                                 manifest["sha256"]["svt_vcm_xml"] = sha256_file(svt_vcm)
-                            ecu_svt_direct = live.get("ecu_svt_xml")
-                            vcm_svt_usable = live.get("vcm_svt_xml") if (live.get("vcm_svt_ecus") or []) else None
-                            ecu_svt_raw = ecu_svt_direct or vcm_svt_usable
-                            svt_ist_source = "ecu_direct" if ecu_svt_direct else ("vcm_fallback" if ecu_svt_raw else "")
+                            ecu_svt_raw = ecu_svt_usable or vcm_svt_usable
+                            svt_ist_source = "ecu_direct" if ecu_svt_usable else ("vcm_fallback" if ecu_svt_raw else "")
                             if ecu_svt_raw and (("svt_ist_xml" not in manifest["files"]) or eff_inc_ncds):
                                 svt_ist = out_dir / "SVT_ist.xml"
                                 svt_ist.write_text(str(ecu_svt_raw), encoding="utf-8")
@@ -3244,12 +3330,7 @@ def create_server(
                     dtc_targets = list(UNIVERSAL_SCAN_GROUPS.get(bkp_arch, UNIVERSAL_SCAN_GROUPS["BN2020"]))
                     if is_valid_vin(vin_clean) and bkp_arch not in ("BN2000_E_SERIES", "MOTORRAD"):
                         tci_bkp = (ista_kb.decode_vin_offline(vin_clean).get("type_code_info") or {})
-                        eng_bkp = str(tci_bkp.get("engine") or "").upper()
-                        mdl_bkp = str(tci_bkp.get("model") or "").lower()
-                        if (
-                            eng_bkp.startswith(("B37", "B38", "B46", "B47", "B48", "B57", "B58", "N20", "N26", "N47", "N55", "N57"))
-                            and not any(tok in mdl_bkp for tok in ("edrive", "phev", "hybrid", "25e", "30e", "40e", "45e", "50e", "electric"))
-                        ):
+                        if _is_confirmed_non_hybrid_single_dme_ice(vin_clean, tci_bkp):
                             dtc_targets = [
                                 t for t in dtc_targets
                                 if t.lower() not in ("g_motor2", "g_eme", "g_eme2", "g_sme", "g_ccu", "g_kle")
@@ -3287,7 +3368,9 @@ def create_server(
                                             result=vr,
                                         )
                                     if vr.get("ok"):
-                                        cand_v = _normalize_ecu_vin(extract_first_value(vr, ("FAHRGESTELLNUMMER", "FGNR", "VIN", "ID_FGN")))
+                                        cand_v = _normalize_ecu_vin(
+                                            extract_first_value(vr, ("FAHRGESTELLNUMMER", "FGNR", "FG_NR", "VIN", "FAHRGESTELL", "AIF_FG_NR", "ID_FGN"))
+                                        )
                                         if is_valid_vin(cand_v):
                                             live_edi_vin = cand_v
                                             break
@@ -3426,8 +3509,19 @@ def create_server(
                 or manifest.get("fsc_backup_ok") is False
                 or manifest.get("isteps_partial") is True
                 or manifest.get("svt_direct_read_failed") is True
+                or manifest.get("dtc_partial_failure") is True
             ):
-                manifest["extras_partial_failure"] = True
+                if manifest.get("dtc_partial_failure") is not True or any(
+                    manifest.get(k) is v
+                    for k, v in (
+                        ("fp_decode_ok", False),
+                        ("isteps_backup_ok", False),
+                        ("fsc_backup_ok", False),
+                        ("isteps_partial", True),
+                        ("svt_direct_read_failed", True),
+                    )
+                ):
+                    manifest["extras_partial_failure"] = True
                 manifest["partial"] = True
             safety.sign_backup_manifest(manifest)
             manifest_path = out_dir / "golden_manifest.json"
@@ -4014,13 +4108,7 @@ def create_server(
                 # For known single-DME ICE vehicles in auto scan mode, omit EV/HV & dual-DME V8/V12 groups
                 # so coverage_ratio reflects ECUs that can actually exist on the vehicle.
                 if sm == "auto" and arch not in ("BN2000_E_SERIES", "MOTORRAD"):
-                    eng_code = str(tci_pre.get("engine") or "").upper()
-                    mdl_name = str(tci_pre.get("model") or "").lower()
-                    is_single_ice = (
-                        eng_code.startswith(("B37", "B38", "B46", "B47", "B48", "B57", "B58", "N20", "N26", "N47", "N55", "N57"))
-                        and not any(tok in mdl_name for tok in ("edrive", "phev", "hybrid", "25e", "30e", "40e", "45e", "50e", "electric"))
-                    )
-                    if is_single_ice:
+                    if _is_confirmed_non_hybrid_single_dme_ice(verified_hr_vin, tci_pre):
                         targets = [
                             t for t in targets
                             if t.lower() not in ("g_motor2", "g_eme", "g_eme2", "g_sme", "g_ccu", "g_kle")
@@ -4733,23 +4821,33 @@ def create_server(
                     "cross_ecu_coverage",
                 )
                 if not is_motorrad and not is_eseries:
-                    vb.add_required("bdc_battery_predamage_history", "acsm_edr_crash_check", "core_chassis_ecus_present")
+                    vb.add_required("core_chassis_ecus_present")
                 if not is_eseries and not is_motorrad:
                     if gw_grp in discovered_prgs:
-                        bdc_hist = _aud_job(
-                            "bdc_battery_history",
-                            {"sgbd": gw_grp, "job": "STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE", "interface": interface, "remote_host": eff_ip},
-                        )
-                        audit["battery_predamage_history"] = bdc_hist
-                        if not bdc_hist.get("ok") or not _has_ediabas_data_payload(bdc_hist.get("sets")):
-                            vb.unavailable(
-                                "bdc_battery_predamage_history",
-                                f"Gateway/BDC ({gw_grp}) battery pre-damage history (STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE) read failed or returned empty payload "
-                                f"({bdc_hist.get('error_text') or bdc_hist.get('error') or 'empty payload'}); battery deep-discharge/abuse history could NOT be verified.",
+                        gw_prg_hist = str(discovered_prgs[gw_grp] or "").lower()
+                        if not gw_prg_hist or gw_prg_hist.startswith(("bdc", "bcp")):
+                            vb.add_required("bdc_battery_predamage_history")
+                            bdc_hist = _aud_job(
+                                "bdc_battery_history",
+                                {"sgbd": gw_grp, "job": "STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE", "interface": interface, "remote_host": eff_ip},
                             )
+                            audit["battery_predamage_history"] = bdc_hist
+                            if not bdc_hist.get("ok") or not _has_ediabas_data_payload(bdc_hist.get("sets")):
+                                vb.unavailable(
+                                    "bdc_battery_predamage_history",
+                                    f"Gateway/BDC ({gw_grp}) battery pre-damage history (STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE) read failed or returned empty payload "
+                                    f"({bdc_hist.get('error_text') or bdc_hist.get('error') or 'empty payload'}); battery deep-discharge/abuse history could NOT be verified.",
+                                )
+                            else:
+                                vb.ok("bdc_battery_predamage_history", "Gateway/BDC battery pre-damage history read.")
                         else:
-                            vb.ok("bdc_battery_predamage_history", "Gateway/BDC battery pre-damage history read.")
+                            audit["battery_predamage_history"] = {
+                                "supported": False,
+                                "sgbd": gw_prg_hist,
+                                "note": f"Gateway PRG '{gw_prg_hist}' (CAS4/FEM) does not implement BDC/BCP STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE; check skipped.",
+                            }
                     elif responding > 0:
+                        vb.add_required("bdc_battery_predamage_history")
                         vb.unavailable(
                             "bdc_battery_predamage_history",
                             f"Gateway/BDC module ({gw_grp}) did not respond to IDENT; battery pre-damage history could NOT be verified.",
@@ -4763,23 +4861,33 @@ def create_server(
                             audit["odometer_sources"]["egs_zf8hp_km"] = km_v
                         audit["powertrain_wear"]["zf8hp_clutch_adapt_1"] = _aud_job("egs_fla1", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": "ARG;ADAPTIONSWERTE_FLA_1", "interface": interface, "remote_host": eff_ip})
                         audit["powertrain_wear"]["zf8hp_clutch_adapt_2"] = _aud_job("egs_fla2", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": "ARG;ADAPTIONSWERTE_FLA_2", "interface": interface, "remote_host": eff_ip})
-                if not is_eseries and not is_motorrad:
-                    if kombi_grp in discovered_prgs:
-                        k_prg = discovered_prgs[kombi_grp]
-                        for k_job, k_args in (("STATUS_LESEN", "ARG;KILOMETERSTAND"), ("STATUS_KM_STAND", "")):
-                            k_km = _aud_job(f"kombi_km_{k_job}", {"sgbd": k_prg, "job": k_job, "args": k_args, "interface": interface, "remote_host": eff_ip})
-                            if k_km.get("ok"):
-                                km_k = extract_numeric_value(k_km, ("KILOMETERSTAND", "KILOMETER", "KM_STAND", "KM"))
-                                if km_k is not None and 0 < km_k < 2_000_000:
-                                    audit["odometer_sources"]["kombi_km"] = km_k
-                                    break
-                    if gw_grp in discovered_prgs:
-                        gw_prg_o = discovered_prgs[gw_grp]
-                        gw_km = _aud_job("bdc_km", {"sgbd": gw_prg_o, "job": "STATUS_LESEN", "args": "ARG;KILOMETERSTAND", "interface": interface, "remote_host": eff_ip})
+                if kombi_grp in discovered_prgs:
+                    k_prg = discovered_prgs[kombi_grp]
+                    for k_job, k_args in (
+                        ("STATUS_LESEN", "ARG;GWSZ_ANZEIGE_WERT"),
+                        ("STATUS_LESEN", "ARG;KM_STAND"),
+                        ("STATUS_GWSZ_ANZEIGE", ""),
+                        ("STATUS_LESEN", "ARG;KILOMETERSTAND"),
+                    ):
+                        k_km = _aud_job(f"kombi_km_{k_job}", {"sgbd": k_prg, "job": k_job, "args": k_args, "interface": interface, "remote_host": eff_ip})
+                        if k_km.get("ok"):
+                            km_k = extract_numeric_value(k_km, ("GWSZ_ANZEIGE_WERT", "GWSZ_WERT", "GWSZ", "KILOMETERSTAND", "KILOMETER", "KM_STAND", "KM"))
+                            if km_k is not None and 0 < km_k < 2_000_000:
+                                audit["odometer_sources"]["kombi_km"] = km_k
+                                break
+                if gw_grp in discovered_prgs:
+                    gw_prg_o = discovered_prgs[gw_grp]
+                    for gw_job, gw_args in (
+                        ("STATUS_LESEN", "ARG;KILOMETERSTAND"),
+                        ("STATUS_KILOMETERSTAND", ""),
+                        ("STATUS_ABSOLUTER_GWSZ", ""),
+                    ):
+                        gw_km = _aud_job(f"bdc_km_{gw_job}", {"sgbd": gw_prg_o, "job": gw_job, "args": gw_args, "interface": interface, "remote_host": eff_ip})
                         if gw_km.get("ok"):
-                            km_gw = extract_numeric_value(gw_km, ("KILOMETERSTAND", "KILOMETER", "KM_STAND", "KM"))
+                            km_gw = extract_numeric_value(gw_km, ("GWSZ", "KILOMETERSTAND", "KILOMETER", "KM_STAND", "KM"))
                             if km_gw is not None and 0 < km_gw < 2_000_000:
                                 audit["odometer_sources"]["bdc_km"] = km_gw
+                                break
                 if motor_grp in discovered_prgs:
                     m_prg = discovered_prgs[motor_grp]
                     if m_prg.startswith("dde") or bool(re.match(r"^d[4-9]\d", m_prg)):
@@ -4817,30 +4925,39 @@ def create_server(
                 if not is_motorrad:
                     if airbag_grp in discovered_prgs:
                         if not is_eseries:
-                            ab_prg = discovered_prgs[airbag_grp]
-                            edr_errors: list[str] = []
-                            for edr_idx in (1, 2):
-                                edr_r = _aud_job(f"acsm_edr_{edr_idx}", {"sgbd": ab_prg, "job": f"STATUS_EDR_READ_PUBLIC_DATA_{edr_idx}", "interface": interface, "remote_host": eff_ip})
-                                if not edr_r.get("ok"):
-                                    edr_errors.append(f"slot_{edr_idx}: {edr_r.get('error_text') or edr_r.get('error') or 'read failed'}")
-                                elif not _has_ediabas_data_payload(edr_r.get("sets")):
-                                    edr_errors.append(f"slot_{edr_idx}: empty/header-only EDR payload")
-                                elif _is_populated_edr(edr_r.get("sets")):
-                                    audit["acsm_edr_crash_records"].append({"record": edr_idx, "sets": edr_r.get("sets")})
-                            if edr_errors:
-                                audit["acsm_edr_read_errors"] = edr_errors
-                                vb.unavailable(
-                                    "acsm_edr_crash_check",
-                                    f"ACSM EDR crash recorder read failed on {len(edr_errors)}/2 slot(s) ({ab_prg}: {edr_errors}); crash history could NOT be fully verified.",
-                                )
-                            elif audit["acsm_edr_crash_records"]:
-                                vb.fail(
-                                    "acsm_edr_crash_check",
-                                    f"ACSM EDR CRASH DATA PRESENT: {len(audit['acsm_edr_crash_records'])} populated Event Data Recorder slot(s) found on {ab_prg}!",
-                                )
+                            ab_prg = str(discovered_prgs[airbag_grp] or "").lower()
+                            if not ab_prg or bool(re.match(r"^acsm(?:4i|[5-9])", ab_prg)):
+                                vb.add_required("acsm_edr_crash_check")
+                                edr_errors: list[str] = []
+                                for edr_idx in (1, 2):
+                                    edr_r = _aud_job(f"acsm_edr_{edr_idx}", {"sgbd": ab_prg, "job": f"STATUS_EDR_READ_PUBLIC_DATA_{edr_idx}", "interface": interface, "remote_host": eff_ip})
+                                    if not edr_r.get("ok"):
+                                        edr_errors.append(f"slot_{edr_idx}: {edr_r.get('error_text') or edr_r.get('error') or 'read failed'}")
+                                    elif not _has_ediabas_data_payload(edr_r.get("sets")):
+                                        edr_errors.append(f"slot_{edr_idx}: empty/header-only EDR payload")
+                                    elif _is_populated_edr(edr_r.get("sets")):
+                                        audit["acsm_edr_crash_records"].append({"record": edr_idx, "sets": edr_r.get("sets")})
+                                if edr_errors:
+                                    audit["acsm_edr_read_errors"] = edr_errors
+                                    vb.unavailable(
+                                        "acsm_edr_crash_check",
+                                        f"ACSM EDR crash recorder read failed on {len(edr_errors)}/2 slot(s) ({ab_prg}: {edr_errors}); crash history could NOT be fully verified.",
+                                    )
+                                elif audit["acsm_edr_crash_records"]:
+                                    vb.fail(
+                                        "acsm_edr_crash_check",
+                                        f"ACSM EDR CRASH DATA PRESENT: {len(audit['acsm_edr_crash_records'])} populated Event Data Recorder slot(s) found on {ab_prg}!",
+                                    )
+                                else:
+                                    vb.ok("acsm_edr_crash_check", "ACSM EDR crash recorder slots clean.")
                             else:
-                                vb.ok("acsm_edr_crash_check", "ACSM EDR crash recorder slots clean.")
-                    elif responding > 0:
+                                audit["acsm_edr_info"] = {
+                                    "supported": False,
+                                    "sgbd": ab_prg,
+                                    "note": f"Airbag PRG '{ab_prg}' does not implement STATUS_EDR_READ_PUBLIC_DATA_1/2 (available on acsm4i/acsm5/acsm6+); EDR check skipped.",
+                                }
+                    elif responding > 0 and not is_eseries:
+                        vb.add_required("acsm_edr_crash_check")
                         vb.unavailable(
                             "acsm_edr_crash_check",
                             f"ACSM/Airbag module ({airbag_grp}) did not respond to IDENT; restraint faults and EDR crash history could NOT be verified.",
@@ -5096,7 +5213,9 @@ def create_server(
         _odo_ecu_map = {
             "gwsz_ram_km": "gwsz",
             "gwsz_eeprom_km": "gwsz",
+            "bdc_km": "gwsz",
             "gwsz_kombi_display_km": "kombi",
+            "kombi_km": "kombi",
             "egs_zf8hp_km": "egs",
         }
         independent_odo_ecus: set[str] = set()
@@ -6774,7 +6893,7 @@ def create_server(
                         if isinstance(gen_ncds, list) and gen_ncds and isinstance(gen_ncds[0], dict)
                         else ""
                     )
-                    gen_caf = str(gen_res.get("caf") or first_ncd_caf or caf_id)
+                    gen_caf = str(gen_res.get("caf_id") or gen_res.get("caf") or gen_res.get("sgbmid") or first_ncd_caf or caf_id)
                     canon_gen = format_esys_ncd_filename(gen_caf, btld=btld, tag=unique_tag())
                     if canon_gen:
                         new_gen = cur_gen.parent / canon_gen
@@ -6905,9 +7024,9 @@ def create_server(
                 cur_f = Path(str(r_fwl.get("out_ncd_file") or fallback_path))
                 if not cur_f.is_file() or is_valid_esys_ncd_filename(cur_f.name):
                     return
-                caf_hint = str(r_fwl.get("caf") or "")
+                caf_hint = str(r_fwl.get("caf_id") or r_fwl.get("caf") or r_fwl.get("sgbmid") or "")
                 if not caf_hint and isinstance(r_fwl.get("ncds"), list) and r_fwl["ncds"] and isinstance(r_fwl["ncds"][0], dict):
-                    caf_hint = str(r_fwl["ncds"][0].get("caf") or "")
+                    caf_hint = str(r_fwl["ncds"][0].get("caf_id") or r_fwl["ncds"][0].get("caf") or r_fwl["ncds"][0].get("sgbmid") or "")
                 canon_fwl = (
                     format_esys_ncd_filename(caf_hint, tag=unique_tag())
                     or format_esys_ncd_filename(Path(src_fwl).name, tag=unique_tag())
@@ -7631,6 +7750,7 @@ def create_server(
 
         if not caf_id:
             return err_response("ERR_INVALID_INPUT", "caf_id is required (pass exact CAFD from SVT, e.g. 'cafd_000017be.caf.062_010_112').")
+        caf_id = _normalize_versioned_caf_id(caf_id)
         if not eff_patches:
             return err_response("ERR_INVALID_INPUT", "Provide `patches` list, `preset`, `cheat_id`, or `cheat_ids` (or pass list_presets=True / list_cheatsheets=True).")
         if not ncd_file_path and not fa_xml_path:
@@ -8269,8 +8389,7 @@ def create_server(
                         file_cafds.add(c_low)
                 if np_p.is_file() and (not file_cafds or all("." not in x for x in file_cafds)):
                     try:
-                        with np_p.open("rb") as fh_c:
-                            raw_head_c = fh_c.read(4096)
+                        raw_head_c = _read_ncd_bytes_for_id(np_p)
                         hdr_sgbm = _extract_ncd_cafd_sgbmid_from_bytes(raw_head_c)
                         if hdr_sgbm:
                             hdr_cid = hdr_sgbm[0].lower()
@@ -9245,6 +9364,11 @@ def create_server(
                 res = esys_cli.run_batch(["-openconnection", str(conn_cfg)], use_server=True, dry_run=True, timeout_s=60, mutating=False)
             else:
                 with arbiter.acquire("esys", "esys_server_open", interface=interface, target_ip=eff_ip_clean, vin=eff_vin_clean, use_esys_server=True):
+                    if hasattr(ista_net, "release_enet_session"):
+                        try:
+                            ista_net.release_enet_session()
+                        except Exception:
+                            pass
                     res = esys_cli.run_batch(["-openconnection", str(conn_cfg)], use_server=True, dry_run=False, timeout_s=60, mutating=False)
                     lt_so = _latch_if_unresolved(
                         res,
@@ -11003,6 +11127,11 @@ def create_server(
                 )
                 if ta_bind_err:
                     return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": ta_bind_err}
+                if hasattr(ista_net, "release_enet_session"):
+                    try:
+                        ista_net.release_enet_session()
+                    except Exception:
+                        pass
                 run_res = ista_net.call(
                     "ista_test_automation",
                     {"config_json_path": str(snap_cfg), "dry_run": False, "timeout_sec": eff_timeout},
@@ -11097,6 +11226,11 @@ def create_server(
                     res["detected_actions"] = ta_actions
                     return _json(res)
                 with arbiter.acquire("ista_operation", "ista_test_automation", interface=interface, target_ip=eff_ip, vin=eff_vin):
+                    if hasattr(ista_net, "release_enet_session"):
+                        try:
+                            ista_net.release_enet_session()
+                        except Exception:
+                            pass
                     res = ista_net.call(
                         "ista_test_automation",
                         {"config_json_path": str(cfg_p), "dry_run": False, "timeout_sec": eff_ta_timeout},
@@ -11496,6 +11630,11 @@ def create_server(
                 return err_response("ERR_SAFETY_BLOCKED", f"Workflow '{workflow}' classified as '{ta_risk}'; execute via ista_abl_session(action='test_automation') with full safety preflight.", extra={"classified_risk": ta_risk})
 
             with arbiter.acquire("ista_operation", f"ta_{workflow}", interface=interface, target_ip=eff_ip, vin=eff_vin):
+                if hasattr(ista_net, "release_enet_session"):
+                    try:
+                        ista_net.release_enet_session()
+                    except Exception:
+                        pass
                 run_res = ista_net.call(
                     "ista_test_automation",
                     {"config_json_path": str(cfg_p), "dry_run": False, "timeout_sec": eff_timeout},
@@ -12211,16 +12350,6 @@ def create_server(
                 remaining_dtcs: list[str] = []
                 remaining_unparsed_rows = 0
 
-                def _is_zero_placeholder_val(val: Any) -> bool:
-                    if isinstance(val, bool):
-                        return False
-                    if isinstance(val, (int, float)):
-                        return float(val) == 0.0
-                    sv = str(val).strip().lower()
-                    if sv.startswith("0x"):
-                        sv = sv[2:]
-                    return bool(sv) and set(sv) == {"0"}
-
                 if after_ok:
                     for r in (after.get("sets") or [])[1:]:
                         if not isinstance(r, dict):
@@ -12228,19 +12357,8 @@ def create_server(
                         code = parse_dtc_hex(r)
                         if code:
                             remaining_dtcs.append(code)
-                        else:
-                            non_meta = {
-                                str(k).upper(): v
-                                for k, v in r.items()
-                                if str(k).upper() not in ("JOB_STATUS", "VARIANTE", "ECU_SGBD", "SAETZE", "SET")
-                                and v not in (None, "")
-                            }
-                            if any(
-                                (k.startswith("F_") or "ORT" in k or "DTC" in k or "FAULT" in k or "FEHLER" in k)
-                                and not _is_zero_placeholder_val(v)
-                                for k, v in non_meta.items()
-                            ):
-                                remaining_unparsed_rows += 1
+                        elif extract_unparsed_fault_fields(r):
+                            remaining_unparsed_rows += 1
                 total_remaining_faults = len(remaining_dtcs) + remaining_unparsed_rows
                 item_verified = (
                     isinstance(before, dict) and bool(before.get("ok"))

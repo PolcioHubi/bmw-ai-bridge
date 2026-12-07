@@ -39,7 +39,7 @@ _DIESEL_DDE_NUMERIC_RE = re.compile(r"^d[4-9]\d")
 FUNCTIONAL_BROADCAST_SGBDS = {
     "f01", "f01bn2k", "g_fxx", "d_exx", "g_obd", "obd", "obdoneds", "obdonuds",
     "e60", "e65", "e70", "e81", "e87", "e89x", "e90", "r56",
-    "rr1", "rr1_2020", "x_k001", "x_ks01", "x_x001",
+    "rr1", "rr1_2020", "x_k001", "x_ks01", "x_x001", "mrk24", "mrkh2", "messemod",
     "security", "01swt", "00swtkwp",
 }
 _SAFE_SGBD_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -461,10 +461,11 @@ class ExecutionPlanRecord:
 
 
 _STANDSTILL_CRITICAL_SGBD_PREFIXES = (
-    "dsc", "g_dsc", "d_dsc", "emf", "g_emf", "d_emf", "epb", "egs", "g_egs", "d_egs",
-    "gsb", "gsz", "gsaw", "dkg", "vdp", "icm", "eps", "vdm", "lmv", "vgsg", "ehc", "mrabs", "g_mrabs",
+    "dsc", "g_dsc", "d_dsc", "emf", "g_emf", "d_emf", "epb", "ib_", "vip_",
+    "egs", "g_egs", "d_egs", "gs1", "gs2", "gs3", "gs8", "gsb", "gsd_", "gsf", "gsge", "gsma", "gsz", "gsaw", "dkg",
+    "vdp", "icm", "eps", "vdm", "lmv", "vgsg", "ehc", "mrabs", "g_mrabs",
     "cas", "g_cas", "d_cas", "fem", "bdc", "bcp", "zgm", "zgw", "g_zgw", "d_zgm",
-    "airbag", "g_airbag", "d_sim", "acsm", "mrs", "sas", "g_sas", "kafas", "g_kafas",
+    "airbag", "g_airbag", "d_sim", "sim", "acsm", "mrs", "sas", "g_sas", "kafas", "g_kafas",
 )
 _STANDSTILL_CRITICAL_JOB_TOKENS = (
     "EPB", "EMF", "BREMS", "BRAKE", "WORKSHOP", "WERKSTATT", "ENTLUEFT", "ENTL", "BLEED",
@@ -1001,6 +1002,7 @@ class SafetyGate:
             data.get("partial")
             or data.get("ncd_partial_failure")
             or data.get("extras_partial_failure")
+            or data.get("dtc_partial_failure")
             or data.get("isteps_partial")
             or data.get("svt_direct_read_failed")
         )

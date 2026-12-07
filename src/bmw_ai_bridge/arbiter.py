@@ -982,7 +982,13 @@ class VehicleBusArbiter:
                 "updated_at": time.time(),
                 "pid": os.getpid(),
             }
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            with tmp.open("w", encoding="utf-8") as tf:
+                tf.write(json.dumps(payload, indent=2))
+                tf.flush()
+                try:
+                    os.fsync(tf.fileno())
+                except OSError:
+                    pass
             last_replace_err: OSError | None = None
             for attempt in range(5):
                 try:
@@ -1541,8 +1547,9 @@ class VehicleBusArbiter:
                         ),
                         "unresolved_operation": cur,
                     }
-            elif corrupt_err or os_ev_signaled:
-                # Before clearing a corrupt/tampered state or kernel unresolved latch, ensure NO detached/external/orphaned workers hold the bus
+            if corrupt_err or (os_ev_signaled and not (cur and cur.get("active"))):
+                # Before clearing a corrupt/tampered state (even if stale `cur` also exists) or kernel unresolved latch,
+                # ensure NO detached/external/orphaned/peer workers hold the bus.
                 det_alive, det_pid, det_proc = self._check_known_detached_workers()
                 if det_alive is True:
                     return {

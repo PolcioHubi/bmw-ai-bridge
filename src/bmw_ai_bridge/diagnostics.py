@@ -17,9 +17,40 @@ OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS: frozenset[str] = frozenset({
     "g_motor2", "d_motor2", "g_sme", "g_eme", "g_eme2", "g_mrsme", "g_ccu", "g_kle",
     "g_egs", "d_egs", "g_lmv", "g_frm", "g_pdc", "g_pma", "g_icmql", "g_sas",
     "g_hkfm", "g_fas", "g_kafas", "g_trsvc", "g_iccam", "g_amp", "g_asd",
-    "g_tcb", "g_atm", "g_fzd", "g_smfa", "g_smbf", "g_vdp", "g_edc", "g_hkl",
-    "d_lmv", "d_pdc", "d_frm", "d_amp", "d_tcb", "d_fzd", "d_smfa", "d_smbf",
+    "g_tcb", "g_atm", "g_ecall", "g_lhm_l", "g_lhm_r",
+    "g_fzd", "g_smfa", "g_smbf", "g_vdp", "g_edc", "g_hkl",
+    "d_zgm", "d_mmi", "d_lmv", "d_pdc", "d_frm", "d_amp", "d_tcb", "d_fzd", "d_smfa", "d_smbf",
+    "g_mrobc", "g_mresa", "g_mrdwa", "g_mrrdc", "g_mrtpm", "g_mrsaf", "g_mrslz", "g_mrbca", "g_mrbco",
 })
+
+_FS_LESEN_META_KEYS: frozenset[str] = frozenset({
+    "JOB_STATUS", "VARIANTE", "ECU_SGBD", "SAETZE", "SET", "F_VERSION", "_REQUEST", "_RESPONSE",
+})
+
+
+def is_zero_fault_placeholder(val: Any) -> bool:
+    """True when an FS_LESEN field value is a pure zero placeholder (0, 0x00, '00 00 00')."""
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)):
+        return float(val) == 0.0
+    sv = re.sub(r"\s+", "", str(val).strip().lower())
+    if sv.startswith("0x"):
+        sv = sv[2:]
+    return bool(sv) and set(sv) == {"0"}
+
+
+def extract_unparsed_fault_fields(row: dict[str, Any]) -> dict[str, Any]:
+    """Returns non-metadata, non-zero fault-like keys on an FS_LESEN row where parse_dtc_hex returned empty."""
+    row_u = {str(k).upper(): v for k, v in row.items()}
+    return {
+        k: v
+        for k, v in row_u.items()
+        if k not in _FS_LESEN_META_KEYS
+        and v not in (None, "")
+        and (k.startswith("F_") or "ORT" in k or "DTC" in k or "FAULT" in k or "FEHLER" in k)
+        and not is_zero_fault_placeholder(v)
+    }
 
 
 def is_ecu_transport_error(res: Any) -> bool:
@@ -562,31 +593,8 @@ class EdiabasScanner:
                 code_hex = parse_dtc_hex(row)
                 if not code_hex:
                     # Preserve unrecognized/malformed stored fault rows instead of silently dropping them!
-                    # Only skip pure status/header-only rows that carry no fault fields at all.
-                    non_meta_keys = {
-                        k: v
-                        for k, v in row_u.items()
-                        if k not in ("JOB_STATUS", "VARIANTE", "ECU_SGBD", "SAETZE", "SET", "F_VERSION", "_REQUEST", "_RESPONSE")
-                        and v not in (None, "")
-                    }
-
-                    def _is_zero_code_val(val: Any) -> bool:
-                        if isinstance(val, bool):
-                            return False
-                        if isinstance(val, (int, float)):
-                            return float(val) == 0.0
-                        sv = re.sub(r"\s+", "", str(val).strip().lower())
-                        if sv.startswith("0x"):
-                            sv = sv[2:]
-                        return bool(sv) and set(sv) == {"0"}
-
-                    # Ignore pure zero-placeholder fault code rows (e.g. F_ORT_NR=0 with no fault text) (#504)
-                    meaningful_fault_keys = {
-                        k: v
-                        for k, v in non_meta_keys.items()
-                        if (k.startswith("F_") or "ORT" in k or "DTC" in k or "FAULT" in k or "FEHLER" in k)
-                        and not _is_zero_code_val(v)
-                    }
+                    # Only skip pure status/header-only rows (e.g. F_VERSION, _REQUEST/_RESPONSE, zero placeholders) (#504).
+                    meaningful_fault_keys = extract_unparsed_fault_fields(row)
                     if not meaningful_fault_keys:
                         continue
                     unparsed_entry: dict[str, Any] = {
@@ -751,6 +759,20 @@ class EdiabasScanner:
                     extra=hook_extra,
                 )
             )
+
+        # On pure BEVs (no ICE engine, e.g. i3/i4/iX/iX1/CE 04), g_motor/g_mrmot cleanly returns IFH-0009 while HV ECUs respond.
+        has_ev_drive = any(
+            e.responding and e.group.strip().lower() in ("g_eme", "g_eme2", "g_sme", "g_mrsme")
+            for e in ecus
+        )
+        if has_ev_drive:
+            for e in ecus:
+                if (
+                    not e.responding
+                    and e.group.strip().lower() in ("g_motor", "g_mrmot")
+                    and not is_ecu_transport_error(e.ident)
+                ):
+                    skipped_optional_unfitted_count += 1
 
         raw_probed = max(0, len(targets) - skipped_alias_count)
         min_needed_for_optional_skip = min(2, raw_probed) if raw_probed > 0 else 1

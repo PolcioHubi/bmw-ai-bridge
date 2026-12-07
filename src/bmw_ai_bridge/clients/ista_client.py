@@ -1063,7 +1063,10 @@ class IstaDotNetClient(BusGuardMixin):
         transparently spawn a fresh worker."""
         with self._lock:
             proc = self._proc
-            if proc is None or proc.poll() is not None:
+            if proc is None:
+                return False
+            if proc.poll() is not None:
+                self._cleanup_handles(kill_if_alive=False, dcan=False)
                 return False
             try:
                 if proc.stdin is not None and not proc.stdin.closed:

@@ -125,14 +125,12 @@ def resolve_bmw_platform(series_or_verbund: str, *, prefer_chassis: bool = False
     if is_eseries:
         func_prg = (
             "rr1" if (verbund == "RR01" or short in ("RR01", "RR02", "RR03"))
-            else ("e46" if short == "E46"
-            else ("e83" if short == "E83"
-            else ("e85" if short in ("E85", "E86")
+            else ("d_exx" if short in ("E46", "E83", "E85", "E86")
             else ("e89x" if verbund == "E89X"
             else ("e60" if verbund == "E060"
             else ("e70" if verbund == "E070"
             else ("e65" if verbund == "E065"
-            else ("r56" if is_known_r_mini else "e89x"))))))))
+            else ("r56" if is_known_r_mini else "e89x"))))))
         )
         return {
             "series": short,

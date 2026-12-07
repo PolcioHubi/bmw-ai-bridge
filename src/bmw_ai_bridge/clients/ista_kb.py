@@ -390,6 +390,22 @@ def _tag_text(xml_slice: str, tag: str) -> str:
     return _clean_xml_inline(m.group(1)) if m else ""
 
 
+_DOC_BODY_START_RE = re.compile(
+    r"<(?:[A-Za-z0-9_-]+:)?(?:TABLE|TBODY|ROW|TIGHTENING|INCLUDE_TIGHTENING|TD_GENERAL|STEP|PINS|PINTABLE)\b",
+    re.IGNORECASE,
+)
+
+
+def _doc_header_slice(xml_text: str) -> str:
+    """Returns only the document header before the first body/row container so row-level <VALIDITY> never poisons doc validity."""
+    if not xml_text:
+        return ""
+    m = _DOC_BODY_START_RE.search(xml_text)
+    if m:
+        return xml_text[: m.start()]
+    return xml_text[:4000]
+
+
 def _decode_xml_payload(data: Any, compressed_data: Any) -> str:
     if isinstance(data, str) and data.strip():
         return data
@@ -1422,7 +1438,8 @@ def _extract_fluid_specs_from_xml(
 
     # 2. Classic <TECHNICALDATA> table rows anywhere in document (#268, #269, #270)
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?TECHNICALDATA\b", xml_text, re.IGNORECASE):
-        doc_val = _tag_text(xml_text[:4000], "VALIDITY") or _tag_text(xml_text[:4000], "VALIDITYINFO")
+        doc_hdr = _doc_header_slice(xml_text)
+        doc_val = _tag_text(doc_hdr, "VALIDITY") or _tag_text(doc_hdr, "VALIDITYINFO")
         td_rows: list[dict[str, Any]] = []
         for m_row in re.finditer(r"<ROW\b([^>]*)>(.*?)</ROW>", xml_text, re.IGNORECASE | re.DOTALL):
             rattrs = m_row.group(1)
@@ -1709,21 +1726,24 @@ class IstaKnowledgeBase:
 
     @staticmethod
     def _find_latest_live_revision(con: sqlite3.Connection, doc_id: str) -> tuple[int, int] | None:
-        """Returns `(rowid, modified)` for the newest non-deleted revision of `doc_id` by `(modified, rowid)` (#58, #80)."""
+        """Returns `(rowid, modified)` for the newest revision of `doc_id` by `(modified, rowid)`, or `None` if tombstoned (`deleted != 0`)."""
         esc_id = doc_id.replace('"', '""')
         meta_rows = con.execute(
             "SELECT rowid, id, modified, deleted FROM xmlvalueprimitive WHERE id MATCH ?",
             (f'"{esc_id}"',),
         ).fetchall()
-        live_meta = [
-            (int(r[0]), _safe_int(r[2], 0))
+        all_revs = [
+            (int(r[0]), _safe_int(r[2], 0), str(r[3]))
             for r in meta_rows
-            if str(r[1]) == doc_id and str(r[3]) in ("0", "", "None")
+            if str(r[1]) == doc_id
         ]
-        if not live_meta:
+        if not all_revs:
             return None
-        live_meta.sort(key=lambda item: (item[1], item[0]), reverse=True)
-        return live_meta[0]
+        all_revs.sort(key=lambda item: (item[1], item[0]), reverse=True)
+        newest_rid, newest_mod, newest_del = all_revs[0]
+        if newest_del not in ("0", "", "None"):
+            return None
+        return (newest_rid, newest_mod)
 
     def _missing_xml_dbs_error(self, **extra: Any) -> dict[str, Any] | None:
         """Returns a standardized error payload when neither language nor OTHER ISTA XML SQLite DB exists."""
@@ -1833,27 +1853,29 @@ class IstaKnowledgeBase:
                 sid = str(doc_id)
                 if sid in seen_ids:
                     continue
-                # Lightweight metadata check for newer revision of this doc_id (#58)
+                # Lightweight metadata check for newer revision or tombstone of this doc_id (#58)
                 latest_rev = self._find_latest_live_revision(con, sid)
-                if latest_rev is not None:
-                    win_rid, win_mod = latest_rev
-                    if (win_mod, win_rid) > (_safe_int(mod_val, 0), int(rid)):
-                        # Verify the newer active revision still matches the search query (#58)
-                        still_matches = con.execute(
-                            "SELECT 1 FROM xmlvalueprimitive WHERE rowid = ? AND xmlvalueprimitive MATCH ?",
-                            (win_rid, fts_q),
-                        ).fetchone()
-                        if still_matches is None:
-                            seen_ids.add(sid)
-                            continue
-                        nr = con.execute(
-                            "SELECT substr(data, 1, 8000), "
-                            "CASE WHEN data IS NULL OR trim(data) = '' THEN compressed_data ELSE NULL END "
-                            "FROM xmlvalueprimitive WHERE rowid = ?",
-                            (win_rid,),
-                        ).fetchone()
-                        if nr is not None:
-                            data_head, cdata = nr[0], nr[1]
+                if latest_rev is None:
+                    seen_ids.add(sid)
+                    continue
+                win_rid, win_mod = latest_rev
+                if (win_mod, win_rid) > (_safe_int(mod_val, 0), int(rid)):
+                    # Verify the newer active revision still matches the search query (#58)
+                    still_matches = con.execute(
+                        "SELECT 1 FROM xmlvalueprimitive WHERE rowid = ? AND xmlvalueprimitive MATCH ?",
+                        (win_rid, fts_q),
+                    ).fetchone()
+                    if still_matches is None:
+                        seen_ids.add(sid)
+                        continue
+                    nr = con.execute(
+                        "SELECT substr(data, 1, 8000), "
+                        "CASE WHEN data IS NULL OR trim(data) = '' THEN compressed_data ELSE NULL END "
+                        "FROM xmlvalueprimitive WHERE rowid = ?",
+                        (win_rid,),
+                    ).fetchone()
+                    if nr is not None:
+                        data_head, cdata = nr[0], nr[1]
                 xml_text = _decode_xml_payload(data_head, cdata)
                 if not xml_text:
                     continue
@@ -2271,13 +2293,13 @@ class IstaKnowledgeBase:
             try:
                 con = self._get_conn(db_path)
                 row = con.execute(
-                    "SELECT stream, modified FROM streamdataprimitive WHERE id = ? AND (deleted IN (0, '0', '') OR deleted IS NULL) ORDER BY modified DESC LIMIT 1",
+                    "SELECT stream, modified, deleted FROM streamdataprimitive WHERE id = ? ORDER BY modified DESC, rowid DESC LIMIT 1",
                     (sid_int,),
                 ).fetchone()
             except (OverflowError, sqlite3.DatabaseError) as exc:
                 stream_db_errors.append(f"{label}: {exc}")
                 continue
-            if row and row[0]:
+            if row and row[0] and str(row[2]) in ("0", "", "None"):
                 mod_v = _safe_int(row[1], 0)
                 if blob is None or mod_v > best_mod:
                     blob = bytes(row[0])
@@ -2574,6 +2596,14 @@ class IstaKnowledgeBase:
                         ocm = OpenCafdMapStore(self.cfg.paths.opencafdmap_dir)
                         self._ocm_store = ocm
                     ocm_row = ocm.lookup_typekey(type_code)
+                    ocm_matched = type_code
+                    ocm_is_fb = False
+                    if not ocm_row and len(type_code) == 4 and type_code.endswith("C"):
+                        fb_code = type_code[:3] + "3"
+                        ocm_row = ocm.lookup_typekey(fb_code)
+                        if ocm_row:
+                            ocm_matched = fb_code
+                            ocm_is_fb = True
                     if ocm_row:
                         type_info = {
                             "chassis": ocm_row.get("series") or ocm_row.get("chassis") or "",
@@ -2583,7 +2613,11 @@ class IstaKnowledgeBase:
                             "drive": ocm_row.get("drive") or "",
                             "source": "opencafdmap",
                         }
-                        matched_type_code = type_code
+                        if ocm_is_fb:
+                            type_info["matched_type_code"] = ocm_matched
+                            type_info["fallback_match"] = True
+                            type_code_fallback = True
+                        matched_type_code = ocm_matched
                 except Exception:
                     pass
             # Enforce WMI brand vs type_info compatibility (#603)
@@ -2591,13 +2625,21 @@ class IstaKnowledgeBase:
                 mfg_l = manufacturer.lower()
                 ch_u = str(type_info.get("chassis") or "").strip().upper()
                 mod_l = str(type_info.get("model") or "").lower()
-                if "motorrad" in mfg_l and ch_u and not ch_u.startswith(("K", "X", "A")):
+                drv_u = str(type_info.get("drive") or "").strip().upper()
+                if "motorrad" in mfg_l and ch_u and not (
+                    ch_u.startswith(("K", "X", "A", "R1", "R2", "H9", "V9", "VK"))
+                    or drv_u in ("KET", "KAR", "RIE")
+                ):
                     type_info = None
-                elif "rolls-royce" in mfg_l and ch_u and not ch_u.startswith("RR"):
+                elif "rolls-royce" in mfg_l and ch_u and not ch_u.startswith(("RR", "RX")):
                     type_info = None
-                elif "mini" in mfg_l and ch_u and ("mini" not in mod_l and not ch_u.startswith(("R5", "R6", "F54", "F55", "F56", "F57", "F60", "U25", "J01"))):
+                elif "mini" in mfg_l and ch_u and (
+                    "mini" not in mod_l
+                    and not any(kw in mod_l for kw in ("cooper", "countryman", "clubman", "paceman", "aceman", "one "))
+                    and not ch_u.startswith(("R5", "R6", "F54", "F55", "F56", "F57", "F60", "F65", "F66", "F67", "U25", "J01", "J03", "J05"))
+                ):
                     type_info = None
-                elif ("motorrad" not in mfg_l and "rolls-royce" not in mfg_l and "mini" not in mfg_l) and ("mini" in mod_l or ch_u.startswith("RR")):
+                elif ("motorrad" not in mfg_l and "rolls-royce" not in mfg_l and "mini" not in mfg_l) and ("mini" in mod_l or ch_u.startswith(("RR", "RX"))):
                     type_info = None
                 if type_info is None:
                     type_code_fallback = False
@@ -2613,15 +2655,20 @@ class IstaKnowledgeBase:
             y_late = y_early + 30
             year_candidates = [y_early, y_late] if 1980 <= y_early <= 2009 else [base_year]
             chassis_u = str((type_info or {}).get("chassis") or "").upper()
-            is_modern_series = bool(chassis_u and chassis_u[0] in ("F", "G", "U", "I", "J", "R", "K"))
+            is_modern_wmi = wmi in ("WBY", "3MW", "3MF", "WMZ")
+            is_modern_series = bool(
+                is_modern_wmi
+                or (chassis_u and chassis_u[0] in ("F", "G", "U", "I", "J"))
+                or chassis_u.startswith(("RR04", "RR05", "RR06", "RR11", "RR12", "RR21", "RR22", "RR25", "RR31", "RX"))
+                or chassis_u.startswith(("K0", "K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "KE", "KS", "X0", "XE", "XS"))
+            )
             max_plausible_year = datetime.now().year + 1
             if is_modern_series:
-                # Known modern BMW Group series (F/G/U/I/J/R/K): pick 2010-2039 cycle unless y_late is in the distant future
-                # (prevents 2001-2009 R50/R53/R56/K-series from being mapped to 2031-2039!).
+                # Known modern BMW Group series/WMI: pick 2010-2039 cycle unless y_late is in the distant future
                 eff_year = y_late if y_late <= max_plausible_year else y_early
             elif v[6].isalpha():
-                # Keep 1997-2000 for V/W/X/Y unless known modern series confirms 2027-2030 cycle
-                eff_year = y_early if (year_char in ("V", "W", "X", "Y") or y_late > max_plausible_year) else y_late
+                # Under 49 CFR § 565, pos 7 (v[6]) is alphabetic ONLY for 2010-2039 (including V/W/X/Y = 2027-2030 when plausible)
+                eff_year = y_late if y_late <= max_plausible_year else y_early
             elif v[6].isdigit():
                 eff_year = y_early
 
@@ -3308,9 +3355,10 @@ class IstaKnowledgeBase:
             xml_text, _ = self._fetch_raw_document(doc["doc_id"], source_db=str(doc.get("source_db") or ""))
             if not xml_text:
                 continue
+            doc_hdr = _doc_header_slice(xml_text)
             full_doc_val = (
-                _tag_text(xml_text, "VALIDITY")
-                or _tag_text(xml_text, "VALIDITYINFO")
+                _tag_text(doc_hdr, "VALIDITY")
+                or _tag_text(doc_hdr, "VALIDITYINFO")
                 or str(doc.get("validity") or "")
             )
             doc_m_status = (
@@ -3506,9 +3554,10 @@ class IstaKnowledgeBase:
             xml_text, _ = self._fetch_raw_document(doc["doc_id"], source_db=str(doc.get("source_db") or ""))
             if not xml_text:
                 continue
+            doc_hdr = _doc_header_slice(xml_text)
             full_doc_val = (
-                _tag_text(xml_text, "VALIDITY")
-                or _tag_text(xml_text, "VALIDITYINFO")
+                _tag_text(doc_hdr, "VALIDITY")
+                or _tag_text(doc_hdr, "VALIDITYINFO")
                 or str(doc.get("validity") or "")
             )
             doc_m_status = (

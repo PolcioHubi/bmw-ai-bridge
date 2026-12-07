@@ -461,12 +461,24 @@ public final class EsysPsdzWorker {
         } catch (Throwable t) {
             if (errors != null) errors.put("svt_ecu", compactErrorMessage(t));
         }
-        if (svtObj == null) {
+        if (svtObj == null || getSvtEcuList(svtObj).isEmpty()) {
             try {
                 VCM effVcm = vcm != null ? vcm : ServiceLocator.locate(VCM.class);
                 GenericPsdzResult<GenericFailureResponse<StandardSVT>> vcmSvt = effVcm.requestSVT(conn, SVTVersion.SVT_IST);
-                if (vcmSvt != null && vcmSvt.getResultObject() != null && vcmSvt.getResultObject().getResultObject() != null) {
-                    svtObj = new SVT(vcmSvt.getResultObject().getResultObject());
+                if (vcmSvt != null && vcmSvt.getResultObject() != null) {
+                    StandardSVT vcmStd = vcmSvt.getResultObject().getResultObject();
+                    if (vcmStd != null) {
+                        SVT vcmCandidate = new SVT(vcmStd);
+                        if (svtObj == null || !getSvtEcuList(vcmCandidate).isEmpty()) {
+                            svtObj = vcmCandidate;
+                        }
+                    }
+                    if ((svtObj == null || getSvtEcuList(svtObj).isEmpty()) && errors != null) {
+                        List<Map<String, Object>> fails = formatEcuFailures(vcmSvt.getResultObject().getFailures(), tryLocateLocalizer());
+                        if (!fails.isEmpty()) {
+                            errors.put("svt_vcm", GSON.toJson(fails));
+                        }
+                    }
                 }
             } catch (Throwable t) {
                 if (errors != null) errors.put("svt_vcm", compactErrorMessage(t));
@@ -503,32 +515,51 @@ public final class EsysPsdzWorker {
 
     private static String verifyLiveVinMatches(Connection conn, String requestedVin, boolean requireVinIfRequested) throws Exception {
         VCM vcm = ServiceLocator.locate(VCM.class);
+        MessageLocalizer localizer = tryLocateLocalizer();
         String liveVin = null;
-        String vinErr = null;
+        List<String> vinErrs = new ArrayList<>();
         try {
             GenericPsdzResult<GenericFailureResponse<String>> vinRes = vcm.requestVINFromMaster(conn);
-            if (vinRes != null && vinRes.getResultObject() != null && vinRes.getResultObject().getResultObject() != null) {
-                liveVin = vinRes.getResultObject().getResultObject().trim().toUpperCase(Locale.ROOT);
-            }
-        } catch (Throwable t) {
-            vinErr = compactErrorMessage(t);
-        }
-        if (liveVin == null || liveVin.isBlank()) {
-            try {
-                GenericPsdzResult<GenericFailureResponse<StandardFA>> faRes = vcm.requestFA(conn);
-                if (faRes != null && faRes.getResultObject() != null && faRes.getResultObject().getResultObject() != null) {
-                    String faVin = faRes.getResultObject().getResultObject().getVIN();
-                    if (faVin != null && !faVin.isBlank()) {
-                        liveVin = faVin.trim().toUpperCase(Locale.ROOT);
+            if (vinRes != null && vinRes.getResultObject() != null) {
+                String raw = vinRes.getResultObject().getResultObject();
+                if (raw != null && !raw.isBlank()) {
+                    liveVin = raw.trim().toUpperCase(Locale.ROOT);
+                } else {
+                    List<Map<String, Object>> fails = formatEcuFailures(vinRes.getResultObject().getFailures(), localizer);
+                    if (!fails.isEmpty()) {
+                        vinErrs.add("vcm_vin: " + GSON.toJson(fails));
                     }
                 }
-            } catch (Throwable ignored) {}
+            }
+        } catch (Throwable t) {
+            vinErrs.add("vcm_vin: " + compactErrorMessage(t));
+        }
+        if (liveVin == null || !StandardFA.isValidVin(liveVin)) {
+            try {
+                GenericPsdzResult<GenericFailureResponse<StandardFA>> faRes = vcm.requestFA(conn);
+                if (faRes != null && faRes.getResultObject() != null) {
+                    StandardFA faObj = faRes.getResultObject().getResultObject();
+                    if (faObj != null) {
+                        String faVin = faObj.getVIN();
+                        if (faVin != null && !faVin.isBlank() && StandardFA.isValidVin(faVin.trim().toUpperCase(Locale.ROOT))) {
+                            liveVin = faVin.trim().toUpperCase(Locale.ROOT);
+                        }
+                    } else {
+                        List<Map<String, Object>> fails = formatEcuFailures(faRes.getResultObject().getFailures(), localizer);
+                        if (!fails.isEmpty()) {
+                            vinErrs.add("vcm_fa: " + GSON.toJson(fails));
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                vinErrs.add("vcm_fa: " + compactErrorMessage(t));
+            }
         }
         if (requestedVin != null && !requestedVin.isBlank()) {
             String want = requestedVin.trim().toUpperCase(Locale.ROOT);
             if (liveVin == null || liveVin.isBlank()) {
                 if (requireVinIfRequested) {
-                    String detail = (vinErr != null && !vinErr.isBlank()) ? (" (" + vinErr + ")") : "";
+                    String detail = !vinErrs.isEmpty() ? (" (" + String.join("; ", vinErrs) + ")") : "";
                     throw new IllegalStateException("Could not verify live vehicle VIN from VCM master for requested VIN '" + want + "'" + detail + ".");
                 }
                 return liveVin;
@@ -1217,8 +1248,8 @@ public final class EsysPsdzWorker {
         if (cps.length >= 30 && isAllZeroOrPlaceholderVinBytes(cps, cps.length - 17, cps.length)) {
             return true;
         }
-        // Coding 2 CPS has non-zero header (date + tester + license) followed by 7-char short VIN.
-        if (cps.length >= 20 && cps.length < 30 && isAllZeroOrPlaceholderVinBytes(cps, cps.length - 7, cps.length)) {
+        // Coding 2 CPS is 18 bytes: date(3) + testerNumber(3) + license/vpc(5) + 7-char short VIN.
+        if (cps.length >= 18 && cps.length < 30 && isAllZeroOrPlaceholderVinBytes(cps, cps.length - 7, cps.length)) {
             return true;
         }
         return false;
@@ -1252,7 +1283,7 @@ public final class EsysPsdzWorker {
             }
             return true;
         }
-        if (cps.length >= 20) {
+        if (cps.length >= 18) {
             if (expectedShort7.length != 7) return false;
             int offset = cps.length - 7;
             for (int i = 0; i < 7; i++) {
@@ -3194,6 +3225,7 @@ public final class EsysPsdzWorker {
                         Map<String, Object> d = new LinkedHashMap<>();
                         d.put("did_hex", didHex);
                         d.put("datagroup", dgName);
+                        d.put("datagroup_class", g.get("datagroup_class"));
                         d.put("function_name", fn.get("name"));
                         d.put("function_index", fn.get("index"));
                         d.put("start", start);
@@ -3220,6 +3252,7 @@ public final class EsysPsdzWorker {
                 Map<String, Object> rbd = new LinkedHashMap<>();
                 rbd.put("did_hex", didHex);
                 rbd.put("datagroup", dgName);
+                rbd.put("datagroup_class", g.get("datagroup_class"));
                 rbd.put("length_changed", lengthChanged);
                 if (hasUnmappedByteDiff) {
                     rbd.put("unmapped_bytes_changed", true);
@@ -3990,13 +4023,29 @@ public final class EsysPsdzWorker {
         String talFilterFile = optString(req, "tal_filter_file");
         boolean hasFilterFile = talFilterFile != null && !talFilterFile.isBlank();
         boolean codingOnly = optBool(req, "coding_only", false);
+        boolean includeExplicitlyProvided = req != null && req.has("include_ecus_hex") && !req.get("include_ecus_hex").isJsonNull();
         List<String> includeHex = optStringList(req, "include_ecus_hex");
         List<String> excludeHex = optStringList(req, "exclude_ecus_hex");
 
+        if (includeExplicitlyProvided && includeHex.isEmpty()) {
+            throw new IllegalArgumentException(
+                "include_ecus_hex was explicitly provided as empty — refusing to fall back to all ECUs (fail-closed)."
+            );
+        }
         if (hasFilterFile && (codingOnly || !includeHex.isEmpty())) {
             throw new IllegalArgumentException(
                 "Cannot combine tal_filter_file with coding_only=true or include_ecus_hex (would silently overwrite rules from tal_filter_file)."
             );
+        }
+        if (!includeHex.isEmpty() && !excludeHex.isEmpty()) {
+            Set<Integer> incSet = new LinkedHashSet<>();
+            for (DiagAddress da : parseDiagAddressArray(includeHex)) incSet.add(da.getOffsetAsInt());
+            for (DiagAddress da : parseDiagAddressArray(excludeHex)) incSet.remove(da.getOffsetAsInt());
+            if (incSet.isEmpty()) {
+                throw new IllegalArgumentException(
+                    "exclude_ecus_hex eliminates all ECUs specified in include_ecus_hex — resulting TAL filter would target zero ECUs."
+                );
+            }
         }
         if (hasFilterFile) {
             String xml = readXmlFileSafely(talFilterFile);
@@ -5483,6 +5532,7 @@ public final class EsysPsdzWorker {
             Map<String, Object> dg = new LinkedHashMap<>();
             dg.put("did_hex", didHex);
             dg.put("group_name", g.get("name"));
+            dg.put("datagroup_class", g.get("datagroup_class"));
             dg.put("units", g.get("units"));
             dg.put("len_a", rawA != null ? rawA.length : 0);
             dg.put("len_b", rawB != null ? rawB.length : 0);
@@ -5559,6 +5609,12 @@ public final class EsysPsdzWorker {
     }
 
     private static LiveConnContext openPsdzConnection(JsonObject req) throws Exception {
+        boolean wantAuth29 = optBool(req, "perform_auth_service29", optBool(req, "perform_auth29", false))
+            || optBool(req, "unlock_gateway", false);
+        return openPsdzConnection(req, wantAuth29);
+    }
+
+    private static LiveConnContext openPsdzConnection(JsonObject req, boolean enableAuth29) throws Exception {
         String ifaceRaw = optString(req, "interface");
         String normIface = (ifaceRaw == null || ifaceRaw.isBlank()) ? "ETHERNET" : ifaceRaw.trim().toUpperCase(Locale.ROOT);
         Set<String> allowedIcom = Set.of("ICOM", "ICOM_ENET", "ICOM_DIRECT", "ICOM_P", "ICOM_VCPI", "ICOM_DCAN", "ICOM_D", "ICOM_DOIP");
@@ -5678,10 +5734,15 @@ public final class EsysPsdzWorker {
         try {
             SecureDiagnostics secDiag = ServiceLocator.locate(SecureDiagnostics.class);
             if (secDiag != null) {
-                boolean suppressAuth29 = !optBool(req, "perform_auth29", false);
-                secDiag.suppressTlsAndAuthService29(suppressAuth29);
+                secDiag.suppressTlsAndAuthService29(!enableAuth29);
+            } else if (enableAuth29) {
+                throw new IllegalStateException("PSdZ SecureDiagnostics service is unavailable; cannot perform Auth Service 0x29 / gateway unlock.");
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            if (enableAuth29) {
+                throw (t instanceof Exception) ? (Exception) t : new IllegalStateException("Failed to configure Auth Service 0x29: " + compactErrorMessage(t), t);
+            }
+        }
         ctx.conn = (ts != null) ? builder.open() : builder.openAndIdentify();
         return ctx;
     }
@@ -6393,7 +6454,19 @@ public final class EsysPsdzWorker {
             }
         }
 
-        LiveConnContext ctx = openPsdzConnection(req);
+        // Optional official PSdZ Service 29 / Gateway unlock check (uses only installed legal certificates)
+        boolean performAuth29 = optBool(req, "perform_auth_service29", true);
+        boolean doUnlockGw = optBool(req, "unlock_gateway", false);
+        // Verify explicit 17-char VIN is provided BEFORE opening any live vehicle connection for Auth29 / gateway unlock!
+        String reqVin = optString(req, "vin");
+        if ((performAuth29 || doUnlockGw) && (reqVin == null || reqVin.isBlank())) {
+            throw new IllegalArgumentException(
+                "perform_auth_service29=true / unlock_gateway=true requires explicit 17-character vin for live VIN verification "
+                + "(pass vin=... or set perform_auth_service29=false for passive read-only status)"
+            );
+        }
+
+        LiveConnContext ctx = openPsdzConnection(req, performAuth29 || doUnlockGw);
         Connection conn = ctx.conn;
         Map<String, Object> out = new LinkedHashMap<>();
         Map<String, String> errors = new LinkedHashMap<>();
@@ -6405,17 +6478,6 @@ public final class EsysPsdzWorker {
             Set<String> addrFilter = normalizeHexFilterSet(optStringList(req, "diag_addrs"));
             out.put("sections", new ArrayList<>(sections));
 
-            // Optional official PSdZ Service 29 / Gateway unlock check (uses only installed legal certificates)
-            boolean performAuth29 = optBool(req, "perform_auth_service29", true);
-            boolean doUnlockGw = optBool(req, "unlock_gateway", false);
-            // Verify live VIN matches requested 17-char VIN BEFORE ANY Service 29 auth or unlockGateway call!
-            String reqVin = optString(req, "vin");
-            if ((performAuth29 || doUnlockGw) && (reqVin == null || reqVin.isBlank())) {
-                throw new IllegalArgumentException(
-                    "perform_auth_service29=true / unlock_gateway=true requires explicit 17-character vin for live VIN verification "
-                    + "(pass vin=... or set perform_auth_service29=false for passive read-only status)"
-                );
-            }
             if (performAuth29 || doUnlockGw || (reqVin != null && !reqVin.isBlank())) {
                 String verifiedLiveVin = verifyLiveVinMatches(conn, reqVin, true);
                 if (verifiedLiveVin != null && !verifiedLiveVin.isBlank()) {
@@ -6426,13 +6488,20 @@ public final class EsysPsdzWorker {
             boolean unlockOk = !doUnlockGw;
             if (performAuth29 || doUnlockGw) {
                 SecureDiagnostics secDiag = ServiceLocator.locate(SecureDiagnostics.class);
+                if (secDiag == null) {
+                    throw new IllegalStateException("PSdZ SecureDiagnostics service is unavailable.");
+                }
                 if (performAuth29) {
                     try {
                         secDiag.checkAndPerformAuthService29IfNeeded(conn);
                         out.put("auth_service29_checked", true);
                     } catch (Throwable t) {
                         authOk = false;
-                        errors.put("secure_diagnostics_auth", compactErrorMessage(t));
+                        String msg = compactErrorMessage(t);
+                        if (msg.toLowerCase(Locale.ROOT).contains("callback handler must not be null")) {
+                            msg = "Auth Service 0x29 requires a registered BMW Service 0x29 client certificate callback handler (not configured in headless PSdZ worker). PSdZ: " + msg;
+                        }
+                        errors.put("secure_diagnostics_auth", msg);
                     }
                 }
                 if (doUnlockGw && authOk) {
@@ -6442,7 +6511,11 @@ public final class EsysPsdzWorker {
                         unlockOk = true;
                     } catch (Throwable t) {
                         unlockOk = false;
-                        errors.put("secure_diagnostics_unlock", compactErrorMessage(t));
+                        String msg = compactErrorMessage(t);
+                        if (msg.toLowerCase(Locale.ROOT).contains("callback handler must not be null")) {
+                            msg = "Gateway unlock via Auth Service 0x29 requires a registered BMW Service 0x29 client certificate callback handler (not configured in headless PSdZ worker). PSdZ: " + msg;
+                        }
+                        errors.put("secure_diagnostics_unlock", msg);
                     }
                 }
                 if (!authOk || !unlockOk) {

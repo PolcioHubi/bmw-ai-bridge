@@ -9,7 +9,10 @@ _HEX8_OPT_0X_RE = re.compile(r"^(?:0x)?([0-9A-Fa-f]{8})$", re.IGNORECASE)
 _CAFD_DOT_CAF_RE = re.compile(r"(?:^|[^0-9A-Fa-f])([0-9A-Fa-f]{8})\.caf\.", re.IGNORECASE)
 _CAFD_EXPLICIT_RE = re.compile(r"(?:^|[^0-9A-Fa-f])cafd[_-]?(?:0x)?([0-9A-Fa-f]{8})(?:$|[^0-9A-Fa-f])", re.IGNORECASE)
 _CAFD_FALLBACK_RE = re.compile(r"(?:^|[^0-9A-Fa-f])(?:cafd[_-]?)?(?:0x)?([0-9A-Fa-f]{8})(?:\.caf\.|[_.\-]|[^0-9A-Fa-f]|$)", re.IGNORECASE)
-_CAFD_VER_RE = re.compile(r"\.caf\.(\d{1,3})_(\d{1,3})_(\d{1,3})\b", re.IGNORECASE)
+_CAFD_VER_RE = re.compile(
+    r"(?:\.caf\.|(?:cafd[_-]?)?[0-9A-Fa-f]{8}[_.\-])(\d{1,3})[_.](\d{1,3})[_.](\d{1,3})\b",
+    re.IGNORECASE,
+)
 
 _BIN_MASK_RE = re.compile(r"^[01]+b$", re.IGNORECASE)
 _EXPLICIT_BIN_MASK_RE = re.compile(r"^0b[01]+$", re.IGNORECASE)

@@ -116,6 +116,9 @@ def version_matches_spec(caf_version: tuple[int, int, int] | None, spec: str) ->
     return False
 
 
+_EXACT_TRIPLET_RE = re.compile(r"^(\d{1,3})_(\d{1,3})_(\d{1,3})$")
+
+
 def _parse_version_ranges(spec: str) -> list[tuple[int, int]]:
     """Parses OpenCAFDMap version spec tokens into inclusive (lo, hi) integer main-version intervals."""
     ranges: list[tuple[int, int]] = []
@@ -123,7 +126,11 @@ def _parse_version_ranges(spec: str) -> list[tuple[int, int]]:
         tok = tok.strip()
         if not tok:
             continue
-        if tok.startswith("-") and tok[1:].isdigit():
+        m_tri = _EXACT_TRIPLET_RE.fullmatch(tok)
+        if m_tri:
+            maj = int(m_tri.group(1))
+            ranges.append((maj, maj))
+        elif tok.startswith("-") and tok[1:].isdigit():
             ranges.append((0, int(tok[1:])))
         elif tok.endswith("-") and tok[:-1].isdigit():
             ranges.append((int(tok[:-1]), 999999))
@@ -137,15 +144,52 @@ def _parse_version_ranges(spec: str) -> list[tuple[int, int]]:
     return ranges
 
 
+def _parse_version_spec_items(spec: str) -> list[tuple[str, Any]]:
+    items: list[tuple[str, Any]] = []
+    for tok in (spec or "").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        m_tri = _EXACT_TRIPLET_RE.fullmatch(tok)
+        if m_tri:
+            items.append(("exact", (int(m_tri.group(1)), int(m_tri.group(2)), int(m_tri.group(3)))))
+        elif tok.startswith("-") and tok[1:].isdigit():
+            items.append(("range", (0, int(tok[1:]))))
+        elif tok.endswith("-") and tok[:-1].isdigit():
+            items.append(("range", (int(tok[:-1]), 999999)))
+        elif "-" in tok:
+            lo_s, hi_s = tok.split("-", 1)
+            if lo_s.isdigit() and hi_s.isdigit():
+                items.append(("range", (int(lo_s), int(hi_s))))
+        elif tok.isdigit():
+            v = int(tok)
+            items.append(("range", (v, v)))
+    return items
+
+
 def version_specs_overlap(spec_a: str, spec_b: str) -> bool:
     """Returns True if two OpenCAFDMap version specs overlap (empty spec means all versions)."""
     if not (spec_a or "").strip() or not (spec_b or "").strip():
         return True
-    ra = _parse_version_ranges(spec_a)
-    rb = _parse_version_ranges(spec_b)
-    if not ra or not rb:
+    ia = _parse_version_spec_items(spec_a)
+    ib = _parse_version_spec_items(spec_b)
+    if not ia or not ib:
         return False
-    return any(lo_a <= hi_b and lo_b <= hi_a for lo_a, hi_a in ra for lo_b, hi_b in rb)
+    for ka, va in ia:
+        for kb, vb in ib:
+            if ka == "exact" and kb == "exact":
+                if va == vb:
+                    return True
+            elif ka == "exact" and kb == "range":
+                if vb[0] <= va[0] <= vb[1]:
+                    return True
+            elif ka == "range" and kb == "exact":
+                if va[0] <= vb[0] <= va[1]:
+                    return True
+            else:
+                if va[0] <= vb[1] and vb[0] <= va[1]:
+                    return True
+    return False
 
 
 def _sanitize_tsv_cell(val: Any) -> str:

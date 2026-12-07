@@ -791,7 +791,8 @@ class ExecutionOrchestrator:
                 fa_xml_path=spec.fa_xml_for_target,
                 vin=eff_vin,
             )
-            max_age = self._effective_telemetry_max_age(spec.risk)
+            base_max_age = self._effective_telemetry_max_age(spec.risk)
+            max_age = base_max_age if not dry_run else max(60.0, base_max_age)
             fresh_ctx = self.fresh_vehicle_ctx(eff_vin, voltage_max_age_s=max_age, rpm_max_age_s=max_age)
             drivetrain = str(fresh_ctx.get("drivetrain") or "")
             # On live writes with measured telemetry enforced, ensure target IP & transport family match where this VIN was verified!
@@ -1105,13 +1106,6 @@ class ExecutionOrchestrator:
                 use_esys_server=spec.use_server if spec.bus_owner == "esys" else None,
                 emergency_abort=spec.emergency_abort,
             ):
-                # Release any idle ENET EDIABAS worker before E-Sys/PSdZ connects so single-client BMW gateways
-                # (e.g. F48/F56 BDC 0x10 on TCP 6801) do not reject PSdZ connections.
-                if spec.bus_owner == "esys" and hasattr(self.ista_net, "release_enet_session"):
-                    try:
-                        self.ista_net.release_enet_session()
-                    except Exception:
-                        pass
                 # External BMW GUI (ISTAGUI / IstaOperation / E-Sys) may hold the same gateway: block live writes
                 # when present, and also when detection itself fails (unknown is never treated as clear).
                 # When using our own managed E-Sys Batch Server (`use_server=True`) or `emergency_abort=True`,
@@ -1295,6 +1289,20 @@ class ExecutionOrchestrator:
                         )
                     )
                     keep_stage_dir = False
+                    # Release any idle ENET EDIABAS worker right before live E-Sys/PSdZ or TestAutomation connects
+                    # (after preflight/plan_hash succeeded, and never on emergency_abort).
+                    if (
+                        not spec.emergency_abort
+                        and (
+                            spec.bus_owner == "esys"
+                            or (spec.bus_owner == "ista_operation" and "test_automation" in spec.op.lower())
+                        )
+                        and hasattr(self.ista_net, "release_enet_session")
+                    ):
+                        try:
+                            self.ista_net.release_enet_session()
+                        except Exception:
+                            pass
                     try:
                         res = dict(live_fn(ctx, preflight, grant))
                     except UnresolvedExecutionError:
@@ -1512,7 +1520,10 @@ class ExecutionOrchestrator:
             vin=vin,
             use_esys_server=use_esys_server,
         ):
-            if owner == "esys" and hasattr(self.ista_net, "release_enet_session"):
+            if (
+                owner == "esys"
+                or (owner == "ista_operation" and "test_automation" in operation.lower())
+            ) and hasattr(self.ista_net, "release_enet_session"):
                 try:
                     self.ista_net.release_enet_session()
                 except Exception:

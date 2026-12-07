@@ -482,7 +482,8 @@ namespace BmwIstaBridge
             else if (iface == "ICOM_DCAN" || iface == "ICOM_D")
             {
                 int icomPort = explicitPort > 0 ? explicitPort : 52410;
-                ifh = string.IsNullOrWhiteSpace(host) ? "RPLUS:ICOM_D" : $"RPLUS:ICOM_D:Remotehost={host};Port={icomPort}";
+                // BMW shipped Rplus.ini defines [ICOM_P] and [LAN] (no [ICOM_D] section); ICOM-D uses RPLUS:ICOM_P on port 52410.
+                ifh = string.IsNullOrWhiteSpace(host) ? "RPLUS:ICOM_P" : $"RPLUS:ICOM_P:Remotehost={host};Port={icomPort}";
                 unit = "";
                 app = "";
                 reserved = "";
