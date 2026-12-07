@@ -504,17 +504,32 @@ public final class EsysPsdzWorker {
     private static String verifyLiveVinMatches(Connection conn, String requestedVin, boolean requireVinIfRequested) throws Exception {
         VCM vcm = ServiceLocator.locate(VCM.class);
         String liveVin = null;
+        String vinErr = null;
         try {
             GenericPsdzResult<GenericFailureResponse<String>> vinRes = vcm.requestVINFromMaster(conn);
             if (vinRes != null && vinRes.getResultObject() != null && vinRes.getResultObject().getResultObject() != null) {
                 liveVin = vinRes.getResultObject().getResultObject().trim().toUpperCase(Locale.ROOT);
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            vinErr = compactErrorMessage(t);
+        }
+        if (liveVin == null || liveVin.isBlank()) {
+            try {
+                GenericPsdzResult<GenericFailureResponse<StandardFA>> faRes = vcm.requestFA(conn);
+                if (faRes != null && faRes.getResultObject() != null && faRes.getResultObject().getResultObject() != null) {
+                    String faVin = faRes.getResultObject().getResultObject().getVIN();
+                    if (faVin != null && !faVin.isBlank()) {
+                        liveVin = faVin.trim().toUpperCase(Locale.ROOT);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
         if (requestedVin != null && !requestedVin.isBlank()) {
             String want = requestedVin.trim().toUpperCase(Locale.ROOT);
             if (liveVin == null || liveVin.isBlank()) {
                 if (requireVinIfRequested) {
-                    throw new IllegalStateException("Could not verify live vehicle VIN from VCM master for requested VIN '" + want + "'.");
+                    String detail = (vinErr != null && !vinErr.isBlank()) ? (" (" + vinErr + ")") : "";
+                    throw new IllegalStateException("Could not verify live vehicle VIN from VCM master for requested VIN '" + want + "'" + detail + ".");
                 }
                 return liveVin;
             }
@@ -5659,6 +5674,14 @@ public final class EsysPsdzWorker {
         LiveConnContext ctx = new LiveConnContext();
         ctx.gatewayUri = rawUri;
         ctx.iface = normIface;
+        // E-Sys 25.10 PSdZ enforces Auth Service 0x29 callback handler unless suppressed for non-SecOC29 / standard ENET sessions
+        try {
+            SecureDiagnostics secDiag = ServiceLocator.locate(SecureDiagnostics.class);
+            if (secDiag != null) {
+                boolean suppressAuth29 = !optBool(req, "perform_auth29", false);
+                secDiag.suppressTlsAndAuthService29(suppressAuth29);
+            }
+        } catch (Throwable ignored) {}
         ctx.conn = (ts != null) ? builder.open() : builder.openAndIdentify();
         return ctx;
     }

@@ -3987,10 +3987,26 @@ def create_server(
             if hr_speed_kmh is not None:
                 report["vehicle_speed_kmh"] = hr_speed_kmh
 
-            if is_valid_vin(report["vin"]) and not eff_model_filter:
+            if is_valid_vin(report["vin"]):
                 vd_pre = ista_kb.decode_vin_offline(report["vin"])
-                ch_tokens = str((vd_pre.get("type_code_info") or {}).get("chassis") or "").split()
-                eff_model_filter = ch_tokens[0].upper() if ch_tokens else ""
+                tci_pre = vd_pre.get("type_code_info") or {}
+                if not eff_model_filter:
+                    ch_tokens = str(tci_pre.get("chassis") or "").split()
+                    eff_model_filter = ch_tokens[0].upper() if ch_tokens else ""
+                # For known single-DME ICE vehicles in auto scan mode, omit EV/HV & dual-DME V8/V12 groups
+                # so coverage_ratio reflects ECUs that can actually exist on the vehicle.
+                if sm == "auto" and arch not in ("BN2000_E_SERIES", "MOTORRAD"):
+                    eng_code = str(tci_pre.get("engine") or "").upper()
+                    mdl_name = str(tci_pre.get("model") or "").lower()
+                    is_single_ice = (
+                        eng_code.startswith(("B37", "B38", "B46", "B47", "B48", "B57", "B58", "N20", "N26", "N47", "N55", "N57"))
+                        and not any(tok in mdl_name for tok in ("edrive", "phev", "hybrid", "25e", "30e", "40e", "45e", "50e", "electric"))
+                    )
+                    if is_single_ice:
+                        targets = [
+                            t for t in targets
+                            if t.lower() not in ("g_motor2", "g_eme", "g_eme2", "g_sme", "g_ccu", "g_kle")
+                        ]
 
             # 2. All-ECU scan + DTC decoding via unified EdiabasScanner (tracks discovered VARIANTE .prg, FS_LESEN, & 85% completeness)
             discovered_map: dict[str, str] = {}

@@ -566,7 +566,7 @@ class EdiabasScanner:
                     non_meta_keys = {
                         k: v
                         for k, v in row_u.items()
-                        if k not in ("JOB_STATUS", "VARIANTE", "ECU_SGBD", "SAETZE", "SET")
+                        if k not in ("JOB_STATUS", "VARIANTE", "ECU_SGBD", "SAETZE", "SET", "F_VERSION", "_REQUEST", "_RESPONSE")
                         and v not in (None, "")
                     }
 
