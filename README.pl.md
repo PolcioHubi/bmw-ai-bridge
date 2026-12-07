@@ -24,6 +24,10 @@ Podłącz **Claude Desktop, Cursor, Codex, Antigravity** lub dowolnego klienta *
 
 ---
 
+> [!IMPORTANT]
+> **Niezależne warsztaty BMW i użytek komercyjny:**
+> Projekt jest na licencji **PolyForm Noncommercial 1.0.0** (darmowy do użytku prywatnego i edukacyjnego). **Prowadzisz niezależny warsztat BMW?** Wystarczy [otworzyć GitHub Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new) z nazwą warsztatu — chętnie udzielam **bezpłatnej pisemnej zgody** na wewnętrzne użycie w diagnostyce i kodowaniu aut klientów (zakazana pozostaje odsprzedaż/sublicencjonowanie samego programu lub oferowanie go jako płatnego SaaS).
+
 > [!TIP]
 > **Przetestowane na żywym samochodzie (BMW F48 X1 xDrive28i — ENET / BN2020):**
 > Projekt został już sprawdzony na żywym BMW F48 w pełnym zakresie **diagnostyki, live telemetrii, E-Sys/PSdZ VCM/SVT/NCD, Golden Backupu, planów ISTA KB, patchowania/podpisywania FDL i blokad SafetyGate** (**77/77** testów automatycznych na zielono):

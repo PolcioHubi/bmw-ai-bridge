@@ -24,6 +24,10 @@ Connect **Claude Desktop, Cursor, Codex, Antigravity**, or any **Model Context P
 
 ---
 
+> [!IMPORTANT]
+> **Independent BMW Workshops & Commercial Use:**
+> `bmw-ai-bridge` is licensed under **PolyForm Noncommercial 1.0.0** (free for personal & educational use). **Are you an independent repair workshop?** Just [open a GitHub Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new) with your workshop name — I gladly grant **free written permission** for internal workshop diagnostics & coding on customer vehicles (reselling/sublicensing the software itself or offering it as a paid SaaS remains prohibited).
+
 > [!TIP]
 > **Live Vehicle Verification (BMW F48 X1 xDrive28i — ENET / BN2020):**
 > Tested live on a real BMW F48 across **read-only diagnostics, live telemetry, E-Sys/PSdZ VCM/SVT/NCD backup, ISTA KB test plans, FDL patching/signing, and SafetyGate interlocks** (`77/77` automated tests passing):
