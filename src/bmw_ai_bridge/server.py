@@ -10474,11 +10474,11 @@ def create_server(
                     "ERR_INVALID_INPUT",
                     f"Invalid hex DTC code in fault_codes_hex: {raw_c!r}. Expected non-zero 2-8 hex characters (16-bit or 24-bit BMW DTC, e.g. '8041B6', '2AAF').",
                 )
-            # Deduplicate equivalent representations (e.g. '2AAF', '0x2aaf', ' 00002aaf ') (#534)
-            if stripped_c in seen_norm_codes:
+            # Preserve explicit zero-padded width (e.g. '004530') while deduplicating identical normalized strings (#534, #739)
+            canonical_c = clean_c if len(clean_c) in (4, 6) else (stripped_c.zfill(4) if len(stripped_c) <= 4 else stripped_c.zfill(6))
+            if canonical_c in seen_norm_codes:
                 continue
-            seen_norm_codes.add(stripped_c)
-            canonical_c = stripped_c.zfill(4) if len(stripped_c) <= 4 else stripped_c.zfill(6)
+            seen_norm_codes.add(canonical_c)
             validated_codes.append((canonical_c, clean_c))
         from .clients.ista_kb import _assess_model_validity as _assess_abl_model
 
@@ -10498,11 +10498,12 @@ def create_server(
                 abls = ista_net.call("abl_catalog", {"query": canonical_code, "limit": 50})
             except Exception as exc:  # noqa: BLE001
                 abls = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "matches": []}
-            # Filter ABL matches by exact hex-token boundary (matching both zero-padded canonical_code and stripped form) and model_filter (#531, #532)
+            # Filter ABL matches by exact alphanumeric token boundary matching canonical_code, clean_code, and stripped form (#531, #532, #739, #740)
             raw_abls = list(abls.get("matches") or []) if abls.get("ok") else []
             stripped_c = canonical_code.lstrip("0")
-            tok_alts = f"{re.escape(canonical_code)}|{re.escape(stripped_c)}" if stripped_c != canonical_code else re.escape(canonical_code)
-            code_boundary_re = re.compile(rf"(?<![0-9A-Fa-f])(?:{tok_alts})(?![0-9A-Fa-f])", re.IGNORECASE)
+            tok_set = list(dict.fromkeys([t for t in (canonical_code, clean_code, stripped_c) if t]))
+            tok_alts = "|".join(re.escape(t) for t in tok_set)
+            code_boundary_re = re.compile(rf"(?<![A-Za-z0-9])(?:{tok_alts})(?![A-Za-z0-9])", re.IGNORECASE)
             filtered_abls: list[str] = []
             for abl_m in raw_abls:
                 abl_s = str(abl_m)
@@ -11867,12 +11868,18 @@ def create_server(
             budget_exceeded = True
 
         export_path = ""
+        export_error = ""
         if save_export:
-            cfg.paths.exports_dir.mkdir(parents=True, exist_ok=True)
-            slug = safe_filename_slug(preset or sgbd or "multi")
-            p = cfg.paths.exports_dir / f"telemetry_{slug}_{unique_tag()}.json"
-            p.write_text(_json(rows), encoding="utf-8")
-            export_path = str(p)
+            from .file_io import atomic_write_text
+
+            try:
+                cfg.paths.exports_dir.mkdir(parents=True, exist_ok=True)
+                slug = safe_filename_slug(preset or sgbd or "multi")
+                p = cfg.paths.exports_dir / f"telemetry_{slug}_{unique_tag()}.json"
+                atomic_write_text(p, _json(rows))
+                export_path = str(p)
+            except OSError as exc:
+                export_error = f"{type(exc).__name__}: {exc}"
 
         cap = max(1, min(int(inline_limit), 50))
         ok_reads = sum(
@@ -11897,6 +11904,7 @@ def create_server(
             "omitted_samples": max(0, len(rows) - len(inline_rows)),
             "truncated": len(rows) > len(inline_rows),
             "export_path": export_path,
+            **({"export_error": export_error} if export_error else {}),
             "latest_sample": rows[-1] if rows else None,
             "data": inline_rows,
         }
@@ -11909,22 +11917,31 @@ def create_server(
             tel_payload["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
         # Trim inline_rows to fit UTF-8 MCP budget BEFORE json_bounded so returned_samples/omitted_samples stay accurate (#582)
         tel_budget = 60_000
+        trimmed_for_bytes = False
         while inline_rows and len(_json(tel_payload).encode("utf-8")) > tel_budget:
+            trimmed_for_bytes = True
             inline_rows.pop()
             tel_payload["data"] = inline_rows
             tel_payload["returned_samples"] = len(inline_rows)
             tel_payload["omitted_samples"] = max(0, len(rows) - len(inline_rows))
             tel_payload["truncated"] = len(rows) > len(inline_rows)
         if not inline_rows and len(_json(tel_payload).encode("utf-8")) > tel_budget:
+            trimmed_for_bytes = True
             tel_payload["latest_sample"] = None
             tel_payload["returned_samples"] = 0
             tel_payload["omitted_samples"] = len(rows)
             tel_payload["truncated"] = len(rows) > 0
         if tel_payload["omitted_samples"] > 0 and not save_export:
-            tel_payload["truncation_note"] = (
-                f"{tel_payload['omitted_samples']} additional sample(s) omitted due to inline_limit/response budget with save_export=False; "
-                "set save_export=True or raise inline_limit to retain all samples."
-            )
+            if trimmed_for_bytes or cap >= 50:
+                tel_payload["truncation_note"] = (
+                    f"{tel_payload['omitted_samples']} additional sample(s) omitted due to the {tel_budget}-byte MCP response size limit with save_export=False; "
+                    "set save_export=True to persist all samples to disk."
+                )
+            else:
+                tel_payload["truncation_note"] = (
+                    f"{tel_payload['omitted_samples']} additional sample(s) omitted due to inline_limit={cap} with save_export=False; "
+                    "set save_export=True or raise inline_limit (up to 50) to retain more samples."
+                )
         # Reuse existing export_path instead of writing a duplicate telemetry_*.json overflow file (#583)
         return json_bounded(
             tel_payload,

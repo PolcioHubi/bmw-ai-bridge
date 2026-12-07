@@ -95,6 +95,8 @@ class VehicleConfig:
             "DCAN",
             "K+DCAN",
             "KDCAN",
+            "KCAN",
+            "SERIAL",
             "STD:OBD",
             "OBD",
             "OMITEC",
@@ -109,12 +111,17 @@ class VehicleConfig:
         self.default_enet_ip = self.default_enet_ip.strip()
         if any(ord(c) < 32 or c in ("\r", "\n", "\0") for c in self.default_enet_ip):
             raise ValueError("vehicle.default_enet_ip contains invalid control characters")
+        if self.default_enet_ip:
+            if any(ch.isspace() for ch in self.default_enet_ip) or not re.fullmatch(r"[A-Za-z0-9._:\-\[\]]{1,253}", self.default_enet_ip):
+                raise ValueError(
+                    f"vehicle.default_enet_ip='{self.default_enet_ip}' is invalid (expected IPv4/IPv6/hostname without spaces, or empty for auto-discovery)"
+                )
         if not isinstance(self.default_language, str) or not self.default_language.strip():
             raise ValueError(f"vehicle.default_language must be a non-empty string, got {self.default_language!r}")
         self.default_language = self.default_language.strip().upper()
-        if not re.fullmatch(r"[A-Z0-9]{2,8}", self.default_language):
+        if self.default_language == "OTHER" or not re.fullmatch(r"[A-Z0-9]{2,8}", self.default_language):
             raise ValueError(
-                f"vehicle.default_language='{self.default_language}' is invalid (expected 2-8 ASCII alphanumeric chars, e.g. ENGB, PLPL, DEDE)"
+                f"vehicle.default_language='{self.default_language}' is invalid (expected 2-8 ASCII alphanumeric language code, e.g. ENGB, PLPL, DEDE; not 'OTHER')"
             )
 
 
@@ -302,6 +309,11 @@ def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> 
         cfg_path = DEFAULT_CONFIG_PATH.resolve()
         cfg_base = cfg_path.parent
         raw = tomllib.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    elif (Path.cwd() / "config" / "bridge.toml").is_file():
+        # #757: When installed as a wheel outside the repo, prefer a local ./config/bridge.toml in CWD over the bundled template
+        cfg_path = (Path.cwd() / "config" / "bridge.toml").resolve()
+        cfg_base = cfg_path.parent
+        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8-sig"))
     else:
         bundled = Path(__file__).resolve().parent / "default_bridge.toml"
         if not bundled.is_file():
@@ -310,20 +322,47 @@ def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> 
         cfg_base = Path.cwd().resolve()
         raw = tomllib.loads(bundled.read_text(encoding="utf-8-sig"))
 
+    # #669, #670, #671: Validate top-level TOML section names and table types explicitly
+    allowed_sections = {"paths", "workers", "vehicle", "safety", "psdz"}
+    unknown_sections = sorted(set(raw.keys()) - allowed_sections)
+    if unknown_sections:
+        raise ValueError(
+            f"Unknown config section(s) in '{cfg_path}': {unknown_sections} (allowed: {sorted(allowed_sections)})"
+        )
+
+    def _require_table(sec_name: str, *, required: bool = False) -> dict[str, Any]:
+        if sec_name not in raw:
+            if required:
+                raise ValueError(f"Missing required TOML table [{sec_name}] in '{cfg_path}'")
+            return {}
+        val = raw[sec_name]
+        if not isinstance(val, dict):
+            raise ValueError(f"Config section [{sec_name}] must be a TOML table/dict, got {type(val).__name__}")
+        return dict(val)
+
     def _resolve_cfg_path(raw_val: Any) -> Path:
         if not isinstance(raw_val, str) or not raw_val.strip():
             raise ValueError(f"Config path value must be a non-empty string, got {raw_val!r}")
         cand = Path(raw_val.strip())
         return cand if cand.is_absolute() else (cfg_base / cand).resolve()
-    p = raw["paths"]
-    w = raw["workers"]
-    v = raw.get("vehicle", {})
-    s = dict(raw.get("safety", {}) or {})
+
+    p = _require_table("paths", required=True)
+    w = _require_table("workers", required=True)
+    v = _require_table("vehicle")
+    s = _require_table("safety")
     if isinstance(s.get("bus_state_file"), str) and s["bus_state_file"].strip():
         s["bus_state_file"] = str(_resolve_cfg_path(s["bus_state_file"]))
-    ps = raw.get("psdz", {})
+    ps = _require_table("psdz")
     env_heap = os.environ.get("BMW_AI_BRIDGE_JAVA_HEAP_MB")
-    heap_val: Any = int(env_heap) if env_heap else w.get("java_heap_mb", 2048)
+    if env_heap is not None and env_heap.strip() != "":
+        try:
+            heap_val: Any = int(env_heap.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"Environment variable BMW_AI_BRIDGE_JAVA_HEAP_MB must be an integer, got {env_heap!r}"
+            ) from exc
+    else:
+        heap_val = w.get("java_heap_mb", 2048)
     cfg = BridgeConfig(
         paths=PathsConfig(
             esys_home=_resolve_cfg_path(p["esys_home"]),

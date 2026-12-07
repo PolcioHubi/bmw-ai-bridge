@@ -3,7 +3,6 @@ from __future__ import annotations
 import functools
 import json
 import math
-import os
 import re
 import time
 import uuid
@@ -635,13 +634,14 @@ def parse_dtc_hex(row: dict[str, Any]) -> str | None:
     # Normalize row keys case-insensitively (#474)
     row_u = {str(k).upper(): v for k, v in row.items()}
 
-    # 1. Explicit hex binary/string field (`F_HEX_CODE`)
-    if "F_HEX_CODE" in row_u and row_u["F_HEX_CODE"] not in (None, ""):
-        raw = str(row_u["F_HEX_CODE"]).strip().upper().removeprefix("0X").replace(" ", "")
-        if raw and re.fullmatch(r"[0-9A-F]+", raw):
-            res = _fmt_hex(raw)
-            if res:
-                return res
+    # 1. Explicit hex binary/string fields (`F_HEX_CODE`, `F_ORT_HEX`) (#733)
+    for hkey in ("F_HEX_CODE", "F_ORT_HEX"):
+        if hkey in row_u and row_u[hkey] not in (None, ""):
+            raw = str(row_u[hkey]).strip().upper().removeprefix("0X").replace(" ", "")
+            if raw and re.fullmatch(r"[0-9A-F]+", raw):
+                res = _fmt_hex(raw)
+                if res:
+                    return res
 
     # 2. Numeric / decimal `F_ORT_NR` or hex `F_ORT`
     for key in ("F_ORT_NR", "F_ORT"):
@@ -661,8 +661,11 @@ def parse_dtc_hex(row: dict[str, Any]) -> str | None:
                 if res:
                     return res
         elif key == "F_ORT_NR" and re.fullmatch(r"\d+", s):
-            # EDIABAS `F_ORT_NR` is returned as decimal integer string (e.g. "8405430" -> "8041B6", "10927" -> "2AAF")
-            res = _fmt_int(int(s, 10))
+            # EDIABAS `F_ORT_NR` is returned as decimal integer string; guard length before int() (#736)
+            s_strip = s.lstrip("0")
+            if not s_strip or len(s_strip) > 10:
+                continue
+            res = _fmt_int(int(s_strip, 10))
             if res:
                 return res
         else:
@@ -672,6 +675,18 @@ def parse_dtc_hex(row: dict[str, Any]) -> str | None:
                 if res:
                     return res
     return None
+
+
+def parse_all_dtc_hex_candidates(row: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extracts all syntactically valid `(field_name, normalized_hex)` DTC codes from a single row for conflict detection (#735)."""
+    row_u = {str(k).upper(): v for k, v in row.items()}
+    found: list[tuple[str, str]] = []
+    for k in ("F_HEX_CODE", "F_ORT_HEX", "F_ORT_NR", "F_ORT"):
+        if k in row_u and row_u[k] not in (None, ""):
+            c = parse_dtc_hex({k: row_u[k]})
+            if c:
+                found.append((k, c))
+    return found
 
 
 def extract_first_value(
@@ -856,24 +871,17 @@ def json_bounded(
     spill_path_str = existing_export_path or ""
     export_err = ""
     if not spill_path_str and write_overflow_file and exports_dir is not None:
-        tmp_path: Path | None = None
+        from .file_io import atomic_write_text
+
         try:
             exports_dir.mkdir(parents=True, exist_ok=True)
             tag = unique_tag()
             spill_path = exports_dir / f"{safe_filename_slug(spill_prefix)}_{tag}.json"
-            tmp_path = exports_dir / f".{safe_filename_slug(spill_prefix)}_{tag}.json.tmp"
-            # Atomic temp-file write so disk-full/interrupted writes never leave corrupt JSON in exports_dir (#584)
-            tmp_path.write_text(txt, encoding="utf-8")
-            os.replace(tmp_path, spill_path)
-            tmp_path = None
+            # Atomic write with Windows PermissionError retry so transient locks/interruptions never leave corrupt JSON (#584, #715)
+            atomic_write_text(spill_path, txt)
             spill_path_str = str(spill_path)
         except OSError as exc:
             export_err = f"{type(exc).__name__}: {exc}"
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
     summary: dict[str, Any] = {
         "ok": data.get("ok", True) if isinstance(data, dict) else True,
         "truncated": True,

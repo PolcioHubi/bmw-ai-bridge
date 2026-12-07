@@ -69,7 +69,7 @@ Assert-SafeToken -Name "Language" -Value $Language -Pattern '^[A-Z0-9]{2,8}$'
 function Resolve-AbsolutePath([string]$RawPath) {
     if ([string]::IsNullOrWhiteSpace($RawPath)) { return "" }
     $trimmed = $RawPath.Trim().Trim('"')
-    return [System.IO.Path]::GetFullPath($trimmed)
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($trimmed)
 }
 
 function Find-FirstExisting([string[]]$Candidates) {
@@ -165,19 +165,19 @@ $BuildIstaHome = $IstaHome
 $BuildEsysHome = $EsysHome
 $BuildJavaHome = $JavaHome
 if ((Test-Path -LiteralPath $cfgPath) -and (-not $ForceConfig)) {
-    # Keep build targets consistent with the preserved config/bridge.toml (#511)
-    try {
+    # Keep build targets consistent with the preserved config/bridge.toml (#511, #760: support both double and single-quoted TOML strings)
+    try:
         $existingToml = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8
-        if ($existingToml -match '(?m)^\s*ista_home\s*=\s*"([^"]+)"') {
-            $cfgIsta = ($matches[1] -replace '\\\\', '\')
+        if ($existingToml -match '(?m)^\s*ista_home\s*=\s*(?:"([^"]+)"|''([^'']+)'')') {
+            $cfgIsta = if ($matches[1]) { $matches[1] -replace '\\\\', '\' } else { $matches[2] }
             if ($cfgIsta) { $BuildIstaHome = $cfgIsta }
         }
-        if ($existingToml -match '(?m)^\s*esys_home\s*=\s*"([^"]+)"') {
-            $cfgEsys = ($matches[1] -replace '\\\\', '\')
+        if ($existingToml -match '(?m)^\s*esys_home\s*=\s*(?:"([^"]+)"|''([^'']+)'')') {
+            $cfgEsys = if ($matches[1]) { $matches[1] -replace '\\\\', '\' } else { $matches[2] }
             if ($cfgEsys) { $BuildEsysHome = $cfgEsys }
         }
-        if ($existingToml -match '(?m)^\s*java_home\s*=\s*"([^"]+)"') {
-            $cfgJava = ($matches[1] -replace '\\\\', '\')
+        if ($existingToml -match '(?m)^\s*java_home\s*=\s*(?:"([^"]+)"|''([^'']+)'')') {
+            $cfgJava = if ($matches[1]) { $matches[1] -replace '\\\\', '\' } else { $matches[2] }
             if ($cfgJava) { $BuildJavaHome = $cfgJava }
         }
     } catch { }
@@ -358,6 +358,7 @@ if ($doctorRc -ne 0) {
 
 $pyJson = Escape-Toml $PythonExe
 $cwdJson = Escape-Toml $RepoRoot
+$cfgJson = Escape-Toml $cfgPath
 
 Write-Host "`n============================================================" -ForegroundColor Green
 Write-Host "  Setup complete! Paste this into your MCP client config:" -ForegroundColor Green
@@ -368,7 +369,7 @@ Write-Host @"
   "mcpServers": {
     "bmw-ai-bridge": {
       "command": "$pyJson",
-      "args": ["-X", "utf8", "-m", "bmw_ai_bridge.cli", "serve"],
+      "args": ["-X", "utf8", "-m", "bmw_ai_bridge.cli", "--config", "$cfgJson", "serve"],
       "cwd": "$cwdJson"
     }
   }

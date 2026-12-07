@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 from .arbiter import UnresolvedExecutionError
-from .mcp_helpers import extract_first_value, parse_dtc_hex
+from .mcp_helpers import extract_first_value, parse_all_dtc_hex_candidates, parse_dtc_hex
 
 COMPLETE_COVERAGE_THRESHOLD: float = 0.85
 
@@ -575,7 +575,7 @@ class EdiabasScanner:
                             return False
                         if isinstance(val, (int, float)):
                             return float(val) == 0.0
-                        sv = str(val).strip().lower()
+                        sv = re.sub(r"\s+", "", str(val).strip().lower())
                         if sv.startswith("0x"):
                             sv = sv[2:]
                         return bool(sv) and set(sv) == {"0"}
@@ -611,6 +611,8 @@ class EdiabasScanner:
                         f"Unrecognized stored fault row on {real_prg or sgbd} (raw_code={unparsed_entry['raw_code']!r}); preserved as unparsed_dtc."
                     )
                     continue
+                cand_codes = parse_all_dtc_hex_candidates(row)
+                distinct_cands = {c.lstrip("0") or "0" for _fk, c in cand_codes}
                 entry: dict[str, Any] = {
                     "sgbd": real_prg or sgbd,
                     "group": sgbd,
@@ -618,6 +620,11 @@ class EdiabasScanner:
                     "ecu_text": row_u.get("F_ORT_TEXT", ""),
                     "status": row_u.get("F_VORHANDEN_TEXT", row_u.get("F_VORHANDEN_NR", "")),
                 }
+                if len(distinct_cands) > 1:
+                    entry["conflicting_codes"] = {fk: c for fk, c in cand_codes}
+                    extra_warnings.append(
+                        f"Conflicting DTC code fields in single FS_LESEN row on {real_prg or sgbd}: {entry['conflicting_codes']}"
+                    )
                 if include_freeze_frames:
                     if deadline is not None and time.monotonic() >= deadline:
                         budget_exceeded = True

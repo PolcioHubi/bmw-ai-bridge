@@ -1972,7 +1972,9 @@ namespace BmwIstaBridge
             public static bool IsIncompleteStatus(string raw)
             {
                 string s = (raw ?? "").Trim().ToLowerInvariant();
-                return s == "incomplete" || s == "partial" || s == "unfinished";
+                return s == "incomplete" || s == "partial" || s == "unfinished"
+                    || s == "in_progress" || s == "in progress" || s == "running"
+                    || s == "pending" || s == "executing";
             }
 
             public void RecordStatusString(string raw)
@@ -2121,8 +2123,10 @@ namespace BmwIstaBridge
                         try
                         {
                             string e = Path.GetExtension(p).ToLowerInvariant();
-                            bool isRep = e == ".xml" || e == ".json" || e == ".html" || e == ".htm" || e == ".log" || e == ".txt";
-                            return isRep ? 1 : 0;
+                            // Prioritize structured JSON/XML reports over HTML/TXT/LOG so 100 log files never evict a real JSON/XML report (#732)
+                            if (e == ".xml" || e == ".json") return 2;
+                            if (e == ".html" || e == ".htm" || e == ".log" || e == ".txt") return 1;
+                            return 0;
                         }
                         catch { return 0; }
                     })
@@ -2195,7 +2199,7 @@ namespace BmwIstaBridge
                     }
                     else if (ext == ".html" || ext == ".htm" || ext == ".log" || ext == ".txt")
                     {
-                        if (ParseTextOrHtmlReport(filePath, acc.Dtcs, acc.SeenDtcs, ref acc.HasErrors, ref acc.DtcsTruncated))
+                        if (ParseTextOrHtmlReport(filePath, acc.Dtcs, acc.SeenDtcs, ref acc.HasErrors, ref acc.HasCancelled, ref acc.HasIncomplete, ref acc.DtcsTruncated))
                             parsedReportCount++;
                     }
                 }
@@ -2677,9 +2681,26 @@ namespace BmwIstaBridge
                         string mapAddr = (ekv.Key ?? "").Trim();
                         if (ekv.Value is Dictionary<string, object> ed)
                         {
+                            // Resolve effective ECU address from object fields first, falling back to map key, and pass consistently (#726)
+                            string resolvedAddr = "";
+                            foreach (var ak in new[] { "address", "diag_addr", "id_sg_adr", "bus_addr", "ecu_address" })
+                            {
+                                foreach (var dkv in ed)
+                                {
+                                    if (string.Equals(dkv.Key, ak, StringComparison.OrdinalIgnoreCase) && dkv.Value != null && !string.IsNullOrWhiteSpace(dkv.Value.ToString()))
+                                    {
+                                        resolvedAddr = dkv.Value.ToString().Trim();
+                                        break;
+                                    }
+                                }
+                                if (!string.IsNullOrEmpty(resolvedAddr)) break;
+                            }
+                            if (string.IsNullOrEmpty(resolvedAddr))
+                                resolvedAddr = mapAddr;
+
                             var ecuCopy = new Dictionary<string, object>(ed);
-                            if (!string.IsNullOrEmpty(mapAddr) && !ecuCopy.Keys.Any(ck => ck.Equals("address", StringComparison.OrdinalIgnoreCase) || ck.Equals("diag_addr", StringComparison.OrdinalIgnoreCase)))
-                                ecuCopy["address"] = mapAddr;
+                            if (!string.IsNullOrEmpty(resolvedAddr) && !ecuCopy.Keys.Any(ck => ck.Equals("address", StringComparison.OrdinalIgnoreCase) || ck.Equals("diag_addr", StringComparison.OrdinalIgnoreCase)))
+                                ecuCopy["address"] = resolvedAddr;
                             acc.AddEcu(ser.Serialize(ecuCopy), ecuCopy);
                             string ecuIdent = "";
                             foreach (var ek in new[] { "sgbd", "name", "ecu", "title" })
@@ -2694,16 +2715,23 @@ namespace BmwIstaBridge
                                 }
                                 if (!string.IsNullOrEmpty(ecuIdent)) break;
                             }
-                            WalkJsonReportNode(ed, ser, acc, depth + 1, string.IsNullOrEmpty(ecuIdent) ? mapAddr : ecuIdent, mapAddr, sourceFileName, sourcePath);
+                            WalkJsonReportNode(ed, ser, acc, depth + 1, string.IsNullOrEmpty(ecuIdent) ? resolvedAddr : ecuIdent, resolvedAddr, sourceFileName, sourcePath);
                         }
                     }
                 }
-                else if ((k == "dtcs" || k == "faults") && TryAsJsonSequence(kv.Value, out var dtcSeq))
+                else if (k == "dtcs" || k == "faults")
                 {
+                    if (kv.Value == null) continue;
+                    if (!TryAsJsonSequence(kv.Value, out var dtcSeq))
+                    {
+                        throw new FormatException($"Malformed JSON report: '{kv.Key}' must be an array, got {kv.Value.GetType().Name}.");
+                    }
                     foreach (var item in dtcSeq)
                     {
                         if (item is Dictionary<string, object> d)
                         {
+                            // Ignore empty placeholder objects {} inside dtcs/faults array (#725)
+                            if (d.Count == 0) continue;
                             var copy = new Dictionary<string, object>(d);
                             bool hasEcuField = copy.Any(ckv => string.Equals(ckv.Key, "ecu", StringComparison.OrdinalIgnoreCase) && ckv.Value != null && !string.IsNullOrWhiteSpace(ckv.Value.ToString()));
                             if (!string.IsNullOrEmpty(parentEcu) && !hasEcuField)
@@ -2733,10 +2761,17 @@ namespace BmwIstaBridge
                         }
                         else if (item is int || item is long || item is decimal || item is double)
                         {
-                            // Preserve numeric DTC codes in JSON arrays (#617)
-                            string numCode = Convert.ToString(item, System.Globalization.CultureInfo.InvariantCulture);
-                            if (!string.IsNullOrWhiteSpace(numCode) && numCode != "0")
+                            // Accept only positive integer numeric DTC codes; reject negative or fractional numbers (#617, #725)
+                            long intVal = 0;
+                            bool validNum = false;
+                            if (item is int iv && iv > 0) { intVal = iv; validNum = true; }
+                            else if (item is long lv && lv > 0) { intVal = lv; validNum = true; }
+                            else if (item is decimal mv && mv > 0m && mv == Math.Truncate(mv) && mv <= long.MaxValue) { intVal = (long)mv; validNum = true; }
+                            else if (item is double dv && dv > 0 && !double.IsNaN(dv) && !double.IsInfinity(dv) && dv == Math.Truncate(dv) && dv <= long.MaxValue) { intVal = (long)dv; validNum = true; }
+
+                            if (validNum)
                             {
+                                string numCode = intVal.ToString(System.Globalization.CultureInfo.InvariantCulture);
                                 var numDtc = new Dictionary<string, object> { ["code"] = numCode };
                                 if (!string.IsNullOrEmpty(parentEcu))
                                     numDtc["ecu"] = parentEcu;
@@ -2785,6 +2820,9 @@ namespace BmwIstaBridge
                 }
                 else if (kv.Value is Dictionary<string, object> || TryAsJsonSequence(kv.Value, out _))
                 {
+                    // Do not recurse into generic metadata/comment containers for status/error extraction (#727)
+                    if (k == "notes" || k == "metadata" || k == "meta" || k == "info" || k == "comment" || k == "comments")
+                        continue;
                     WalkJsonReportNode(kv.Value, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath);
                 }
             }
@@ -2798,6 +2836,16 @@ namespace BmwIstaBridge
             "br", "br/"
         };
 
+        private static readonly Regex TextStatusCancelledRegex = new Regex(
+            @"\b(?:status|result|state)\s*[:=]\s*(?:cancelled|canceled|interrupted)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(250));
+
+        private static readonly Regex TextStatusIncompleteRegex = new Regex(
+            @"\b(?:status|result|state)\s*[:=]\s*(?:incomplete|partial|unfinished|in_progress|in progress|running|pending|executing)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(250));
+
         private static void ProcessReportSegment(
             string seg,
             string fileName,
@@ -2805,6 +2853,8 @@ namespace BmwIstaBridge
             List<Dictionary<string, object>> dtcs,
             HashSet<string> seenDtcs,
             ref bool hasErrors,
+            ref bool hasCancelled,
+            ref bool hasIncomplete,
             ref bool dtcsTruncated)
         {
             string trimmed = seg.Trim();
@@ -2825,6 +2875,14 @@ namespace BmwIstaBridge
             {
                 hasErrors = true;
             }
+            try
+            {
+                if (TextStatusCancelledRegex.IsMatch(trimmed))
+                    hasCancelled = true;
+                else if (TextStatusIncompleteRegex.IsMatch(trimmed))
+                    hasIncomplete = true;
+            }
+            catch (RegexMatchTimeoutException) { }
 
             if (trimmed.IndexOf("DTC", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 trimmed.IndexOf("Fault", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -2839,9 +2897,8 @@ namespace BmwIstaBridge
                         bool hasDigit = hex.Any(char.IsDigit);
                         if (hasDigit && hex != "0000" && hex != "FFFF" && hex != "000000" && hex != "FFFFFF")
                         {
-                            // Include full source path AND normalized line text so two occurrences of the same DTC on different ECUs in one log never collapse (#436, #619)
-                            string segKey = trimmed.Length > 200 ? trimmed.Substring(0, 200) : trimmed;
-                            string key = $"{hex}|{sourcePathKey}|{segKey}";
+                            // Use full trimmed line in dedup key so long lines differing after 200 chars never collapse (#436, #619, #731)
+                            string key = $"{hex}|{sourcePathKey}|{trimmed}";
                             if (seenDtcs.Add(key))
                             {
                                 if (dtcs.Count < 500)
@@ -2906,9 +2963,11 @@ namespace BmwIstaBridge
         private static bool LooksLikeDiagnosticReportLine(string line)
         {
             if (string.IsNullOrWhiteSpace(line)) return false;
-            // Require a real diagnostic report marker rather than bare program names in prose documentation (#613)
+            // Require a real diagnostic report marker rather than bare program names in prose documentation (#613, #730)
             return line.IndexOf("ServiceFailures", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   line.IndexOf("VehicleTest", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("VehicleTestResult", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   line.IndexOf("VehicleIdentificationAndTestAction", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   Regex.IsMatch(line, @"\bVehicleTest\s*[:=\-]", RegexOptions.IgnoreCase) ||
                    line.IndexOf("FaultMemory", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    line.IndexOf("Fehlerspeicher", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    line.IndexOf("FinalizeTestAction", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -2923,6 +2982,8 @@ namespace BmwIstaBridge
             List<Dictionary<string, object>> dtcs,
             HashSet<string> seenDtcs,
             ref bool hasErrors,
+            ref bool hasCancelled,
+            ref bool hasIncomplete,
             ref bool dtcsTruncated)
         {
             bool isHtml = path.EndsWith(".html", StringComparison.OrdinalIgnoreCase) ||
@@ -2936,6 +2997,8 @@ namespace BmwIstaBridge
             int scannedChars = 0;
             int dtcsBefore = dtcs.Count;
             bool errorsBefore = hasErrors;
+            bool cancelledBefore = hasCancelled;
+            bool incompleteBefore = hasIncomplete;
             // Do NOT auto-recognize arbitrary HTML without diagnostic content (#426)
             bool sawReportMarker = false;
 
@@ -2950,9 +3013,9 @@ namespace BmwIstaBridge
                         scannedChars += rawLine.Length + 1;
                         if (!sawReportMarker && LooksLikeDiagnosticReportLine(rawLine))
                             sawReportMarker = true;
-                        ProcessReportSegment(rawLine, fileName, path, dtcs, seenDtcs, ref hasErrors, ref dtcsTruncated);
+                        ProcessReportSegment(rawLine, fileName, path, dtcs, seenDtcs, ref hasErrors, ref hasCancelled, ref hasIncomplete, ref dtcsTruncated);
                     }
-                    return sawReportMarker || dtcs.Count > dtcsBefore || (hasErrors && !errorsBefore);
+                    return sawReportMarker || dtcs.Count > dtcsBefore || (hasErrors && !errorsBefore) || (hasCancelled && !cancelledBefore) || (hasIncomplete && !incompleteBefore);
                 }
 
                 // Linear O(N) streaming HTML state machine:
@@ -2974,6 +3037,8 @@ namespace BmwIstaBridge
                 bool lastWasSpace = true;
 
                 bool localHasErrors = hasErrors;
+                bool localHasCancelled = hasCancelled;
+                bool localHasIncomplete = hasIncomplete;
                 bool localDtcsTruncated = dtcsTruncated;
                 Action flushSeg = () =>
                 {
@@ -2983,7 +3048,7 @@ namespace BmwIstaBridge
                     lastWasSpace = true;
                     if (!sawReportMarker && LooksLikeDiagnosticReportLine(decoded))
                         sawReportMarker = true;
-                    ProcessReportSegment(decoded, fileName, path, dtcs, seenDtcs, ref localHasErrors, ref localDtcsTruncated);
+                    ProcessReportSegment(decoded, fileName, path, dtcs, seenDtcs, ref localHasErrors, ref localHasCancelled, ref localHasIncomplete, ref localDtcsTruncated);
                 };
 
                 var chunk = new char[8192];
@@ -3134,9 +3199,11 @@ namespace BmwIstaBridge
                 }
                 flushSeg();
                 hasErrors = localHasErrors;
+                hasCancelled = localHasCancelled;
+                hasIncomplete = localHasIncomplete;
                 dtcsTruncated = localDtcsTruncated;
             }
-            return sawReportMarker || dtcs.Count > dtcsBefore || (hasErrors && !errorsBefore);
+            return sawReportMarker || dtcs.Count > dtcsBefore || (hasErrors && !errorsBefore) || (hasCancelled && !cancelledBefore) || (hasIncomplete && !incompleteBefore);
         }
 
         private static string GetIspiDataDir()

@@ -1004,11 +1004,20 @@ class SafetyGate:
             or data.get("isteps_partial")
             or data.get("svt_direct_read_failed")
         )
+        raw_bw = data.get("backup_warnings")
+        if isinstance(raw_bw, list):
+            norm_bw = [str(w) for w in raw_bw if w not in (None, "")]
+        elif isinstance(raw_bw, str) and raw_bw.strip():
+            norm_bw = [raw_bw.strip()]
+        elif raw_bw not in (None, ""):
+            norm_bw = [f"Invalid backup_warnings field type ({type(raw_bw).__name__}): {raw_bw!r}"]
+        else:
+            norm_bw = []
         return {
             "ok": ok,
             "partial": is_partial,
             "ncd_partial_failure": bool(data.get("ncd_partial_failure")),
-            "backup_warnings": list(data.get("backup_warnings") or []),
+            "backup_warnings": norm_bw,
             **({"svt_ist_source": data["svt_ist_source"]} if data.get("svt_ist_source") else {}),
             "path": str(backup_dir),
             "name": backup_dir.name,
@@ -1096,7 +1105,33 @@ class SafetyGate:
                 raw_dirs.append(p)
             except OSError:
                 continue
-        verified_pairs = [(c, self.verify_backup_dir(c, expected_vin=vin_clean)) for c in raw_dirs]
+        verified_pairs: list[tuple[Path, dict[str, Any]]] = []
+        for c in raw_dirs:
+            try:
+                verified_pairs.append((c, self.verify_backup_dir(c, expected_vin=vin_clean)))
+            except OSError as exc:
+                verified_pairs.append((
+                    c,
+                    {
+                        "ok": False,
+                        "partial": False,
+                        "ncd_partial_failure": False,
+                        "backup_warnings": [f"Backup directory unreadable: {exc}"],
+                        "path": str(c),
+                        "name": c.name,
+                        "vin": vin_clean,
+                        "created_utc": "",
+                        "created_utc_valid": False,
+                        "provenance_ok": False,
+                        "age_hours": 0.0,
+                        "has_fa": False,
+                        "has_svt": False,
+                        "has_both_fa_and_svt": False,
+                        "ncd_count": 0,
+                        "hash_errors": [],
+                        "xml_errors": [f"Backup directory unreadable: {exc}"],
+                    },
+                ))
         verified_pairs.sort(key=lambda pair: self._backup_sort_key(pair[1], pair[0]), reverse=True)
         return verified_pairs
 

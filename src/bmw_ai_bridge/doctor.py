@@ -34,8 +34,12 @@ def _run_version(cmd: list[str]) -> str | None:
             return None
         combined = "\n".join(part for part in (p.stdout, p.stderr) if part)
         lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-        # Skip JVM banner noise such as "Picked up JAVA_TOOL_OPTIONS: ..." (#519)
+        # Skip JVM banner noise such as "Picked up JAVA_TOOL_OPTIONS: ..." and prefer a line carrying a version number (#519, #681)
         filtered = [ln for ln in lines if not ln.lower().startswith("picked up ")]
+        import re as _re_ver
+        for ln in filtered:
+            if _re_ver.search(r'"\d+|\b\d+\.\d+', ln):
+                return ln
         if filtered:
             return filtered[0]
         return lines[0] if lines else None
@@ -43,13 +47,18 @@ def _run_version(cmd: list[str]) -> str | None:
         return None
 
 
-def _dir_has_any_file(root: Path) -> bool:
-    """Returns True if `root` is a directory containing at least one regular file (#521)."""
+def _dir_has_any_file(root: Path, *, name_prefix: str = "") -> bool:
+    """Returns True if `root` is a directory containing at least one regular file matching optional prefix (#521, #677)."""
     if not root.is_dir():
         return False
+    pref = name_prefix.lower()
     for _dp, _dns, fns in os.walk(root):
-        if fns:
-            return True
+        if not pref:
+            if fns:
+                return True
+        else:
+            if any(fn.lower().startswith(pref) for fn in fns):
+                return True
     return False
 
 
@@ -157,8 +166,8 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     installed_kiswb = sorted(d.name for d in kiswb_dir.iterdir() if d.is_dir()) if kiswb_dir.is_dir() else []
     cafd_dir = psdzdata / "swe" / "cafd"
     swfl_dir = psdzdata / "swe" / "swfl"
-    swe_cafd = _dir_has_any_file(cafd_dir)
-    swe_swfl = _dir_has_any_file(swfl_dir)
+    swe_cafd = _dir_has_any_file(cafd_dir, name_prefix="cafd_")
+    swe_swfl = _dir_has_any_file(swfl_dir, name_prefix="swfl_")
     add(
         "psdzdata",
         psdzdata.is_dir() and (len(installed_kiswb) > 0 or len(installed_mainseries) > 0) and swe_cafd and swe_swfl,
@@ -199,13 +208,14 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             dbs[db] = round(sz / (1024**3), 2)
             valid_sq = False
             if db in encrypted_ista_dbs:
-                # DiagDocDb.sqlite & ConWoyDb.sqlite use BMW SQLite encryption (no plain SQLite 3 header).
+                # DiagDocDb.sqlite & ConWoyDb.sqlite use BMW SQLite encryption (MUST NOT have plain SQLite 3 header #678).
                 # Reject zero-filled / constant dummy files by checking non-trivial byte diversity (#523).
                 if sz >= 4096:
                     try:
                         with p.open("rb") as f_enc:
                             sample = f_enc.read(4096)
-                        valid_sq = len(sample) == 4096 and len(set(sample)) >= 16
+                        is_plain_sqlite = sample.startswith(b"SQLite format 3\x00")
+                        valid_sq = (not is_plain_sqlite) and len(sample) == 4096 and len(set(sample)) >= 16
                     except OSError:
                         valid_sq = False
             elif sz >= 100:
@@ -227,18 +237,22 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             dbs[db] = None
             db_valid[db] = False
     leftover_xzw = list(cfg.paths.ista_sqlitedbs.glob("*_xzw_*")) if cfg.paths.ista_sqlitedbs.is_dir() else []
+    ista_gui_ok = _is_valid_pe_exe(ista_gui)
+    conwoy_dll_ok = _is_valid_pe_exe(conwoy_dll)
+    op_exe_ok = _is_valid_pe_exe(op_exe)
+    ta_exe_ok = _is_valid_pe_exe(ta_exe)
     add(
         "ista_installation",
-        ista_gui.is_file()
-        and conwoy_dll.is_file()
+        ista_gui_ok
+        and conwoy_dll_ok
         and all(dbs[db] is not None and db_valid[db] for db in required_dbs)
         and len(leftover_xzw) == 0,
         {
             "ista_home": str(cfg.paths.ista_home),
-            "istagui_exists": ista_gui.is_file(),
-            "conwoy_dll_exists": conwoy_dll.is_file(),
-            "ista_operation_exists": op_exe.is_file(),
-            "test_automation_exists": ta_exe.is_file(),
+            "istagui_exists": ista_gui_ok,
+            "conwoy_dll_exists": conwoy_dll_ok,
+            "ista_operation_exists": op_exe_ok,
+            "test_automation_exists": ta_exe_ok,
             "sqlitedbs_gb": dbs,
             "sqlitedbs_valid": db_valid,
             "unjoined_xzw_count": len(leftover_xzw),
@@ -246,10 +260,10 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     )
     add(
         "ista_operation_and_test_automation",
-        op_exe.is_file() and ta_exe.is_file(),
+        op_exe_ok and ta_exe_ok,
         {
-            "ista_operation_exists": op_exe.is_file(),
-            "test_automation_exists": ta_exe.is_file(),
+            "ista_operation_exists": op_exe_ok,
+            "test_automation_exists": ta_exe_ok,
         },
         severity="warning",
     )

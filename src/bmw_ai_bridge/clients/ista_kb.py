@@ -2426,14 +2426,14 @@ class IstaKnowledgeBase:
 
         # Prioritize exact hex variants BEFORE decimal mentions so incidental numbers never displace exact hex DTC cards (#528)
         terms = [t for t in dict.fromkeys(hex_variants + [dec_str]) if t]
-        seen: set[str] = set()
+        seen_idx: dict[str, int] = {}
         merged: list[dict[str, Any]] = []
         any_query_ok = False
         first_query_error = ""
+        partial_errors: list[str] = []
 
         def _accept_doc(item: dict[str, Any]) -> bool:
-            if item["doc_id"] in seen:
-                return False
+            m_st = "unverified"
             if model_filter:
                 m_st = _assess_model_validity(
                     str(item.get("validity") or ""),
@@ -2442,7 +2442,16 @@ class IstaKnowledgeBase:
                 )
                 if m_st == "mismatch":
                     return False
-            seen.add(item["doc_id"])
+                item = dict(item, model_match=m_st)
+            doc_k = item["doc_id"]
+            if doc_k in seen_idx:
+                prev_i = seen_idx[doc_k]
+                # Prefer a 'match' variant from a secondary source_db over an earlier 'unverified' variant (#738)
+                if m_st == "match" and merged[prev_i].get("model_match") != "match":
+                    merged[prev_i] = item
+                    return True
+                return False
+            seen_idx[doc_k] = len(merged)
             merged.append(item)
             return True
 
@@ -2453,8 +2462,12 @@ class IstaKnowledgeBase:
                 any_query_ok = True
                 for item in res.get("results") or []:
                     _accept_doc(item)
-            elif not first_query_error:
-                first_query_error = str(res.get("error") or "ISTA KB search failed")
+            else:
+                err_s = str(res.get("error") or "ISTA KB search failed")
+                if not first_query_error:
+                    first_query_error = err_s
+                if err_s not in partial_errors:
+                    partial_errors.append(err_s)
 
         # 1. Prioritize FEB / FKB fault description documents first
         missing_err = self._missing_xml_dbs_error(
@@ -2493,7 +2506,7 @@ class IstaKnowledgeBase:
                 "results": [],
             }
 
-        return {
+        out_fault: dict[str, Any] = {
             "ok": True,
             "fault_hex": stripped if len(norm) > 6 else norm,
             "fault_decimal": dec_str or None,
@@ -2501,6 +2514,10 @@ class IstaKnowledgeBase:
             "count": len(merged[:limit]),
             "results": merged[:limit],
         }
+        if partial_errors:
+            out_fault["partial"] = True
+            out_fault["partial_errors"] = partial_errors
+        return out_fault
 
     def decode_vin_offline(self, vin: str) -> dict[str, Any]:
         v = (vin or "").strip().upper()
@@ -2794,19 +2811,35 @@ class IstaKnowledgeBase:
             if "*" in comp:
                 all_suggested: set[str] = set()
                 matched_pins: list[dict[str, Any]] = []
-                for card in pinouts[: min(len(pinouts), 6)]:
-                    c_xml, _ = self._fetch_raw_document(card["doc_id"], source_db=str(card.get("source_db") or ""))
-                    if not c_xml:
-                        continue
-                    c_pins = [p for p in parse_pinout_table(c_xml) if _pin_matches_model(p, str(card.get("title") or ""))]
-                    filtered = [_strip_pin_internal(p) for p in c_pins if (p.get("connector") or "").upper() == comp]
-                    if filtered:
-                        matched_pins = filtered
-                        exact_connector_found = True
-                        break
-                    for p in c_pins:
-                        if p.get("connector"):
-                            all_suggested.add(str(p.get("connector") or "").upper())
+                scan_limit = max(6, lim)
+
+                def _scan_pib_cards_for_exact(cards: list[dict[str, Any]]) -> bool:
+                    nonlocal matched_pins, exact_connector_found
+                    for card in cards[: min(len(cards), scan_limit)]:
+                        c_xml, _ = self._fetch_raw_document(card["doc_id"], source_db=str(card.get("source_db") or ""))
+                        if not c_xml:
+                            continue
+                        c_pins = [p for p in parse_pinout_table(c_xml) if _pin_matches_model(p, str(card.get("title") or ""))]
+                        filtered = [_strip_pin_internal(p) for p in c_pins if (p.get("connector") or "").upper() == comp]
+                        if filtered:
+                            matched_pins = filtered
+                            exact_connector_found = True
+                            return True
+                        for p in c_pins:
+                            if p.get("connector"):
+                                all_suggested.add(str(p.get("connector") or "").upper())
+                    return False
+
+                found_exact = _scan_pib_cards_for_exact(pinouts)
+                # #746: If exact connector cards yielded 0 matching pins, fall back to base component ID cards
+                if not found_exact and base_comp != comp:
+                    seen_pib_ids = {str(c.get("doc_id") or "") for c in pinouts}
+                    fb_pibs = [
+                        c for c in _filter_relaxed_model(_comp_search(base_comp, info_type="PIB", mf=model_filter) or _comp_search(base_comp, info_type="PIB"))
+                        if str(c.get("doc_id") or "") not in seen_pib_ids
+                    ]
+                    if fb_pibs:
+                        found_exact = _scan_pib_cards_for_exact(fb_pibs)
                 if not matched_pins:
                     exact_connector_found = False
                     eff_pins = []
@@ -2815,18 +2848,23 @@ class IstaKnowledgeBase:
                     eff_pins = matched_pins
                 parsed_pinout_total = len(eff_pins)
                 parsed_pinout = eff_pins[:pin_cap]
-                parsed_pinout_truncated = parsed_pinout_total > len(parsed_pinout)
+                parsed_pinout_truncated = (parsed_pinout_total > len(parsed_pinout)) or (not found_exact and len(pinouts) > scan_limit)
             else:
-                top_xml, _ = self._fetch_raw_document(pinouts[0]["doc_id"], source_db=str(pinouts[0].get("source_db") or ""))
-                if top_xml:
+                # #747: Iterate across candidate PIB cards until one yields readable XML/pins (not just pinouts[0])
+                for card in pinouts[: min(len(pinouts), max(6, lim))]:
+                    top_xml, _ = self._fetch_raw_document(card["doc_id"], source_db=str(card.get("source_db") or ""))
+                    if not top_xml:
+                        continue
                     eff_pins = [
                         _strip_pin_internal(p)
                         for p in parse_pinout_table(top_xml)
-                        if _pin_matches_model(p, str(pinouts[0].get("title") or ""))
+                        if _pin_matches_model(p, str(card.get("title") or ""))
                     ]
-                    parsed_pinout_total = len(eff_pins)
-                    parsed_pinout = eff_pins[:pin_cap]
-                    parsed_pinout_truncated = parsed_pinout_total > len(parsed_pinout)
+                    if eff_pins:
+                        parsed_pinout_total = len(eff_pins)
+                        parsed_pinout = eff_pins[:pin_cap]
+                        parsed_pinout_truncated = parsed_pinout_total > len(parsed_pinout)
+                        break
 
         # 3. Installation locations (EBO across ENGB + OTHER)
         locations = _comp_search(comp, info_type="EBO", mf=model_filter)
