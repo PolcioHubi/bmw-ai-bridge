@@ -3091,13 +3091,14 @@ def create_server(
                                 fa_p.write_text(str(live["fa_xml"]), encoding="utf-8")
                                 manifest["files"]["fa_xml"] = str(fa_p)
                                 manifest["sha256"]["fa_xml"] = sha256_file(fa_p)
-                            if live.get("vcm_svt_xml"):
+                            if live.get("vcm_svt_xml") and (live.get("vcm_svt_ecus") or []):
                                 svt_vcm = out_dir / "SVT_vcm.xml"
                                 svt_vcm.write_text(str(live["vcm_svt_xml"]), encoding="utf-8")
                                 manifest["files"]["svt_vcm_xml"] = str(svt_vcm)
                                 manifest["sha256"]["svt_vcm_xml"] = sha256_file(svt_vcm)
                             ecu_svt_direct = live.get("ecu_svt_xml")
-                            ecu_svt_raw = ecu_svt_direct or live.get("vcm_svt_xml")
+                            vcm_svt_usable = live.get("vcm_svt_xml") if (live.get("vcm_svt_ecus") or []) else None
+                            ecu_svt_raw = ecu_svt_direct or vcm_svt_usable
                             svt_ist_source = "ecu_direct" if ecu_svt_direct else ("vcm_fallback" if ecu_svt_raw else "")
                             if ecu_svt_raw and (("svt_ist_xml" not in manifest["files"]) or eff_inc_ncds):
                                 svt_ist = out_dir / "SVT_ist.xml"
