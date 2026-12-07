@@ -13,7 +13,7 @@ Podłącz **Claude Desktop, Cursor, Codex, Antigravity** lub dowolnego klienta *
 [![Java](https://img.shields.io/badge/Worker%20PSdZ-Java%2011-ED8B00?style=flat-square&logo=openjdk&logoColor=white)](#architektura)
 [![.NET](https://img.shields.io/badge/Worker%20ISTA-.NET%204.8.1%20x64-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#architektura)
 [![MCP Tools](https://img.shields.io/badge/MCP-40%20Narzędzi%20%7C%2010%20Zasobów%20%7C%206%20Promptów-10B981?style=flat-square)](#macierz-funkcji)
-[![Tests](https://img.shields.io/badge/Testy%20automatyczne-75%2F75%20OK-22C55E?style=flat-square)](#szybka-instalacja-1-komenda)
+[![Tests](https://img.shields.io/badge/Testy%20automatyczne-76%2F76%20OK-22C55E?style=flat-square)](#szybka-instalacja-1-komenda)
 [![Live HIL](https://img.shields.io/badge/Testowane%20na%20żywym%20aucie-BMW%20F48%20(ENET)-0EA5E9?style=flat-square)](#macierz-funkcji)
 [![UI Cockpit](https://img.shields.io/badge/Web%20UI-Zero--Write%20(PL%20%2F%20EN)-6366F1?style=flat-square)](#kokpit-web-ui-zero-write)
 [![License](https://img.shields.io/badge/Licencja-PolyForm%20Noncommercial%201.0.0-F59E0B?style=flat-square)](LICENSE)
@@ -26,7 +26,7 @@ Podłącz **Claude Desktop, Cursor, Codex, Antigravity** lub dowolnego klienta *
 
 > [!TIP]
 > **Przetestowane na żywym samochodzie (BMW F48 X1 xDrive28i — ENET / BN2020):**
-> Projekt został już sprawdzony na żywym BMW F48 w pełnym zakresie **diagnostyki, live telemetrii, E-Sys/PSdZ VCM/SVT/NCD, Golden Backupu, planów ISTA KB, patchowania/podpisywania FDL i blokad SafetyGate** (**75/75** testów automatycznych na zielono):
+> Projekt został już sprawdzony na żywym BMW F48 w pełnym zakresie **diagnostyki, live telemetrii, E-Sys/PSdZ VCM/SVT/NCD, Golden Backupu, planów ISTA KB, patchowania/podpisywania FDL i blokad SafetyGate** (**76/76** testów automatycznych na zielono):
 > - **Zweryfikowane na żywym aucie:** `bridge_doctor`, `vehicle_discover_enet`, `vehicle_connect`, `ista_vin_decode`, `vehicle_health_report` (`19/19` ECU `complete`), `ediabas_live_telemetry` (wszystkie 5 presetów — `54/54` odczytów OK), `vehicle_pre_purchase_audit`, `esys_read_vcm` (Java 11 PSdZ — VIN, I-Step, FA, SVT `20/20` ECU), `vehicle_snapshot_backup` (`full_backup=True`, zweryfikowane SHA-256 **22× `.ncd`** + FA/SVT/FP/FSC/I-Step/DTC), `esys_cafd_inspect_search` (`inspect` + `ncd_to_fdl`), `esys_fdl_patch_ncd` (CPS + podpisywanie BTLD), `esys_coding_plan_diff`, `esys_svt_tal_calculate`, `esys_coding_execute` (`dry_run=True` + blokada SafetyGate `< 12.2 V`), `ista_calculate_test_plan` oraz Kokpit Web UI Zero-Write.
 > - **Kolejny krok:** Pierwszy zapis kodowania na żywo (`esys_coding_execute(dry_run=False)`) z podłączonym prostownikiem/zasilaczem. Jeśli na innych seriach/ECU coś zachowa się dziwnie — śmiało [załóż Issue na GitHubie](https://github.com/PolcioHubi/bmw-ai-bridge/issues) i wrzuć logi!
 
@@ -71,7 +71,7 @@ Podłącz **Claude Desktop, Cursor, Codex, Antigravity** lub dowolnego klienta *
 | ✅ | **Offline Inspektor Tool32 BEST/2** | Podgląd 1 433 plików `.prg` i 433 `.grp` (joby, argumenty, wyniki, tabele) bez podpinania auta (`ediabas_sgbd_catalog`, `ediabas_sgbd_inspect_deep`) |
 | ✅ | **Telemetria Live, Raport Zdrowia i Audyt Przedzakupowy** | Telemetria multi-ECU, pełny raport zdrowia oraz audyt przedzakupowy (liczniki flash, przebieg, ACSM EDR, akumulator) (`ediabas_live_telemetry`, `vehicle_health_report`, `vehicle_pre_purchase_audit`) |
 | ✅ | **Kokpit Web UI Zero-Write (PL / EN)** | Lokalny panel `127.0.0.1:8765`, topologia ECU, przeglądarka SVG i wskaźniki (`bmw_ai_bridge.cli ui`) |
-| ⏳ | **Testy na żywym aucie (ENET / D-CAN)** | Testy automatyczne 73/73 OK; weryfikacja na realnym samochodzie w najbliższych dniach |
+| ✅ | **Testy na żywym aucie (ENET — Odczyt / Telemetria / Backup)** | Zweryfikowane na żywo na BMW F48 (19/19 ECU, 54/54 odczyty telemetrii, backup 22× NCD); testy automatyczne 76/76 OK |
 | ☐ | **Refaktor struktury na foldery** | Rozbicie dużych plików `server.py` i `EsysPsdzWorker.java` zaraz po testach na aucie |
 
 ---
@@ -138,6 +138,14 @@ Każda operacja zapisująca cokolwiek do auta przechodzi przez niezależne warst
 
 > **W repozytorium nie ma żadnych własnościowych plików BMW.** Musisz mieć własne lokalne instalacje E-Sys, PSdZData, ISTA+ i EDIABAS.
 
+### Inne wersje ISTA+ / E-Sys (Chcesz wsparcie dla swojej wersji?)
+
+Ponieważ `setup.ps1` kompiluje oba workery lokalnie przeciwko plikom zainstalowanym u Ciebie:
+- **Duża szansa, że zadziała od razu:** 64-bitowa **ISTA+ 4.35–4.6x+** (z `Ediabas\BIN\api64.dll`) oraz 64-bitowy **E-Sys 23.x–25.x+** (Java 11+).
+- **Starsze wersje** (np. 32-bitowa ISTA < 4.32 albo starszy E-Sys 3.27–3.40 / 22.x bez nowszych klas PSdZ API jak `SecureDiagnostics` / `SecureCoding` / `SFA`) mogą nie przejść kompilacji `javac` lub różnić się w `TestAutomation.exe`.
+
+Masz inną wersję i trafiłeś na błąd? **[Otwórz zgłoszenie Version Support](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new?template=version_support.md)** i wklej log błędu z `.\setup.ps1` / `doctor` oraz tekstowy raport metadanych z szablonu (`compat_report.txt` — same nazwy klas i sygnatury metod). **Nie wrzucaj żadnych własnościowych plików BMW (`.jar`, `.dll`, `.exe`, `.sqlite`)** — czyste logi i sygnatury z `javap` w zupełności wystarczą, żeby dopisać wsparcie dla Twojej wersji.
+
 ---
 
 ## Szybka instalacja (1 komenda)
@@ -162,7 +170,7 @@ Skrypt `setup.ps1` automatycznie wykrywa ścieżki BMW, tworzy `.venv`, kompiluj
 # Uruchomienie Kokpitu Web UI Zero-Write (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Instalacja opcjonalnych zależności dev/test i pełna suita testów automatycznych (73 testy)
+# Instalacja opcjonalnych zależności dev/test i pełna suita testów automatycznych (76 testów)
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
