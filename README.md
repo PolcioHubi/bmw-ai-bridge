@@ -153,7 +153,7 @@ Running another version and hit an error? **[Open a Version Support Issue](https
 ```powershell
 git clone https://github.com/PolcioHubi/bmw-ai-bridge.git
 cd bmw-ai-bridge
-.\setup.ps1
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
 `setup.ps1` automatically detects your BMW installations, creates `.venv`, compiles both native workers (`BmwIstaBridge.exe` + `EsysPsdzWorker.class`), generates `config/bridge.toml`, runs `bridge doctor`, and prints a ready-to-paste MCP JSON snippet for **Claude Desktop, Cursor, Antigravity, or Codex**.

@@ -153,7 +153,7 @@ Masz inną wersję i trafiłeś na błąd? **[Otwórz zgłoszenie Version Suppor
 ```powershell
 git clone https://github.com/PolcioHubi/bmw-ai-bridge.git
 cd bmw-ai-bridge
-.\setup.ps1
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
 Skrypt `setup.ps1` automatycznie wykrywa ścieżki BMW, tworzy `.venv`, kompiluje oba workery natywne (`BmwIstaBridge.exe` + `EsysPsdzWorker.class`), generuje `config/bridge.toml`, uruchamia `bridge doctor` i wyświetla gotowy fragment JSON do wklejenia do **Claude Desktop, Cursor, Antigravity lub Codex**.

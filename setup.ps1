@@ -56,8 +56,8 @@ function Assert-SafeToken([string]$Name, [string]$Value, [string]$Pattern) {
 }
 
 $AllowedInterfaces = @(
-    "ENET", "ETHERNET", "ICOM", "ICOM_ENET", "ICOM_DIRECT", "ICOM_DOIP",
-    "ICOM_VCPI", "ICOM_DCAN", "DCAN", "K+DCAN", "KDCAN", "STD:OBD", "OBD", "OMITEC"
+    "ENET", "ETHERNET", "DOIP", "ICOM", "ICOM_ENET", "ICOM_DIRECT", "ICOM_P", "ICOM_DOIP",
+    "ICOM_VCPI", "ICOM_DCAN", "ICOM_D", "DCAN", "K+DCAN", "KDCAN", "STD:OBD", "OBD", "OMITEC"
 )
 $Interface = $Interface.Trim().ToUpperInvariant()
 if ($AllowedInterfaces -notcontains $Interface) {
@@ -194,12 +194,34 @@ Write-Ok "Java JRE:   $JavaHome"
 
 # 2. Python virtual environment + package install
 Write-Step "2/5 Setting up Python environment..."
+function Find-SystemPython {
+    $cands = @(Get-Command python -All -ErrorAction SilentlyContinue | Where-Object {
+        $_.Source -and ($_.Source -notmatch '\\WindowsApps\\python\.exe$')
+    } | ForEach-Object { $_.Source })
+    foreach ($cand in $cands) {
+        try {
+            $ver = & $cand -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{int(sys.maxsize > 2**32)}')" 2>$null
+            if ($ver -match '^(\d+)\.(\d+)\.1$' -and ([int]$matches[1] -gt 3 -or ([int]$matches[1] -eq 3 -and [int]$matches[2] -ge 11))) {
+                return $cand
+            }
+        } catch { }
+    }
+    $pyLauncher = (Get-Command py -ErrorAction SilentlyContinue).Source
+    if ($pyLauncher) {
+        try {
+            $pyPath = (& $pyLauncher -3 -c "import sys; print(sys.executable if (sys.version_info >= (3,11) and sys.maxsize > 2**32) else '')" 2>$null).Trim()
+            if ($pyPath -and (Test-Path -LiteralPath $pyPath)) { return $pyPath }
+        } catch { }
+    }
+    return ""
+}
+
 $PythonExe = ""
 if (-not $SkipVenv) {
     $venvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
     if (-not (Test-Path $venvPython)) {
-        $sysPy = (Get-Command python -ErrorAction SilentlyContinue).Source
-        if (-not $sysPy) { throw "Python 3.11+ not found in PATH. Install Python 3.11+ (64-bit) first." }
+        $sysPy = Find-SystemPython
+        if (-not $sysPy) { throw "Python 3.11+ (64-bit) not found in PATH (ignoring Windows Store stub). Install Python 3.11+ 64-bit from python.org first." }
         & $sysPy -m venv (Join-Path $RepoRoot ".venv")
         if ($LASTEXITCODE -ne 0) { throw "Failed to create .venv" }
     }
@@ -209,8 +231,8 @@ if (-not $SkipVenv) {
     if ($LASTEXITCODE -ne 0) { throw "pip install -e . failed" }
     Write-Ok "Installed bmw-ai-bridge into .venv ($PythonExe)"
 } else {
-    $PythonExe = (Get-Command python -ErrorAction SilentlyContinue).Source
-    if (-not $PythonExe) { throw "Python 3.11+ not found in PATH." }
+    $PythonExe = Find-SystemPython
+    if (-not $PythonExe) { throw "Python 3.11+ (64-bit) not found in PATH." }
     Write-Ok "Using existing Python ($PythonExe)"
 }
 
@@ -219,18 +241,16 @@ if (-not $SkipBuild) {
     Write-Step "3/5 Building native C# (.NET 4.8.1 x64) and Java 11 (PSdZ) workers..."
 
     $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source
+    $istaBinDir = if ($BuildIstaHome) { Join-Path $BuildIstaHome "TesterGUI\bin\Release" } else { "" }
+    $istaSqliteDll = if ($istaBinDir) { Join-Path $istaBinDir "System.Data.SQLite.dll" } else { "" }
     if (-not $dotnet) {
         Write-Warn "dotnet SDK not found in PATH — skipping C# worker build. Install .NET SDK + .NET Framework 4.8.1 Developer Pack."
+    } elseif (-not $istaSqliteDll -or -not (Test-Path -LiteralPath $istaSqliteDll -PathType Leaf)) {
+        Write-Warn "ISTA+ TesterGUI\bin\Release\System.Data.SQLite.dll not found under '$BuildIstaHome' — skipping C# ISTA/EDIABAS worker build (E-Sys/PSdZ features still work)."
     } else {
         $csproj = Join-Path $RepoRoot "workers\ista-dotnet\BmwIstaBridge.csproj"
-        $dotnetArgs = @("build", $csproj, "-c", "Release", "-p:Platform=x64")
-        if ($BuildIstaHome) {
-            $istaBinDir = Join-Path $BuildIstaHome "TesterGUI\bin\Release"
-            if (Test-Path -LiteralPath $istaBinDir) {
-                $escapedIstaBinDir = $istaBinDir -replace ';', '%3B'
-                $dotnetArgs += "-p:IstaBinDir=$escapedIstaBinDir"
-            }
-        }
+        $escapedIstaBinDir = $istaBinDir -replace ';', '%3B'
+        $dotnetArgs = @("build", $csproj, "-c", "Release", "-p:Platform=x64", "-p:IstaBinDir=$escapedIstaBinDir")
         & $dotnet @dotnetArgs
         if ($LASTEXITCODE -ne 0) { throw "C# worker build failed (exit $LASTEXITCODE)." }
         Write-Ok "Built BmwIstaBridge.exe (.NET 4.8.1 x64)"
@@ -269,6 +289,7 @@ if (-not $SkipBuild) {
         $srcEsc = ($javaSrc -replace '\\', '\\') -replace '"', '\"'
         $argLines = @(
             "--release", "11",
+            "-proc:none",
             "-encoding", "UTF-8",
             "-cp", "`"$cpEsc`"",
             "-d", "`"$outEsc`"",
@@ -350,20 +371,22 @@ programming_use_case = ""
 Write-Step "5/5 Running bridge doctor..."
 & $PythonExe -X utf8 -m bmw_ai_bridge.cli --config $cfgPath doctor
 $doctorRc = $LASTEXITCODE
-if ($doctorRc -ne 0) {
-    Write-Host "`n[ERROR] bridge doctor failed with exit code $doctorRc." -ForegroundColor Red
-    Write-Host "Fix the reported environment/config issues above and re-run .\setup.ps1." -ForegroundColor Yellow
-    exit $doctorRc
-}
 
 $pyJson = Escape-Toml $PythonExe
 $cwdJson = Escape-Toml $RepoRoot
 $cfgJson = Escape-Toml $cfgPath
 
-Write-Host "`n============================================================" -ForegroundColor Green
-Write-Host "  Setup complete! Paste this into your MCP client config:" -ForegroundColor Green
-Write-Host "  (Claude Desktop / Cursor / Antigravity / Codex)" -ForegroundColor Green
-Write-Host "============================================================" -ForegroundColor Green
+if ($doctorRc -eq 0) {
+    Write-Host "`n============================================================" -ForegroundColor Green
+    Write-Host "  Setup complete! Paste this into your MCP client config:" -ForegroundColor Green
+    Write-Host "  (Claude Desktop / Cursor / Antigravity / Codex)" -ForegroundColor Green
+    Write-Host "============================================================" -ForegroundColor Green
+} else {
+    Write-Host "`n============================================================" -ForegroundColor Yellow
+    Write-Host "  Partial setup (bridge doctor reported missing components)." -ForegroundColor Yellow
+    Write-Host "  You can still paste this MCP config for installed modules:" -ForegroundColor Yellow
+    Write-Host "============================================================" -ForegroundColor Yellow
+}
 Write-Host @"
 {
   "mcpServers": {
@@ -378,3 +401,8 @@ Write-Host @"
 
 Write-Host "`nOptional Zero-Write Web UI Cockpit (127.0.0.1:8765):" -ForegroundColor Cyan
 Write-Host "  `"$PythonExe`" -X utf8 -m bmw_ai_bridge.cli ui" -ForegroundColor White
+
+if ($doctorRc -ne 0) {
+    Write-Host "`n[WARN] bridge doctor exited with code $doctorRc — review the checks above and re-run setup.ps1 if you want full ISTA + E-Sys readiness." -ForegroundColor Yellow
+    exit $doctorRc
+}
