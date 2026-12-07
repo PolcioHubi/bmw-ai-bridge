@@ -549,7 +549,6 @@ F48_TELEMETRY_PRESETS: dict[str, dict[str, Any]] = {
         "description": "12V Battery, IBS SoC/SoH/temp, KL30 terminal voltage, energy mode & pre-damage history",
         "items": [
             {"label": "ibs_live", "sgbd": "dme_bx8", "job": "STATUS_MESSWERTE_IBS", "args": ""},
-            {"label": "ibs_recharge_info", "sgbd": "dme_bx8", "job": "STATUS_AEP_I12_ZYKLISCHES_NACHLADEN_INFO", "args": ""},
             {"label": "bdc_kl30_l1", "sgbd": "bdc", "job": "STATUS_LESEN", "args": "ARG;SPANNUNG_KLEMME_30L1"},
             {"label": "bdc_terminals", "sgbd": "bdc", "job": "STATUS_LESEN", "args": "ARG;SPANNUNG_KLEMMEN"},
             {"label": "bdc_energy_mode", "sgbd": "bdc", "job": "STATUS_ENERGIESPARMODE", "args": ""},

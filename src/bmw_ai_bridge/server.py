@@ -3237,6 +3237,18 @@ def create_server(
                 try:
                     bkp_arch = _infer_vehicle_architecture(vin_hint=vin_clean, ctx_prev=_fresh_vehicle_ctx(arbiter, vin_clean)) or "BN2020"
                     dtc_targets = list(UNIVERSAL_SCAN_GROUPS.get(bkp_arch, UNIVERSAL_SCAN_GROUPS["BN2020"]))
+                    if is_valid_vin(vin_clean) and bkp_arch not in ("BN2000_E_SERIES", "MOTORRAD"):
+                        tci_bkp = (ista_kb.decode_vin_offline(vin_clean).get("type_code_info") or {})
+                        eng_bkp = str(tci_bkp.get("engine") or "").upper()
+                        mdl_bkp = str(tci_bkp.get("model") or "").lower()
+                        if (
+                            eng_bkp.startswith(("B37", "B38", "B46", "B47", "B48", "B57", "B58", "N20", "N26", "N47", "N55", "N57"))
+                            and not any(tok in mdl_bkp for tok in ("edrive", "phev", "hybrid", "25e", "30e", "40e", "45e", "50e", "electric"))
+                        ):
+                            dtc_targets = [
+                                t for t in dtc_targets
+                                if t.lower() not in ("g_motor2", "g_eme", "g_eme2", "g_sme", "g_ccu", "g_kle")
+                            ]
                     dtc_scanner = orch.make_scanner(owner="ediabas", vin_hint=vin_clean)
 
                     def _scan_dtc_with_vin_check() -> Any:
