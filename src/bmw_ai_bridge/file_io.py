@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import threading
 import time
 import uuid
@@ -82,7 +83,14 @@ def atomic_write_file(
                 )
         if validate_fn is not None:
             validate_fn(tmp_path)
-        os.replace(tmp_path, target_path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target_path)
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     finally:
         if tmp_path.exists():
             try:
@@ -130,6 +138,12 @@ def atomic_write_xml(
     )
 
 
+_WIN_RESERVED_DEVICE_RE = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3])$",
+    re.IGNORECASE,
+)
+
+
 def resolve_safe_child_path(
     base_dir: Path,
     raw_filename: str,
@@ -137,9 +151,13 @@ def resolve_safe_child_path(
     ensure_dir: bool = False,
     label: str = "file",
 ) -> Path:
-    """Validates a plain filename (no traversal, separators, drive letters, ADS, or NUL) directly inside `base_dir`."""
+    """Validates a plain filename (no traversal, separators, drive letters, ADS, control chars, or Windows reserved names) directly inside `base_dir`."""
     raw = (raw_filename or "").strip()
-    if not raw or any(sep in raw for sep in ("/", "\\", ":", "..")) or "\x00" in raw:
+    if (
+        not raw
+        or any(sep in raw for sep in ("/", "\\", ":", "..", "\x00", "\r", "\n"))
+        or _WIN_RESERVED_DEVICE_RE.fullmatch(raw.split(".", 1)[0].strip())
+    ):
         raise ValueError(
             f"Invalid {label} filename '{raw_filename}': provide a plain filename, not a path."
         )

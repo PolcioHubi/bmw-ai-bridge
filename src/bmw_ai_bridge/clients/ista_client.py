@@ -842,6 +842,13 @@ class IstaDotNetClient(BusGuardMixin):
                             pid=worker_pid,
                             process_left_running=still_alive,
                         )
+                    if cmd in ("ista_test_automation", "ediabas_job", "ediabas_init", "ista_run_ta", "ista_run_abl") and proc.poll() is None:
+                        return make_unknown_state_result(
+                            f"BmwIstaBridge pipe failed during live '{cmd}': {e} and worker (pid={worker_pid}) survived kill; bus latched UNKNOWN.",
+                            process_name="BmwIstaBridge.exe",
+                            pid=worker_pid,
+                            process_left_running=True,
+                        )
                     if attempt == 0 and is_idempotent:
                         continue
                     raise RuntimeError(f"BmwIstaBridge pipe failed during '{cmd}': {e}") from e
@@ -928,6 +935,13 @@ class IstaDotNetClient(BusGuardMixin):
                                     process_name="BmwIstaBridge.exe",
                                     pid=worker_pid,
                                     process_left_running=still_alive,
+                                )
+                            if cmd in ("ista_test_automation", "ediabas_job", "ediabas_init", "ista_run_ta", "ista_run_abl") and proc.poll() is None:
+                                return make_unknown_state_result(
+                                    f"BmwIstaBridge EOF during live '{cmd}' and worker (pid={worker_pid}) survived kill; bus latched UNKNOWN. stderr={err_tail[-500:]}",
+                                    process_name="BmwIstaBridge.exe",
+                                    pid=worker_pid,
+                                    process_left_running=True,
                                 )
                             if attempt == 0 and is_idempotent:
                                 last_err = RuntimeError(f"BmwIstaBridge EOF during '{cmd}'. stderr={err_tail[-800:]}")

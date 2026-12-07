@@ -332,6 +332,13 @@ class EsysJavaWorkerClient(BusGuardMixin):
                             "process_name": "java.exe",
                             "error": f"EsysPsdzWorker pipe failed during mutating '{cmd}': {e}. Execution state is UNKNOWN.",
                         }
+                    if is_live_cmd and proc.poll() is None:
+                        return make_unknown_state_result(
+                            f"EsysPsdzWorker pipe failed during live '{cmd}': {e} and JVM (pid={worker_pid}) survived kill; bus latched UNKNOWN.",
+                            process_name="java.exe",
+                            pid=worker_pid,
+                            process_left_running=True,
+                        )
                     if attempt == 0 and not is_live_cmd:
                         continue
                     raise RuntimeError(f"EsysPsdzWorker pipe failed during '{cmd}': {e}") from e
@@ -401,8 +408,6 @@ class EsysJavaWorkerClient(BusGuardMixin):
                             err_tail = _read_log_tail(self._stderr_log_path, 2048)
                             still_alive = proc.poll() is None
                             self._cleanup_handles(kill_if_alive=not mutating)
-                            if not mutating and unmatched_err is not None:
-                                return unmatched_err
                             if mutating:
                                 return {
                                     "ok": False,
@@ -413,6 +418,15 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                     "process_name": "java.exe",
                                     "error": f"EsysPsdzWorker EOF during mutating '{cmd}'. Execution state is UNKNOWN. stderr={err_tail[-500:]}",
                                 }
+                            if is_live_cmd and proc.poll() is None:
+                                return make_unknown_state_result(
+                                    f"EsysPsdzWorker EOF during live '{cmd}' and JVM (pid={worker_pid}) survived kill; bus latched UNKNOWN. stderr={err_tail[-500:]}",
+                                    process_name="java.exe",
+                                    pid=worker_pid,
+                                    process_left_running=True,
+                                )
+                            if unmatched_err is not None:
+                                return unmatched_err
                             if attempt == 0 and not is_live_cmd:
                                 last_err = RuntimeError(f"EsysPsdzWorker EOF during '{cmd}'. stderr={err_tail[-800:]}")
                                 break  # retry once for offline commands
@@ -439,7 +453,34 @@ class EsysJavaWorkerClient(BusGuardMixin):
                             continue
                 except BaseException as exc:
                     if not isinstance(exc, (TimeoutError, RuntimeError)):
+                        if mutating and self._on_unresolved_hook is not None:
+                            self._on_unresolved_hook(
+                                cmd,
+                                dict(params or {}),
+                                make_unknown_state_result(
+                                    f"Interrupted during mutating PSdZ Java command '{cmd}' ({type(exc).__name__}: {exc})",
+                                    process_name="java.exe",
+                                    pid=worker_pid,
+                                    process_left_running=True,
+                                ),
+                            )
                         self._cleanup_handles(kill_if_alive=not mutating)
+                        if (
+                            not mutating
+                            and is_live_cmd
+                            and proc.poll() is None
+                            and self._on_unresolved_hook is not None
+                        ):
+                            self._on_unresolved_hook(
+                                cmd,
+                                dict(params or {}),
+                                make_unknown_state_result(
+                                    f"Interrupted during live PSdZ Java command '{cmd}' and JVM survived kill ({type(exc).__name__}: {exc})",
+                                    process_name="java.exe",
+                                    pid=worker_pid,
+                                    process_left_running=True,
+                                ),
+                            )
                     raise
             raise RuntimeError(f"EsysPsdzWorker failed during '{cmd}': {last_err}")
 

@@ -229,7 +229,7 @@ def register_resources_and_prompts(
             "1. Create verified Golden Backup with `vehicle_snapshot_backup(vin=..., include_ncds=True)`.\n"
             "2. Edit FA offline with `esys_fa_edit` (PSdZ validates FA + decodes English/German SALAPA changes).\n"
             "3. Preview EVERY resulting FDL change on each target ECU with `esys_coding_plan_diff` BEFORE touching the car!\n"
-            "4. Write FA to VCM Master + Backup via `esys_fa_edit(write_to_vcm=True, write_backup_too=True)` (dry-run -> confirm_plan_hash -> execute).\n"
+            "4. Write FA to VCM Master + Backup via `esys_fa_edit(write_to_vcm=True, write_backup_too=True, confirm_vehicle_stationary_pn_brake=True)` (security_lifecycle risk: requires stabilized PSU >= 13.2 V and fresh `vehicle_connect` <= 10 s; dry-run -> confirm_plan_hash -> execute).\n"
             "5. VO-code each target ECU individually via `esys_coding_execute(coding_type='fa', confirm_vehicle_stationary_pn_brake=True)` (dry-run -> confirm_plan_hash -> live) — NEVER code `0x12`/`0x13` DME unless explicitly authorized.\n"
             "6. Clear transient faults and re-scan with `ista_vehicle_test`."
         )

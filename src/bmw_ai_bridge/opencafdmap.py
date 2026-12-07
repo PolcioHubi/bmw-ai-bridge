@@ -116,6 +116,38 @@ def version_matches_spec(caf_version: tuple[int, int, int] | None, spec: str) ->
     return False
 
 
+def _parse_version_ranges(spec: str) -> list[tuple[int, int]]:
+    """Parses OpenCAFDMap version spec tokens into inclusive (lo, hi) integer main-version intervals."""
+    ranges: list[tuple[int, int]] = []
+    for tok in (spec or "").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok.startswith("-") and tok[1:].isdigit():
+            ranges.append((0, int(tok[1:])))
+        elif tok.endswith("-") and tok[:-1].isdigit():
+            ranges.append((int(tok[:-1]), 999999))
+        elif "-" in tok:
+            lo_s, hi_s = tok.split("-", 1)
+            if lo_s.isdigit() and hi_s.isdigit():
+                ranges.append((int(lo_s), int(hi_s)))
+        elif tok.isdigit():
+            v = int(tok)
+            ranges.append((v, v))
+    return ranges
+
+
+def version_specs_overlap(spec_a: str, spec_b: str) -> bool:
+    """Returns True if two OpenCAFDMap version specs overlap (empty spec means all versions)."""
+    if not (spec_a or "").strip() or not (spec_b or "").strip():
+        return True
+    ra = _parse_version_ranges(spec_a)
+    rb = _parse_version_ranges(spec_b)
+    if not ra or not rb:
+        return False
+    return any(lo_a <= hi_b and lo_b <= hi_a for lo_a, hi_a in ra for lo_b, hi_b in rb)
+
+
 def _sanitize_tsv_cell(val: Any) -> str:
     return re.sub(r"[\t\r\n]+", " ", str(val or "")).strip()
 
@@ -433,6 +465,7 @@ class _CafdTable:
         mask_bin: str,
         value_hex: str,
         caf_version: tuple[int, int, int] | None = None,
+        versions_spec: str = "",
     ) -> NameHit | None:
         """Checks whether an official/verified non-local source already names this exact group/function/value."""
         a = norm_did_addr(addr)
@@ -449,10 +482,9 @@ class _CafdTable:
             )
             if hit is not None:
                 return hit
-            if caf_version is None:
-                for vk, _vspec, vhit in self.ver_comm_groups:
-                    if vk == a:
-                        return vhit
+            for vk, vspec, vhit in self.ver_comm_groups:
+                if vk == a and (caf_version is None or not versions_spec or version_specs_overlap(versions_spec, vspec)):
+                    return vhit
             if not lhash:
                 for bgk, bname in self.bmw_groups.items():
                     if bgk[0] == a:
@@ -476,10 +508,9 @@ class _CafdTable:
             )
             if hit is not None:
                 return hit
-            if caf_version is None:
-                for vfk, _vspec, vhit in self.ver_comm_funcs:
-                    if vfk == fkey:
-                        return vhit
+            for vfk, vspec, vhit in self.ver_comm_funcs:
+                if vfk == fkey and (caf_version is None or not versions_spec or version_specs_overlap(versions_spec, vspec)):
+                    return vhit
             if not lhash:
                 for bfk, bname in self.bmw_funcs.items():
                     if bfk[0] == a and bfk[2] == st and bfk[3] == en and bfk[4] == mk:
@@ -498,10 +529,9 @@ class _CafdTable:
         )
         if hit is not None:
             return hit
-        if caf_version is None:
-            for vvk, _vspec, vhit in self.ver_comm_vals:
-                if vvk == vkey:
-                    return vhit
+        for vvk, vspec, vhit in self.ver_comm_vals:
+            if vvk == vkey and (caf_version is None or not versions_spec or version_specs_overlap(versions_spec, vspec)):
+                return vhit
         if not lhash:
             for bvk, bname in self.bmw_vals.items():
                 if bvk[0] == a and bvk[2] == st and bvk[3] == en and bvk[4] == mk and bvk[5] == vh_norm:
@@ -934,12 +964,13 @@ class OpenCafdMapStore:
         if not text:
             return {}
         found: dict[str, str] = {}
-        for m in _RULE_SA_RE.finditer(text):
-            code = m.group(1).upper()
-            if code not in found:
-                info = self._sa_codes.get(code)
-                if info and info.get("title"):
-                    found[f"SA{code}"] = info["title"]
+        with self._lock:
+            for m in _RULE_SA_RE.finditer(text):
+                code = m.group(1).upper()
+                if code not in found:
+                    info = self._sa_codes.get(code)
+                    if info and info.get("title"):
+                        found[f"SA{code}"] = info["title"]
         return found
 
     # ------------------------------------------------------------------
@@ -1497,7 +1528,14 @@ class OpenCafdMapStore:
                 # Protect verified official OpenCAFDMap names from accidental overwrite
                 if existing_tbl is not None and name and not force_override_verified:
                     off_hit = existing_tbl.resolve_official_verified(
-                        addr, lhash_by_addr.get(addr, ""), st_v, en_v, mk_v, vh_s, caf_version=caf_ver
+                        addr,
+                        lhash_by_addr.get(addr, ""),
+                        st_v,
+                        en_v,
+                        mk_v,
+                        vh_s,
+                        caf_version=(None if not versions else caf_ver),
+                        versions_spec=versions,
                     )
                     if off_hit is not None:
                         skipped_conflicts.append({
@@ -2000,8 +2038,19 @@ class OpenCafdMapStore:
                     )
                     resolved_out.append(p)
                     continue
-                mk_v = norm_mask_bin(p_mask_arg, p.get("mask_bin"))
-                matched_rec = by_coord.get((req_did, st_v, en_v, mk_v))
+                if p_mask_arg or p.get("mask_bin"):
+                    mk_v = norm_mask_bin(p_mask_arg, p.get("mask_bin"))
+                    matched_rec = by_coord.get((req_did, st_v, en_v, mk_v))
+                else:
+                    coord_matches = [
+                        rec for (cdid, cst, cen, _cmk), rec in by_coord.items()
+                        if cdid == req_did and cst == st_v and cen == en_v
+                    ]
+                    if len(coord_matches) == 1:
+                        matched_rec = coord_matches[0]
+                    else:
+                        mk_v = norm_mask_bin(p_mask_arg, p.get("mask_bin"))
+                        matched_rec = by_coord.get((req_did, st_v, en_v, mk_v))
 
             # 2. Resolve symbolic option_name -> value_hex when value_hex is missing
             if req_opt and not has_val_hex:

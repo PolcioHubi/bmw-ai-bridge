@@ -364,7 +364,10 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     # 7. Dynamic Disk Space across all configured drives
     drives: dict[str, float] = {}
     for p in (cfg.paths.esys_home, cfg.paths.psdz_home, cfg.paths.ista_home, cfg.paths.data_dir):
-        anchor = p.resolve().anchor or "C:\\"
+        try:
+            anchor = p.resolve().anchor or "C:\\"
+        except OSError:
+            anchor = p.anchor or "C:\\"
         if anchor not in drives and Path(anchor).exists():
             try:
                 drives[anchor] = round(shutil.disk_usage(anchor).free / (1024**3), 2)

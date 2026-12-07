@@ -100,7 +100,7 @@ namespace BmwIstaBridge
         private static readonly HashSet<string> DmeSgbdExact = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "g_motor", "g_motor2", "g_re_dme", "d_motor", "d_motor2", "d_0012", "d_0013",
-            "g_mrmot", "d_mrmot", "d_mrma22", "d_mrma24", "x_ae",
+            "g_mrmot", "d_mrmot", "d_mrma22", "d_mrma24", "x_ae", "x_zes",
             "dme_bx8", "dme8ff_r", "dme8ff_l", "dme861h", "dme840h", "dme841h"
         };
 
@@ -108,7 +108,8 @@ namespace BmwIstaBridge
         {
             "f01", "f01bn2k", "g_fxx", "d_exx", "e60", "e65", "e70", "e81", "e87", "e89x", "e90", "r56",
             "rr1", "rr1_2020", "x_k001", "x_ks01", "x_x001",
-            "g_obd", "obd", "obdoneds", "obdonuds"
+            "g_obd", "obd", "obdoneds", "obdonuds",
+            "security", "01swt", "00swtkwp"
         };
 
         private static readonly HashSet<string> SafeDmeMaintenanceJobs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)

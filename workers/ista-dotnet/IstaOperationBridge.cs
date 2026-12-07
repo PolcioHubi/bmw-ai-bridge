@@ -654,7 +654,7 @@ namespace BmwIstaBridge
             List<object> extraActions = null,
             string ablName = "",
             List<Dictionary<string, object>> interactionResponses = null,
-            bool defaultResponse = true)
+            bool defaultResponse = false)
         {
             string wf = string.IsNullOrWhiteSpace(workflow) ? "vin_ident_and_test" : workflow.Trim().ToLowerInvariant();
             string cleanVin = (vin ?? "").Trim().ToUpperInvariant();
@@ -737,15 +737,17 @@ namespace BmwIstaBridge
                     new Dictionary<string, object> { ["Key"] = "BMW.Rheingold.ApiMode", ["Value"] = "true" },
                     new Dictionary<string, object> { ["Key"] = "BMW.Rheingold.ApiMode.DefaultDirectoryForSavingFiles", ["Value"] = resolvedResultDir }
                 };
-                if (isEnetIface && !string.IsNullOrEmpty(cleanEnetIp))
+                if (isEnetIface)
                 {
-                    cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "TesterGUI.xVM_VCI_EnetIp", ["Value"] = cleanEnetIp });
                     cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "OPAPI.UseNetworkVehicleConnections", ["Value"] = "true" });
+                    if (!string.IsNullOrEmpty(cleanEnetIp))
+                        cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "TesterGUI.xVM_VCI_EnetIp", ["Value"] = cleanEnetIp });
                 }
-                else if (isIcomIface && !string.IsNullOrEmpty(cleanEnetIp))
+                else if (isIcomIface)
                 {
-                    cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "TesterGUI.xVM_VCI_IcomIp", ["Value"] = cleanEnetIp });
                     cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "OPAPI.UseNetworkVehicleConnections", ["Value"] = "true" });
+                    if (!string.IsNullOrEmpty(cleanEnetIp))
+                        cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "TesterGUI.xVM_VCI_IcomIp", ["Value"] = cleanEnetIp });
                 }
 
                 vehicleActions.Add(new Dictionary<string, object>
@@ -760,6 +762,8 @@ namespace BmwIstaBridge
             }
 
             string description;
+            try
+            {
             switch (wf)
             {
                 case "vin_ident_and_test":
@@ -888,14 +892,7 @@ namespace BmwIstaBridge
                     {
                         ["DestinationDirectory"] = resolvedResultDir
                     }));
-                    try
-                    {
-                        AppendExtraActions(vehicleActions, extraActions, resolvedResultDir);
-                    }
-                    catch (ArgumentException ex)
-                    {
-                        return new Dictionary<string, object> { ["ok"] = false, ["error"] = ex.Message };
-                    }
+                    AppendExtraActions(vehicleActions, extraActions, resolvedResultDir);
                     break;
 
                 default:
@@ -904,6 +901,11 @@ namespace BmwIstaBridge
                         ["ok"] = false,
                         ["error"] = $"Unsupported workflow '{wf}'. Supported: vin_ident_and_test, calculate_test_plan, calculate_measure_plan, execute_abl, vin_lookup_offline, zip_results"
                     };
+            }
+            }
+            catch (ArgumentException ex)
+            {
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = ex.Message };
             }
 
             var simConfig = new Dictionary<string, object>
@@ -1725,7 +1727,8 @@ namespace BmwIstaBridge
                         var parsed = ParseTestAutomationResult(configuredResultDir, runStartedUtc);
                         result["parsed_results"] = parsed;
                         string pStatus = parsed.ContainsKey("status") && parsed["status"] != null ? parsed["status"].ToString() : "";
-                        if (pStatus == "error" || pStatus == "parse_error" || pStatus == "empty" || pStatus == "unparsed_files_only" || pStatus == "cancelled" || pStatus == "incomplete")
+                        bool parsedNotOk = parsed.ContainsKey("ok") && parsed["ok"] is bool pok && !pok;
+                        if (parsedNotOk || pStatus == "error" || pStatus == "parse_error" || pStatus == "empty" || pStatus == "unparsed_files_only" || pStatus == "cancelled" || pStatus == "incomplete" || pStatus == "not_found")
                         {
                             result["ok"] = false;
                             if (!result.ContainsKey("error"))

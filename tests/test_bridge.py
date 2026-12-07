@@ -3478,7 +3478,7 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
     assert resolve_bmw_platform("KD4")["functional_prg"] == "x_ks01"
     assert resolve_bmw_platform("K07")["mainseries"] == "KE01"
     assert resolve_bmw_platform("F47")["mainseries"] == "F056"
-    assert resolve_bmw_platform("E86")["mainseries"] == "E89X"
+    assert resolve_bmw_platform("E86")["mainseries"] == "E085"
     from bmw_ai_bridge.presets import UNIVERSAL_SCAN_GROUPS
     assert "g_mrmot" in UNIVERSAL_SCAN_GROUPS["MOTORRAD"] and "x_k001" not in UNIVERSAL_SCAN_GROUPS["MOTORRAD"]
     assert next(e for e in F48_ECU_MAP if e["diag_hex"] == "0x2C")["grp"] == "g_pma"
@@ -5377,6 +5377,7 @@ def test_wave10_opencafdmap_write_and_cheatsheet_synergy(cfg, tmp_path, monkeypa
     ]
     base_fns_3221 = [
         {"index": 0, "name": ".", "start": 9, "end": 9, "mask": 255, "mask_bin": "11111111b", "options": [{"name": "wert_00", "value_hex": "00"}, {"name": "wert_02", "value_hex": "02"}]},
+        {"index": 1, "name": ".", "start": 12, "end": 12, "mask": 255, "mask_bin": "11111111b", "options": [{"name": "wert_00", "value_hex": "00"}, {"name": "wert_02", "value_hex": "02"}]},
     ]
     lhash_3023 = compute_layout_hash(base_fns_3023)
 
@@ -5548,7 +5549,7 @@ def test_wave10_opencafdmap_write_and_cheatsheet_synergy(cfg, tmp_path, monkeypa
             patches=[
                 {"function_name": "TC_MSA_MEMORY", "option_name": "aktiv"},  # Symbolic from bmw_untrimmed!
                 {"function_name": "DISCOVERED_BLINK_PARAM", "option_name": "blink_aktiv"},  # Symbolic from my_names.tsv!
-                {"did_hex": "0x3221", "start": 9, "end": 9, "mask": "11111111b", "value_hex": "02", "function_name": "BRAND_NEW_CS_PARAM", "option_name": "mode_two"},
+                {"did_hex": "0x3221", "start": 12, "end": 12, "mask": "11111111b", "value_hex": "02", "function_name": "BRAND_NEW_CS_PARAM", "option_name": "mode_two"},
             ],
         ))
         assert cs_save["ok"] is True and cs_save["psdz_validated"] is True, cs_save
@@ -5567,8 +5568,8 @@ def test_wave10_opencafdmap_write_and_cheatsheet_synergy(cfg, tmp_path, monkeypa
             mode="delete_name",
             caf_id="000017BE",
             name_entries=[
-                {"did_hex": "0x3221", "start": 9, "end": 9, "mask": "11111111b"},
-                {"did_hex": "0x3221", "start": 9, "end": 9, "mask": "11111111b", "value_hex": "02"},
+                {"did_hex": "0x3221", "start": 12, "end": 12, "mask": "11111111b"},
+                {"did_hex": "0x3221", "start": 12, "end": 12, "mask": "11111111b", "value_hex": "02"},
             ],
         ))
         assert del_ocm["ok"] is True and del_ocm["deleted_count"] == 2, del_ocm

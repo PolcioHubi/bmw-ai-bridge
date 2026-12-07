@@ -326,7 +326,7 @@ namespace BmwIstaBridge
                                     GetObjList(p, "extra_actions"),
                                     GetStr(p, "abl_name"),
                                     GetDictList(p, "interaction_responses"),
-                                    GetBool(p, "default_response", true));
+                                    GetBool(p, "default_response", false));
                                 break;
                             case "ista_parse_ta_result":
                                 res = opBridge.ParseTestAutomationResult(

@@ -487,11 +487,17 @@ def verify_cheatsheet_cafd_match(entry: CheatsheetEntry, caf_id: str) -> str | N
             f"which does NOT match requested caf_id '{caf_id}' (prefix {target_prefix}). Refusing to apply cross-CAFD byte offsets."
         )
     target_ver = _extract_cafd_version(caf_id)
-    if entry.cafd_version and target_ver and entry.cafd_version != target_ver:
-        return (
-            f"Cheatsheet '{entry.cheat_id}' targets CAFD {entry.cafd_id} version {entry.cafd_version}, "
-            f"which does NOT match requested caf_id '{caf_id}' (version {target_ver})."
-        )
+    if entry.cafd_version:
+        if not target_ver:
+            return (
+                f"Cheatsheet '{entry.cheat_id}' is pinned to CAFD {entry.cafd_id} version {entry.cafd_version}, "
+                f"but requested caf_id '{caf_id}' has no version triplet; pass full versioned caf_id."
+            )
+        if entry.cafd_version != target_ver:
+            return (
+                f"Cheatsheet '{entry.cheat_id}' targets CAFD {entry.cafd_id} version {entry.cafd_version}, "
+                f"which does NOT match requested caf_id '{caf_id}' (version {target_ver})."
+            )
     return None
 
 
@@ -1032,9 +1038,10 @@ def patches_from_diff_ncd(
             continue
         did_hex = normalize_did_hex(str(d.get("did_hex") or ""))
         dg_name = str(d.get("datagroup") or "").upper()
+        dg_cls = str(d.get("datagroup_class") or "").strip().upper()
         # Never emit cheatsheet patches targeting SYSTEM / SIGNATURE / TL_ID / CAF_ID / CPS blocks
-        if any(tok in dg_name for tok in ("SIGNATURE", "TL_ID", "CAF_ID", "SYSTEM")):
-            skipped.append(f"Skipped protected block {did_hex} ({dg_name})")
+        if dg_cls == "SYSTEM" or any(tok in dg_name for tok in ("SIGNATURE", "TL_ID", "CAF_ID", "SYSTEM", "CPS")):
+            skipped.append(f"Skipped protected block {did_hex} ({dg_name or dg_cls})")
             continue
         start = d.get("start")
         end = d.get("end")
@@ -1080,8 +1087,9 @@ def patches_from_diff_ncd(
             undo_p["value_hex"] = before_hex
             undo_patches.append(undo_p)
 
-    for raw_b in diff_res.get("raw_byte_diffs") or diff_res.get("unmapped_byte_diffs") or []:
-        skipped.append(f"Skipped unmapped raw byte diff (no function coordinates): {raw_b}")
+    for raw_key in ("raw_block_diffs", "raw_byte_diffs", "unmapped_byte_diffs"):
+        for raw_b in diff_res.get(raw_key) or []:
+            skipped.append(f"Skipped unmapped raw byte diff (no function coordinates): {raw_b}")
     if isinstance(diff_res.get("diff_groups"), list):
         for dg in diff_res["diff_groups"]:
             if isinstance(dg, dict) and not (dg.get("diff_functions") or dg.get("functions")):

@@ -151,12 +151,14 @@ def _is_ecu_not_fitted_response(res: dict[str, Any]) -> bool:
 
 
 def _normalize_ecu_vin(raw: Any) -> str:
-    """Normalizes a VIN read from an ECU (handling 18-char CAS FGNR with trailing checksum char)."""
+    """Normalizes a VIN read from an ECU (handling 18-char CAS FGNR and 10-byte padded 7-char short VINs)."""
     if raw is None:
         return ""
     s = str(raw).strip().upper()
     if len(s) == 18 and is_valid_vin(s[:17]):
-        return s[:17]
+        s = s[:17]
+    if len(s) == 17 and len(set(s[:10])) == 1 and s[0] in ("0", "F", "X", "Y", "Z"):
+        return s[10:]
     return s
 
 
@@ -1129,6 +1131,7 @@ def _stage_ncd_files_for_esys(
     """
     svt_cafds: list[tuple[str, int, int, int]] = []
     seen_svt: set[tuple[str, int, int, int]] = set()
+    cafd_to_btld: dict[tuple[str, int, int, int], str] = {}
     svt_btld = ""
     for sp in svt_paths:
         if sp and sp.exists():
@@ -1138,6 +1141,8 @@ def _stage_ncd_files_for_esys(
                 if b_id and not svt_btld:
                     svt_btld = b_id
                 for tup in c_list:
+                    if b_id and tup not in cafd_to_btld:
+                        cafd_to_btld[tup] = b_id
                     if tup not in seen_svt:
                         seen_svt.add(tup)
                         svt_cafds.append(tup)
@@ -1205,7 +1210,8 @@ def _stage_ncd_files_for_esys(
             continue
 
         cafd8, ma, su, pa = resolved
-        canon_name = format_esys_ncd_filename(f"cafd_{cafd8}.caf.{ma:03d}_{su:03d}_{pa:03d}", btld=svt_btld)
+        eff_btld = cafd_to_btld.get(resolved, svt_btld)
+        canon_name = format_esys_ncd_filename(f"cafd_{cafd8}.caf.{ma:03d}_{su:03d}_{pa:03d}", btld=eff_btld)
         assert canon_name is not None
         if inside_snapshot_dir:
             dst_dir = p.parent if canon_name.lower() not in used_names else (p.parent / f"s{idx}")
@@ -2298,15 +2304,19 @@ def create_server(
                 # 3. Universal VIN extraction (C_FG_LESEN / STATUS_FAHRGESTELLNUMMER / IDENT) — never trust unverified vin_hint as live ECU VIN!
                 gw_vin_res: dict[str, Any] = {"ok": False}
                 raw_vin = _normalize_ecu_vin(extract_first_value(gw_ident, ("FGNR", "FG_NR", "VIN", "FAHRGESTELL")))
-                if not is_valid_vin(raw_vin) and gw_sgbd:
-                    for vjob in ("STATUS_FAHRGESTELLNUMMER", "C_FG_LESEN", "AIF_LESEN"):
-                        vr = _vc_job(f"vin_{vjob}", {"sgbd": gw_sgbd, "job": vjob, "interface": interface, "remote_host": eff_ip})
-                        if vr.get("ok"):
-                            gw_vin_res = vr
-                            cand_v = _normalize_ecu_vin(extract_first_value(vr, ("FGNR", "FG_NR", "VIN", "FAHRGESTELL", "AIF_FG_NR")))
-                            if is_valid_vin(cand_v):
-                                raw_vin = cand_v
-                                break
+                if not is_valid_vin(raw_vin):
+                    vin_probe_order = ([gw_sgbd] if gw_sgbd else []) + [g for g in gw_candidates if g != gw_sgbd]
+                    for v_sgbd in vin_probe_order:
+                        for vjob in ("STATUS_FAHRGESTELLNUMMER", "C_FG_LESEN", "AIF_LESEN"):
+                            vr = _vc_job(f"vin_{v_sgbd}_{vjob}", {"sgbd": v_sgbd, "job": vjob, "interface": interface, "remote_host": eff_ip})
+                            if vr.get("ok"):
+                                gw_vin_res = vr
+                                cand_v = _normalize_ecu_vin(extract_first_value(vr, ("FGNR", "FG_NR", "VIN", "FAHRGESTELL", "AIF_FG_NR")))
+                                if is_valid_vin(cand_v):
+                                    raw_vin = cand_v
+                                    break
+                        if is_valid_vin(raw_vin):
+                            break
                 # Compare direct EDIABAS VIN vs ENET discovery VIN whenever BOTH are valid (#157)
                 if is_valid_vin(raw_vin) and is_valid_vin(discovered_vin) and raw_vin != discovered_vin:
                     return err_response(
@@ -2548,27 +2558,32 @@ def create_server(
                         svt_p_str = vpaths.get("svt_ist_xml") or vpaths.get("svt_xml")
                         if bkp_info.get("ok") and fa_p_str and Path(fa_p_str).is_file():
                             fa_r = ET.parse(fa_p_str).getroot()
+                            fa_sa_count = 0
                             for el_sa in fa_r.iter():
                                 if el_sa.tag.split("}")[-1].lower() in ("sacode", "sa", "salapa"):
                                     tok_sa = (el_sa.text or "").strip().upper()
+                                    if tok_sa:
+                                        fa_sa_count += 1
                                     if tok_sa in _auto_sa_codes:
                                         fa_known_auto_egs = True
                                         break
-                            if not fa_known_auto_egs and svt_p_str and Path(svt_p_str).is_file():
+                            if not fa_known_auto_egs and fa_sa_count >= 1 and svt_p_str and Path(svt_p_str).is_file():
                                 svt_r = ET.parse(svt_p_str).getroot()
                                 ecu_els = [el for el in svt_r.iter() if el.tag.split("}")[-1].lower() == "ecu"]
-                                if ecu_els:
-                                    svt_has_egs = False
-                                    for ecu_el in ecu_els:
-                                        diag_txt = _extract_ecu_diag_from_element(ecu_el)
-                                        base_txt = _extract_ecu_basevariant(ecu_el).upper()
-                                        if diag_txt == "18" or any(
-                                            base_txt.startswith(p) for p in ("EGS", "DKG", "GSB", "GSA", "GS1", "GS2", "GS3", "GS4", "GS8", "GS9")
-                                        ):
-                                            svt_has_egs = True
-                                            break
-                                    if not svt_has_egs:
-                                        fa_svt_confirmed_manual = True
+                                distinct_svt_addrs: set[str] = set()
+                                svt_has_egs = False
+                                for ecu_el in ecu_els:
+                                    diag_txt = _extract_ecu_diag_from_element(ecu_el)
+                                    if diag_txt:
+                                        distinct_svt_addrs.add(diag_txt)
+                                    base_txt = _extract_ecu_basevariant(ecu_el).upper()
+                                    if diag_txt == "18" or any(
+                                        base_txt.startswith(p) for p in ("EGS", "DKG", "GSB", "GSA", "GS1", "GS2", "GS3", "GS4", "GS8", "GS9")
+                                    ):
+                                        svt_has_egs = True
+                                        break
+                                if not svt_has_egs and len(distinct_svt_addrs) >= 2:
+                                    fa_svt_confirmed_manual = True
                 except Exception:
                     pass
             if detected_arch == "MOTORRAD" or drivetrain == "bev":
@@ -2603,15 +2618,30 @@ def create_server(
                 # Also detect contradictory gear labels across rows/fields regardless of row order (#498 [P1]).
                 _gear_hints = ("WAEHLHEBEL", "STELLUNG", "GANG", "GEAR", "WH_POSITION", "GETRIEBEPOSITION")
 
-                def _norm_gear_label(val: Any, *, is_text: bool) -> str:
+                _textual_gear_tokens = {
+                    "P", "N", "D", "R", "S", "M", "L", "B",
+                    "PARK", "PARKEN", "NEUT", "NEUTRAL", "LEERLAUF",
+                    "DRIVE", "FAHREN", "REVERSE", "RUECKWAERTS", "SPORT", "MANUAL",
+                    "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8",
+                    "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8",
+                    "D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8",
+                }
+
+                def _norm_gear_label(val: Any, *, is_text: bool) -> tuple[str, bool]:
                     gv_s = re.sub(r"\s+", " ", str(val).strip().upper())
                     if not gv_s:
-                        return ""
+                        return ("", False)
                     if gv_s in {"P", "PARK", "PARKEN", "POSITION P", "STELLUNG P"}:
-                        return "P"
+                        return ("P", True)
                     if gv_s in {"N", "NEUT", "NEUTRAL", "LEERLAUF", "POSITION N", "STELLUNG N"}:
-                        return "N"
-                    return gv_s if is_text else f"RAW:{gv_s}"
+                        return ("N", True)
+                    if gv_s in {"D", "DRIVE", "FAHREN", "POSITION D", "STELLUNG D"}:
+                        return ("D", True)
+                    if gv_s in {"R", "REVERSE", "RUECKWAERTS", "POSITION R", "STELLUNG R"}:
+                        return ("R", True)
+                    if is_text or gv_s in _textual_gear_tokens:
+                        return (gv_s, True)
+                    return (f"RAW:{gv_s}", False)
 
                 text_labels: set[str] = set()
                 non_text_labels: set[str] = set()
@@ -2625,13 +2655,16 @@ def create_server(
                         if not any(h in gku for h in _gear_hints):
                             continue
                         if gku.endswith("_TEXT"):
-                            nl = _norm_gear_label(gv_item, is_text=True)
+                            nl, _ = _norm_gear_label(gv_item, is_text=True)
                             if nl:
                                 text_labels.add(nl)
                         elif not gku.endswith(("_EINH", "_UNIT", "_INFO", "_MIN", "_MAX", "_STATUS")):
-                            nl = _norm_gear_label(gv_item, is_text=False)
+                            nl, is_textual = _norm_gear_label(gv_item, is_text=False)
                             if nl:
-                                non_text_labels.add(nl)
+                                if is_textual:
+                                    text_labels.add(nl)
+                                else:
+                                    non_text_labels.add(nl)
                 if len(text_labels) == 1:
                     gear_position = next(iter(text_labels))
                 elif len(text_labels) > 1:
@@ -2835,6 +2868,125 @@ def create_server(
             needs_live_vcm = (not offline_fa_xml or not offline_svt_xml) or eff_inc_fsc or eff_inc_isteps or eff_inc_ncds
             needs_live = needs_live_vcm or eff_inc_ncds or eff_inc_dtc
             live_vcm_data: dict[str, Any] | None = None
+
+            def _write_vcm_backup_extras() -> None:
+                if eff_inc_fp and "fa_xml" in manifest["files"] and "fp_decoded_json" not in manifest["files"]:
+                    try:
+                        fp_res = esys_java.call("decode_fa_fp", {"fa_file": manifest["files"]["fa_xml"]}, timeout_s=60.0)
+                        if isinstance(fp_res, dict) and fp_res.get("ok") is True:
+                            if ocm_store.available:
+                                std_fa = fp_res.get("standard_fa") or {}
+                                ocm_store.enrich_fa_decode(
+                                    fp_res,
+                                    sa_codes_hint=list(std_fa.get("sa_codes") or []),
+                                    typekey_hint=str(std_fa.get("type_key") or ""),
+                                    series_hint=str(std_fa.get("series") or ""),
+                                )
+                            fp_p = out_dir / "FP_decoded.json"
+                            fp_p.write_text(_json(fp_res), encoding="utf-8")
+                            manifest["files"]["fp_decoded_json"] = str(fp_p)
+                            manifest["sha256"]["fp_decoded_json"] = sha256_file(fp_p)
+                        else:
+                            fp_err = fp_res.get("error") if isinstance(fp_res, dict) else "invalid FP response"
+                            manifest["fp_decode_ok"] = False
+                            manifest.setdefault("backup_warnings", []).append(f"FP decode failed (not saved to manifest): {fp_err}")
+                    except Exception as exc:
+                        manifest["fp_decode_ok"] = False
+                        manifest.setdefault("backup_warnings", []).append(f"FP decode skipped: {exc}")
+
+                if eff_inc_isteps and isinstance(live_vcm_data, dict) and "isteps_json" not in manifest["files"]:
+                    raw_ist_trip = live_vcm_data.get("istep_triple")
+                    ist_trip: dict[str, Any] = raw_ist_trip if isinstance(raw_ist_trip, dict) else {}
+                    ist_ship_raw = str(ist_trip.get("shipment") or live_vcm_data.get("istep_shipment") or "").strip()
+                    ist_last_raw = str(ist_trip.get("last") or live_vcm_data.get("istep_last") or "").strip()
+                    ist_curr_raw = str(ist_trip.get("current") or live_vcm_data.get("istep_current") or "").strip()
+                    _istep_re = re.compile(r"^[A-Z0-9]{4}-\d{2}-\d{2}-\d{3}$", re.IGNORECASE)
+
+                    def _valid_istep(val: str) -> str:
+                        return val.upper() if (val and _istep_re.match(val)) else ""
+
+                    ist_ship = _valid_istep(ist_ship_raw)
+                    ist_last = _valid_istep(ist_last_raw)
+                    ist_curr = _valid_istep(ist_curr_raw)
+                    invalid_istep_fields = [
+                        name
+                        for name, raw_v, valid_v in (
+                            ("istep_shipment", ist_ship_raw, ist_ship),
+                            ("istep_last", ist_last_raw, ist_last),
+                            ("istep_current", ist_curr_raw, ist_curr),
+                        )
+                        if raw_v and not valid_v
+                    ]
+                    missing_istep_fields = [
+                        name
+                        for name, valid_v in (
+                            ("istep_shipment", ist_ship),
+                            ("istep_last", ist_last),
+                            ("istep_current", ist_curr),
+                        )
+                        if not valid_v
+                    ]
+                    if any((ist_ship, ist_last, ist_curr)):
+                        isteps_complete = not invalid_istep_fields and bool(ist_ship and ist_curr)
+                        isteps_obj = {
+                            "vin": vin_clean,
+                            "istep_shipment": ist_ship or None,
+                            "istep_last": ist_last or None,
+                            "istep_current": ist_curr or None,
+                            "complete": isteps_complete,
+                            "invalid_fields": invalid_istep_fields,
+                            "missing_fields": missing_istep_fields,
+                        }
+                        ist_p = out_dir / "ISteps.json"
+                        ist_p.write_text(_json(isteps_obj), encoding="utf-8")
+                        manifest["files"]["isteps_json"] = str(ist_p)
+                        manifest["sha256"]["isteps_json"] = sha256_file(ist_p)
+                        manifest["isteps_status"] = {
+                            "complete": isteps_complete,
+                            "shipment_valid": bool(ist_ship),
+                            "last_valid": bool(ist_last),
+                            "current_valid": bool(ist_curr),
+                            "invalid_fields": invalid_istep_fields,
+                            "missing_fields": missing_istep_fields,
+                        }
+                        if not isteps_complete:
+                            manifest["isteps_partial"] = True
+                            manifest["partial"] = True
+                            manifest.setdefault("backup_warnings", []).append(
+                                f"ISteps.json is incomplete or had invalid I-Step values (invalid={invalid_istep_fields}, missing={missing_istep_fields})."
+                            )
+                    else:
+                        manifest["isteps_backup_ok"] = False
+                        manifest.setdefault("backup_warnings", []).append(
+                            f"I-Step data was empty or invalid in live VCM response (invalid={invalid_istep_fields}; ISteps.json not written)."
+                        )
+
+                if eff_inc_fsc and isinstance(live_vcm_data, dict) and "fsc_status_json" not in manifest["files"]:
+                    swt_entries = live_vcm_data.get("swt_entries")
+                    swt_st = live_vcm_data.get("swt_status") if live_vcm_data.get("swt_status") is not None else swt_entries
+                    fsc_st = live_vcm_data.get("fsc_status") if live_vcm_data.get("fsc_status") is not None else swt_entries
+                    swt_ecu_cnt = live_vcm_data.get("swt_ecu_count")
+                    swt_ent_cnt = live_vcm_data.get("swt_entry_count")
+                    swt_xml_v = live_vcm_data.get("swt_xml")
+                    if any(v is not None for v in (swt_st, fsc_st, swt_ecu_cnt, swt_ent_cnt, swt_xml_v)):
+                        fsc_obj: dict[str, Any] = {
+                            "vin": vin_clean,
+                            "swt_status": swt_st,
+                            "fsc_status": fsc_st,
+                            "swt_ecu_count": swt_ecu_cnt,
+                            "swt_entry_count": swt_ent_cnt,
+                        }
+                        if swt_xml_v:
+                            fsc_obj["swt_xml"] = swt_xml_v
+                        enrich_fsc_output(fsc_obj)
+                        fsc_p = out_dir / "FSC_status.json"
+                        fsc_p.write_text(_json(fsc_obj), encoding="utf-8")
+                        manifest["files"]["fsc_status_json"] = str(fsc_p)
+                        manifest["sha256"]["fsc_status_json"] = sha256_file(fsc_p)
+                    else:
+                        manifest["fsc_backup_ok"] = False
+                        manifest.setdefault("backup_warnings", []).append("FSC/SWT data was empty/null in live VCM response (FSC_status.json not written).")
+
             eff_ip_bkp = ""
             if needs_live:
                 # Fail-closed external bus guard (#72): never capture/certify a Golden Backup while an external E-Sys/ISTA tool holds the bus!
@@ -3039,6 +3191,7 @@ def create_server(
                                 manifest["ok"] = True
                                 manifest["ncd_partial_failure"] = manifest["ncd_count"] > 0
                                 manifest["partial"] = True
+                                _write_vcm_backup_extras()
                                 safety.sign_backup_manifest(manifest)
                                 manifest_path = out_dir / "golden_manifest.json"
                                 manifest_path.write_text(_json(manifest), encoding="utf-8")
@@ -3076,122 +3229,7 @@ def create_server(
                                 )
 
             # Optional Full Backup extras (FP, FSC with descriptions, I-Steps, live DTC snapshot) — all SHA-256 hashed in manifest!
-            if eff_inc_fp and "fa_xml" in manifest["files"]:
-                try:
-                    fp_res = esys_java.call("decode_fa_fp", {"fa_file": manifest["files"]["fa_xml"]}, timeout_s=60.0)
-                    if isinstance(fp_res, dict) and fp_res.get("ok") is True:
-                        if ocm_store.available:
-                            std_fa = fp_res.get("standard_fa") or {}
-                            ocm_store.enrich_fa_decode(
-                                fp_res,
-                                sa_codes_hint=list(std_fa.get("sa_codes") or []),
-                                typekey_hint=str(std_fa.get("type_key") or ""),
-                                series_hint=str(std_fa.get("series") or ""),
-                            )
-                        fp_p = out_dir / "FP_decoded.json"
-                        fp_p.write_text(_json(fp_res), encoding="utf-8")
-                        manifest["files"]["fp_decoded_json"] = str(fp_p)
-                        manifest["sha256"]["fp_decoded_json"] = sha256_file(fp_p)
-                    else:
-                        fp_err = fp_res.get("error") if isinstance(fp_res, dict) else "invalid FP response"
-                        manifest["fp_decode_ok"] = False
-                        manifest.setdefault("backup_warnings", []).append(f"FP decode failed (not saved to manifest): {fp_err}")
-                except Exception as exc:
-                    manifest["fp_decode_ok"] = False
-                    manifest.setdefault("backup_warnings", []).append(f"FP decode skipped: {exc}")
-
-            if eff_inc_isteps and isinstance(live_vcm_data, dict):
-                raw_ist_trip = live_vcm_data.get("istep_triple")
-                ist_trip: dict[str, Any] = raw_ist_trip if isinstance(raw_ist_trip, dict) else {}
-                ist_ship_raw = str(ist_trip.get("shipment") or live_vcm_data.get("istep_shipment") or "").strip()
-                ist_last_raw = str(ist_trip.get("last") or live_vcm_data.get("istep_last") or "").strip()
-                ist_curr_raw = str(ist_trip.get("current") or live_vcm_data.get("istep_current") or "").strip()
-                _istep_re = re.compile(r"^[A-Z0-9]{4}-\d{2}-\d{2}-\d{3}$", re.IGNORECASE)
-
-                def _valid_istep(val: str) -> str:
-                    return val.upper() if (val and _istep_re.match(val)) else ""
-
-                ist_ship = _valid_istep(ist_ship_raw)
-                ist_last = _valid_istep(ist_last_raw)
-                ist_curr = _valid_istep(ist_curr_raw)
-                invalid_istep_fields = [
-                    name
-                    for name, raw_v, valid_v in (
-                        ("istep_shipment", ist_ship_raw, ist_ship),
-                        ("istep_last", ist_last_raw, ist_last),
-                        ("istep_current", ist_curr_raw, ist_curr),
-                    )
-                    if raw_v and not valid_v
-                ]
-                missing_istep_fields = [
-                    name
-                    for name, valid_v in (
-                        ("istep_shipment", ist_ship),
-                        ("istep_last", ist_last),
-                        ("istep_current", ist_curr),
-                    )
-                    if not valid_v
-                ]
-                if any((ist_ship, ist_last, ist_curr)):
-                    isteps_complete = not invalid_istep_fields and bool(ist_ship and ist_curr)
-                    isteps_obj = {
-                        "vin": vin_clean,
-                        "istep_shipment": ist_ship or None,
-                        "istep_last": ist_last or None,
-                        "istep_current": ist_curr or None,
-                        "complete": isteps_complete,
-                        "invalid_fields": invalid_istep_fields,
-                        "missing_fields": missing_istep_fields,
-                    }
-                    ist_p = out_dir / "ISteps.json"
-                    ist_p.write_text(_json(isteps_obj), encoding="utf-8")
-                    manifest["files"]["isteps_json"] = str(ist_p)
-                    manifest["sha256"]["isteps_json"] = sha256_file(ist_p)
-                    manifest["isteps_status"] = {
-                        "complete": isteps_complete,
-                        "shipment_valid": bool(ist_ship),
-                        "last_valid": bool(ist_last),
-                        "current_valid": bool(ist_curr),
-                        "invalid_fields": invalid_istep_fields,
-                        "missing_fields": missing_istep_fields,
-                    }
-                    if not isteps_complete:
-                        manifest["isteps_partial"] = True
-                        manifest["partial"] = True
-                        manifest.setdefault("backup_warnings", []).append(
-                            f"ISteps.json is incomplete or had invalid I-Step values (invalid={invalid_istep_fields}, missing={missing_istep_fields})."
-                        )
-                else:
-                    manifest["isteps_backup_ok"] = False
-                    manifest.setdefault("backup_warnings", []).append(
-                        f"I-Step data was empty or invalid in live VCM response (invalid={invalid_istep_fields}; ISteps.json not written)."
-                    )
-
-            if eff_inc_fsc and isinstance(live_vcm_data, dict):
-                swt_entries = live_vcm_data.get("swt_entries")
-                swt_st = live_vcm_data.get("swt_status") if live_vcm_data.get("swt_status") is not None else swt_entries
-                fsc_st = live_vcm_data.get("fsc_status") if live_vcm_data.get("fsc_status") is not None else swt_entries
-                swt_ecu_cnt = live_vcm_data.get("swt_ecu_count")
-                swt_ent_cnt = live_vcm_data.get("swt_entry_count")
-                swt_xml_v = live_vcm_data.get("swt_xml")
-                if any(v is not None for v in (swt_st, fsc_st, swt_ecu_cnt, swt_ent_cnt, swt_xml_v)):
-                    fsc_obj: dict[str, Any] = {
-                        "vin": vin_clean,
-                        "swt_status": swt_st,
-                        "fsc_status": fsc_st,
-                        "swt_ecu_count": swt_ecu_cnt,
-                        "swt_entry_count": swt_ent_cnt,
-                    }
-                    if swt_xml_v:
-                        fsc_obj["swt_xml"] = swt_xml_v
-                    enrich_fsc_output(fsc_obj)
-                    fsc_p = out_dir / "FSC_status.json"
-                    fsc_p.write_text(_json(fsc_obj), encoding="utf-8")
-                    manifest["files"]["fsc_status_json"] = str(fsc_p)
-                    manifest["sha256"]["fsc_status_json"] = sha256_file(fsc_p)
-                else:
-                    manifest["fsc_backup_ok"] = False
-                    manifest.setdefault("backup_warnings", []).append("FSC/SWT data was empty/null in live VCM response (FSC_status.json not written).")
+            _write_vcm_backup_extras()
 
             dtc_backup_failed_err = ""
             if eff_inc_dtc and needs_live:
@@ -4030,7 +4068,10 @@ def create_server(
                     "manufacturing_date": extract_first_value(ident, ("ID_DATUM", "DATUM", "PROD_DATUM")),
                     "supplier": extract_first_value(ident, ("ID_LIEF_TEXT", "LIEF_TEXT", "ID_LIEF_NR")),
                 }
-                report.setdefault("ecu_serials", []).append(ecu_info_rec)
+                ecu_serials = report.setdefault("ecu_serials", [])
+                serial_key = (ecu_info_rec.get("sgbd"), ecu_info_rec.get("diag_hex"))
+                if not any((r.get("sgbd"), r.get("diag_hex")) == serial_key for r in ecu_serials):
+                    ecu_serials.append(ecu_info_rec)
                 return {"ecu_info": ecu_info_rec}
 
             hr_scanner = orch.make_scanner(owner="ediabas", vin_hint=verified_hr_vin or vin_hint)
@@ -4075,30 +4116,48 @@ def create_server(
                     })
             report["faults_summary"].extend(hr_scan.faults_summary)
 
-            # 3. Adaptive Battery / IBS + CBS + Powertrain / AWD / EV quick snapshots (using .grp / actually fitted ECUs!)
+            # 3. Adaptive Battery / IBS + CBS + Powertrain / AWD / EV quick snapshots (with per-call unresolved latching!)
+            snap_unres: dict[str, Any] | None = None
+
+            def _hr_snap_job(op_tag: str, job_params: dict[str, Any]) -> dict[str, Any]:
+                nonlocal snap_unres
+                if snap_unres is not None:
+                    return {"ok": False, "skipped_due_to_unresolved": True}
+                res_j = ista_net.call("ediabas_job", job_params)
+                if _latch_if_unresolved(
+                    res_j,
+                    owner="ediabas",
+                    operation=f"vehicle_health_report_{op_tag}",
+                    default_proc="BmwIstaBridge.exe",
+                    vin_hint=verified_hr_vin,
+                ) is not None:
+                    snap_unres = res_j if isinstance(res_j, dict) else {"execution_state": "UNKNOWN"}
+                return res_j
+
             if motor_grp in discovered_map:
-                report["battery_ibs"]["ibs_live"] = ista_net.call("ediabas_job", {"sgbd": motor_grp, "job": "STATUS_MESSWERTE_IBS", "interface": interface, "remote_host": eff_ip})
-                report["powertrain_awd"]["coolant_temp"] = ista_net.call("ediabas_job", {"sgbd": motor_grp, "job": "STATUS_LESEN", "args": "ARG;ITKUM", "interface": interface, "remote_host": eff_ip})
-                report["powertrain_awd"]["oil_temp"] = ista_net.call("ediabas_job", {"sgbd": motor_grp, "job": "STATUS_LESEN", "args": "ARG;ITOEL", "interface": interface, "remote_host": eff_ip})
+                report["battery_ibs"]["ibs_live"] = _hr_snap_job("ibs_live", {"sgbd": motor_grp, "job": "STATUS_MESSWERTE_IBS", "interface": interface, "remote_host": eff_ip})
+                report["powertrain_awd"]["coolant_temp"] = _hr_snap_job("coolant_temp", {"sgbd": motor_grp, "job": "STATUS_LESEN", "args": "ARG;ITKUM", "interface": interface, "remote_host": eff_ip})
+                report["powertrain_awd"]["oil_temp"] = _hr_snap_job("oil_temp", {"sgbd": motor_grp, "job": "STATUS_LESEN", "args": "ARG;ITOEL", "interface": interface, "remote_host": eff_ip})
             if gw_grp in discovered_map:
-                report["battery_ibs"]["gateway_energy_mode"] = ista_net.call("ediabas_job", {"sgbd": gw_grp, "job": "STATUS_ENERGIESPARMODE", "interface": interface, "remote_host": eff_ip})
+                report["battery_ibs"]["gateway_energy_mode"] = _hr_snap_job("energy_mode", {"sgbd": gw_grp, "job": "STATUS_ENERGIESPARMODE", "interface": interface, "remote_host": eff_ip})
             if kombi_grp in discovered_map:
-                report["cbs"]["kombi_cbs_info"] = ista_net.call("ediabas_job", {"sgbd": kombi_grp, "job": "CBS_INFO", "interface": interface, "remote_host": eff_ip})
-                report["cbs"]["kombi_cbs_data"] = ista_net.call("ediabas_job", {"sgbd": kombi_grp, "job": "CBS_DATEN_LESEN", "interface": interface, "remote_host": eff_ip})
+                report["cbs"]["kombi_cbs_info"] = _hr_snap_job("cbs_info", {"sgbd": kombi_grp, "job": "CBS_INFO", "interface": interface, "remote_host": eff_ip})
+                report["cbs"]["kombi_cbs_data"] = _hr_snap_job("cbs_data", {"sgbd": kombi_grp, "job": "CBS_DATEN_LESEN", "interface": interface, "remote_host": eff_ip})
             if dsc_grp in discovered_map:
-                report["cbs"]["dsc_brakes"] = ista_net.call("ediabas_job", {"sgbd": dsc_grp, "job": "STATUS_LESEN", "args": "ARG;CBS_BREMSE_DETAILS", "interface": interface, "remote_host": eff_ip})
+                report["cbs"]["dsc_brakes"] = _hr_snap_job("dsc_brakes", {"sgbd": dsc_grp, "job": "STATUS_LESEN", "args": "ARG;CBS_BREMSE_DETAILS", "interface": interface, "remote_host": eff_ip})
             if discovered_map.get(egs_grp) == "gsaw01":
-                report["powertrain_awd"]["aisin_atf_temp"] = ista_net.call("ediabas_job", {"sgbd": "gsaw01", "job": "STATUS_LESEN", "args": "ARG;STATUS_OIL_TEMPERATURE_LESEN", "interface": interface, "remote_host": eff_ip})
+                report["powertrain_awd"]["aisin_atf_temp"] = _hr_snap_job("aisin_atf", {"sgbd": "gsaw01", "job": "STATUS_LESEN", "args": "ARG;STATUS_OIL_TEMPERATURE_LESEN", "interface": interface, "remote_host": eff_ip})
             if discovered_map.get("g_lmv") == "lmv_f45":
-                report["powertrain_awd"]["haldex_clutch_stress"] = ista_net.call("ediabas_job", {"sgbd": "lmv_f45", "job": "STATUS_LESEN", "args": "ARG;STRS_CLUTCH", "interface": interface, "remote_host": eff_ip})
+                report["powertrain_awd"]["haldex_clutch_stress"] = _hr_snap_job("haldex_stress", {"sgbd": "lmv_f45", "job": "STATUS_LESEN", "args": "ARG;STRS_CLUTCH", "interface": interface, "remote_host": eff_ip})
             if "g_sme" in discovered_map:
                 report["powertrain_awd"]["ev_sme_prg"] = discovered_map["g_sme"]
 
-            snap_unres = _detect_unresolved_execution({
-                "battery_ibs": report["battery_ibs"],
-                "cbs": report["cbs"],
-                "powertrain_awd": report["powertrain_awd"],
-            })
+            if snap_unres is None:
+                snap_unres = _detect_unresolved_execution({
+                    "battery_ibs": report["battery_ibs"],
+                    "cbs": report["cbs"],
+                    "powertrain_awd": report["powertrain_awd"],
+                })
             active_latch_hr = arbiter.get_unresolved_operation()
             if snap_unres is not None or (active_latch_hr and active_latch_hr.get("active")):
                 lt_hr = _latch_if_unresolved(
@@ -4428,11 +4487,11 @@ def create_server(
                 for k, v in row.items():
                     ku = str(k).upper()
                     if (
-                        ku in ("JOB_STATUS", "VARIANTE", "ECU_SGBD", "SGBD_VERSION", "ORIGIN", "ID", "TABELLE")
+                        ku in ("JOB_STATUS", "VARIANTE", "ECU_SGBD", "SGBD_VERSION", "ORIGIN", "ID", "TABELLE", "SAETZE", "SET", "OBJECT")
                         or ku.endswith(("_EINH", "_INFO", "_TEXT", "_UNIT", "_NAME", "_BEZ", "_ID", "_VERSION"))
                     ):
                         continue
-                    if isinstance(v, (int, float)) and v not in (0, 255, 65535, 0xFFFFFFFF):
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v not in (0, 255, 65535, 0xFFFFFFFF):
                         return True
                     if isinstance(v, str):
                         s_v = v.strip()
@@ -7245,12 +7304,21 @@ def create_server(
                         "caf": eff_psdz_caf,
                         "patches": [dict(p, allow_trimmed_coord_fallback=True) for p in eff_save_patches],
                         "out_ncd_file": str(tmp_probe_ncd),
+                        "require_signed": False,
                     }
                     if ncd_file_path:
                         probe_req["ncd_file"] = ncd_file_path
                     if fa_xml_path:
                         probe_req["fa_file"] = fa_xml_path
                     probe_res = esys_java.call("patch_ncd", probe_req, timeout_s=120.0)
+                    if not probe_res.get("ok") and (
+                        probe_res.get("fallback_command") == "patch_fdl"
+                        or any(
+                            kw in str(probe_res.get("error") or "")
+                            for kw in ("Coding 2/3", "ML_WORD", "Word-layout CAF", "use patch_fdl", "advanced-coding")
+                        )
+                    ):
+                        probe_res = esys_java.call("patch_fdl", probe_req, timeout_s=120.0)
                     if not probe_res.get("ok"):
                         if generate_undo_cheatsheet is True:
                             return err_response(
@@ -7582,6 +7650,8 @@ def create_server(
             req["svt_file"] = svt_xml_path
         if require_signed is not None:
             req["require_signed"] = bool(require_signed)
+        elif preview_only:
+            req["require_signed"] = False
 
         m = (mode or "auto").strip().lower()
         if m not in ("auto", "coding1", "fdl_xml"):
@@ -7917,6 +7987,10 @@ def create_server(
             return err_response("ERR_INVALID_INPUT", f"ecu_diag_hex must be a valid 1-byte ECU diagnostic hex address (e.g. '0x40' or '63'); got {ecu_diag_hex!r}")
         ecu_diag_hex = f"0x{ecu_norm}"
         eff_type = "ncd" if ncd_paths else coding_type.lower().strip()
+        if eff_type == "fdl":
+            eff_type = "ncd"
+        if eff_type not in ("fa", "shipment", "ncd"):
+            return err_response("ERR_INVALID_INPUT", f"Unknown coding_type '{coding_type}'. Valid: 'fa', 'shipment', 'ncd'.")
         if eff_type == "ncd" and not ncd_paths:
             return err_response("ERR_INVALID_INPUT", "ncd_paths must be non-empty when coding_type='ncd'")
         if not Path(fa_xml_path).exists():
@@ -8701,6 +8775,8 @@ def create_server(
             return _json(res)
 
         if act in ("write_vin", "store", "update", "upgrade", "deactivate"):
+            if fsc_file_path and not Path(fsc_file_path).is_file():
+                return err_response("ERR_FILE_NOT_FOUND", f"fsc_file_path not found: {fsc_file_path}")
             def _check_swt_fa_vin(
                 target_v: str,
                 *,
@@ -10877,7 +10953,7 @@ def create_server(
                     return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": ta_bind_err}
                 run_res = ista_net.call(
                     "ista_test_automation",
-                    {"config_json_path": str(cfg_out_path), "dry_run": False, "timeout_sec": eff_timeout},
+                    {"config_json_path": str(snap_cfg), "dry_run": False, "timeout_sec": eff_timeout},
                     timeout_s=float(max(60, eff_timeout + 30)),
                     authorize_write=True,
                     allow_mutating_ta=grant.allow_mutating_ta,
@@ -10975,13 +11051,19 @@ def create_server(
                         timeout_s=float(max(60, eff_ta_timeout + 30)),
                         expected_config_sha256=initial_cfg_sha,
                     )
-                    _latch_if_unresolved(
+                    lt_ta = _latch_if_unresolved(
                         res,
                         owner="ista_operation",
                         operation="ista_test_automation",
                         default_proc="TestAutomation.exe",
                         vin_hint=eff_vin,
                     )
+                if lt_ta is not None:
+                    res["ok"] = False
+                    res["execution_state"] = "UNKNOWN"
+                    res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+                    res["bus_latched_unresolved"] = bool(lt_ta.get("persisted"))
+                    res["unresolved_operation"] = lt_ta
                 res["classified_risk"] = ta_risk
                 res["detected_actions"] = ta_actions
                 safety.write_audit("ista_test_automation", {"config": str(cfg_p), "risk": ta_risk, "dry_run": False, "ok": res.get("ok")})
@@ -11008,6 +11090,8 @@ def create_server(
                         "error_code": "ERR_PLAN_HASH_MISMATCH",
                         "error": "Approved plan is missing bound SHA-256 for ta_config; refusing TestAutomation execution.",
                     }
+                snap_ta_cfg = Path(grant.verified_snapshots.get("ta_config", str(cfg_p)))
+                # First verify original cfg_p was not tampered on disk after plan approval; then execute immutable snap_ta_cfg
                 try:
                     live_cfg_bytes = cfg_p.read_bytes()
                 except OSError as exc:
@@ -11028,7 +11112,23 @@ def create_server(
                             f"(expected sha256={expected_cfg_sha[:12]}..., got {live_cfg_sha[:12]}...); refusing execution."
                         ),
                     }
-                live_risk, _, live_actions = classify_test_automation_config(cfg_p, config_bytes=live_cfg_bytes)
+                try:
+                    snap_cfg_bytes = snap_ta_cfg.read_bytes()
+                except OSError as exc:
+                    return {
+                        "ok": False,
+                        "blocked_by_safety": True,
+                        "error_code": "ERR_FILE_NOT_FOUND",
+                        "error": f"Unable to read staged TestAutomation config '{snap_ta_cfg}' during live execution: {exc}",
+                    }
+                if hashlib.sha256(snap_cfg_bytes).hexdigest() != expected_cfg_sha:
+                    return {
+                        "ok": False,
+                        "blocked_by_safety": True,
+                        "error_code": "ERR_PLAN_HASH_MISMATCH",
+                        "error": f"Staged TestAutomation snapshot '{snap_ta_cfg.name}' hash mismatch; refusing execution.",
+                    }
+                live_risk, _, live_actions = classify_test_automation_config(snap_ta_cfg, config_bytes=snap_cfg_bytes)
                 if live_risk != ta_risk:
                     return {
                         "ok": False,
@@ -11038,15 +11138,15 @@ def create_server(
                         "detected_actions": live_actions,
                     }
                 ta_bind_err = validate_test_automation_target_binding(
-                    cfg_p, expected_ip=ctx.enet_ip, expected_vin=ctx.vin, expected_interface=ctx.interface,
-                    config_bytes=live_cfg_bytes,
+                    snap_ta_cfg, expected_ip=ctx.enet_ip, expected_vin=ctx.vin, expected_interface=ctx.interface,
+                    config_bytes=snap_cfg_bytes,
                     allowed_result_roots=_allowed_ta_result_roots(),
                 )
                 if ta_bind_err:
                     return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": ta_bind_err}
                 r = ista_net.call(
                     "ista_test_automation",
-                    {"config_json_path": str(cfg_p), "dry_run": False, "timeout_sec": eff_ta_timeout},
+                    {"config_json_path": str(snap_ta_cfg), "dry_run": False, "timeout_sec": eff_ta_timeout},
                     timeout_s=float(max(60, eff_ta_timeout + 30)),
                     authorize_write=True,
                     allow_mutating_ta=grant.allow_mutating_ta,
@@ -11196,13 +11296,19 @@ def create_server(
             )
             with arbiter.acquire("ista_operation", f"service_{proc_key}", interface=interface, target_ip=eff_ip, vin=eff_vin):
                 res = _run_proc_ediabas(ro_ctx, None)
-                _latch_if_unresolved(
+                lt_svc = _latch_if_unresolved(
                     res,
                     owner="ista_operation",
                     operation=f"service_{proc_key}",
                     default_proc="BmwIstaBridge.exe",
                     vin_hint=eff_vin,
                 )
+            if lt_svc is not None:
+                res["ok"] = False
+                res["execution_state"] = "UNKNOWN"
+                res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+                res["bus_latched_unresolved"] = bool(lt_svc.get("persisted"))
+                res["unresolved_operation"] = lt_svc
             safety.write_audit("ista_service_procedure", {"procedure": proc_key, "ok": res.get("ok")})
             return _json(res)
 
@@ -11523,9 +11629,13 @@ def create_server(
 
             # Escalate risk tier for flashing/coding/security/FSC EDIABAS jobs so Golden Backup & flash voltage floor are enforced (RT-1)
             eff_ed_risk: Any = "service_actuation"
-            if any(tok in job_u for tok in ("FLASH", "PROGRAMMIER", "BOOT", "BTLD", "SWFL")):
+            if any(tok in job_u for tok in ("FLASH", "PROGRAMMIER", "BOOT", "BTLD", "SWFL", "AIF_SCHREIBEN", "PROG_START", "PROG_ENDE", "C_PROG_")):
                 eff_ed_risk = "flash"
-            elif any(tok in job_u for tok in ("EWS", "ISN", "SK_SCHREIBEN", "SFA", "C_FG_SCHREIBEN", "VIN_SCHREIBEN")):
+            elif any(tok in job_u for tok in (
+                "EWS", "ISN", "SK_SCHREIBEN", "SFA", "C_FG_SCHREIBEN", "FG_NR_SCHREIBEN", "FG_SCHREIBEN",
+                "FAHRGESTELLNUMMER", "VIN_SCHREIBEN", "SECOC", "IPSEC", "MACSEC", "CERT", "ZERTIFIKAT",
+                "TOKEN", "LCS", "ACL", "KEY_SCHREIBEN", "SCHLUESSEL",
+            )):
                 eff_ed_risk = "security_lifecycle"
             elif any(tok in job_u for tok in ("FSC", "SWT")):
                 eff_ed_risk = "fsc"
@@ -11710,18 +11820,26 @@ def create_server(
                         budget_exceeded = True
                         break
                     per_call_s = min(30.0, rem_call_s)
-                    rd = ista_net.call(
-                        "ediabas_job",
-                        {
-                            "sgbd": it["sgbd"],
-                            "job": it["job"],
-                            "args": it.get("args", ""),
-                            "interface": interface,
-                            "remote_host": eff_ip,
-                            "timeout_ms": max(1000, int(per_call_s * 1000)),
-                        },
-                        timeout_s=max(2.0, per_call_s + 2.0),
-                    )
+                    try:
+                        rd = ista_net.call(
+                            "ediabas_job",
+                            {
+                                "sgbd": it["sgbd"],
+                                "job": it["job"],
+                                "args": it.get("args", ""),
+                                "interface": interface,
+                                "remote_host": eff_ip,
+                                "timeout_ms": max(1000, int(per_call_s * 1000)),
+                            },
+                            timeout_s=max(2.0, per_call_s + 2.0),
+                        )
+                    except (TimeoutError, RuntimeError) as tel_exc:
+                        rd = {"ok": False, "error": f"{type(tel_exc).__name__}: {tel_exc}"}
+                        snap["readings"][it["label"]] = rd
+                        if isinstance(tel_exc, TimeoutError):
+                            budget_exceeded = True
+                            break
+                        continue
                     snap["readings"][it["label"]] = rd
                     if _latch_if_unresolved(
                         rd,
@@ -11868,11 +11986,41 @@ def create_server(
 
         def _clr_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
             report: list[dict[str, Any]] = []
+            pre_clear_snaps: dict[str, Any] = {}
+            pre_clear_snap_path = cfg.paths.exports_dir / f"pre_clear_dtc_{safe_filename_slug(ctx.vin or 'vehicle')}_{unique_tag()}.json"
+
+            def _persist_pre_clear_snapshot() -> str:
+                if not pre_clear_snaps:
+                    return ""
+                try:
+                    pre_clear_snap_path.parent.mkdir(parents=True, exist_ok=True)
+                    pre_clear_snap_path.write_text(
+                        _json({"vin": ctx.vin, "ts": time.time(), "ecus": pre_clear_snaps}),
+                        encoding="utf-8",
+                    )
+                    return str(pre_clear_snap_path)
+                except OSError:
+                    return ""
+
             for sgbd in targets:
-                before = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "FS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip})
+                try:
+                    before = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "FS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip})
+                except (TimeoutError, RuntimeError) as before_exc:
+                    before = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(before_exc).__name__}: {before_exc}"}
+                    report.append({"sgbd": sgbd, "before": before, "clear_fs": None, "clear_is": None, "after": None, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
+                    return {
+                        "ok": False,
+                        "execution_state": "UNKNOWN",
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "error": f"Pre-clear FS_LESEN on '{sgbd}' failed ({before_exc}) — aborted remaining targets before any FS_LOESCHEN.",
+                        "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                    }
                 unres_before = _detect_unresolved_execution(before)
                 if unres_before is not None or (isinstance(before, dict) and before.get("timed_out")):
                     report.append({"sgbd": sgbd, "before": before, "clear_fs": None, "clear_is": None, "after": None, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
                     return {
                         "ok": False,
                         "execution_state": "UNKNOWN",
@@ -11882,6 +12030,7 @@ def create_server(
                         "process_name": (before.get("process_name") if isinstance(before, dict) else None) or "BmwIstaBridge.exe",
                         "error": f"Pre-clear FS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets before any FS_LOESCHEN.",
                         "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
                     }
                 before_partial_loss = isinstance(before, dict) and bool(
                     before.get("partial_ecu_errors")
@@ -11904,6 +12053,9 @@ def create_server(
                         ),
                     })
                     continue
+                # Persist pre-clear DTC snapshot to disk BEFORE erasing fault memory on the ECU
+                pre_clear_snaps[sgbd] = before
+                _persist_pre_clear_snapshot()
                 clr_fs = ista_net.call(
                     "ediabas_job",
                     {"sgbd": sgbd, "job": "FS_LOESCHEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
@@ -11914,6 +12066,7 @@ def create_server(
                 unres_fs = _detect_unresolved_execution(clr_fs)
                 if unres_fs is not None or (isinstance(clr_fs, dict) and clr_fs.get("timed_out")):
                     report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": None, "after": None, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
                     return {
                         "ok": False,
                         "execution_state": "UNKNOWN",
@@ -11923,6 +12076,7 @@ def create_server(
                         "process_name": (clr_fs.get("process_name") if isinstance(clr_fs, dict) else None) or "BmwIstaBridge.exe",
                         "error": f"FS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
                         "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
                     }
                 clr_is = (
                     ista_net.call(
@@ -11938,6 +12092,7 @@ def create_server(
                 unres_is = _detect_unresolved_execution(clr_is) if isinstance(clr_is, dict) else None
                 if isinstance(clr_is, dict) and (unres_is is not None or clr_is.get("timed_out")):
                     report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": clr_is, "after": None, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
                     return {
                         "ok": False,
                         "execution_state": "UNKNOWN",
@@ -11947,11 +12102,26 @@ def create_server(
                         "process_name": clr_is.get("process_name") or "BmwIstaBridge.exe",
                         "error": f"IS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
                         "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
                     }
-                after = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "FS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip})
+                try:
+                    after = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "FS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip})
+                except (TimeoutError, RuntimeError) as after_exc:
+                    after = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(after_exc).__name__}: {after_exc}"}
+                    report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": clr_is, "after": after, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
+                    return {
+                        "ok": False,
+                        "execution_state": "UNKNOWN",
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "error": f"Post-clear FS_LESEN on '{sgbd}' failed ({after_exc}) — pre-clear snapshot preserved.",
+                        "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                    }
                 unres_after = _detect_unresolved_execution(after)
                 if unres_after is not None or (isinstance(after, dict) and after.get("timed_out")):
                     report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": clr_is, "after": after, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
                     return {
                         "ok": False,
                         "execution_state": "UNKNOWN",
@@ -11961,6 +12131,7 @@ def create_server(
                         "process_name": (after.get("process_name") if isinstance(after, dict) else None) or "BmwIstaBridge.exe",
                         "error": f"Post-clear FS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
                         "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
                     }
                 after_partial_loss = isinstance(after, dict) and bool(
                     after.get("partial_ecu_errors")
@@ -12023,7 +12194,15 @@ def create_server(
                 })
             cleared_ok = sum(1 for item in report if item.get("verified") is True)
             all_ok = cleared_ok == len(targets)
-            return {"ok": all_ok, "partial_ok": cleared_ok > 0, "cleared_ok": cleared_ok, "total": len(targets), "results": report}
+            snap_saved = _persist_pre_clear_snapshot()
+            return {
+                "ok": all_ok,
+                "partial_ok": cleared_ok > 0,
+                "cleared_ok": cleared_ok,
+                "total": len(targets),
+                "results": report,
+                **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+            }
 
         spec = GuardedPlanSpec(
             audit_event="ediabas_clear_faults",

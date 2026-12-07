@@ -2293,8 +2293,9 @@ namespace BmwIstaBridge
                     string val = enc.GetString(decoded, s0, len).Trim();
                     if (!string.IsNullOrWhiteSpace(val))
                     {
-                        // Stop at the start of the next DTC record so adjacent codes/descriptions never bleed into this hit
-                        if (outList.Count >= 1 && DtcCodeTokenRx.IsMatch(val))
+                        // Stop at the start of the next DTC record (after code + description) so adjacent records never bleed into this hit,
+                        // while still allowing 2-hex-column E-series tables (e.g. msd80.prg: 0x2AAF + secondary hex + description).
+                        if (outList.Count >= 2 && DtcCodeTokenRx.IsMatch(val))
                             break;
                         outList.Add(val);
                     }

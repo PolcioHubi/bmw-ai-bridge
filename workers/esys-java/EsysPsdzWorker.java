@@ -1209,6 +1209,14 @@ public final class EsysPsdzWorker {
         return false;
     }
 
+    private static void restoreAuthenticCoding1CpsIfZero(NCD ncd, String rawVin) {
+        if (ncd == null || isAdvancedCodingNcd(ncd)) return;
+        if (rawVin == null || rawVin.isBlank() || !StandardFA.isValidVin(rawVin)) return;
+        if (isPlaceholderZeroCps(ncd.getCodingProofStamp())) {
+            ncd.setCodingProofStamp(byteArrayToIntArray(new VIN(rawVin).getCPS()));
+        }
+    }
+
     private static boolean cpsMatchesVin(int[] cps, String rawVin, boolean isAdvanced) {
         if (cps == null || rawVin == null || rawVin.isBlank()) return false;
         int[] expectedShort7 = byteArrayToIntArray(new VIN(rawVin).getCPS());
@@ -2539,7 +2547,8 @@ public final class EsysPsdzWorker {
             baseNcd = loadNcdFromFile(ncdFile);
             verifyNcdMatchesCafSgbmId(baseNcd, sgbmId, "patch_ncd");
         } else if (faFile != null && !faFile.isBlank()) {
-            FA fa = loadFaFromXml(readXmlFileSafely(faFile));
+            String faXmlTmp = readXmlFileSafely(faFile);
+            FA fa = loadFaFromXml(faXmlTmp);
             applyFaMutations(fa, req);
             FP fp = generateFpSafe(fa);
             NCD[] ncds = generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, fa, fp);
@@ -2547,6 +2556,9 @@ public final class EsysPsdzWorker {
                 throw new IllegalStateException("PSdZ generateNoVehicleNCD returned empty result for " + sgbmId);
             }
             baseNcd = ncds[0];
+            String rawVinGen = optString(req, "vin");
+            if (rawVinGen == null || rawVinGen.isBlank()) rawVinGen = extractRawHeaderVin(faXmlTmp);
+            restoreAuthenticCoding1CpsIfZero(baseNcd, rawVinGen);
         } else if (blocksSpec != null && !blocksSpec.isBlank()) {
             baseNcd = buildNcdFromBlocks(sgbmId, cafDoc, parseBlocksSpec(blocksSpec));
         } else {
@@ -7204,7 +7216,8 @@ public final class EsysPsdzWorker {
                 fpForGen = generateFpSafe(faForGen);
             }
         } else if (faFile != null && !faFile.isBlank()) {
-            faForGen = loadFaFromXml(readXmlFileSafely(faFile));
+            String faXmlTmp = readXmlFileSafely(faFile);
+            faForGen = loadFaFromXml(faXmlTmp);
             applyFaMutations(faForGen, req);
             fpForGen = generateFpSafe(faForGen);
             NCD[] ncds = generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, faForGen, fpForGen);
@@ -7212,6 +7225,9 @@ public final class EsysPsdzWorker {
                 throw new IllegalStateException("PSdZ generateNoVehicleNCD returned empty result for " + sgbmId);
             }
             baseNcd = ncds[0];
+            String rawVinGen = optString(req, "vin");
+            if (rawVinGen == null || rawVinGen.isBlank()) rawVinGen = extractRawHeaderVin(faXmlTmp);
+            restoreAuthenticCoding1CpsIfZero(baseNcd, rawVinGen);
         } else if (blocksSpec != null && !blocksSpec.isBlank()) {
             Document cafDocTmp = loadCafDoc(cafTarget);
             baseNcd = buildNcdFromBlocks(sgbmId, cafDocTmp, parseBlocksSpec(blocksSpec));
@@ -8801,8 +8817,13 @@ public final class EsysPsdzWorker {
             if (gid == null || gid.isBlank()) gid = child.getAttribute("id");
             String gKey = (gid != null && !gid.isBlank()) ? gid.trim() : "DATA";
             String gName = coding23Groups.getOrDefault(gKey, gKey);
-            if (rawFilter != null && !rawFilter.equalsIgnoreCase(gKey) && !rawFilter.equalsIgnoreCase(gName)
-                && (normFilter == null || !normFilter.equalsIgnoreCase(gKey))) {
+            String rawFilterBare = rawFilter != null ? rawFilter.replaceFirst("(?i)^0x", "") : null;
+            String normGKey = normalizeDidHex(gKey);
+            if (rawFilter != null
+                && !rawFilter.equalsIgnoreCase(gKey)
+                && !rawFilter.equalsIgnoreCase(gName)
+                && (rawFilterBare == null || !rawFilterBare.equalsIgnoreCase(gKey))
+                && (normFilter == null || (!normFilter.equalsIgnoreCase(gKey) && (normGKey == null || !normFilter.equalsIgnoreCase(normGKey))))) {
                 continue;
             }
 
@@ -9064,6 +9085,13 @@ public final class EsysPsdzWorker {
         SGBMID sgbmId = resolveSgbmId(cafTarget);
 
         NCD[] ncds = generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, fa, fp);
+        String rawVinGen = optString(req, "vin");
+        if (rawVinGen == null || rawVinGen.isBlank()) rawVinGen = extractRawHeaderVin(faXml);
+        boolean cpsPlaceholderZero = false;
+        if (ncds != null && ncds.length > 0 && ncds[0] != null) {
+            restoreAuthenticCoding1CpsIfZero(ncds[0], rawVinGen);
+            cpsPlaceholderZero = isPlaceholderZeroCps(ncds[0].getCodingProofStamp());
+        }
         String outNcdFile = optString(req, "out_ncd_file");
         boolean wroteNcd = false;
         if (outNcdFile != null && !outNcdFile.isBlank() && ncds != null && ncds.length > 0 && ncds[0] != null) {
@@ -9076,6 +9104,10 @@ public final class EsysPsdzWorker {
         out.put("ok", genOk);
         if (!genOk) {
             out.put("error", "PSdZ generateNoVehicleNCD returned empty/null result for " + sgbmId);
+        }
+        if (cpsPlaceholderZero) {
+            out.put("cps_placeholder_zero", true);
+            out.put("warning", "Generated Coding 2/3 NCD carries a placeholder all-zero CPS (ECE/RoW VIN); do not flash directly without live CPS stamping.");
         }
         out.put("sgbmid", sgbmId.toString());
         String genCafGen = detectCodingGenerationForCaf(cafTarget);
@@ -9447,6 +9479,7 @@ public final class EsysPsdzWorker {
 
     private static byte[] hexToBytes(String hex) {
         String s = hex.replaceAll("\\s+", "");
+        if (s.startsWith("0x") || s.startsWith("0X")) s = s.substring(2);
         if ((s.length() & 1) != 0) throw new IllegalArgumentException("Odd hex length");
         byte[] out = new byte[s.length() / 2];
         for (int i = 0; i < out.length; i++) {

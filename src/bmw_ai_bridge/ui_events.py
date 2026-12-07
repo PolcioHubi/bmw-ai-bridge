@@ -558,10 +558,13 @@ class McpUiEventBus:
         try:
             if os.name == "nt":
                 import msvcrt
-                fh.seek(0)
+                fh.seek(0, os.SEEK_END)
                 if fh.tell() == 0:
-                    fh.write(b"\x00")
-                    fh.flush()
+                    try:
+                        fh.write(b"\x00")
+                        fh.flush()
+                    except OSError:
+                        pass
                 fh.seek(0)
                 msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
             else:

@@ -31,7 +31,7 @@ DME_SGBD_PREFIXES = (
 )
 DME_SGBD_EXACT = {
     "g_motor", "g_motor2", "d_motor", "d_motor2", "d_0012", "d_0013",
-    "g_re_dme", "g_mrmot", "d_mrmot", "d_mrma22", "d_mrma24", "x_ae",
+    "g_re_dme", "g_mrmot", "d_mrmot", "d_mrma22", "d_mrma24", "x_ae", "x_zes",
     "dme_bx8", "dme8ff_r", "dme8ff_l", "dme861h", "dme840h", "dme841h",
 }
 _DIESEL_DDE_NUMERIC_RE = re.compile(r"^d[4-9]\d")
@@ -40,6 +40,7 @@ FUNCTIONAL_BROADCAST_SGBDS = {
     "f01", "f01bn2k", "g_fxx", "d_exx", "g_obd", "obd", "obdoneds", "obdonuds",
     "e60", "e65", "e70", "e81", "e87", "e89x", "e90", "r56",
     "rr1", "rr1_2020", "x_k001", "x_ks01", "x_x001",
+    "security", "01swt", "00swtkwp",
 }
 _SAFE_SGBD_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -196,35 +197,19 @@ def validate_fa_xml_restore_content(root_xml: ET.Element) -> str | None:
 
 
 def validate_svt_xml_restore_content(root_xml: ET.Element) -> str | None:
-    """Validates that SVT XML contains at least one ECU entry with a valid diagnostic address required for restore (#008 [P1])."""
-    addr_keys = {
-        "diagaddress",
-        "diagnosticaddress",
-        "diagaddr",
-        "ecuaddress",
-        "ecuadr",
-        "address",
-        "physicaloffsetashex",
-        "physicaloffset",
-    }
-    addr_re = re.compile(r"^(?:0x)?[0-9a-fA-F]{1,4}$")
+    """Validates that SVT XML contains at least one ECU entry with a valid 1-byte diagnostic address required for restore (#008, #645 [P1])."""
+    from .bmw_dictionaries import _extract_ecu_diag_from_element
+
     has_ecu = False
     for el in root_xml.iter():
         tag_l = el.tag.split("}")[-1].lower()
         if tag_l != "ecu":
             continue
         has_ecu = True
-        # Inspect attributes on <ecu> and all descendant tags/attributes for a valid diagnostic address
-        for node in el.iter():
-            nt = node.tag.split("}")[-1].lower()
-            if nt in addr_keys and node.text and addr_re.match(node.text.strip()):
-                return None
-            for ak, av in node.attrib.items():
-                al = ak.split("}")[-1].lower()
-                if al in addr_keys and av and addr_re.match(av.strip()):
-                    return None
+        if _extract_ecu_diag_from_element(el):
+            return None
     if has_ecu:
-        return "SVT XML contains <ecu> element(s) without any valid ECU diagnostic address"
+        return "SVT XML contains <ecu> element(s) without any valid 1-byte ECU diagnostic address"
     return "SVT XML lacks ECU entries (no <ecu> elements found)"
 
 

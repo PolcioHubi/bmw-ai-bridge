@@ -11,6 +11,39 @@ from .mcp_helpers import extract_first_value, parse_dtc_hex
 
 COMPLETE_COVERAGE_THRESHOLD: float = 0.85
 
+# Mutually-exclusive drivetrain / optional equipment groups that legitimately return clean IFH-0009
+# on healthy BMWs (e.g., 4-cyl ICE has no g_motor2/g_sme/g_eme/g_eme2; 6MT has no g_egs/d_egs).
+OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS: frozenset[str] = frozenset({
+    "g_motor2", "d_motor2", "g_sme", "g_eme", "g_eme2", "g_mrsme", "g_ccu", "g_kle",
+    "g_egs", "d_egs", "g_lmv", "g_frm", "g_pdc", "g_pma", "g_icmql", "g_sas",
+    "g_hkfm", "g_fas", "g_kafas", "g_trsvc", "g_iccam", "g_amp", "g_asd",
+    "g_tcb", "g_atm", "g_fzd", "g_smfa", "g_smbf", "g_vdp", "g_edc", "g_hkl",
+    "d_lmv", "d_pdc", "d_frm", "d_amp", "d_tcb", "d_fzd", "d_smfa", "d_smbf",
+})
+
+
+def is_ecu_transport_error(res: Any) -> bool:
+    """True when an EDIABAS response indicates a transport/timeout/bus error rather than a clean not-fitted ECU (#684, #686)."""
+    if not isinstance(res, dict) or res.get("ok"):
+        return False
+    if res.get("timed_out") is True or res.get("process_left_running") is True:
+        return True
+    err = f"{res.get('error_text') or ''} {res.get('error') or ''}".upper()
+    return any(
+        tok in err
+        for tok in ("TIMEOUT", "TIMED OUT", "IFH-0003", "IFH-0006", "IFH-0010", "IFH-0018", "SYS-", "NET-", "BIP-", "APIBUSY", "DETACHED")
+    )
+
+
+def is_ecu_not_fitted_response(res: Any) -> bool:
+    """True when EDIABAS reports a clean IFH-0009 / ECU-not-fitted response without transport/timeout failure (#686, #687)."""
+    if not isinstance(res, dict) or res.get("ok"):
+        return False
+    if is_ecu_transport_error(res):
+        return False
+    err = f"{res.get('error_text') or ''} {res.get('error') or ''}".upper()
+    return bool(re.search(r"\bIFH-0009\b", err)) or ("NO RESPONSE FROM CONTROLUNIT" in err)
+
 CheckStatus = Literal["OK", "WARN", "FAIL", "UNAVAILABLE"]
 AuditVerdict = Literal["HIGH_RISK", "REVIEW", "PASS", "INCOMPLETE"]
 
@@ -294,6 +327,8 @@ class EdiabasScanner:
         seen_ecu_vins: dict[tuple[str, str], set[str]] = {}
         failed_ecu_identities: dict[tuple[str, str], int] = {}
         skipped_alias_count = 0
+        skipped_optional_unfitted_count = 0
+        ident_transport_errors = 0
         ident_partial_loss = False
 
         for idx, sgbd in enumerate(targets):
@@ -316,13 +351,27 @@ class EdiabasScanner:
                     deadline=deadline,
                 )
                 if not ident_res.get("ok"):
+                    is_unfitted = is_ecu_not_fitted_response(ident_res)
+                    is_transport = is_ecu_transport_error(ident_res)
+                    if is_unfitted and sgbd.lower() in OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS:
+                        skipped_optional_unfitted_count += 1
+                    elif is_transport:
+                        ident_transport_errors += 1
+                    if deadline is not None and time.monotonic() >= deadline:
+                        budget_exceeded = True
+                        extra_warnings.append(
+                            f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during IDENT on {sgbd}."
+                        )
                     ecus.append(
                         EcuScanEntry(
                             group=sgbd,
                             sgbd=sgbd,
                             responding=False,
                             ident=ident_res,
-                            extra={"error": str(ident_res.get("error_text") or ident_res.get("error") or "")},
+                            extra={
+                                "error": str(ident_res.get("error_text") or ident_res.get("error") or ""),
+                                "not_fitted": is_unfitted,
+                            },
                         )
                     )
                     continue
@@ -696,7 +745,13 @@ class EdiabasScanner:
                 )
             )
 
-        effective_probed = max(0, len(targets) - skipped_alias_count)
+        raw_probed = max(0, len(targets) - skipped_alias_count)
+        min_needed_for_optional_skip = min(2, raw_probed) if raw_probed > 0 else 1
+        effective_probed = (
+            max(responding, raw_probed - skipped_optional_unfitted_count)
+            if responding >= min_needed_for_optional_skip
+            else raw_probed
+        )
         comp = compute_scan_completeness(
             probed=effective_probed,
             responding=responding,
@@ -708,7 +763,11 @@ class EdiabasScanner:
         all_warnings = list(comp["warnings"]) + extra_warnings
         scan_status = comp["scan_status"]
         partial_scan = comp["partial_scan"]
-        if (budget_exceeded or ident_partial_loss) and scan_status == "complete":
+        if ident_transport_errors > 0:
+            all_warnings.append(
+                f"EDIABAS IDENT suffered {ident_transport_errors} transport/timeout error(s); vehicle scan is INCOMPLETE."
+            )
+        if (budget_exceeded or ident_partial_loss or ident_transport_errors > 0) and scan_status == "complete":
             scan_status = "partial"
             partial_scan = True
 
@@ -721,7 +780,7 @@ class EdiabasScanner:
             dtc_reads_ok=comp["dtc_reads_ok"],
             dtc_reads_failed=comp["dtc_reads_failed"],
             dtc_failed_ecus=comp["dtc_failed_ecus"],
-            dtc_scan_complete=comp["dtc_scan_complete"] and not budget_exceeded and not ident_partial_loss,
+            dtc_scan_complete=comp["dtc_scan_complete"] and not budget_exceeded and not ident_partial_loss and ident_transport_errors == 0,
             coverage_ratio=comp["coverage_ratio"],
             scan_status=scan_status,
             partial_scan=partial_scan,

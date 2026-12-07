@@ -101,11 +101,11 @@ def _make_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
     svt_file = bdir / "SVT_ist.xml"
     ncd_file = bdir / "CAFD_000017BE_000_000_001.ncd"
     fa_file.write_text(
-        f'<?xml version="1.0"?><faList><fa><header vinLong="{VIN_A}"/><standardFA series="G020"/></fa></faList>',
+        f'<?xml version="1.0"?><faList><fa><header vinLong="{VIN_A}"/><standardFA series="G020"><saCodes><saCode>249</saCode></saCodes></standardFA></fa></faList>',
         encoding="utf-8",
     )
     svt_file.write_text(
-        f'<?xml version="1.0"?><svt><vin>{VIN_A}</vin><ecu diagAddress="40"/></svt>',
+        f'<?xml version="1.0"?><svt><vin>{VIN_A}</vin><ecu diagAddress="12"/><ecu diagAddress="40"/></svt>',
         encoding="utf-8",
     )
     ncd_file.write_bytes(b"\x01\x02\x03\x04")

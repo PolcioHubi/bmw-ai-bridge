@@ -847,7 +847,7 @@ _CHASSIS_FAMILY_RE = re.compile(r"\b((?:[EFGIUKRJ]\d|RR\d)X)\b", re.IGNORECASE)
 # and metric bolt threads (M10/M12/M14/M16 or M20x1.5), while matching 3-, 4-, 6-, 7-, and 8-char codes
 # (B48, B48A20O0, N20B20A, N55B30A, S55B30, S63B44B, W10, P65)
 _ENGINE_CODE_RE = re.compile(
-    r"\b(?!S1[58][AC]\b)((?:B[3456]\d|N[1-7]\d|M[2-8]\d|S[1-8]\d)(?:[A-Z]\d{2}[A-Z]\d?|[A-Z]\d{0,2})?|W\d{2}|P\d{2})\b(?![ \t]*[x×]\s*\d)",
+    r"\b(?!S1[58][AC]\b)((?:B[3456]\d|N[1-7]\d|M(?:20|21|30|40|42|43|44|47|50|51|52|54|57|60|62|67|70|73|88)|S[1-8]\d)(?:[A-Z]\d{2}[A-Z]\d?|[A-Z]\d{0,2})?|W\d{2}|P\d{2})\b(?![ \t]*[x×]\s*\d)",
     re.IGNORECASE,
 )
 # Handle both "excl. F48" (dot followed by space — no \b after dot!) and "excl F48".
@@ -916,7 +916,8 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     m_req = _CHASSIS_CODE_RE.search(mf)
     m_req_fam = _CHASSIS_FAMILY_RE.search(mf) if m_req is None else None
     req_engines = [e.upper() for e in _ENGINE_CODE_RE.findall(mf)]
-    req_lci = bool(re.search(r"\bLCI\b", mf))
+    req_pre_lci = bool(re.search(r"\b(?:PRE[- ]?LCI|VOR[- ]?LCI)\b", mf))
+    req_lci = bool(re.search(r"(?<![A-Z0-9-])\bLCI\b", mf)) and not req_pre_lci
     val_txt = validity_text or ""
     title_txt = doc_title or ""
 
@@ -926,7 +927,13 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     title_clean = _EXCLUSION_CLAUSE_RE.sub(" ", title_txt)
     val_engines = {e.upper() for e in _ENGINE_CODE_RE.findall(val_clean)}
     title_engines = {e.upper() for e in _ENGINE_CODE_RE.findall(title_clean)}
-    # Detect unresolved date/production cutoffs when caller filters by LCI (#600)
+    # Detect explicit pre-LCI vs LCI qualifiers (#650) and unresolved date/production cutoffs (#600)
+    val_has_pre_lci = bool(re.search(r"\b(?:PRE[- ]?LCI|VOR[- ]?LCI)\b", val_clean, re.IGNORECASE))
+    val_has_pos_lci = bool(re.search(r"(?<!PRE-)(?<!PRE )(?<!VOR-)(?<!VOR )\bLCI\b", val_clean, re.IGNORECASE))
+    if req_lci and val_has_pre_lci and not val_has_pos_lci:
+        return "mismatch"
+    if req_pre_lci and val_has_pos_lci and not val_has_pre_lci:
+        return "mismatch"
     has_date_restriction = bool(
         re.search(r"\b(?:only\s+)?(?:before|after|until|from|up\s+to|bis|ab|vor|nach)\s+\d{1,2}[./-]\d{2,4}\b", val_txt, re.IGNORECASE)
     )
@@ -943,20 +950,25 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
             return "mismatch"
         if req_engines and not val_engines and title_engines and not any(_engine_matches(re_eng, e) for re_eng in req_engines for e in title_engines):
             return "mismatch"
+        fam_member_excluded = any(c.startswith(fam_prefix) for c in (ex_c_val | ex_c_t))
         val_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(val_clean)}
         val_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(val_clean)}
         if val_codes or val_fams:
             fam_hit = (req_fam_only in val_fams) or any(c.startswith(fam_prefix) for c in val_codes)
             if not fam_hit:
                 return "mismatch"
-            return "unverified" if (req_lci and has_date_restriction and not re.search(r"\bLCI\b", val_txt, re.IGNORECASE)) else "match"
+            if fam_member_excluded:
+                return "unverified"
+            return "unverified" if (req_lci and has_date_restriction and not val_has_pos_lci) else "match"
         title_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(title_clean)}
         title_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(title_clean)}
         if title_codes or title_fams:
             fam_hit = (req_fam_only in title_fams) or any(c.startswith(fam_prefix) for c in title_codes)
             if not fam_hit:
                 return "mismatch"
-            return "unverified" if (req_lci and has_date_restriction and not re.search(r"\bLCI\b", val_txt, re.IGNORECASE)) else "match"
+            if fam_member_excluded:
+                return "unverified"
+            return "unverified" if (req_lci and has_date_restriction and not val_has_pos_lci) else "match"
         return "unverified"
 
     if m_req is None:
@@ -994,6 +1006,27 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     if val_codes or val_fams:
         if req_code not in val_codes and req_fam not in val_fams:
             return "mismatch"
+        # When BOTH chassis and engine are requested and validity lists multiple paired variants
+        # (e.g. "F48 B48 or F25 B58"), require a single variant clause to match BOTH (#649 [P1]).
+        if req_engines and val_engines:
+            clauses = [c.strip() for c in re.split(r"\s*(?:\bor\b|\boder\b|[;|,/])\s*", val_clean, flags=re.IGNORECASE) if c.strip()]
+            paired_clauses = [
+                c for c in clauses
+                if (_CHASSIS_CODE_RE.search(c) or _CHASSIS_FAMILY_RE.search(c)) and _ENGINE_CODE_RE.search(c)
+            ]
+            if len(paired_clauses) >= 2:
+                clause_matched = False
+                for cl in paired_clauses:
+                    cl_codes = {_norm_chassis_code(x) for x in _CHASSIS_CODE_RE.findall(cl)}
+                    cl_fams = {x.upper() for x in _CHASSIS_FAMILY_RE.findall(cl)}
+                    cl_engs = {x.upper() for x in _ENGINE_CODE_RE.findall(cl)}
+                    if (req_code in cl_codes or req_fam in cl_fams) and any(
+                        _engine_matches(re_eng, e) for re_eng in req_engines for e in cl_engs
+                    ):
+                        clause_matched = True
+                        break
+                if not clause_matched:
+                    return "mismatch"
         val_chassis_matched = True
 
     # 2. Document title check — also enforce chassis & engine exclusions/restrictions from doc_title (#595, #596)
@@ -1147,6 +1180,7 @@ def _extract_torques_from_xml(
                         "notes": joined_notes[:400],
                         **({"notes_truncated": True} if notes_trunc else {}),
                         "validity": validity[:200],
+                        "_full_validity": validity,
                         "_score": score,
                     }
                 )
@@ -1224,6 +1258,7 @@ def _extract_torques_from_xml(
                 "replace_bolt": replace_bolt,
                 "notes": op_step[:240],
                 "validity": validities[:200],
+                "_full_validity": validities,
                 "_score": score,
             }
             entries.append(entry)
@@ -1277,6 +1312,7 @@ def _extract_fluid_specs_from_xml(
                 "parameter": f"{desc} — {cond_spec}".strip(" —") if cond_spec and cond_spec.lower() != desc.lower() else desc,
                 "value": value_str[:200],
                 "validity": validity[:200],
+                "_full_validity": validity,
                 "_score": score,
             }
             if defn:
@@ -1317,6 +1353,7 @@ def _extract_fluid_specs_from_xml(
                     "parameter": rel[:200],
                     "value": val[:200],
                     "validity": eff_val[:200],
+                    "_full_validity": eff_val,
                     "_score": score,
                 }
             )
@@ -1385,6 +1422,7 @@ def _extract_fluid_specs_from_xml(
                     "parameter": doc_title or "Operating fluid specification",
                     "value": " | ".join(summary_parts) if summary_parts else matched_lines[0],
                     "validity": doc_val_s3[:200],
+                    "_full_validity": doc_val_s3,
                     "approvals": approvals[:10],
                     "viscosities": viscosities[:10],
                     "capacities": capacities[:10],
@@ -3126,6 +3164,16 @@ class IstaKnowledgeBase:
             xml_text, _ = self._fetch_raw_document(doc["doc_id"], source_db=str(doc.get("source_db") or ""))
             if not xml_text:
                 continue
+            full_doc_val = (
+                _tag_text(xml_text[:8000], "VALIDITY")
+                or _tag_text(xml_text[:8000], "VALIDITYINFO")
+                or str(doc.get("validity") or "")
+            )
+            doc_m_status = (
+                _assess_model_validity(full_doc_val, str(doc.get("title") or ""), model_filter)
+                if model_filter and full_doc_val
+                else "unverified"
+            )
             parsed = _extract_torques_from_xml(
                 xml_text,
                 doc["doc_id"],
@@ -3136,13 +3184,24 @@ class IstaKnowledgeBase:
             for t in parsed:
                 if doc.get("source_db"):
                     t["source_db"] = doc["source_db"]
-                # Check model validity BEFORE deduplication so an excluded model row never evicts a matching model row (#261)!
+                # Check BOTH document-level and row-level untruncated validity BEFORE deduplication (#261)
                 if model_filter:
-                    eff_t_val = str(t.get("validity") or doc.get("validity") or "")
-                    m_status = _assess_model_validity(eff_t_val, str(t.get("doc_title") or ""), model_filter)
+                    row_val = str(t.get("_full_validity") or t.get("validity") or "")
+                    row_m_status = (
+                        _assess_model_validity(row_val, str(t.get("doc_title") or ""), model_filter)
+                        if row_val
+                        else "unverified"
+                    )
+                    if row_m_status == "mismatch" or doc_m_status == "mismatch":
+                        m_status = "mismatch"
+                    elif row_m_status == "match" or doc_m_status == "match":
+                        m_status = "match"
+                    else:
+                        comb_val = "; ".join(v for v in (full_doc_val, row_val) if v)
+                        m_status = _assess_model_validity(comb_val, str(t.get("doc_title") or ""), model_filter)
                     t["model_match"] = m_status
                     if m_status == "mismatch":
-                        excluded_other_models.append({k: v for k, v in t.items() if k != "_score"})
+                        excluded_other_models.append({k: v for k, v in t.items() if not k.startswith("_")})
                         continue
                 key = (
                     t["component"].lower(),
@@ -3157,11 +3216,11 @@ class IstaKnowledgeBase:
                 seen_keys.add(key)
                 all_torques.append(t)
 
-        # Rank best-matching torque rows first, then strip internal _score
+        # Rank best-matching torque rows first, then strip internal keys
         all_torques.sort(key=lambda x: (1 if x.get("model_match") == "match" else 0, x.get("_score", 0)), reverse=True)
         final_torques: list[dict[str, Any]] = []
         for t in all_torques[: lim * 2]:
-            row = {k: v for k, v in t.items() if k != "_score"}
+            row = {k: v for k, v in t.items() if not k.startswith("_")}
             final_torques.append(row)
 
         out_tq: dict[str, Any] = {
@@ -3303,6 +3362,16 @@ class IstaKnowledgeBase:
             xml_text, _ = self._fetch_raw_document(doc["doc_id"], source_db=str(doc.get("source_db") or ""))
             if not xml_text:
                 continue
+            full_doc_val = (
+                _tag_text(xml_text[:8000], "VALIDITY")
+                or _tag_text(xml_text[:8000], "VALIDITYINFO")
+                or str(doc.get("validity") or "")
+            )
+            doc_m_status = (
+                _assess_model_validity(full_doc_val, str(doc.get("title") or ""), model_filter)
+                if model_filter and full_doc_val
+                else "unverified"
+            )
             parsed = _extract_fluid_specs_from_xml(
                 xml_text,
                 doc["doc_id"],
@@ -3313,16 +3382,27 @@ class IstaKnowledgeBase:
             )
             for sp in parsed:
                 if model_filter:
-                    eff_sp_val = str(sp.get("validity") or doc.get("validity") or "")
-                    m_status = _assess_model_validity(eff_sp_val, str(sp.get("doc_title") or ""), model_filter)
+                    row_val = str(sp.get("_full_validity") or sp.get("validity") or "")
+                    row_m_status = (
+                        _assess_model_validity(row_val, str(sp.get("doc_title") or ""), model_filter)
+                        if row_val
+                        else "unverified"
+                    )
+                    if row_m_status == "mismatch" or doc_m_status == "mismatch":
+                        m_status = "mismatch"
+                    elif row_m_status == "match" or doc_m_status == "match":
+                        m_status = "match"
+                    else:
+                        comb_val = "; ".join(v for v in (full_doc_val, row_val) if v)
+                        m_status = _assess_model_validity(comb_val, str(sp.get("doc_title") or ""), model_filter)
                     sp["model_match"] = m_status
                     if m_status == "mismatch":
-                        excluded_other_models.append({k: v for k, v in sp.items() if k != "_score"})
+                        excluded_other_models.append({k: v for k, v in sp.items() if not k.startswith("_")})
                         continue
                 all_specs.append(sp)
 
         all_specs.sort(key=lambda x: (1 if x.get("model_match") == "match" else 0, x.get("_score", 0)), reverse=True)
-        final_specs = [{k: v for k, v in s.items() if k != "_score"} for s in all_specs[: lim * 2]]
+        final_specs = [{k: v for k, v in s.items() if not k.startswith("_")} for s in all_specs[: lim * 2]]
 
         out_fl: dict[str, Any] = {
             "ok": True,

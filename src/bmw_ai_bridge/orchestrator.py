@@ -1262,7 +1262,11 @@ class ExecutionOrchestrator:
                         allow_dme_write=(
                             bool(spec.allow_dme_write_override)
                             if spec.allow_dme_write_override is not None
-                            else bool(spec.allow_dme_flash or spec.safe_dme_maintenance)
+                            else bool(
+                                spec.allow_dme_flash
+                                or spec.safe_dme_maintenance
+                                or not getattr(self.cfg.safety, "protect_dme", True)
+                            )
                         ),
                         allow_mutating_ta=bool(spec.allow_mutating_ta),
                         artifact_hashes=dict(plan_payload.get("artifacts") or {}),
