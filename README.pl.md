@@ -145,7 +145,11 @@ Każda operacja zapisująca cokolwiek do auta przechodzi przez niezależne warst
 ### Inne wersje ISTA+ / E-Sys (Chcesz wsparcie dla swojej wersji?)
 
 Ponieważ `setup.ps1` kompiluje oba workery lokalnie przeciwko plikom zainstalowanym u Ciebie:
-- **Duża szansa, że zadziała od razu:** 64-bitowa **ISTA+ 4.35–4.6x+** (z `Ediabas\BIN\api64.dll`) oraz 64-bitowy **E-Sys 23.x–25.x+** (Java 11+).
+- **Zweryfikowane lokalnie:** **E-Sys 25.10** + **PSdZData 4.62.12** + **ISTA+ 4.62.11** (64-bit).
+- **Duża szansa, że zadziała od razu:** 64-bitowa **ISTA+ 4.35–4.6x+** (z `Ediabas\BIN\api64.dll`) oraz 64-bitowy **E-Sys 23.x–26.x+** (Java 11+).
+- **Planowana lista wersji do potwierdzenia pełnej zgodności:**
+  - **E-Sys:** `26.10.01`, `24.04.00`, `23.10` *(oprócz zweryfikowanego `25.10`)*
+  - **ISTA+ Standalone:** `4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`, `4.39.20` *(oprócz zweryfikowanej `4.62.11`)*
 - **Starsze wersje** (np. 32-bitowa ISTA < 4.32 albo starszy E-Sys 3.27–3.40 / 22.x bez nowszych klas PSdZ API jak `SecureDiagnostics` / `SecureCoding` / `SFA`) mogą nie przejść kompilacji `javac` lub różnić się w `TestAutomation.exe`.
 
 Masz inną wersję i trafiłeś na błąd? **[Otwórz zgłoszenie Version Support](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new?template=version_support.md)** i wklej log błędu z `.\setup.ps1` / `doctor` oraz tekstowy raport metadanych z szablonu (`compat_report.txt` — same nazwy klas i sygnatury metod). **Nie wrzucaj żadnych własnościowych plików BMW (`.jar`, `.dll`, `.exe`, `.sqlite`)** — czyste logi i sygnatury z `javap` w zupełności wystarczą, żeby dopisać wsparcie dla Twojej wersji.
@@ -174,7 +178,7 @@ Skrypt `setup.ps1` automatycznie wykrywa ścieżki BMW, tworzy `.venv`, kompiluj
 # Uruchomienie Kokpitu Web UI Zero-Write (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Instalacja opcjonalnych zależności dev/test i pełna suita testów automatycznych (76 testów)
+# Instalacja opcjonalnych zależności dev/test i pełna suita testów automatycznych (77 testów)
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
@@ -211,6 +215,7 @@ Uruchom `bmw_ai_bridge.cli ui` i otwórz `http://127.0.0.1:8765`, aby korzystać
 ## Roadmapa i znane ograniczenia
 
 - [ ] Pełne testy na żywym pojeździe przez ENET i D-CAN (diagnostyka, Golden Backup, kodowanie FDL, funkcje serwisowe).
+- [ ] Potwierdzenie pełnej współpracy z kolejnymi wersjami **E-Sys** (`26.10.01`, `24.04.00`, `23.10`) oraz **ISTA+ Standalone** (`4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`, `4.39.20`).
 - [ ] Refaktor dużych plików `server.py` i `EsysPsdzWorker.java` na przejrzyste podfoldery i moduły zaraz po testach na aucie.
 - [ ] Rozbudowa paczek presetów pod kolejne modele obok uniwersalnych `.grp` i F48.
 

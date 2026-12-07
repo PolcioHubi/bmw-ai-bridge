@@ -145,7 +145,11 @@ Every vehicle-mutating operation passes through multiple independent **fail-clos
 ### Other ISTA+ / E-Sys Versions (Want Support for Yours?)
 
 Because `setup.ps1` compiles both workers locally against your installed libraries:
-- **Likely to work out of the box:** 64-bit **ISTA+ 4.35–4.6x+** (with `Ediabas\BIN\api64.dll`) and 64-bit **E-Sys 23.x–25.x+** (Java 11+).
+- **Verified locally:** **E-Sys 25.10** + **PSdZData 4.62.12** + **ISTA+ 4.62.11** (64-bit).
+- **Likely to work out of the box:** 64-bit **ISTA+ 4.35–4.6x+** (with `Ediabas\BIN\api64.dll`) and 64-bit **E-Sys 23.x–26.x+** (Java 11+).
+- **Planned version verification matrix (coming next):**
+  - **E-Sys:** `26.10.01`, `24.04.00`, `23.10` *(in addition to verified `25.10`)*
+  - **ISTA+ Standalone:** `4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`, `4.39.20` *(in addition to verified `4.62.11`)*
 - **Older versions** (e.g. 32-bit ISTA < 4.32, or legacy E-Sys 3.27–3.40 / 22.x missing newer PSdZ API classes like `SecureDiagnostics` / `SecureCoding` / `SFA`) may fail during `javac` compilation or `TestAutomation.exe` runs.
 
 Running another version and hit an error? **[Open a Version Support Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new?template=version_support.md)** with your `.\setup.ps1` / `doctor` error log and the plain-text metadata dump from the template (`compat_report.txt` — class names & method signatures only). **Please do not upload any proprietary BMW `.jar`, `.dll`, `.exe`, or `.sqlite` files** — plain-text logs and `javap` signatures are all that's needed to add compatibility.
@@ -174,7 +178,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 # Launch Zero-Write Web UI Cockpit (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Install optional dev/test dependencies & run full automated test suite (76 tests)
+# Install optional dev/test dependencies & run full automated test suite (77 tests)
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
@@ -211,6 +215,7 @@ Launch `bmw_ai_bridge.cli ui` and open `http://127.0.0.1:8765` for a 100% offlin
 ## Roadmap & Known Limitations
 
 - [ ] Complete live vehicle validation across ENET and D-CAN (diagnostics, Golden Backup, FDL coding, service functions).
+- [ ] Verify and confirm official compatibility across additional **E-Sys** (`26.10.01`, `24.04.00`, `23.10`) and **ISTA+ Standalone** (`4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`, `4.39.20`) releases.
 - [ ] Refactor monolithic `server.py` and `EsysPsdzWorker.java` into clean modular subpackages once live testing is complete.
 - [ ] Expand model-specific preset packs beyond universal `.grp` + F48.
 
