@@ -8981,6 +8981,14 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
             "</TIGHTENINGTORQUES>"
         )
         conn.execute("INSERT INTO xmlvalueprimitive VALUES (?, ?, ?, ?, ?, ?)", ("DOC720", doc_xml, None, 1, 0, "2026-01-01"))
+        pib_xml_742 = (
+            "<PINASSIGNMENTS VALIDITYINFO='F48'><TITLE>A258*9B Pinout</TITLE>"
+            "<PINS VALIDITY='F4X (except F48)'>"
+            "<PINTABLE><HEADING>A258*9B</HEADING>"
+            "<PINROW1 VALIDITY='F48'><PINPIN>7</PINPIN><PINDESCRIPTION>Signal</PINDESCRIPTION></PINROW1>"
+            "</PINTABLE></PINS></PINASSIGNMENTS>"
+        )
+        conn.execute("INSERT INTO xmlvalueprimitive VALUES (?, ?, ?, ?, ?, ?)", ("PIB742", pib_xml_742, None, 1, 0, "2026-01-01"))
         conn.commit()
     finally:
         conn.close()
@@ -8990,6 +8998,34 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
     kb_720 = IstaKnowledgeBase(cfg_kb)
     tq_720 = kb_720.search_torques("Drain plug", model_filter="F48", limit=5)
     assert tq_720["ok"] is True and tq_720["count"] == 0 and tq_720.get("excluded_other_models_count", 0) >= 1, tq_720
+
+    # #741-#745: Pinout table per-table headings, section exclusion vs row match, PINROW2 variant isolation, XML comments, prefixed PLUGROW
+    from bmw_ai_bridge.clients.ista_kb import parse_pinout_table
+
+    pin_xml_741 = (
+        "<PIB>"
+        "<!-- <PINS><HEADING>A99*1B</HEADING><PINROW1><PINPIN>99</PINPIN><PINDESCRIPTION>Commented</PINDESCRIPTION></PINROW1></PINS> -->"
+        "<PINS>"
+        "<PINTABLE><HEADING>A258*1B</HEADING><PINROW1 VALIDITY='F48'><PINPIN>1</PINPIN><PINDESCRIPTION>KL30</PINDESCRIPTION></PINROW1>"
+        "<PINROW2 VALIDITY='F25'><PINMEASURINGHINTS>F25 ONLY HINT</PINMEASURINGHINTS></PINROW2></PINTABLE>"
+        "<PINTABLE><HEADING>A258*2B</HEADING><PINROW1><PINPIN>2</PINPIN><PINDESCRIPTION>GND</PINDESCRIPTION></PINROW1></PINTABLE>"
+        "</PINS>"
+        "<ns:PLUGTABLE><ns:PLUGROW><ns:PLUGNUMBER>X10*1B</ns:PLUGNUMBER></ns:PLUGROW></ns:PLUGTABLE>"
+        "<PINTABLE><PINROW1><PINPIN>5</PINPIN><PINDESCRIPTION>LIN</PINDESCRIPTION></PINROW1></PINTABLE>"
+        "</PIB>"
+    )
+    pins_741 = parse_pinout_table(pin_xml_741)
+    assert not any(p.get("connector") == "A99*1B" for p in pins_741), pins_741
+    p1 = next(p for p in pins_741 if p["pin"] == "1")
+    p2 = next(p for p in pins_741 if p["pin"] == "2")
+    p5 = next(p for p in pins_741 if p["pin"] == "5")
+    assert p1["connector"] == "A258*1B" and "F25 ONLY HINT" not in p1["description"], p1
+    assert p2["connector"] == "A258*2B", p2
+    assert p5["connector"] == "X10*1B", p5
+
+    # #742: Section exclusion overrides row-level F48 in lookup_component
+    comp_742 = kb_720.lookup_component("A258*9B", model_filter="F48")
+    assert comp_742.get("exact_connector_found") is False and comp_742.get("parsed_pinout") == [], comp_742
 
     # 11. P2 file_io reserved device names & 10-byte padded short VIN normalization
     with pytest.raises(ValueError):

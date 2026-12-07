@@ -416,7 +416,7 @@ def _decode_xml_payload(data: Any, compressed_data: Any) -> str:
     return ""
 
 
-_VALIDITYINFO_ATTR_RE = re.compile(r'VALIDITYINFO\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', re.IGNORECASE)
+_VALIDITYINFO_ATTR_RE = re.compile(r'\b(?:VALIDITYINFO|VALIDITIES|VALIDITY)\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', re.IGNORECASE)
 
 
 def _extract_validity_attr(attrs: str, *, fallback: str = "", collapse_ws: bool = False) -> str:
@@ -718,10 +718,29 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if not xml_text:
         return rows
+    # Strip XML comments so commented-out example pinouts never leak as real pins (#744)
+    xml_text = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
 
-    # 1. Extract connector metadata from <PLUGTABLE> for fallback or enrichment
+    def _extract_conn_id(chunk_xml: str) -> str:
+        heading = _tag_text(chunk_xml, "HEADING")
+        if not heading:
+            return ""
+        m_conn = re.search(r"\b([A-Z]\d+\*[0-9A-Za-z]+)\b", heading, re.IGNORECASE)
+        if m_conn:
+            return m_conn.group(1).upper()
+        for m_c in re.finditer(r"\b([A-Z]\d+[A-Za-z]?)\b", heading, re.IGNORECASE):
+            cand = m_c.group(1).upper()
+            if not _CHASSIS_OR_ENGINE_RE.fullmatch(cand):
+                return cand
+        return ""
+
+    # 1. Extract connector metadata from <*:PLUGTABLE> for fallback or enrichment (#745: support XML namespace prefix)
     plug_entries: list[dict[str, Any]] = []
-    for m_plug in re.finditer(r"<PLUGROW\b[^>]*>(.*?)</PLUGROW>", xml_text, re.IGNORECASE | re.DOTALL):
+    for m_plug in re.finditer(
+        r"<(?:[A-Za-z0-9_-]+:)?PLUGROW\b[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?PLUGROW>",
+        xml_text,
+        re.IGNORECASE | re.DOTALL,
+    ):
         blk = m_plug.group(1)
         pnum = _tag_text(blk, "PLUGNUMBER")
         ptype = _tag_text(blk, "PLUGTYPE")
@@ -737,11 +756,11 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
                 }
             )
 
-    # 2. Extract all <*:PINS> sections AND any standalone <*:PINTABLE> blocks outside <PINS> (#447, #448, #449)
+    # 2. Extract all <*:PINS> sections AND any standalone <*:PINTABLE> blocks outside <PINS> (#447, #448, #449, #741, #742)
     pins_re = re.compile(r"<(?:[A-Za-z0-9_-]+:)?PINS\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?PINS>", re.IGNORECASE | re.DOTALL)
     pintbl_re = re.compile(r"<(?:[A-Za-z0-9_-]+:)?PINTABLE\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?PINTABLE>", re.IGNORECASE | re.DOTALL)
     pins_sections = list(pins_re.finditer(xml_text))
-    blocks: list[tuple[str, str, str]] = []
+    blocks: list[tuple[str, str, tuple[str, ...]]] = []
     covered_spans: list[tuple[int, int]] = []
     if pins_sections:
         for m_sec in pins_sections:
@@ -749,35 +768,35 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
             sec_attrs = m_sec.group(1)
             sec_xml = m_sec.group(2)
             sec_val = _extract_validity_attr(sec_attrs)
-            # Search HEADING across full section (not just first 600 chars, #449)
-            heading = _tag_text(sec_xml, "HEADING")
-            m_conn = re.search(r"\b([A-Z]\d+\*[0-9A-Za-z]+)\b", heading, re.IGNORECASE)
-            conn_id = m_conn.group(1).upper() if m_conn else ""
-            if not conn_id:
-                for m_c in re.finditer(r"\b([A-Z]\d+[A-Za-z]?)\b", heading, re.IGNORECASE):
-                    cand = m_c.group(1).upper()
-                    if not _CHASSIS_OR_ENGINE_RE.fullmatch(cand):
-                        conn_id = cand
-                        break
-            if not conn_id and len(plug_entries) == 1:
-                conn_id = plug_entries[0]["connector"]
             sub_tables = list(pintbl_re.finditer(sec_xml))
+            # Section-level heading is only the part BEFORE the first <PINTABLE> when multiple tables exist (#741)
+            sec_prefix_xml = sec_xml[: sub_tables[0].start()] if sub_tables else sec_xml
+            sec_conn_id = _extract_conn_id(sec_prefix_xml) or (
+                _extract_conn_id(sec_xml) if len(sub_tables) <= 1 else ""
+            )
+            if not sec_conn_id and len(plug_entries) == 1:
+                sec_conn_id = plug_entries[0]["connector"]
             if sub_tables:
                 for m_st in sub_tables:
-                    tbl_val = _extract_validity_attr(m_st.group(1), fallback=sec_val)
-                    blocks.append((conn_id, m_st.group(2), tbl_val))
+                    tbl_body = m_st.group(2)
+                    tbl_conn_id = _extract_conn_id(tbl_body) or sec_conn_id
+                    tbl_own_val = _extract_validity_attr(m_st.group(1))
+                    parent_vals = tuple(v for v in (sec_val, tbl_own_val) if v)
+                    blocks.append((tbl_conn_id, tbl_body, parent_vals))
             else:
-                blocks.append((conn_id, sec_xml, sec_val))
+                blocks.append((sec_conn_id, sec_xml, (sec_val,) if sec_val else ()))
     # Also include any standalone <PINTABLE> outside <PINS> spans (#448)
     for m_pt in pintbl_re.finditer(xml_text):
         if any(s <= m_pt.start() and m_pt.end() <= e for s, e in covered_spans):
             continue
-        conn_id = plug_entries[0]["connector"] if len(plug_entries) == 1 else ""
+        tbl_body = m_pt.group(2)
+        conn_id = _extract_conn_id(tbl_body) or (plug_entries[0]["connector"] if len(plug_entries) == 1 else "")
         tbl_val = _extract_validity_attr(m_pt.group(1))
-        blocks.append((conn_id, m_pt.group(2), tbl_val))
+        blocks.append((conn_id, tbl_body, (tbl_val,) if tbl_val else ()))
 
-    for conn_id, sec_xml, block_val in blocks:
-        # Pair <*:PINROW1> with optional immediately following <*:PINROW2> strictly within the same table (#275, #447)
+    for conn_id, sec_xml, parent_vals in blocks:
+        block_val = parent_vals[-1] if parent_vals else ""
+        # Pair <*:PINROW1> with optional immediately following <*:PINROW2> strictly within the same table (#275, #447, #743)
         row_matches = list(
             re.finditer(
                 r"<(?:[A-Za-z0-9_-]+:)?(PINROW1|PINROW2|PINROW)\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?\1>",
@@ -808,11 +827,21 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
             )
 
             if tag_name == "PINROW1" and idx + 1 < len(row_matches) and row_matches[idx + 1].group(1).upper() == "PINROW2":
+                row2_attrs = row_matches[idx + 1].group(2)
                 blk2 = row_matches[idx + 1].group(3)
-                sig_type = _tag_text(blk2, "PINTESTERDISPLAY") or sig_type
-                hints = _tag_text(blk2, "PINMEASURINGHINTS") or hints
-                if not row_val:
-                    row_val = _tag_text(blk2, "VALIDITIES") or _tag_text(blk2, "VALIDITY")
+                row2_val = (
+                    _extract_validity_attr(row2_attrs)
+                    or _tag_text(blk2, "VALIDITIES")
+                    or _tag_text(blk2, "VALIDITY")
+                    or _tag_text(blk2, "PINVALIDITY")
+                )
+                # Do NOT merge PINROW2 hints/signal from a different model variant into PINROW1 (#743 [P1])
+                row2_conflicts_variant = bool(row2_val and row_val and row2_val.strip().lower() != row_val.strip().lower())
+                if not row2_conflicts_variant:
+                    sig_type = _tag_text(blk2, "PINTESTERDISPLAY") or sig_type
+                    hints = _tag_text(blk2, "PINMEASURINGHINTS") or hints
+                    if not row_val and row2_val:
+                        row_val = row2_val
                 idx += 2
             else:
                 idx += 1
@@ -835,6 +864,8 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
                 entry["connector"] = conn_id
             if row_val:
                 entry["validity"] = row_val
+            if parent_vals:
+                entry["_parent_validities"] = parent_vals
             rows.append(entry)
 
     # Do NOT return <PLUGTABLE> connector descriptions as fake pinout rows (P2-93).
@@ -2746,6 +2777,19 @@ class IstaKnowledgeBase:
         suggested_connectors: list[str] = []
         exact_connector_found: bool | None = None
         pin_cap = max(1, min(int(max_pinout_rows), 200))
+        def _pin_matches_model(pin_row: dict[str, Any], card_title: str) -> bool:
+            if not model_filter:
+                return True
+            if _assess_model_validity(str(pin_row.get("validity") or ""), card_title, model_filter) == "mismatch":
+                return False
+            for pv in pin_row.get("_parent_validities") or ():
+                if _assess_model_validity(str(pv), card_title, model_filter) == "mismatch":
+                    return False
+            return True
+
+        def _strip_pin_internal(pin_row: dict[str, Any]) -> dict[str, Any]:
+            return {k: v for k, v in pin_row.items() if not k.startswith("_")}
+
         if pinouts:
             if "*" in comp:
                 all_suggested: set[str] = set()
@@ -2754,13 +2798,8 @@ class IstaKnowledgeBase:
                     c_xml, _ = self._fetch_raw_document(card["doc_id"], source_db=str(card.get("source_db") or ""))
                     if not c_xml:
                         continue
-                    c_pins = parse_pinout_table(c_xml)
-                    if model_filter:
-                        c_pins = [
-                            p for p in c_pins
-                            if _assess_model_validity(str(p.get("validity") or ""), str(card.get("title") or ""), model_filter) != "mismatch"
-                        ]
-                    filtered = [p for p in c_pins if (p.get("connector") or "").upper() == comp]
+                    c_pins = [p for p in parse_pinout_table(c_xml) if _pin_matches_model(p, str(card.get("title") or ""))]
+                    filtered = [_strip_pin_internal(p) for p in c_pins if (p.get("connector") or "").upper() == comp]
                     if filtered:
                         matched_pins = filtered
                         exact_connector_found = True
@@ -2780,12 +2819,11 @@ class IstaKnowledgeBase:
             else:
                 top_xml, _ = self._fetch_raw_document(pinouts[0]["doc_id"], source_db=str(pinouts[0].get("source_db") or ""))
                 if top_xml:
-                    eff_pins = parse_pinout_table(top_xml)
-                    if model_filter:
-                        eff_pins = [
-                            p for p in eff_pins
-                            if _assess_model_validity(str(p.get("validity") or ""), str(pinouts[0].get("title") or ""), model_filter) != "mismatch"
-                        ]
+                    eff_pins = [
+                        _strip_pin_internal(p)
+                        for p in parse_pinout_table(top_xml)
+                        if _pin_matches_model(p, str(pinouts[0].get("title") or ""))
+                    ]
                     parsed_pinout_total = len(eff_pins)
                     parsed_pinout = eff_pins[:pin_cap]
                     parsed_pinout_truncated = parsed_pinout_total > len(parsed_pinout)
