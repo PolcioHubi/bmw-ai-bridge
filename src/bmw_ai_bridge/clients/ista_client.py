@@ -1057,6 +1057,24 @@ class IstaDotNetClient(BusGuardMixin):
                     raise
             raise RuntimeError(f"BmwIstaBridge failed during '{cmd}': {last_err}")
 
+    def release_enet_session(self) -> bool:
+        """Gracefully close the active ENET EDIABAS worker so single-client gateways (e.g. F48 BDC 0x10 TCP 6801)
+        are free before handing the bus over to E-Sys / PSdZ. Keeps this client open so subsequent EDIABAS calls
+        transparently spawn a fresh worker."""
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
+                return False
+            try:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.write('{"id":"release","cmd":"shutdown"}\n')
+                    proc.stdin.flush()
+                proc.wait(timeout=1.5)
+            except Exception:
+                pass
+            self._cleanup_handles(kill_if_alive=True, dcan=False)
+            return True
+
     def close(self) -> None:
         with self._lock:
             if not self._closed:

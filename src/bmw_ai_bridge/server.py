@@ -4758,6 +4758,23 @@ def create_server(
                             audit["odometer_sources"]["egs_zf8hp_km"] = km_v
                         audit["powertrain_wear"]["zf8hp_clutch_adapt_1"] = _aud_job("egs_fla1", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": "ARG;ADAPTIONSWERTE_FLA_1", "interface": interface, "remote_host": eff_ip})
                         audit["powertrain_wear"]["zf8hp_clutch_adapt_2"] = _aud_job("egs_fla2", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": "ARG;ADAPTIONSWERTE_FLA_2", "interface": interface, "remote_host": eff_ip})
+                if not is_eseries and not is_motorrad:
+                    if kombi_grp in discovered_prgs:
+                        k_prg = discovered_prgs[kombi_grp]
+                        for k_job, k_args in (("STATUS_LESEN", "ARG;KILOMETERSTAND"), ("STATUS_KM_STAND", "")):
+                            k_km = _aud_job(f"kombi_km_{k_job}", {"sgbd": k_prg, "job": k_job, "args": k_args, "interface": interface, "remote_host": eff_ip})
+                            if k_km.get("ok"):
+                                km_k = extract_numeric_value(k_km, ("KILOMETERSTAND", "KILOMETER", "KM_STAND", "KM"))
+                                if km_k is not None and 0 < km_k < 2_000_000:
+                                    audit["odometer_sources"]["kombi_km"] = km_k
+                                    break
+                    if gw_grp in discovered_prgs:
+                        gw_prg_o = discovered_prgs[gw_grp]
+                        gw_km = _aud_job("bdc_km", {"sgbd": gw_prg_o, "job": "STATUS_LESEN", "args": "ARG;KILOMETERSTAND", "interface": interface, "remote_host": eff_ip})
+                        if gw_km.get("ok"):
+                            km_gw = extract_numeric_value(gw_km, ("KILOMETERSTAND", "KILOMETER", "KM_STAND", "KM"))
+                            if km_gw is not None and 0 < km_gw < 2_000_000:
+                                audit["odometer_sources"]["bdc_km"] = km_gw
                 if motor_grp in discovered_prgs:
                     m_prg = discovered_prgs[motor_grp]
                     if m_prg.startswith("dde") or bool(re.match(r"^d[4-9]\d", m_prg)):

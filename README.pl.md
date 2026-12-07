@@ -13,7 +13,8 @@ Podłącz **Claude Desktop, Cursor, Codex, Antigravity** lub dowolnego klienta *
 [![Java](https://img.shields.io/badge/Worker%20PSdZ-Java%2011-ED8B00?style=flat-square&logo=openjdk&logoColor=white)](#architektura)
 [![.NET](https://img.shields.io/badge/Worker%20ISTA-.NET%204.8.1%20x64-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#architektura)
 [![MCP Tools](https://img.shields.io/badge/MCP-40%20Narzędzi%20%7C%2010%20Zasobów%20%7C%206%20Promptów-10B981?style=flat-square)](#macierz-funkcji)
-[![Tests](https://img.shields.io/badge/Testy%20automatyczne-73%2F73%20OK-22C55E?style=flat-square)](#szybka-instalacja-1-komenda)
+[![Tests](https://img.shields.io/badge/Testy%20automatyczne-75%2F75%20OK-22C55E?style=flat-square)](#szybka-instalacja-1-komenda)
+[![Live HIL](https://img.shields.io/badge/Testowane%20na%20żywym%20aucie-BMW%20F48%20(ENET)-0EA5E9?style=flat-square)](#macierz-funkcji)
 [![UI Cockpit](https://img.shields.io/badge/Web%20UI-Zero--Write%20(PL%20%2F%20EN)-6366F1?style=flat-square)](#kokpit-web-ui-zero-write)
 [![License](https://img.shields.io/badge/Licencja-PolyForm%20Noncommercial%201.0.0-F59E0B?style=flat-square)](LICENSE)
 
@@ -23,11 +24,11 @@ Podłącz **Claude Desktop, Cursor, Codex, Antigravity** lub dowolnego klienta *
 
 ---
 
-> [!WARNING]
-> **Status projektu — przed pełnymi testami na żywym aucie:**
-> Projekt przeszedł wieloetapowe audyty bezpieczeństwa, analizę statyczną i testy automatyczne (**73/73 na zielono**), **ale nie był jeszcze dokładnie przetestowany na żywym samochodzie**. Testy na aucie zostaną wykonane w najbliższych kilku dniach.
->
-> Kodowanie, diagnostyka i odczyt powinny działać stabilnie, **natomiast jeśli cokolwiek się wywali, nie połączy albo zachowa dziwnie — śmiało [załóż Issue na GitHubie](https://github.com/PolcioHubi/bmw-ai-bridge/issues) i wrzuć logi!**
+> [!TIP]
+> **Przetestowane na żywym samochodzie (BMW F48 X1 xDrive28i — ENET / BN2020):**
+> Projekt został już sprawdzony na żywym BMW F48 w pełnym zakresie **diagnostyki, live telemetrii, E-Sys/PSdZ VCM/SVT/NCD, Golden Backupu, planów ISTA KB, patchowania/podpisywania FDL i blokad SafetyGate** (**75/75** testów automatycznych na zielono):
+> - **Zweryfikowane na żywym aucie:** `bridge_doctor`, `vehicle_discover_enet`, `vehicle_connect`, `ista_vin_decode`, `vehicle_health_report` (`19/19` ECU `complete`), `ediabas_live_telemetry` (wszystkie 5 presetów — `54/54` odczytów OK), `vehicle_pre_purchase_audit`, `esys_read_vcm` (Java 11 PSdZ — VIN, I-Step, FA, SVT `20/20` ECU), `vehicle_snapshot_backup` (`full_backup=True`, zweryfikowane SHA-256 **22× `.ncd`** + FA/SVT/FP/FSC/I-Step/DTC), `esys_cafd_inspect_search` (`inspect` + `ncd_to_fdl`), `esys_fdl_patch_ncd` (CPS + podpisywanie BTLD), `esys_coding_plan_diff`, `esys_svt_tal_calculate`, `esys_coding_execute` (`dry_run=True` + blokada SafetyGate `< 12.2 V`), `ista_calculate_test_plan` oraz Kokpit Web UI Zero-Write.
+> - **Kolejny krok:** Pierwszy zapis kodowania na żywo (`esys_coding_execute(dry_run=False)`) z podłączonym prostownikiem/zasilaczem. Jeśli na innych seriach/ECU coś zachowa się dziwnie — śmiało [załóż Issue na GitHubie](https://github.com/PolcioHubi/bmw-ai-bridge/issues) i wrzuć logi!
 
 > [!NOTE]
 > **Struktura kodu (planowane porządki):**
@@ -51,7 +52,7 @@ Podłącz **Claude Desktop, Cursor, Codex, Antigravity** lub dowolnego klienta *
 | ✅ | **Golden Backup i weryfikacja SHA-256** | Pełny backup FA + SVT + żywych NCD z manifestem SHA-256 (`vehicle_snapshot_backup`, `vehicle_backups_manage`) |
 | ✅ | **Eksplorator KIS / ODX Offline** | Horyzonty I-Step, zależności SWE, podgląd ODX (`esys_kis_explorer`) |
 | ✅ | **FSC / SWT i Secure Diagnostics** | Status SWT, Service 29, kontrola KDS, żądania Programming Tokens, słownik SFA (`esys_fsc_swt`, `esys_secure_diagnostics`, `esys_ecu_advanced`) |
-| ⏳ | **Testy na żywym aucie (Kodowanie / Flash)** | Testy automatyczne 73/73 OK; weryfikacja na realnym samochodzie w najbliższych dniach |
+| ✅ | **Testy na żywym aucie (Odczyt / Backup / Dry-Run)** | Zweryfikowane na żywym BMW F48 (ENET): SVT 20/20 ECU, Golden Backup 22× NCD, telemetria 54/54, SafetyGate; zapis live w kolejnym kroku |
 | ☐ | **Secure Coding 2.0 (NCD 2.0) Online Backend** | Wymaga oficjalnego serwera podpisującego BMW (niedostępne offline) |
 
 ---

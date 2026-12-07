@@ -588,7 +588,7 @@ class ExecutionOrchestrator:
         require_measured: bool = True,
         risk: OperationRisk = "coding",
     ) -> tuple[str, float | None, float | None, str, bool | None, str]:
-        max_age = self._effective_telemetry_max_age(risk)
+        max_age = self._effective_telemetry_max_age(risk) if for_live_write else max(60.0, self._effective_telemetry_max_age(risk))
         ctx = self.fresh_vehicle_ctx(vin, voltage_max_age_s=max_age, rpm_max_age_s=max_age)
         eff_vin = (vin or str(ctx.get("vin") or "")).strip().upper()
         cached_ip = str(ctx.get("target_ip") or "").strip()
@@ -1105,6 +1105,13 @@ class ExecutionOrchestrator:
                 use_esys_server=spec.use_server if spec.bus_owner == "esys" else None,
                 emergency_abort=spec.emergency_abort,
             ):
+                # Release any idle ENET EDIABAS worker before E-Sys/PSdZ connects so single-client BMW gateways
+                # (e.g. F48/F56 BDC 0x10 on TCP 6801) do not reject PSdZ connections.
+                if spec.bus_owner == "esys" and hasattr(self.ista_net, "release_enet_session"):
+                    try:
+                        self.ista_net.release_enet_session()
+                    except Exception:
+                        pass
                 # External BMW GUI (ISTAGUI / IstaOperation / E-Sys) may hold the same gateway: block live writes
                 # when present, and also when detection itself fails (unknown is never treated as clear).
                 # When using our own managed E-Sys Batch Server (`use_server=True`) or `emergency_abort=True`,
@@ -1505,6 +1512,11 @@ class ExecutionOrchestrator:
             vin=vin,
             use_esys_server=use_esys_server,
         ):
+            if owner == "esys" and hasattr(self.ista_net, "release_enet_session"):
+                try:
+                    self.ista_net.release_enet_session()
+                except Exception:
+                    pass
             try:
                 res = fn()
             except UnresolvedExecutionError:

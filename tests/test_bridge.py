@@ -9161,6 +9161,85 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
         orch.close()
 
 
+def test_live_f48_hil_session_regressions(tmp_path: Path) -> None:
+    """Regression suite for real-hardware BMW F48 HIL session fixes (v0.2.2):
+    1. Clean BN2020 FS_LESEN rows carrying F_VERSION/_REQUEST/_RESPONSE must yield 0 DTCs (no false UNPARSED).
+    2. battery_charging preset must not include PHEV-only STATUS_AEP_I12_ZYKLISCHES_NACHLADEN_INFO.
+    3. Orchestrator must auto-release active ENET EDIABAS worker before handing bus to E-Sys/PSdZ.
+    4. Dry-run telemetry window allows >=60s while live write retains strict safety max_age.
+    """
+    from typing import Any
+
+    from bmw_ai_bridge.arbiter import VehicleBusArbiter
+    from bmw_ai_bridge.config import load_config
+    from bmw_ai_bridge.diagnostics import EdiabasScanner
+    from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
+    from bmw_ai_bridge.presets import ALL_TELEMETRY_PRESETS
+    from bmw_ai_bridge.safety import SafetyGate
+
+    # 1. Clean BN2020 FS_LESEN metadata row (F_VERSION=3) must NOT produce unparsed_dtc
+    class _CleanBn2020IstaNet:
+        def __init__(self) -> None:
+            self.released = 0
+
+        def release_enet_session(self) -> bool:
+            self.released += 1
+            return True
+
+        def call(self, cmd: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            if cmd == "ediabas_init":
+                return {"ok": True}
+            if params.get("job") == "IDENT":
+                return {"ok": True, "sets": [{"VARIANTE": "ZGW_01"}, {"JOB_STATUS": "OKAY", "ID_SG_ADR": "10"}]}
+            if params.get("job") == "FS_LESEN":
+                return {
+                    "ok": True,
+                    "sets": [
+                        {"VARIANTE": "ZGW_01", "JOBNAME": "FS_LESEN"},
+                        {"_REQUEST": "19 02 0C", "_RESPONSE": "59 02 4F", "F_VERSION": 3, "JOB_STATUS": "OKAY"},
+                    ],
+                }
+            return {"ok": False}
+
+    fake_net = _CleanBn2020IstaNet()
+    scanner = EdiabasScanner(fake_net)
+    summary = scanner.scan_ecus(["g_zgw"], interface="ENET", remote_host="169.254.3.10")
+    assert summary.ok is True and summary.dtc_reads_ok == 1 and summary.dtc_reads_failed == 0
+    assert summary.faults_summary == [], f"Expected 0 faults on clean F_VERSION=3 row, got {summary.faults_summary}"
+
+    # 2. battery_charging preset must not contain PHEV-only i12 job
+    bc_jobs = [item["job"] for item in ALL_TELEMETRY_PRESETS["battery_charging"]["items"]]
+    assert "STATUS_AEP_I12_ZYKLISCHES_NACHLADEN_INFO" not in bc_jobs
+    assert "STATUS_MESSWERTE_IBS" in bc_jobs
+
+    # 3. Orchestrator auto-releases EDIABAS ENET session before E-Sys/PSdZ acquires the bus
+    cfg = load_config()
+    cfg.paths.data_dir = tmp_path / "data"
+    arb = VehicleBusArbiter(state_file=tmp_path / "bus_state.json", mutex_name=f"Local\\TestHil_{tmp_path.name}")
+    orch = ExecutionOrchestrator(cfg=cfg, arbiter=arb, safety=SafetyGate(cfg), ista_net=fake_net)  # type: ignore[arg-type]
+    out_ro = orch.execute_readonly(owner="esys", operation="test_vcm", fn=lambda: {"ok": True})
+    assert out_ro == {"ok": True}
+    assert fake_net.released == 1, f"Expected release_enet_session() called once before esys op, got {fake_net.released}"
+
+    # 4. Dry-run preview allows 60s telemetry age while live write stays strictly bounded
+    arb.record_vehicle_context(
+        vin="WBXHT3C30G5E48324",
+        interface="ENET",
+        target_ip="169.254.3.10",
+        voltage_v=12.4,
+        rpm=0.0,
+        telemetry_source="live_ediabas",
+    )
+    # Age telemetry by 35s (> default 15s/30s live limit, < 60s dry-run window)
+    arb._last_vehicle["voltage_updated_mono"] -= 35.0
+    arb._last_vehicle["rpm_updated_mono"] -= 35.0
+    _, dry_v, dry_r, _, _, _ = orch.resolve_trusted_live_ctx(vin="WBXHT3C30G5E48324", for_live_write=False, risk="coding")
+    assert dry_v == 12.4 and dry_r == 0.0, (dry_v, dry_r)
+    _, live_v, live_r, _, live_ok, _ = orch.resolve_trusted_live_ctx(vin="WBXHT3C30G5E48324", for_live_write=True, risk="coding")
+    assert live_ok is False and live_v is None and live_r is None, (live_v, live_r, live_ok)
+
+
+
 
 
 
