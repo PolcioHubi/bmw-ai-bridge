@@ -106,7 +106,7 @@ Każda operacja zapisująca cokolwiek do auta przechodzi przez niezależne warst
 | Warstwa | Mechanizm ochrony |
 |---|---|
 | **1. `SafetyGate` (Python)** | Wymaga zmierzonego napięcia (`>= 12.2 V` kodowanie/serwis, `>= 13.2 V` flash/security lifecycle), **wyłączonego silnika (`RPM == 0`)** i **postoju (`0 km/h`)** ze świeżej telemetrii. |
-| **2. Ochrona DME / DDE (`0x12`/`0x13`)** | Sterowniki silnika są domyślnie chronione przed zapisem w kodowaniu, flashowaniu, FSC, EDIABAS i ABL. |
+| **2. Ochrona DME / DDE (`0x12`/`0x13`)** | Sterowniki silnika są **domyślnie zablokowane dla bezpieczeństwa** przed zapisem w kodowaniu, flashowaniu, FSC, EDIABAS i ABL — da się to w każdej chwili odblokować w `config/bridge.toml` (`[safety] protect_dme = false`) lub jednorazowo parametrem `allow_dme_flash=True`. |
 | **3. Golden Backup SHA-256** | Wymaga aktualnej, zweryfikowanej kopii zapasowej zgodnej co do 17-znakowego VIN-u przed każdą operacją zapisu. |
 | **4. Dwuetapowy `confirm_plan_hash`** | Każde narzędzie zapisu startuje domyślnie w `dry_run=True` i wydaje jednorazowy kryptograficzny `plan_hash` powiązany z VIN-em i sumami SHA-256 plików. |
 | **5. `VehicleBusArbiter`** | Wieloprocesowy mutex pilnuje, żeby E-Sys, ISTA+, EDIABAS i UI nigdy nie nadawały jednocześnie; wykrywa zewnętrzne aplikacje (`E-Sys.exe`, `ISTAGUI.exe`, `Tool32`); **NIGDY nie zabija (`taskkill`) aktywnego zapisu ECU** — zamiast tego zatrzaskuje magistralę w `UNKNOWN`. |

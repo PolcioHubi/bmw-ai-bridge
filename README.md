@@ -106,7 +106,7 @@ Every vehicle-mutating operation passes through multiple independent **fail-clos
 | Layer | Protection Mechanism |
 |---|---|
 | **1. `SafetyGate` (Python)** | Enforces live battery voltage (`>= 12.2 V` coding/service, `>= 13.2 V` flash/security lifecycle), **engine off (`RPM == 0`)**, and **vehicle stationary (`0 km/h`)** from fresh measured telemetry. |
-| **2. DME / DDE Lock (`0x12`/`0x13`)** | Engine ECUs are blocked from writes across coding, flashing, FSC, EDIABAS, and ABL unless explicitly overridden. |
+| **2. DME / DDE Lock (`0x12`/`0x13`)** | Engine ECUs are locked **by default for safety** across coding, flashing, FSC, EDIABAS, and ABL — can be unlocked anytime in `config/bridge.toml` (`[safety] protect_dme = false`) or per call (`allow_dme_flash=True`). |
 | **3. Golden Backup SHA-256** | Requires a recent, verified Golden Backup matching the exact 17-character VIN before mutating operations. |
 | **4. Two-Step `confirm_plan_hash`** | Every write tool defaults to `dry_run=True` and issues a single-use cryptographic `plan_hash` bound to the target VIN and artifact SHA-256 hashes (eliminates TOCTOU tampering). |
 | **5. `VehicleBusArbiter`** | Cross-process OS mutex prevents E-Sys, ISTA+, EDIABAS, and UI from colliding on the bus; detects external BMW apps (`E-Sys.exe`, `ISTAGUI.exe`, `Tool32`); **never force-kills (`taskkill`) a live ECU write** — latches bus `UNKNOWN` instead. |
