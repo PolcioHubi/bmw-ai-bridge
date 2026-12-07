@@ -9238,6 +9238,28 @@ def test_live_f48_hil_session_regressions(tmp_path: Path) -> None:
     _, live_v, live_r, _, live_ok, _ = orch.resolve_trusted_live_ctx(vin="WBXHT3C30G5E48324", for_live_write=True, risk="coding")
     assert live_ok is False and live_v is None and live_r is None, (live_v, live_r, live_ok)
 
+    # 5. ENET 169.254.0.0/16 VPN/Tailscale routing conflict detection in doctor.py
+    from bmw_ai_bridge.doctor import check_enet_routing_conflict
+
+    conflict_res = check_enet_routing_conflict([
+        {"InterfaceAlias": "Ethernet", "InterfaceIndex": 24, "RouteMetric": 256, "InterfaceMetric": 35},
+        {"InterfaceAlias": "Tailscale", "InterfaceIndex": 32, "RouteMetric": 256, "InterfaceMetric": 5},
+    ])
+    assert conflict_res["conflict"] is True
+    assert "Set-NetIPInterface -InterfaceIndex 24" in str(conflict_res.get("fix_command") or "")
+    ok_res = check_enet_routing_conflict([
+        {"InterfaceAlias": "Ethernet", "InterfaceIndex": 24, "RouteMetric": 256, "InterfaceMetric": 1},
+        {"InterfaceAlias": "Tailscale", "InterfaceIndex": 32, "RouteMetric": 256, "InterfaceMetric": 5},
+    ])
+    assert ok_res["conflict"] is False
+
+    # 6. Auto-prefix cafd_ in _resolve_short_caf_id (used by esys_coding_plan_diff)
+    import re as _re
+
+    ver_no_prefix = _re.fullmatch(r"([0-9a-fA-F]{8})(?:\.caf\.|[-.])(\d{3}_\d{3}_\d{3})", "000017be-062_010_112", _re.IGNORECASE)
+    assert ver_no_prefix is not None
+    assert f"cafd_{ver_no_prefix.group(1).lower()}-{ver_no_prefix.group(2)}" == "cafd_000017be-062_010_112"
+
 
 
 

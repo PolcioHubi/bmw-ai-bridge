@@ -130,6 +130,131 @@ def _parse_valid_java_class_major(path: Path) -> int | None:
     return major
 
 
+_VIRTUAL_VPN_ADAPTER_TOKENS = (
+    "tailscale",
+    "nordvpn",
+    "openvpn",
+    "wireguard",
+    "zerotier",
+    "mullvad",
+    "protonvpn",
+    "expressvpn",
+    "surfshark",
+    "wintun",
+    "tap-windows",
+    "bluetooth",
+    "vethernet",
+    "hyper-v",
+    "vmware",
+    "virtualbox",
+    "wsl",
+    "loopback",
+)
+
+
+def check_enet_routing_conflict(routes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Detect Windows 169.254.0.0/16 link-local route conflicts where a VPN/virtual adapter (e.g. Tailscale)
+    has lower or equal total metric than a physical Ethernet adapter, which breaks E-Sys/PSdZ TCP 6801 ENET links."""
+    parsed_routes: list[dict[str, Any]] = []
+    if routes is not None:
+        parsed_routes = [dict(r) for r in routes if isinstance(r, dict)]
+    elif os.name == "nt":
+        try:
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-NetRoute -DestinationPrefix 169.254.0.0/16 -ErrorAction SilentlyContinue "
+                    "| Select-Object InterfaceAlias,InterfaceIndex,RouteMetric,InterfaceMetric "
+                    "| ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                encoding="utf-8",
+                errors="replace",
+            )
+            raw = (res.stdout or "").strip()
+            if res.returncode == 0 and raw:
+                import json as _json
+
+                obj = _json.loads(raw)
+                if isinstance(obj, dict):
+                    parsed_routes = [obj]
+                elif isinstance(obj, list):
+                    parsed_routes = [r for r in obj if isinstance(r, dict)]
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return {"checked": False, "conflict": False, "routes_count": 0}
+    else:
+        return {"checked": False, "conflict": False, "routes_count": 0}
+
+    if not parsed_routes:
+        return {"checked": True, "conflict": False, "routes_count": 0}
+
+    eth_adapters: list[dict[str, Any]] = []
+    vpn_adapters: list[dict[str, Any]] = []
+    for r in parsed_routes:
+        alias = str(r.get("InterfaceAlias") or "").strip()
+        if not alias:
+            continue
+        try:
+            if_idx = int(r.get("InterfaceIndex") or 0)
+            r_met = int(r.get("RouteMetric") or 0)
+            i_met = int(r.get("InterfaceMetric") or 0)
+        except (TypeError, ValueError):
+            continue
+        entry = {
+            "interface_alias": alias,
+            "interface_index": if_idx,
+            "route_metric": r_met,
+            "interface_metric": i_met,
+            "total_metric": r_met + i_met,
+        }
+        al_low = alias.lower()
+        if any(tok in al_low for tok in _VIRTUAL_VPN_ADAPTER_TOKENS):
+            vpn_adapters.append(entry)
+        elif any(tok in al_low for tok in ("ethernet", "enet", "lan", "realtek", "intel", "usb")):
+            eth_adapters.append(entry)
+
+    if not eth_adapters or not vpn_adapters:
+        return {
+            "checked": True,
+            "conflict": False,
+            "routes_count": len(parsed_routes),
+            "ethernet_adapters": eth_adapters,
+            "vpn_adapters": vpn_adapters,
+        }
+
+    best_eth = min(eth_adapters, key=lambda x: x["total_metric"])
+    blocking_vpns = [v for v in vpn_adapters if v["total_metric"] <= best_eth["total_metric"]]
+    if not blocking_vpns:
+        return {
+            "checked": True,
+            "conflict": False,
+            "routes_count": len(parsed_routes),
+            "ethernet_adapters": eth_adapters,
+            "vpn_adapters": vpn_adapters,
+        }
+
+    eth_idx = best_eth["interface_index"]
+    return {
+        "checked": True,
+        "conflict": True,
+        "routes_count": len(parsed_routes),
+        "ethernet_adapters": eth_adapters,
+        "blocking_vpn_adapters": blocking_vpns,
+        "fix_command": f"Set-NetIPInterface -InterfaceIndex {eth_idx} -AddressFamily IPv4 -InterfaceMetric 1",
+        "note": (
+            f"VPN/virtual adapter(s) {[v['interface_alias'] for v in blocking_vpns]} have lower/equal route metric "
+            f"on 169.254.0.0/16 than Ethernet '{best_eth['interface_alias']}' (metric {best_eth['total_metric']}). "
+            f"This can prevent E-Sys/PSdZ from reaching ENET TCP 6801. Run as Administrator: "
+            f"Set-NetIPInterface -InterfaceIndex {eth_idx} -AddressFamily IPv4 -InterfaceMetric 1 (or pause VPN)."
+        ),
+    }
+
+
 def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     """Comprehensive offline environment & configuration health check."""
     checks: list[dict[str, Any]] = []
@@ -404,6 +529,15 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         bool(ocm_info.get("available")),
         ocm_info,
         severity="info",
+    )
+
+    # 9. ENET 169.254.0.0/16 routing conflict check (VPN / Tailscale vs Ethernet metric)
+    enet_route_info = check_enet_routing_conflict()
+    add(
+        "enet_routing",
+        not bool(enet_route_info.get("conflict")),
+        enet_route_info,
+        severity="warning",
     )
 
     errors = [c for c in checks if not c["ok"] and c["severity"] == "error"]

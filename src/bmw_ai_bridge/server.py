@@ -1766,9 +1766,14 @@ def create_server(
     _ocm_caf_struct_cache: dict[str, dict[str, Any]] = {}
 
     def _resolve_short_caf_id(raw_caf: str) -> tuple[str, dict[str, Any]]:
-        """Resolves a short 8-hex CAFD ID (e.g. '000017BE' or 'cafd_000017be') to latest installed PSdZData CAFD."""
+        """Resolves a short 8-hex CAFD ID (e.g. '000017BE' or 'cafd_000017be') to latest installed PSdZData CAFD,
+        and auto-prefixes versioned IDs missing 'cafd_' (e.g. '000017be-062_010_112' -> 'cafd_000017be-062_010_112')."""
         eff = (raw_caf or "").strip()
         meta: dict[str, Any] = {}
+        ver_no_prefix = re.fullmatch(r"([0-9a-fA-F]{8})(?:\.caf\.|[-.])(\d{3}_\d{3}_\d{3})", eff, re.IGNORECASE)
+        if ver_no_prefix:
+            eff = f"cafd_{ver_no_prefix.group(1).lower()}-{ver_no_prefix.group(2)}"
+            return eff, {"normalized_from": raw_caf.strip(), "resolved_caf_id": eff}
         short_m = re.fullmatch(r"(?:cafd[_-])?([0-9a-fA-F]{8})", eff)
         if short_m:
             cid_low = short_m.group(1).lower()
