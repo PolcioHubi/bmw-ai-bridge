@@ -908,6 +908,74 @@ def _engine_matches(a: str, b: str) -> bool:
     return a == b or a.startswith(b) or b.startswith(a)
 
 
+_PRE_LCI_RE = re.compile(r"\b(?:PRE[- ]?LCI|VOR[- ]?LCI)\b", re.IGNORECASE)
+_POS_LCI_RE = re.compile(r"(?<!PRE-)(?<!PRE )(?<!VOR-)(?<!VOR )\bLCI\b", re.IGNORECASE)
+_VARIANT_CLAUSE_SPLIT_RE = re.compile(r"\s*(?:\bor\b|\boder\b|[;|,/])\s*", re.IGNORECASE)
+
+
+def _check_variant_clauses_match(
+    text_clean: str,
+    *,
+    req_code: str,
+    req_fam: str,
+    fam_prefix: str,
+    req_engines: list[str],
+    req_lci: bool,
+    req_pre_lci: bool,
+) -> bool:
+    """Validates paired chassis+engine (#649, #721, #722) and chassis+LCI (#723) variants within single clauses."""
+    clauses = [c.strip() for c in _VARIANT_CLAUSE_SPLIT_RE.split(text_clean or "") if c.strip()]
+    if not clauses:
+        return True
+
+    def _clause_hits_chassis(cl: str) -> bool:
+        cl_codes = {_norm_chassis_code(x) for x in _CHASSIS_CODE_RE.findall(cl)}
+        cl_fams = {x.upper() for x in _CHASSIS_FAMILY_RE.findall(cl)}
+        if req_code:
+            return req_code in cl_codes or req_fam in cl_fams
+        return (req_fam in cl_fams) or any(c.startswith(fam_prefix) for c in cl_codes)
+
+    if req_engines:
+        paired_eng = [
+            c for c in clauses
+            if (_CHASSIS_CODE_RE.search(c) or _CHASSIS_FAMILY_RE.search(c)) and _ENGINE_CODE_RE.search(c)
+        ]
+        if len(paired_eng) >= 2:
+            matched_eng = False
+            for cl in paired_eng:
+                if not _clause_hits_chassis(cl):
+                    continue
+                cl_engs = {x.upper() for x in _ENGINE_CODE_RE.findall(cl)}
+                if any(_engine_matches(re_eng, e) for re_eng in req_engines for e in cl_engs):
+                    matched_eng = True
+                    break
+            if not matched_eng:
+                return False
+
+    if req_lci or req_pre_lci:
+        paired_lci = [
+            c for c in clauses
+            if (_CHASSIS_CODE_RE.search(c) or _CHASSIS_FAMILY_RE.search(c))
+            and (_PRE_LCI_RE.search(c) or _POS_LCI_RE.search(c))
+        ]
+        chassis_lci_clauses = [c for c in paired_lci if _clause_hits_chassis(c)]
+        if chassis_lci_clauses:
+            compatible = False
+            for cl in chassis_lci_clauses:
+                cl_pre = bool(_PRE_LCI_RE.search(cl))
+                cl_pos = bool(_POS_LCI_RE.search(cl))
+                if req_lci and cl_pre and not cl_pos:
+                    continue
+                if req_pre_lci and cl_pos and not cl_pre:
+                    continue
+                compatible = True
+                break
+            if not compatible:
+                return False
+
+    return True
+
+
 def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str) -> str:
     """Classifies whether a spec/torque row matches `model_filter`: 'match' | 'mismatch' | 'unverified' (#257, #258, #259, #595-#597)."""
     mf = (model_filter or "").strip().upper()
@@ -916,8 +984,8 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     m_req = _CHASSIS_CODE_RE.search(mf)
     m_req_fam = _CHASSIS_FAMILY_RE.search(mf) if m_req is None else None
     req_engines = [e.upper() for e in _ENGINE_CODE_RE.findall(mf)]
-    req_pre_lci = bool(re.search(r"\b(?:PRE[- ]?LCI|VOR[- ]?LCI)\b", mf))
-    req_lci = bool(re.search(r"(?<![A-Z0-9-])\bLCI\b", mf)) and not req_pre_lci
+    req_pre_lci = bool(_PRE_LCI_RE.search(mf))
+    req_lci = bool(_POS_LCI_RE.search(mf)) and not req_pre_lci
     val_txt = validity_text or ""
     title_txt = doc_title or ""
 
@@ -928,8 +996,8 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     val_engines = {e.upper() for e in _ENGINE_CODE_RE.findall(val_clean)}
     title_engines = {e.upper() for e in _ENGINE_CODE_RE.findall(title_clean)}
     # Detect explicit pre-LCI vs LCI qualifiers (#650) and unresolved date/production cutoffs (#600)
-    val_has_pre_lci = bool(re.search(r"\b(?:PRE[- ]?LCI|VOR[- ]?LCI)\b", val_clean, re.IGNORECASE))
-    val_has_pos_lci = bool(re.search(r"(?<!PRE-)(?<!PRE )(?<!VOR-)(?<!VOR )\bLCI\b", val_clean, re.IGNORECASE))
+    val_has_pre_lci = bool(_PRE_LCI_RE.search(val_clean))
+    val_has_pos_lci = bool(_POS_LCI_RE.search(val_clean))
     if req_lci and val_has_pre_lci and not val_has_pos_lci:
         return "mismatch"
     if req_pre_lci and val_has_pos_lci and not val_has_pre_lci:
@@ -957,6 +1025,11 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
             fam_hit = (req_fam_only in val_fams) or any(c.startswith(fam_prefix) for c in val_codes)
             if not fam_hit:
                 return "mismatch"
+            if not _check_variant_clauses_match(
+                val_clean, req_code="", req_fam=req_fam_only, fam_prefix=fam_prefix,
+                req_engines=req_engines, req_lci=req_lci, req_pre_lci=req_pre_lci,
+            ):
+                return "mismatch"
             if fam_member_excluded:
                 return "unverified"
             return "unverified" if (req_lci and has_date_restriction and not val_has_pos_lci) else "match"
@@ -965,6 +1038,11 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
         if title_codes or title_fams:
             fam_hit = (req_fam_only in title_fams) or any(c.startswith(fam_prefix) for c in title_codes)
             if not fam_hit:
+                return "mismatch"
+            if not _check_variant_clauses_match(
+                title_clean, req_code="", req_fam=req_fam_only, fam_prefix=fam_prefix,
+                req_engines=req_engines, req_lci=req_lci, req_pre_lci=req_pre_lci,
+            ):
                 return "mismatch"
             if fam_member_excluded:
                 return "unverified"
@@ -991,6 +1069,7 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
 
     req_code = _norm_chassis_code(m_req.group(1))
     req_fam = (req_code[:3] + "X") if req_code.startswith("RR") else (req_code[:2] + "X")
+    req_fam_prefix = req_fam[:-1]
 
     # 1. Row/validity exclusion & positive restriction check — enforce BOTH chassis AND engine constraints (#257, #595, #596)
     if req_code in ex_c_val or req_fam in ex_f_val:
@@ -1006,27 +1085,11 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     if val_codes or val_fams:
         if req_code not in val_codes and req_fam not in val_fams:
             return "mismatch"
-        # When BOTH chassis and engine are requested and validity lists multiple paired variants
-        # (e.g. "F48 B48 or F25 B58"), require a single variant clause to match BOTH (#649 [P1]).
-        if req_engines and val_engines:
-            clauses = [c.strip() for c in re.split(r"\s*(?:\bor\b|\boder\b|[;|,/])\s*", val_clean, flags=re.IGNORECASE) if c.strip()]
-            paired_clauses = [
-                c for c in clauses
-                if (_CHASSIS_CODE_RE.search(c) or _CHASSIS_FAMILY_RE.search(c)) and _ENGINE_CODE_RE.search(c)
-            ]
-            if len(paired_clauses) >= 2:
-                clause_matched = False
-                for cl in paired_clauses:
-                    cl_codes = {_norm_chassis_code(x) for x in _CHASSIS_CODE_RE.findall(cl)}
-                    cl_fams = {x.upper() for x in _CHASSIS_FAMILY_RE.findall(cl)}
-                    cl_engs = {x.upper() for x in _ENGINE_CODE_RE.findall(cl)}
-                    if (req_code in cl_codes or req_fam in cl_fams) and any(
-                        _engine_matches(re_eng, e) for re_eng in req_engines for e in cl_engs
-                    ):
-                        clause_matched = True
-                        break
-                if not clause_matched:
-                    return "mismatch"
+        if not _check_variant_clauses_match(
+            val_clean, req_code=req_code, req_fam=req_fam, fam_prefix=req_fam_prefix,
+            req_engines=req_engines, req_lci=req_lci, req_pre_lci=req_pre_lci,
+        ):
+            return "mismatch"
         val_chassis_matched = True
 
     # 2. Document title check — also enforce chassis & engine exclusions/restrictions from doc_title (#595, #596)
@@ -1040,7 +1103,7 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
 
     if val_chassis_matched:
         # When filter requests LCI but row has a date-based cutoff without explicit LCI confirmation, return 'unverified' (#600)
-        if req_lci and has_date_restriction and not re.search(r"\bLCI\b", val_txt, re.IGNORECASE):
+        if req_lci and has_date_restriction and not val_has_pos_lci:
             return "unverified"
         return "match"
     row_excluded_others_only = bool(ex_c_val or ex_f_val or (req_engines and ex_e_val))
@@ -1050,7 +1113,12 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     if title_codes or title_fams:
         if not (req_code in title_codes or req_fam in title_fams):
             return "mismatch"
-        return "unverified" if (req_lci and has_date_restriction and not re.search(r"\bLCI\b", val_txt, re.IGNORECASE)) else "match"
+        if not _check_variant_clauses_match(
+            title_clean, req_code=req_code, req_fam=req_fam, fam_prefix=req_fam_prefix,
+            req_engines=req_engines, req_lci=req_lci, req_pre_lci=req_pre_lci,
+        ):
+            return "mismatch"
+        return "unverified" if (req_lci and has_date_restriction and not val_has_pos_lci) else "match"
     if row_excluded_others_only:
         return "match"
     return "unverified"
@@ -3165,8 +3233,8 @@ class IstaKnowledgeBase:
             if not xml_text:
                 continue
             full_doc_val = (
-                _tag_text(xml_text[:8000], "VALIDITY")
-                or _tag_text(xml_text[:8000], "VALIDITYINFO")
+                _tag_text(xml_text, "VALIDITY")
+                or _tag_text(xml_text, "VALIDITYINFO")
                 or str(doc.get("validity") or "")
             )
             doc_m_status = (
@@ -3363,8 +3431,8 @@ class IstaKnowledgeBase:
             if not xml_text:
                 continue
             full_doc_val = (
-                _tag_text(xml_text[:8000], "VALIDITY")
-                or _tag_text(xml_text[:8000], "VALIDITYINFO")
+                _tag_text(xml_text, "VALIDITY")
+                or _tag_text(xml_text, "VALIDITYINFO")
                 or str(doc.get("validity") or "")
             )
             doc_m_status = (
