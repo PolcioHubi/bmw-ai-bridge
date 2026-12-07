@@ -8761,6 +8761,371 @@ def test_wave21_findings_39_to_59_regressions(cfg, tmp_path, monkeypatch):
         orch.close()
 
 
+def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
+    """Comprehensive regression suite covering all P0 & P1 fixes from the 9-agent pre-HIL audit and #645-#723."""
+    import copy
+    import io
+    import sqlite3
+    import xml.etree.ElementTree as ET
+    from bmw_ai_bridge.cheatsheets import CheatsheetEntry, patches_from_diff_ncd, verify_cheatsheet_cafd_match
+    from bmw_ai_bridge.clients.esys_java_client import EsysJavaWorkerClient
+    from bmw_ai_bridge.clients.ista_kb import IstaKnowledgeBase, _assess_model_validity
+    from bmw_ai_bridge.diagnostics import EdiabasScanner, is_ecu_not_fitted_response, is_ecu_transport_error
+    from bmw_ai_bridge.file_io import resolve_safe_child_path
+    from bmw_ai_bridge.opencafdmap import OpenCafdMapStore
+    from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
+    from bmw_ai_bridge.presets import F48_CODING_PRESETS, resolve_bmw_platform
+    from bmw_ai_bridge.safety import (
+        is_dme_sgbd,
+        is_functional_broadcast_sgbd,
+        validate_svt_xml_restore_content,
+    )
+    from bmw_ai_bridge.server import _normalize_ecu_vin, create_server
+    from bmw_ai_bridge.ui_events import McpUiEventBus
+
+    # 1. P0-1: EsysJavaWorkerClient BaseException (KeyboardInterrupt) during mutating call latches _on_unresolved_hook
+    java_cli = EsysJavaWorkerClient(cfg)
+    latched_events: list[tuple[str, dict, dict]] = []
+    java_cli._on_unresolved_hook = lambda cmd, params, res: latched_events.append((cmd, params, res))
+    cleanup_calls: list[bool] = []
+
+    class _FakeInterruptQueue:
+        def get(self, timeout=None):
+            raise KeyboardInterrupt("simulated Ctrl+C")
+
+    class _FakeProc:
+        pid = 43210
+        stdin = io.StringIO()
+
+        def poll(self):
+            return None
+
+    fake_proc = _FakeProc()
+    fake_q = _FakeInterruptQueue()
+    java_cli._proc = fake_proc  # type: ignore[assignment]
+    java_cli._stdout_q = fake_q  # type: ignore[assignment]
+    monkeypatch.setattr(java_cli, "_ensure_started", lambda: (fake_proc, fake_q))
+    monkeypatch.setattr(java_cli, "_cleanup_handles", lambda kill_if_alive=True: cleanup_calls.append(bool(kill_if_alive)))
+    with pytest.raises(KeyboardInterrupt):
+        java_cli.call("live_secure_diagnostics", {"vin": "WBXHT3C30G5E48324"}, mutating=True)
+    assert len(latched_events) == 1 and latched_events[0][0] == "live_secure_diagnostics"
+    assert latched_events[0][2].get("execution_state") == "UNKNOWN"
+    assert cleanup_calls == [False], "Mutating Java worker must be detached (not killed) on KeyboardInterrupt"
+
+    # 2. P0-2: Broadcast/DME SGBD parity (security, 01swt, 00swtkwp, x_zes) in Python & C# WorkerSafetyGuard
+    for bc_sgbd in ("security", "01swt", "00swtkwp"):
+        assert is_functional_broadcast_sgbd(bc_sgbd) is True
+        assert is_dme_sgbd(bc_sgbd) is True
+    assert is_dme_sgbd("x_zes") is True
+
+    # 3. P1-17: C# BuildTestAutomationConfig defaults DefaultResponse to false (fail-closed)
+    ista_cli = IstaDotNetClient(cfg)
+    try:
+        ta_out = tmp_path / "ta_abl_default.json"
+        ta_res_dir = tmp_path / "ta_res_dir"
+        ta_res_dir.mkdir(parents=True, exist_ok=True)
+        b_res = ista_cli.call(
+            "ista_build_ta_config",
+            {
+                "workflow": "execute_abl",
+                "vin": "WBXHT3C30G5E48324",
+                "interface": "ENET",
+                "out_config_path": str(ta_out),
+                "result_dir": str(ta_res_dir),
+                "abl_name": "ABL-DIT-AS1214_B48_TEST",
+            },
+        )
+        assert b_res.get("ok") is True, b_res
+        ta_doc = json.loads(ta_out.read_text(encoding="utf-8"))
+        v_actions = ta_doc["VehiclesActions"][0]["Actions"]
+        inter = next(a for a in v_actions if a.get("Name") == "InteractionDataAction")
+        assert inter["Parameters"]["DefaultResponse"] is False, inter
+        cfg_act = next(a for a in v_actions if a.get("Name") == "ConfigurationChangeAction")
+        assert any(
+            kv.get("Key") == "OPAPI.UseNetworkVehicleConnections" and kv.get("Value") == "true"
+            for kv in cfg_act["Parameters"]["Configuration"]
+        ), cfg_act
+    finally:
+        ista_cli.close()
+
+    # 4. P1-4 & #683-#688: EdiabasScanner optional mutually-exclusive groups vs transport errors & budget
+    assert is_ecu_not_fitted_response({"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}) is True
+    assert is_ecu_not_fitted_response({"ok": False, "timed_out": True, "error_text": "IFH-0009"}) is False
+    assert is_ecu_transport_error({"ok": False, "timed_out": True, "error_text": "IFH-0009"}) is True
+    assert is_ecu_not_fitted_response({"ok": False, "error_text": "IFH-00090: synthetic"}) is False
+
+    # 4a. Healthy 7-ECU BMW + 4 unfitted mutually-exclusive powertrain groups -> complete!
+    def _healthy_f48_call(cmd, params=None, **_kw):
+        p = params or {}
+        if cmd == "ediabas_init":
+            return {"ok": True}
+        sg = str(p.get("sgbd") or "").lower()
+        jb = str(p.get("job") or "").upper()
+        if sg in ("g_motor2", "g_sme", "g_eme", "g_eme2"):
+            return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
+        if jb == "IDENT":
+            return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "VARIANTE": f"PRG_{sg}", "ID_SG_ADR": sg}]}
+        return {"ok": True, "sets": [{"JOB_STATUS": "OKAY"}]}
+
+    sc_ok = EdiabasScanner(type("N", (), {"call": staticmethod(_healthy_f48_call)})())
+    s_ok = sc_ok.scan_ecus(
+        ["g_cas", "g_motor", "g_kombi", "g_egs", "g_dsc", "g_airbag", "g_mmi", "g_motor2", "g_sme", "g_eme", "g_eme2"],
+        interface="ENET",
+        remote_host="169.254.1.10",
+    )
+    assert s_ok.scan_status == "complete" and s_ok.dtc_scan_complete is True, s_ok
+
+    # 4b. #684: Transport error IFH-0003 on 1/7 ECUs -> partial, dtc_scan_complete=False, non-empty warning
+    def _transport_err_call(cmd, params=None, **_kw):
+        p = params or {}
+        if cmd == "ediabas_init":
+            return {"ok": True}
+        sg = str(p.get("sgbd") or "").lower()
+        if sg == "g_mmi":
+            return {"ok": False, "error_text": "IFH-0003: DATATRANSMISSION TO INTERFACE DISTURBED"}
+        if str(p.get("job") or "").upper() == "IDENT":
+            return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "VARIANTE": f"PRG_{sg}", "ID_SG_ADR": sg}]}
+        return {"ok": True, "sets": [{"JOB_STATUS": "OKAY"}]}
+
+    s_tr = EdiabasScanner(type("N", (), {"call": staticmethod(_transport_err_call)})()).scan_ecus(
+        ["g_cas", "g_motor", "g_kombi", "g_egs", "g_dsc", "g_airbag", "g_mmi"],
+        interface="ENET",
+        remote_host="169.254.1.10",
+    )
+    assert s_tr.scan_status == "partial" and s_tr.dtc_scan_complete is False and len(s_tr.warnings) >= 1, s_tr
+
+    # 4c. #683 & #688: 1 responding + 1 unfitted g_egs MUST NOT inflate coverage to 100%
+    def _one_resp_one_egs(cmd, params=None, **_kw):
+        p = params or {}
+        if cmd == "ediabas_init":
+            return {"ok": True}
+        if str(p.get("sgbd") or "").lower() == "g_egs":
+            return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
+        if str(p.get("job") or "").upper() == "IDENT":
+            return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "VARIANTE": "BDC", "ID_SG_ADR": "40"}]}
+        return {"ok": True, "sets": [{"JOB_STATUS": "OKAY"}]}
+
+    s_one = EdiabasScanner(type("N", (), {"call": staticmethod(_one_resp_one_egs)})()).scan_ecus(["g_cas", "g_egs"], interface="ENET", remote_host="169.254.1.10")
+    assert s_one.ok is False and s_one.probed_ecus == 2 and s_one.coverage_ratio < 1.0, s_one
+
+    # 5. P1-11: ui_events.py _state_file_lock must NOT grow .lock file unboundedly
+    bus = McpUiEventBus(audit_dir=tmp_path / "ui_audit")
+    for _ in range(10):
+        with bus._state_file_lock():
+            pass
+    assert bus.state_file.with_suffix(".lock").stat().st_size <= 1
+
+    # 6. P1-12: presets.py F48 ihka_ac_memory uses MEMORY_OFF & E86 -> E085
+    assert F48_CODING_PRESETS["ihka_ac_memory"]["patches"][0]["function_name"] == "MEMORY_OFF"
+    assert resolve_bmw_platform("E86")["mainseries"] == "E085"
+
+    # 7. P1-13: opencafdmap.py versioned official guard protects ver_comm_* against unversioned save_custom_names
+    ocm_dir = tmp_path / "ocm_p1"
+    (ocm_dir / "names" / "versioned").mkdir(parents=True, exist_ok=True)
+    (ocm_dir / "names" / "versioned" / "TEST.tsv").write_text(
+        "# cafd_id\taddress\tstart\tend\tmask\tvalue_hex\tname\tcomment\tversions\n"
+        "000017BE\t3221\t9\t9\t11111111b\t\tOFFICIAL_V50_62\tOfficial\t050-062\n",
+        encoding="utf-8",
+    )
+    ocm_store = OpenCafdMapStore(ocm_dir)
+    save_r = ocm_store.save_custom_names(
+        "cafd_000017be.caf.085_010_028",
+        [{"did_hex": "0x3221", "start": 9, "end": 9, "mask": "11111111b", "name": "SHADOW_ATTEMPT", "comment": "test", "versions": ""}],
+        force_override_verified=False,
+    )
+    assert save_r["saved_count"] == 0 and len(save_r["skipped_verified_conflicts"]) == 1, save_r
+
+    # 8. P1-14: cheatsheets.py raw_block_diffs, SYSTEM/CPS filter, version-pinned fail-closed
+    ap, up, sk = patches_from_diff_ncd({
+        "ok": True,
+        "diffs": [{"did_hex": "0x3000", "datagroup": ".", "datagroup_class": "SYSTEM", "start": 0, "end": 0, "value_b_hex": "01"}],
+        "raw_block_diffs": [{"did_hex": "0x3001", "offset": 4}],
+    })
+    assert ap == [] and len(sk) == 2, sk
+    pinned_entry = CheatsheetEntry(
+        cheat_id="c1", source_file="t.xml", author="a", ecu_name="BDC", cafd_id="000017BE",
+        cafd_version="062_010_112", description="d", patches=[],
+    )
+    assert verify_cheatsheet_cafd_match(pinned_entry, "000017BE") is not None
+
+    # 9. #645/#718/#719: SVT XML restore content validation parity
+    assert validate_svt_xml_restore_content(ET.fromstring('<svt><ecu><diagnosticAddress physicalOffset="64" physicalOffsetAsHex="40"/></ecu></svt>')) is None
+    assert validate_svt_xml_restore_content(ET.fromstring('<svt><ecu address="40"/></svt>')) is not None
+    assert validate_svt_xml_restore_content(ET.fromstring('<svt><ecu><diagnosticAddress physicalOffset="64" physicalOffsetAsHex="41"/></ecu></svt>')) is not None
+
+    # 10. P1-15, P1-16, #648-#651, #682, #720-#723: ISTA KB validity & engine regex
+    assert _assess_model_validity("F48 B48 or F25 B58", "", "F48 B58") == "mismatch"
+    assert _assess_model_validity("F48 B48 or F25 B58", "", "F4X B58") == "mismatch"
+    assert _assess_model_validity("", "Torque spec F48 B48 or F25 B58", "F48 B58") == "mismatch"
+    assert _assess_model_validity("F48 pre-LCI or F25 LCI", "", "F48 LCI") == "mismatch"
+    assert _assess_model_validity("F48 pre-LCI or F25 LCI", "", "F48 pre-LCI") == "match"
+    assert _assess_model_validity("F4X (except F48)", "", "F4X") == "unverified"
+    assert _assess_model_validity("Collar nut M24", "Axle hub nut M24 F48", "F48 B48") == "match"
+    long_val = ("F20 / F21 / F22 / F23 / F30 / F31 / F32 / F33 / F34 / F36 / " * 5) + "F4X (except F48)"
+    assert len(long_val) > 250
+    assert _assess_model_validity(long_val, "", "F48") == "mismatch"
+
+    # #720: Document-level exclusion past char 8000 still overrides row-level F48 in search_torques
+    kb_ista_home = tmp_path / "kb_720_ista"
+    kb_db_dir = kb_ista_home / "SQLiteDBs"
+    kb_db_dir.mkdir(parents=True, exist_ok=True)
+    db_p = kb_db_dir / "xmlvalueprimitive_ENGB.sqlite"
+    conn = sqlite3.connect(str(db_p))
+    try:
+        conn.execute("CREATE VIRTUAL TABLE xmlvalueprimitive USING fts5(id, data, compressed_data, version, deleted, modified)")
+        pad_xml = "<!-- " + ("x" * 8500) + " -->"
+        doc_xml = (
+            f"<TIGHTENINGTORQUES>{pad_xml}"
+            "<VALIDITY>F4X (except F48)</VALIDITY>"
+            "<ROW><RELATION>Drain plug</RELATION><SCREW>M12</SCREW><TORQUE><P>25 Nm</P></TORQUE><VALIDITIES>F48</VALIDITIES></ROW>"
+            "</TIGHTENINGTORQUES>"
+        )
+        conn.execute("INSERT INTO xmlvalueprimitive VALUES (?, ?, ?, ?, ?, ?)", ("DOC720", doc_xml, None, 1, 0, "2026-01-01"))
+        conn.commit()
+    finally:
+        conn.close()
+    cfg_kb = copy.deepcopy(cfg)
+    cfg_kb.paths.ista_sqlitedbs = kb_db_dir
+    cfg_kb.vehicle.default_language = "ENGB"
+    kb_720 = IstaKnowledgeBase(cfg_kb)
+    tq_720 = kb_720.search_torques("Drain plug", model_filter="F48", limit=5)
+    assert tq_720["ok"] is True and tq_720["count"] == 0 and tq_720.get("excluded_other_models_count", 0) >= 1, tq_720
+
+    # 11. P2 file_io reserved device names & 10-byte padded short VIN normalization
+    with pytest.raises(ValueError):
+        resolve_safe_child_path(tmp_path, "NUL.xml")
+    assert _normalize_ecu_vin("00000000005E48324") == "5E48324"
+    assert _normalize_ecu_vin("YYYYYYYYYY5E48324") == "5E48324"
+
+    # 12. P1-3, P1-7, P1-8, P1-9, P1-10, #647: Server-level MCP tool regressions
+    c = copy.deepcopy(cfg)
+    c.paths.data_dir = tmp_path / "srv_data"
+    c.safety.bus_state_file = str(tmp_path / "srv_bus.json")
+    c.safety.bus_mutex_name = f"Local\\BmwAiBridge_P1Reg_{tmp_path.name}"
+    c.safety.require_measured_telemetry_for_live_writes = False
+    c.safety.require_backup_before_write = False
+    c.safety.protect_dme = False
+    for d in (c.paths.data_dir, c.paths.exports_dir, c.paths.backups_dir, c.paths.audit_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    orch = ExecutionOrchestrator(c)
+    try:
+        tools = create_server(c, orchestrator=orch)._tool_manager._tools
+        monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
+
+        # P1-10: Risk-tier escalation for real BMW VIN/AIF/SecOC/Cert EDIABAS jobs
+        r_fg = json.loads(tools["ediabas_run_job"].fn(
+            sgbd="g_bdc", job="C_FG_NR_SCHREIBEN", vin="WBXHT3C30G5E48324", voltage_v=13.5, rpm=0, dry_run=True,
+        ))
+        assert r_fg.get("preflight", {}).get("risk") == "security_lifecycle", r_fg
+        r_aif = json.loads(tools["ediabas_run_job"].fn(
+            sgbd="g_bdc", job="AIF_SCHREIBEN", vin="WBXHT3C30G5E48324", voltage_v=13.5, rpm=0, dry_run=True,
+        ))
+        assert r_aif.get("preflight", {}).get("risk") == "flash", r_aif
+
+        # P1-3: protect_dme=False passes allow_dme_write=True to worker on live DME EDIABAS write
+        seen_allow_dme: list[bool] = []
+
+        def _fake_dme_write(cmd, params=None, **kw):
+            if cmd == "ediabas_job" and kw.get("authorize_write"):
+                seen_allow_dme.append(bool(kw.get("allow_dme_write")))
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY"}]}
+            return {"ok": True, "sets": [{"JOB_STATUS": "OKAY"}]}
+
+        monkeypatch.setattr(orch.ista_net, "call", _fake_dme_write)
+        d_dry = json.loads(tools["ediabas_run_job"].fn(
+            sgbd="g_motor", job="STEUERN_ADAPTION_RESET", vin="WBXHT3C30G5E48324",
+            voltage_v=13.6, rpm=0, confirm_vehicle_stationary_pn_brake=True, dry_run=True,
+        ))
+        assert d_dry["ok"] is True and d_dry.get("plan_hash"), d_dry
+        d_live = json.loads(tools["ediabas_run_job"].fn(
+            sgbd="g_motor", job="STEUERN_ADAPTION_RESET", vin="WBXHT3C30G5E48324",
+            voltage_v=13.6, rpm=0, confirm_vehicle_stationary_pn_brake=True,
+            dry_run=False, confirm_plan_hash=d_dry["plan_hash"],
+        ))
+        assert d_live["ok"] is True and seen_allow_dme == [True], (d_live, seen_allow_dme)
+
+        # #647: GEAR_TEXT="P" + GEAR="D" triggers gear conflict in vehicle_connect
+        def _gear_conflict_call(cmd, params=None, **_kw):
+            p = params or {}
+            if cmd == "ediabas_init":
+                return {"ok": True}
+            sg = str(p.get("sgbd") or "").lower()
+            jb = str(p.get("job") or "").upper()
+            if sg in ("f01", "g_cas") and jb == "IDENT":
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "VARIANTE": "BDC_BODY"}]}
+            if jb in ("STATUS_FAHRGESTELLNUMMER", "C_FG_LESEN", "AIF_LESEN"):
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "FGNR": "WBXHT3C30G5E48324"}]}
+            if sg == "g_egs":
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "GEAR_TEXT": "P"}, {"GEAR": "D"}]}
+            return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
+
+        monkeypatch.setattr(orch.ista_net, "call", _gear_conflict_call)
+        vc_g = json.loads(tools["vehicle_connect"].fn(interface="ENET", enet_ip="169.254.1.10"))
+        assert vc_g["ok"] is True and vc_g.get("gear_position") in ("", None), vc_g
+        assert sorted(vc_g.get("gear_conflict") or []) == ["D", "P"], vc_g
+
+        # P1-9: ediabas_clear_faults persists pre_clear_snapshot_path before FS_LOESCHEN & survives post-clear TimeoutError
+        def _fake_clr_timeout(cmd, params=None, **_kw):
+            p = params or {}
+            jb = str(p.get("job") or "").upper()
+            if jb == "FS_LESEN":
+                if not hasattr(_fake_clr_timeout, "n"):
+                    _fake_clr_timeout.n = 0  # type: ignore[attr-defined]
+                _fake_clr_timeout.n += 1  # type: ignore[attr-defined]
+                if _fake_clr_timeout.n == 1:  # type: ignore[attr-defined]
+                    return {"ok": True, "sets": [{"JOB_STATUS": "OKAY"}, {"F_ORT_NR": "0x140010", "F_ORT_TEXT": "Misfire"}]}
+                raise TimeoutError("post-clear FS_LESEN timed out")
+            return {"ok": True, "sets": [{"JOB_STATUS": "OKAY"}]}
+
+        monkeypatch.setattr(orch.ista_net, "call", _fake_clr_timeout)
+        clr_dry = json.loads(tools["ediabas_clear_faults"].fn(
+            sgbd_list=["g_motor"], vin="WBXHT3C30G5E48324", voltage_v=12.6, rpm=0, dry_run=True,
+        ))
+        assert clr_dry["ok"] is True and clr_dry.get("plan_hash"), clr_dry
+        clr_live = json.loads(tools["ediabas_clear_faults"].fn(
+            sgbd_list=["g_motor"], vin="WBXHT3C30G5E48324", voltage_v=12.6, rpm=0,
+            dry_run=False, confirm_plan_hash=clr_dry["plan_hash"],
+        ))
+        assert clr_live["ok"] is False and clr_live.get("execution_state") == "UNKNOWN", clr_live
+        snap_p = Path(str(clr_live.get("pre_clear_snapshot_path") or ""))
+        assert snap_p.is_file() and "140010" in snap_p.read_text(encoding="utf-8"), clr_live
+
+        # P1-7: esys_fdl_patch_ncd preview_only=True defaults require_signed=False
+        seen_patch_reqs: list[dict] = []
+
+        def _fake_patch_java(cmd, params=None, **_kw):
+            p = dict(params or {})
+            if cmd == "inspect_caf":
+                return {
+                    "ok": True,
+                    "caf_id": "cafd_000017be.caf.062_010_112",
+                    "datagroups": [{
+                        "did_hex": "0x3023",
+                        "name": "TcMaster",
+                        "datagroup_class": "DATA",
+                        "functions": [{"index": 0, "name": "TC_MSA_MEMORY", "start": 10, "end": 10, "mask": 1, "mask_bin": "00000001b"}],
+                    }],
+                }
+            if cmd == "patch_ncd":
+                seen_patch_reqs.append(p)
+                return {"ok": True, "applied_patches": [{"did_hex": "0x3023", "start": 10, "end": 10, "before_hex": "00", "after_hex": "01"}]}
+            return {"ok": True}
+
+        monkeypatch.setattr(orch.esys_java, "call", _fake_patch_java)
+        dummy_ncd = tmp_path / "signed_backup.ncd"
+        dummy_ncd.write_bytes(b"\x00" * 16)
+        prev_res = json.loads(tools["esys_fdl_patch_ncd"].fn(
+            caf_id="cafd_000017be.caf.062_010_112",
+            ncd_file_path=str(dummy_ncd),
+            patches=[{"did_hex": "0x3023", "start": 10, "end": 10, "mask": "00000001b", "value_hex": "01"}],
+            preview_only=True,
+        ))
+        assert prev_res["ok"] is True and seen_patch_reqs and seen_patch_reqs[0].get("require_signed") is False, (prev_res, seen_patch_reqs)
+    finally:
+        orch.close()
+
+
+
 
 
 
