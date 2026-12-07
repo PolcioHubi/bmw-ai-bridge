@@ -458,14 +458,25 @@ class EsysClient(BusGuardMixin):
         self._pre_live_guard: Callable[[str, dict[str, Any]], None] | None = None
         self._on_unresolved_hook: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
         self._managed_server_proc: subprocess.Popen[Any] | None = None
+        self._managed_server_procs: list[subprocess.Popen[Any]] = []
         self._managed_server_pids: set[int] = set()
+
+    def _prune_managed_servers(self) -> None:
+        alive_procs: list[subprocess.Popen[Any]] = []
+        for p in self._managed_server_procs:
+            if p.poll() is None:
+                alive_procs.append(p)
+            elif isinstance(p.pid, int):
+                self._managed_server_pids.discard(p.pid)
+        self._managed_server_procs = alive_procs
+        if self._managed_server_proc is not None and self._managed_server_proc.poll() is not None:
+            if isinstance(self._managed_server_proc.pid, int):
+                self._managed_server_pids.discard(self._managed_server_proc.pid)
+            self._managed_server_proc = alive_procs[-1] if alive_procs else None
 
     def get_managed_server_pids(self) -> set[int]:
         """Returns the live PID set of our own managed E-Sys Batch Server (if started by this client)."""
-        proc = self._managed_server_proc
-        if proc is not None and proc.poll() is not None:
-            self._managed_server_pids.discard(proc.pid)
-            self._managed_server_proc = None
+        self._prune_managed_servers()
         return set(self._managed_server_pids)
 
     def build_tal_filter_xml(
@@ -935,16 +946,18 @@ class EsysClient(BusGuardMixin):
         wait_ready_s: float = 15.0,
     ) -> dict[str, Any]:
         extra_cli = ["-startserver"]
-        if prop_file:
-            if str(prop_file).strip().startswith("-"):
+        prop_clean = str(prop_file or "").strip()
+        if prop_clean:
+            if prop_clean.startswith("-"):
                 raise ValueError(f"Invalid prop_file (leading '-' flag injection rejected): {prop_file!r}")
-            _prop_path(prop_file)
-            extra_cli += ["-prop", str(Path(str(prop_file).strip()).resolve())]
-        if proxy_file:
-            if str(proxy_file).strip().startswith("-"):
+            _prop_path(prop_clean)
+            extra_cli += ["-prop", str(Path(prop_clean).resolve())]
+        proxy_clean = str(proxy_file or "").strip()
+        if proxy_clean:
+            if proxy_clean.startswith("-"):
                 raise ValueError(f"Invalid proxy_file (leading '-' flag injection rejected): {proxy_file!r}")
-            _prop_path(proxy_file)
-            extra_cli += ["-setProxy", str(Path(str(proxy_file).strip()).resolve())]
+            _prop_path(proxy_clean)
+            extra_cli += ["-setProxy", str(Path(proxy_clean).resolve())]
         _validate_batch_args(extra_cli)
         bat = self.cfg.paths.esys_bat
         if not bat.exists():
@@ -975,7 +988,9 @@ class EsysClient(BusGuardMixin):
                     chk = self.run_batch(["-check"], use_server=True, dry_run=False, timeout_s=chk_timeout, log_prefix="esys_start_check", mutating=False)
                     last_check = chk
                     if chk.get("ok"):
+                        self._prune_managed_servers()
                         self._managed_server_proc = proc
+                        self._managed_server_procs.append(proc)
                         if isinstance(proc.pid, int) and proc.pid > 0:
                             self._managed_server_pids.add(proc.pid)
                         return {"ok": True, "ready": True, "dry_run": False, "pid": proc.pid, "command": cmd, "check": chk}
@@ -994,6 +1009,10 @@ class EsysClient(BusGuardMixin):
                     if time.monotonic() >= deadline:
                         if proc.poll() is None:
                             _kill_process_tree(proc.pid)
+                            try:
+                                proc.wait(timeout=3.0)
+                            except Exception:
+                                pass
                         return {
                             "ok": False,
                             "ready": False,
@@ -1008,6 +1027,10 @@ class EsysClient(BusGuardMixin):
             except BaseException:
                 if proc.poll() is None:
                     _kill_process_tree(proc.pid)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
                 raise
 
     def write_tal_execution_config(
@@ -1120,14 +1143,33 @@ class EsysClient(BusGuardMixin):
                 "-closeconnection", "-aborttalexecution", "-startserver",
             }
         )
+        non_ecu_lower = (
+            {c.lower() for c in READ_ONLY_BATCH_COMMANDS}
+            | OFFLINE_LOCAL_BATCH_COMMANDS
+            | {"-check", "-version", "-help", "-properties", "-openconnection", "-closeconnection", "-stop", "-aborttalexecution"}
+        )
+        always_mutating_flags = (
+            {c.lower() for c in HIGH_RISK_BATCH_COMMANDS}
+            | {"-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
+        )
+        has_mandatory_mut_flag = any(f in always_mutating_flags for f in cmd_flags)
+        if mutating is None:
+            eff_mutating = (
+                has_mandatory_mut_flag
+                or (not cmd_flags)
+                or (primary_cmd not in non_ecu_lower)
+                or any(f not in (non_ecu_lower | SAFE_AUX_PARAM_FLAGS) for f in cmd_flags[1:])
+            )
+        else:
+            eff_mutating = bool(mutating) or has_mandatory_mut_flag
         is_emergency_abort = cmd_flags == ["-aborttalexecution"]
         is_live_batch = (not dry_run) and (not is_emergency_abort) and (
-            bool(mutating)
+            eff_mutating
             or not cmd_flags
             or (primary_cmd not in non_live_flags)
             or any(fl not in (non_live_flags | SAFE_AUX_PARAM_FLAGS) for fl in cmd_flags[1:])
         )
-        guard_meta = {"args": list(args), "use_server": use_server, "mutating": bool(mutating)}
+        guard_meta = {"args": list(args), "use_server": use_server, "mutating": eff_mutating}
         if is_live_batch and self._pre_live_guard is not None:
             self._pre_live_guard(primary_cmd, guard_meta)
         res = self._run_batch_inner(
@@ -1136,7 +1178,8 @@ class EsysClient(BusGuardMixin):
             dry_run=dry_run,
             timeout_s=timeout_s,
             log_prefix=log_prefix,
-            mutating=mutating,
+            mutating=eff_mutating,
+            is_live_batch=is_live_batch,
         )
         if is_live_batch and isinstance(res, dict) and self._is_unresolved_result(res):
             if self._on_unresolved_hook is not None:
@@ -1152,6 +1195,7 @@ class EsysClient(BusGuardMixin):
         timeout_s: int = 1800,
         log_prefix: str = "esys_batch",
         mutating: bool | None = None,
+        is_live_batch: bool | None = None,
     ) -> dict[str, Any]:
         # Always validate batch arguments FIRST (even if E-Sys.bat is absent on this machine)
         _validate_batch_args(args)
@@ -1163,19 +1207,24 @@ class EsysClient(BusGuardMixin):
             | OFFLINE_LOCAL_BATCH_COMMANDS
             | {"-check", "-version", "-help", "-properties", "-openconnection", "-closeconnection", "-stop", "-aborttalexecution"}
         )
+        always_mutating_flags = (
+            {c.lower() for c in HIGH_RISK_BATCH_COMMANDS}
+            | {"-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
+        )
+        primary_cmd = str(args[0]).strip().lower() if args else ""
+        cmd_flags = [str(a).strip().lower() for a in args if str(a).strip().startswith("-")]
+        has_mandatory_mut_flag = any(f in always_mutating_flags for f in cmd_flags)
         if mutating is None:
-            primary_cmd = str(args[0]).strip().lower() if args else ""
-            cmd_flags = [str(a).strip().lower() for a in args if str(a).strip().startswith("-")]
             # Fail-closed: primary command must be explicitly read-only/offline AND any secondary flags must be safe aux params
             is_mut = (
-                (not cmd_flags)
+                has_mandatory_mut_flag
+                or (not cmd_flags)
                 or (primary_cmd not in non_ecu_lower)
                 or any(f not in (non_ecu_lower | SAFE_AUX_PARAM_FLAGS) for f in cmd_flags[1:])
             )
-            if any(f in ("-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup") for f in cmd_flags):
-                is_mut = True
         else:
-            is_mut = bool(mutating)
+            is_mut = bool(mutating) or has_mandatory_mut_flag
+        eff_is_live = bool(is_live_batch) if is_live_batch is not None else is_mut
         prefix = ["-server"] if use_server else []
         full_args = [str(bat)] + prefix + args
 
@@ -1293,7 +1342,7 @@ class EsysClient(BusGuardMixin):
                     proc.wait(timeout=2)
                 except Exception:
                     pass
-                if proc.poll() is None and self._on_unresolved_hook is not None:
+                if eff_is_live and proc.poll() is None and self._on_unresolved_hook is not None:
                     self._on_unresolved_hook(
                         str(args[0]).strip().lower() if args else "esys_batch",
                         {"args": list(args), "use_server": use_server, "mutating": False},
@@ -1330,6 +1379,7 @@ class EsysClient(BusGuardMixin):
                     "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
                     "process_left_running": True,
                     "pid": proc.pid,
+                    "process_name": "E-Sys.bat",
                     "error": (
                         f"Mutating E-Sys command timed out after {timeout_s}s. Process (PID {proc.pid}) was NOT "
                         "terminated to avoid interrupting an active ECU write/flash. Execution state is UNKNOWN: "

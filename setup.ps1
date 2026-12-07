@@ -27,7 +27,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = (Resolve-Path $PSScriptRoot).Path
+$RepoRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 
 function Write-Step([string]$Msg) {
     Write-Host "`n==> $Msg" -ForegroundColor Cyan
@@ -57,7 +57,7 @@ function Assert-SafeToken([string]$Name, [string]$Value, [string]$Pattern) {
 
 $AllowedInterfaces = @(
     "ENET", "ETHERNET", "DOIP", "ICOM", "ICOM_ENET", "ICOM_DIRECT", "ICOM_P", "ICOM_DOIP",
-    "ICOM_VCPI", "ICOM_DCAN", "ICOM_D", "DCAN", "K+DCAN", "KDCAN", "STD:OBD", "OBD", "OMITEC"
+    "ICOM_VCPI", "ICOM_DCAN", "ICOM_D", "DCAN", "K+DCAN", "KDCAN", "KCAN", "STD:OBD", "OBD", "OMITEC", "SERIAL"
 )
 $Interface = $Interface.Trim().ToUpperInvariant()
 if ($AllowedInterfaces -notcontains $Interface) {
@@ -65,11 +65,18 @@ if ($AllowedInterfaces -notcontains $Interface) {
 }
 $Language = $Language.Trim().ToUpperInvariant()
 Assert-SafeToken -Name "Language" -Value $Language -Pattern '^[A-Z0-9]{2,8}$'
+if ($Language -eq "OTHER") {
+    throw "Unsupported -Language value 'OTHER'. Use a concrete ISTA language code such as ENGB, DEDE, PLPL, FRFR."
+}
 
-function Resolve-AbsolutePath([string]$RawPath) {
+function Resolve-AbsolutePath([string]$RawPath, [string]$BaseDir = "") {
     if ([string]::IsNullOrWhiteSpace($RawPath)) { return "" }
     $trimmed = $RawPath.Trim().Trim('"')
-    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($trimmed)
+    if (-not [System.IO.Path]::IsPathRooted($trimmed)) {
+        $rootBase = if ($BaseDir) { $BaseDir } else { (Get-Location).ProviderPath }
+        $trimmed = Join-Path $rootBase $trimmed
+    }
+    return [System.IO.Path]::GetFullPath($trimmed)
 }
 
 function Find-FirstExisting([string[]]$Candidates) {
@@ -168,17 +175,18 @@ if ((Test-Path -LiteralPath $cfgPath) -and (-not $ForceConfig)) {
     # Keep build targets consistent with the preserved config/bridge.toml (#511, #760: support both double and single-quoted TOML strings)
     try {
         $existingToml = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8
+        $cfgDir = Split-Path -Parent $cfgPath
         if ($existingToml -match '(?m)^\s*ista_home\s*=\s*(?:"([^"]+)"|''([^'']+)'')') {
             $cfgIsta = if ($matches[1]) { $matches[1] -replace '\\\\', '\' } else { $matches[2] }
-            if ($cfgIsta) { $BuildIstaHome = $cfgIsta }
+            if ($cfgIsta) { $BuildIstaHome = Resolve-AbsolutePath $cfgIsta $cfgDir }
         }
         if ($existingToml -match '(?m)^\s*esys_home\s*=\s*(?:"([^"]+)"|''([^'']+)'')') {
             $cfgEsys = if ($matches[1]) { $matches[1] -replace '\\\\', '\' } else { $matches[2] }
-            if ($cfgEsys) { $BuildEsysHome = $cfgEsys }
+            if ($cfgEsys) { $BuildEsysHome = Resolve-AbsolutePath $cfgEsys $cfgDir }
         }
         if ($existingToml -match '(?m)^\s*java_home\s*=\s*(?:"([^"]+)"|''([^'']+)'')') {
             $cfgJava = if ($matches[1]) { $matches[1] -replace '\\\\', '\' } else { $matches[2] }
-            if ($cfgJava) { $BuildJavaHome = $cfgJava }
+            if ($cfgJava) { $BuildJavaHome = Resolve-AbsolutePath $cfgJava $cfgDir }
         }
     } catch { }
 }
@@ -195,31 +203,38 @@ Write-Ok "Java JRE:   $JavaHome"
 # 2. Python virtual environment + package install
 Write-Step "2/5 Setting up Python environment..."
 function Find-SystemPython {
-    $cands = @(Get-Command python -All -ErrorAction SilentlyContinue | Where-Object {
-        $_.Source -and ($_.Source -notmatch '\\WindowsApps\\python\.exe$')
-    } | ForEach-Object { $_.Source })
-    foreach ($cand in $cands) {
-        try {
-            $ver = & $cand -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{int(sys.maxsize > 2**32)}')" 2>$null
-            if ($ver -match '^(\d+)\.(\d+)\.1$' -and ([int]$matches[1] -gt 3 -or ([int]$matches[1] -eq 3 -and [int]$matches[2] -ge 11))) {
-                return $cand
-            }
-        } catch { }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $cands = @(Get-Command python -All -ErrorAction SilentlyContinue | Where-Object {
+            $_.Source -and ($_.Source -notmatch '\\WindowsApps\\python\.exe$')
+        } | ForEach-Object { $_.Source })
+        foreach ($cand in $cands) {
+            try {
+                $ver = & $cand -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{int(sys.maxsize > 2**32)}')" 2>$null
+                if ($LASTEXITCODE -eq 0 -and $ver -match '^(\d+)\.(\d+)\.1$' -and ([int]$matches[1] -gt 3 -or ([int]$matches[1] -eq 3 -and [int]$matches[2] -ge 11))) {
+                    return $cand
+                }
+            } catch { }
+        }
+        $pyLauncher = (Get-Command py -ErrorAction SilentlyContinue).Source
+        if ($pyLauncher) {
+            try {
+                $pyRaw = & $pyLauncher -3 -c "import sys; print(sys.executable if (sys.version_info >= (3,11) and sys.maxsize > 2**32) else '')" 2>$null
+                $pyPath = if ($pyRaw) { ([string]($pyRaw | Select-Object -First 1)).Trim() } else { "" }
+                if ($LASTEXITCODE -eq 0 -and $pyPath -and (Test-Path -LiteralPath $pyPath)) { return $pyPath }
+            } catch { }
+        }
+        return ""
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
-    $pyLauncher = (Get-Command py -ErrorAction SilentlyContinue).Source
-    if ($pyLauncher) {
-        try {
-            $pyPath = (& $pyLauncher -3 -c "import sys; print(sys.executable if (sys.version_info >= (3,11) and sys.maxsize > 2**32) else '')" 2>$null).Trim()
-            if ($pyPath -and (Test-Path -LiteralPath $pyPath)) { return $pyPath }
-        } catch { }
-    }
-    return ""
 }
 
 $PythonExe = ""
 if (-not $SkipVenv) {
     $venvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-    if (-not (Test-Path $venvPython)) {
+    if (-not (Test-Path -LiteralPath $venvPython)) {
         $sysPy = Find-SystemPython
         if (-not $sysPy) { throw "Python 3.11+ (64-bit) not found in PATH (ignoring Windows Store stub). Install Python 3.11+ 64-bit from python.org first." }
         & $sysPy -m venv (Join-Path $RepoRoot ".venv")
@@ -237,13 +252,23 @@ if (-not $SkipVenv) {
 }
 
 # 3. Build C# (.NET 4.8.1 x64) and Java 11 (PSdZ) workers
+$buildErrors = @()
 if (-not $SkipBuild) {
     Write-Step "3/5 Building native C# (.NET 4.8.1 x64) and Java 11 (PSdZ) workers..."
 
     $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source
+    $hasDotnetSdk = $false
+    if ($dotnet) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $sdksOut = & $dotnet --list-sdks 2>$null
+            if ($LASTEXITCODE -eq 0 -and ($sdksOut | Measure-Object).Count -gt 0) { $hasDotnetSdk = $true }
+        } catch { } finally { $ErrorActionPreference = $prevEap }
+    }
     $istaBinDir = if ($BuildIstaHome) { Join-Path $BuildIstaHome "TesterGUI\bin\Release" } else { "" }
     $istaSqliteDll = if ($istaBinDir) { Join-Path $istaBinDir "System.Data.SQLite.dll" } else { "" }
-    if (-not $dotnet) {
+    if (-not $dotnet -or -not $hasDotnetSdk) {
         Write-Warn "dotnet SDK not found in PATH — skipping C# worker build. Install .NET SDK + .NET Framework 4.8.1 Developer Pack."
     } elseif (-not $istaSqliteDll -or -not (Test-Path -LiteralPath $istaSqliteDll -PathType Leaf)) {
         Write-Warn "ISTA+ TesterGUI\bin\Release\System.Data.SQLite.dll not found under '$BuildIstaHome' — skipping C# ISTA/EDIABAS worker build (E-Sys/PSdZ features still work)."
@@ -251,33 +276,57 @@ if (-not $SkipBuild) {
         $csproj = Join-Path $RepoRoot "workers\ista-dotnet\BmwIstaBridge.csproj"
         $escapedIstaBinDir = $istaBinDir -replace ';', '%3B'
         $dotnetArgs = @("build", $csproj, "-c", "Release", "-p:Platform=x64", "-p:IstaBinDir=$escapedIstaBinDir")
-        & $dotnet @dotnetArgs
-        if ($LASTEXITCODE -ne 0) { throw "C# worker build failed (exit $LASTEXITCODE)." }
-        Write-Ok "Built BmwIstaBridge.exe (.NET 4.8.1 x64)"
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $dotnet @dotnetArgs
+            $dotnetRc = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $prevEap }
+        if ($dotnetRc -ne 0) {
+            Write-Warn "C# worker build failed (exit $dotnetRc) — ensure .NET Framework 4.8.1 Developer Pack is installed. Continuing setup for Java worker & config..."
+            $buildErrors += "C# worker build failed (exit $dotnetRc)"
+        } else {
+            Write-Ok "Built BmwIstaBridge.exe (.NET 4.8.1 x64)"
+        }
+    }
+
+    function Test-Javac11Plus([string]$JavacExe) {
+        if (-not $JavacExe -or -not (Test-Path -LiteralPath $JavacExe -PathType Leaf)) { return $false }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $vOut = (& $JavacExe -version 2>&1) -join " "
+            if ($LASTEXITCODE -eq 0 -and $vOut -match 'javac\s+(\d+)') {
+                return ([int]$matches[1] -ge 11)
+            }
+        } catch { } finally { $ErrorActionPreference = $prevEap }
+        return $false
     }
 
     $javac = ""
-    if ($BuildJavaHome) {
-        $candJavac = Join-Path $BuildJavaHome "bin\javac.exe"
-        if (Test-Path -LiteralPath $candJavac -PathType Leaf) {
-            $javac = $candJavac
+    $javacCandidates = @()
+    if ($BuildJavaHome) { $javacCandidates += (Join-Path $BuildJavaHome "bin\javac.exe") }
+    $javacCmds = @(Get-Command javac -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+    $javacCandidates += $javacCmds
+    $javacFound = @(Get-ChildItem "C:\Program Files\Eclipse Adoptium", "C:\Program Files\Java", "C:\Program Files\Microsoft" -Recurse -Filter "javac.exe" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $javacCandidates += $javacFound
+    foreach ($jc in ($javacCandidates | Select-Object -Unique)) {
+        if (Test-Javac11Plus $jc) {
+            $javac = $jc
+            break
         }
     }
-    if (-not $javac) {
-        $javacCmd = Get-Command javac -ErrorAction SilentlyContinue
-        if ($javacCmd) { $javac = $javacCmd.Source }
-    }
-    if (-not $javac) {
-        $javacFound = Get-ChildItem "C:\Program Files\Eclipse Adoptium", "C:\Program Files\Java", "C:\Program Files\Microsoft" -Recurse -Filter "javac.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($javacFound) { $javac = $javacFound.FullName }
+    if ($javac -and (-not (Test-Path -LiteralPath (Join-Path $JavaHome "bin\java.exe") -PathType Leaf))) {
+        $JavaHome = Split-Path (Split-Path $javac -Parent) -Parent
+        Write-Ok "Detected JDK 11+ JavaHome: $JavaHome"
     }
     $esysLibDir = Join-Path $BuildEsysHome "lib"
+    $jars = if (Test-Path -LiteralPath $esysLibDir) { @(Get-ChildItem -LiteralPath $esysLibDir -Recurse -File -Filter "*.jar" | ForEach-Object { $_.FullName }) } else { @() }
     if (-not $javac) {
-        Write-Warn "JDK 11+ (javac.exe) not found — skipping Java PSdZ worker build. Install Temurin JDK 11+ or 21."
-    } elseif (-not (Test-Path -LiteralPath $esysLibDir)) {
-        Write-Warn "E-Sys lib directory not found at '$esysLibDir' — skipping Java PSdZ worker build."
+        Write-Warn "JDK 11+ (javac.exe >= 11) not found — skipping Java PSdZ worker build. Install Temurin JDK 11+ or 21."
+    } elseif ($jars.Count -eq 0) {
+        Write-Warn "No E-Sys JAR files found under '$esysLibDir' — skipping Java PSdZ worker build."
     } else {
-        $jars = Get-ChildItem -LiteralPath $esysLibDir -Recurse -File -Filter "*.jar" | ForEach-Object { $_.FullName }
         $cp = ($jars -join ";")
         $javaBuildDir = Join-Path $RepoRoot "workers\esys-java\build"
         $javaSrc = Join-Path $RepoRoot "workers\esys-java\EsysPsdzWorker.java"
@@ -296,14 +345,23 @@ if (-not $SkipBuild) {
             "`"$srcEsc`""
         )
         [System.IO.File]::WriteAllLines($javacArgFile, $argLines, (New-Object System.Text.UTF8Encoding($false)))
+        $javacRc = 1
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
             & $javac "@$javacArgFile"
-            if ($LASTEXITCODE -ne 0) { throw "Java 11 worker build failed (exit $LASTEXITCODE)." }
+            $javacRc = $LASTEXITCODE
         } finally {
+            $ErrorActionPreference = $prevEap
             Remove-Item -LiteralPath $javacArgFile -Force -ErrorAction SilentlyContinue
         }
-        Copy-Item (Join-Path $javaBuildDir "EsysPsdzWorker*.class") (Join-Path $RepoRoot "workers\esys-java\") -Force
-        Write-Ok "Built EsysPsdzWorker.class (Java 11 bytecode)"
+        if ($javacRc -ne 0) {
+            Write-Warn "Java 11 worker build failed (exit $javacRc) — continuing setup to write config/bridge.toml..."
+            $buildErrors += "Java 11 worker build failed (exit $javacRc)"
+        } else {
+            Get-ChildItem -LiteralPath $javaBuildDir -File -Filter "EsysPsdzWorker*.class" | Copy-Item -Destination (Join-Path $RepoRoot "workers\esys-java\") -Force
+            Write-Ok "Built EsysPsdzWorker.class (Java 11 bytecode)"
+        }
     }
 } else {
     Write-Step "3/5 Skipping native worker builds (-SkipBuild)"
@@ -404,7 +462,11 @@ Write-Host @"
 Write-Host "`nOptional Zero-Write Web UI Cockpit (127.0.0.1:8765):" -ForegroundColor Cyan
 Write-Host "  `"$PythonExe`" -X utf8 -m bmw_ai_bridge.cli ui" -ForegroundColor White
 
-if ($doctorRc -ne 0) {
+if ($buildErrors.Count -gt 0) {
+    Write-Host "`n[WARN] One or more worker builds failed: $($buildErrors -join '; ')" -ForegroundColor Yellow
+}
+if ($doctorRc -ne 0 -or $buildErrors.Count -gt 0) {
     Write-Host "`n[WARN] bridge doctor exited with code $doctorRc — review the checks above and re-run setup.ps1 if you want full ISTA + E-Sys readiness." -ForegroundColor Yellow
-    exit $doctorRc
+    if ($doctorRc -ne 0) { exit $doctorRc }
+    exit 1
 }

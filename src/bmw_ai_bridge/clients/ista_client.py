@@ -447,6 +447,7 @@ class IstaDotNetClient(BusGuardMixin):
             stderr_f = self._dcan_stderr_file
             self._dcan_stderr_file = None
             self._dcan_worker_auth_token = ""
+            self._last_ediabas_dcan = False
         else:
             proc = self._proc
             reader_t = self._reader_thread
@@ -958,7 +959,7 @@ class IstaDotNetClient(BusGuardMixin):
                                 self._cleanup_handles(
                                     kill_if_alive=not authorize_write,
                                     dcan=dcan,
-                                    close_stdin=not authorize_write,
+                                    close_stdin=True,
                                 )
                             except TypeError:
                                 self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
@@ -1058,25 +1059,27 @@ class IstaDotNetClient(BusGuardMixin):
             raise RuntimeError(f"BmwIstaBridge failed during '{cmd}': {last_err}")
 
     def release_enet_session(self) -> bool:
-        """Gracefully close the active ENET EDIABAS worker so single-client gateways (e.g. F48 BDC 0x10 TCP 6801)
-        are free before handing the bus over to E-Sys / PSdZ. Keeps this client open so subsequent EDIABAS calls
-        transparently spawn a fresh worker."""
+        """Gracefully close active ENET/ICOM and D-CAN EDIABAS workers so single-client gateways (e.g. F48 BDC 0x10 TCP 6801)
+        and exclusive COM ports are free before handing the bus over to E-Sys / PSdZ / TestAutomation. Keeps this client open
+        so subsequent EDIABAS calls transparently spawn a fresh worker."""
         with self._lock:
-            proc = self._proc
-            if proc is None:
-                return False
-            if proc.poll() is not None:
-                self._cleanup_handles(kill_if_alive=False, dcan=False)
-                return False
-            try:
-                if proc.stdin is not None and not proc.stdin.closed:
-                    proc.stdin.write('{"id":"release","cmd":"shutdown"}\n')
-                    proc.stdin.flush()
-                proc.wait(timeout=1.5)
-            except Exception:
-                pass
-            self._cleanup_handles(kill_if_alive=True, dcan=False)
-            return True
+            released_any = False
+            for is_dcan, proc in ((False, self._proc), (True, self._dcan_proc)):
+                if proc is None:
+                    continue
+                if proc.poll() is not None:
+                    self._cleanup_handles(kill_if_alive=False, dcan=is_dcan)
+                    continue
+                try:
+                    if proc.stdin is not None and not proc.stdin.closed:
+                        proc.stdin.write('{"id":"release","cmd":"shutdown"}\n')
+                        proc.stdin.flush()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    pass
+                self._cleanup_handles(kill_if_alive=True, dcan=is_dcan)
+                released_any = True
+            return released_any
 
     def close(self) -> None:
         with self._lock:

@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
+using Microsoft.Win32.SafeHandles;
 
 namespace BmwIstaBridge
 {
@@ -30,7 +31,53 @@ namespace BmwIstaBridge
         private static extern IntPtr GetStdHandle(int nStdHandle);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetStdHandle(int nStdHandle, IntPtr hHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DuplicateHandle(
+            IntPtr hSourceProcessHandle,
+            IntPtr hSourceHandle,
+            IntPtr hTargetProcessHandle,
+            out IntPtr lpTargetHandle,
+            uint dwDesiredAccess,
+            bool bInheritHandle,
+            uint dwOptions);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+        private static TextWriter CreateIsolatedProtoOut()
+        {
+            const int STD_OUTPUT_HANDLE = -11;
+            const int STD_ERROR_HANDLE = -12;
+            const uint DUPLICATE_SAME_ACCESS = 0x00000002u;
+            try
+            {
+                IntPtr curOut = GetStdHandle(STD_OUTPUT_HANDLE);
+                IntPtr curErr = GetStdHandle(STD_ERROR_HANDLE);
+                IntPtr invalid = new IntPtr(-1);
+                if (curOut != IntPtr.Zero && curOut != invalid &&
+                    DuplicateHandle(GetCurrentProcess(), curOut, GetCurrentProcess(), out IntPtr dupOut, 0u, false, DUPLICATE_SAME_ACCESS) &&
+                    dupOut != IntPtr.Zero && dupOut != invalid)
+                {
+                    if (curErr != IntPtr.Zero && curErr != invalid)
+                        SetStdHandle(STD_OUTPUT_HANDLE, curErr);
+                    Console.SetOut(Console.Error);
+                    var sfh = new SafeFileHandle(dupOut, ownsHandle: true);
+                    return new StreamWriter(new FileStream(sfh, FileAccess.Write), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
+                    {
+                        AutoFlush = true
+                    };
+                }
+            }
+            catch { }
+            TextWriter fallback = Console.Out;
+            Console.SetOut(Console.Error);
+            return fallback;
+        }
 
         private static void DisableStdHandleInheritance()
         {
@@ -56,9 +103,8 @@ namespace BmwIstaBridge
             try { Console.InputEncoding = Encoding.UTF8; } catch (IOException) { } catch (ArgumentException) { }
             try { Console.OutputEncoding = Encoding.UTF8; } catch (IOException) { } catch (ArgumentException) { }
 
-            // Isolate NDJSON protocol stdout from any accidental Console.WriteLine emitted by ISTA/third-party DLLs
-            TextWriter protoOut = Console.Out;
-            Console.SetOut(Console.Error);
+            // Isolate NDJSON protocol stdout from both managed Console.WriteLine AND native DLL writes to STD_OUTPUT_HANDLE
+            TextWriter protoOut = CreateIsolatedProtoOut();
 
             bool allowDirectWrites = false;
             bool isDcanWorker = false;
@@ -137,8 +183,13 @@ namespace BmwIstaBridge
 
             var path = Environment.GetEnvironmentVariable("PATH") ?? "";
             var x64Dir = Path.Combine(_istaBinDir, "x64");
+            var pathAdditions = new List<string>();
             if (path.IndexOf(_istaBinDir, StringComparison.OrdinalIgnoreCase) < 0)
-                Environment.SetEnvironmentVariable("PATH", _istaBinDir + ";" + x64Dir + ";" + path);
+                pathAdditions.Add(_istaBinDir);
+            if (path.IndexOf(x64Dir, StringComparison.OrdinalIgnoreCase) < 0)
+                pathAdditions.Add(x64Dir);
+            if (pathAdditions.Count > 0)
+                Environment.SetEnvironmentVariable("PATH", string.Join(";", pathAdditions) + ";" + path);
 
             var ser = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
 

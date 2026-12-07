@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -666,7 +667,15 @@ namespace BmwIstaBridge
                     ["error"] = $"Invalid VIN '{vin}': expected 17-character alphanumeric BMW VIN (excluding I, O, Q and placeholder repeats)."
                 };
             }
-            string cleanEnetIp = (enetIp ?? "").Trim();
+            string cleanEnetIp = NormalizeHostOnlyForTaConfig(enetIp);
+            if (!string.IsNullOrWhiteSpace(enetIp) && string.IsNullOrEmpty(cleanEnetIp))
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["error"] = $"Invalid enet_ip / gateway host '{enetIp}': expected valid IPv4/IPv6 address or hostname."
+                };
+            }
             string iface = string.IsNullOrWhiteSpace(interfaceType) ? "ENET" : interfaceType.Trim().ToUpperInvariant();
 
             string resolvedResultDir = string.IsNullOrWhiteSpace(resultDir)
@@ -708,7 +717,7 @@ namespace BmwIstaBridge
                 string mappedIface;
                 bool isEnetIface = false;
                 bool isIcomIface = false;
-                if (iface == "ENET" || iface == "ETHERNET")
+                if (iface == "ENET" || iface == "ETHERNET" || iface == "DOIP" || iface == "ENET_LOCAL" || iface == "ENET_DIRECT")
                 {
                     mappedIface = "enet";
                     isEnetIface = true;
@@ -727,7 +736,7 @@ namespace BmwIstaBridge
                     return new Dictionary<string, object>
                     {
                         ["ok"] = false,
-                        ["error"] = $"Unsupported interface '{iface}' for TestAutomation. Supported: ENET, ETHERNET, ICOM, ICOM_DOIP, ICOM_VCPI, ICOM_DCAN, DCAN, KDCAN, KCAN, STD:OBD, OMITEC, SERIAL, EDIABAS"
+                        ["error"] = $"Unsupported interface '{iface}' for TestAutomation. Supported: ENET, ETHERNET, DOIP, ICOM, ICOM_DOIP, ICOM_VCPI, ICOM_DCAN, DCAN, KDCAN, KCAN, STD:OBD, OMITEC, SERIAL, EDIABAS"
                     };
                 }
 
@@ -2102,14 +2111,14 @@ namespace BmwIstaBridge
             if (targetExists)
             {
                 bool walkDepthTruncated = false;
-                IEnumerable<string> walked = SafeWalkFilesWithDepthFlag(targetDir, "*.*", true, out walkDepthTruncated);
+                bool walkMaxFilesTruncated = false;
+                IEnumerable<string> walked = SafeWalkFilesWithDepthFlag(
+                    targetDir, "*.*", true, out walkDepthTruncated, out walkMaxFilesTruncated, minModifiedUtc: minModifiedUtc
+                );
                 if (walkDepthTruncated)
                     acc.DepthTruncated = true;
-                if (minModifiedUtc.HasValue)
-                {
-                    DateTime cutoff = minModifiedUtc.Value;
-                    walked = walked.Where(p => { try { return File.GetLastWriteTimeUtc(p) >= cutoff; } catch { return false; } });
-                }
+                if (walkMaxFilesTruncated)
+                    filesTruncated = true;
                 // Filter out TestAutomation input config JSONs BEFORE applying the 100-file cap (#114),
                 // and prioritize parseable report extensions over auxiliary/binary files so 100 helper files never evict a real report (#624).
                 var filtered = walked
@@ -2609,9 +2618,9 @@ namespace BmwIstaBridge
                     {
                         if (eb) acc.HasErrors = true;
                     }
-                    else if (int.TryParse(kv.Value.ToString(), out int errCnt))
+                    else if (decimal.TryParse(kv.Value.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out decimal errNum))
                     {
-                        if (errCnt != 0) acc.HasErrors = true;
+                        if (errNum != 0m) acc.HasErrors = true;
                     }
                     else if (TryAsJsonSequence(kv.Value, out var errSeq))
                     {
@@ -3251,9 +3260,64 @@ namespace BmwIstaBridge
             return false;
         }
 
-        private static List<string> SafeWalkFilesWithDepthFlag(string rootDir, string pattern, bool recursive, out bool depthTruncated, int maxDepth = 16, int maxFiles = 5000)
+        private static string NormalizeHostOnlyForTaConfig(string rawHost)
+        {
+            string s = (rawHost ?? "").Trim();
+            if (string.IsNullOrEmpty(s)) return "";
+            int schemeIdx = s.IndexOf("://", StringComparison.Ordinal);
+            if (schemeIdx >= 0) s = s.Substring(schemeIdx + 3);
+            int slashIdx = s.IndexOfAny(new[] { '/', '?', '#' });
+            if (slashIdx >= 0) s = s.Substring(0, slashIdx);
+            s = s.Trim();
+            if (s.StartsWith("[", StringComparison.Ordinal))
+            {
+                int endBr = s.IndexOf(']');
+                if (endBr <= 1) return "";
+                s = s.Substring(1, endBr - 1).Trim();
+            }
+            else
+            {
+                int firstColon = s.IndexOf(':');
+                int lastColon = s.LastIndexOf(':');
+                if (firstColon == 0) return "";
+                if (firstColon > 0 && firstColon == lastColon)
+                {
+                    string portPart = s.Substring(firstColon + 1);
+                    if (int.TryParse(portPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out int p) && p > 0 && p <= 65535)
+                        s = s.Substring(0, firstColon).Trim();
+                    else
+                        return "";
+                }
+            }
+            if (string.IsNullOrEmpty(s)) return "";
+            if (System.Net.IPAddress.TryParse(s, out _)) return s;
+            if (Regex.IsMatch(s, @"^[A-Za-z0-9._-]{1,128}$")) return s;
+            return "";
+        }
+
+        private static List<string> SafeWalkFilesWithDepthFlag(
+            string rootDir,
+            string pattern,
+            bool recursive,
+            out bool depthTruncated,
+            int maxDepth = 16,
+            int maxFiles = 5000)
+        {
+            return SafeWalkFilesWithDepthFlag(rootDir, pattern, recursive, out depthTruncated, out _, maxDepth, maxFiles, null);
+        }
+
+        private static List<string> SafeWalkFilesWithDepthFlag(
+            string rootDir,
+            string pattern,
+            bool recursive,
+            out bool depthTruncated,
+            out bool maxFilesReached,
+            int maxDepth = 16,
+            int maxFiles = 5000,
+            DateTime? minModifiedUtc = null)
         {
             depthTruncated = false;
+            maxFilesReached = false;
             var results = new List<string>();
             if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) return results;
             var stack = new Stack<Tuple<string, int>>();
@@ -3274,10 +3338,16 @@ namespace BmwIstaBridge
                         {
                             if (IsUnsafeReparsePointEntry(f, File.GetAttributes(f)))
                                 continue;
+                            if (minModifiedUtc.HasValue && File.GetLastWriteTimeUtc(f) < minModifiedUtc.Value)
+                                continue;
                         }
                         catch { continue; }
                         results.Add(f);
-                        if (results.Count >= maxFiles) return results;
+                        if (results.Count >= maxFiles)
+                        {
+                            maxFilesReached = true;
+                            return results;
+                        }
                     }
                 }
                 if (recursive)

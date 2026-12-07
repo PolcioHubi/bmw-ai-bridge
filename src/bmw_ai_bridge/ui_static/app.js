@@ -345,7 +345,7 @@
 
     // Auto-Follow Inspector
     if ($("#chk-autofollow").checked && ai.last_auto_follow) {
-      const afKey = `${ai.last_auto_follow.ts}:${ai.last_auto_follow.type}:${ai.last_auto_follow.doc_id || ai.last_auto_follow.fault_hex || ""}`;
+      const afKey = `${ai.last_auto_follow.ts}:${ai.last_auto_follow.type}:${ai.last_auto_follow.doc_id || ai.last_auto_follow.stream_id || ai.last_auto_follow.query || ai.last_auto_follow.fault_hex || ""}`;
       if (afKey !== state.lastAutoFollowKey) {
         state.lastAutoFollowKey = afKey;
         renderAutoFollow(ai.last_auto_follow);
@@ -499,6 +499,35 @@
         });
       } else {
         body.innerHTML = `<div class="empty-box"><p>Schemat ${esc(af.doc_id)} nie zawiera grafiki SVG.</p></div>`;
+      }
+    } else if (af.type === "wiring") {
+      if (af.stream_id) {
+        const sUrl = `/api/media/ista_stream_${encodeURIComponent(af.stream_id)}.svg`;
+        body.innerHTML = `
+          <div class="media-item" data-media-url="${esc(sUrl)}" data-media-cap="${esc(af.title || `Stream ${af.stream_id}`)}">
+            <img src="${esc(sUrl)}" alt="${esc(af.title || `Stream ${af.stream_id}`)}" style="height:260px;" />
+          </div>
+        `;
+        wireMediaClicks(body);
+      } else if (af.query) {
+        body.innerHTML = `<div class="empty-box"><p>Wyszukiwanie schematów SSP dla „${esc(af.query)}”...</p></div>`;
+        const data = await fetchJson(`/api/ista/search?info_type=SSP&q=${encodeURIComponent(af.query)}&limit=8`);
+        if (myGen !== state.autoFollowGen) return;
+        const hits = data.results || [];
+        if (hits.length) {
+          body.innerHTML = hits.map((h) => `
+            <div class="doc-card">
+              <div class="doc-title">${esc(h.title || h.doc_id)}</div>
+              <div class="doc-meta"><span class="badge">${esc(h.doc_type || "SSP")}</span><span class="mono">${esc(h.doc_id || "")}</span></div>
+              <button class="btn btn-sm" data-open-doc="${esc(h.doc_id || "")}" type="button">Otwórz w ISTA+</button>
+            </div>
+          `).join("");
+          wireDocOpenClicks(body);
+        } else {
+          body.innerHTML = `<div class="empty-box"><p>Brak schematów SSP pasujących do „${esc(af.query)}”.</p></div>`;
+        }
+      } else {
+        body.innerHTML = `<div class="empty-box"><p>Oczekiwanie na szczegóły schematu elektrycznego SSP...</p></div>`;
       }
     } else if (af.type === "health_report") {
       const s = af.summary || {};
@@ -1226,7 +1255,14 @@
             const kl = k.toLowerCase();
             const keyL = String(obj?.key || "").toLowerCase();
             if (excludeHints.some((ex) => kl.includes(ex) || keyL.includes(ex))) continue;
-            if (kl.includes(h) && obj?.ok && obj.value != null && Number.isFinite(Number(obj.value))) return obj;
+            if (
+              kl.includes(h) &&
+              obj?.ok &&
+              obj.value != null &&
+              typeof obj.value !== "boolean" &&
+              String(obj.value).trim() !== "" &&
+              Number.isFinite(Number(obj.value))
+            ) return obj;
           }
         }
         return null;

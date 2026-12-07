@@ -1,16 +1,16 @@
 [paths]
 esys_home = "C:\\EC-APPS\\E-Sys2510"
 psdz_home = "C:\\Data"
-ista_home = "D:\\BMW\\ISPI\\TRIC\\ISTA"
-ediabas_bin = "D:\\BMW\\ISPI\\TRIC\\ISTA\\Ediabas\\BIN"
-ediabas_ecu = "D:\\BMW\\ISPI\\TRIC\\ISTA\\Ecu"
-ista_sqlitedbs = "D:\\BMW\\ISPI\\TRIC\\ISTA\\SQLiteDBs"
-ista_testmodules = "D:\\BMW\\ISPI\\TRIC\\ISTA\\Testmodule"
+ista_home = "C:\\EC-APPS\\ISTA"
+ediabas_bin = "C:\\EC-APPS\\ISTA\\Ediabas\\BIN"
+ediabas_ecu = "C:\\EC-APPS\\ISTA\\Ecu"
+ista_sqlitedbs = "C:\\EC-APPS\\ISTA\\SQLiteDBs"
+ista_testmodules = "C:\\EC-APPS\\ISTA\\Testmodule"
 java_home = "C:\\EC-APPS\\E-Sys2510\\jre"
 data_dir = "./data"
 
 [workers]
-ista_dotnet_exe = "./workers/ista-dotnet/bin/Release/net481/BmwIstaBridge.exe"
+ista_dotnet_exe = "./workers/ista-dotnet/bin/x64/Release/net481/BmwIstaBridge.exe"
 esys_java_classes = "./workers/esys-java/build"
 java_heap_mb = 2048
 

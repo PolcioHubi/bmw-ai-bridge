@@ -123,9 +123,11 @@ def resolve_bmw_platform(series_or_verbund: str, *, prefer_chassis: bool = False
     )
     is_motorrad = verbund in ("K001", "K024", "KE01", "KS01", "X001", "XE01", "XS01") or bool(re.fullmatch(r"K[A-Z0-9]{2,3}", short))
     if is_eseries:
+        # Note: pre-CAS DS2 E-series (E36/E38/E39/E46/E52/E53/E83/E85/E86) have no CAS and cannot use d_exx.grp functional broadcast;
+        # leave functional_prg="" so scans use direct ECU groups (d_motor/d_kombi/d_dsc/d_egs).
         func_prg = (
             "rr1" if (verbund == "RR01" or short in ("RR01", "RR02", "RR03"))
-            else ("d_exx" if short in ("E46", "E83", "E85", "E86")
+            else ("" if short in ("E36", "E38", "E39", "E46", "E52", "E53", "E83", "E85", "E86")
             else ("e89x" if verbund == "E89X"
             else ("e60" if verbund == "E060"
             else ("e70" if verbund == "E070"
@@ -140,7 +142,11 @@ def resolve_bmw_platform(series_or_verbund: str, *, prefer_chassis: bool = False
             "supports_esys": False,
         }
     if is_motorrad:
-        moto_prg = "x_x001" if verbund == "X001" else ("x_ks01" if verbund in ("KS01", "XS01") else "x_k001")
+        moto_prg = (
+            "x_x001" if verbund == "X001"
+            else ("x_ks01" if verbund in ("KS01", "XS01")
+            else ("mrk24" if verbund == "K024" else "x_k001"))
+        )
         has_psdz_verbund = verbund in KNOWN_MAINSERIES
         out_m: dict[str, Any] = {
             "series": short,

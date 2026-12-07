@@ -528,7 +528,8 @@ def _extract_scalar_reading(
 ) -> dict[str, Any]:
     """Extracts a clean numeric value + unit + key from an EDIABAS job result for real-time gauges."""
     if not isinstance(rd, dict) or not rd.get("ok"):
-        return {"ok": False, "value": None, "unit": "", "key": "", "error": rd.get("error") if isinstance(rd, dict) else "read_failed"}
+        err_msg = (rd.get("error_text") or rd.get("error")) if isinstance(rd, dict) else "read_failed"
+        return {"ok": False, "value": None, "unit": "", "key": "", "error": err_msg or "read_failed"}
     sets = rd.get("sets") or []
     pref_u = (prefer_key or "").strip().upper()
     lbl_l = (label or "").strip().lower()
@@ -681,9 +682,35 @@ def create_ui_app(
             )
         return max(lo, min(val, hi)), None
 
+    _ext_bus_cache_lock = threading.Lock()
+    _ext_bus_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+
+    def _arbiter_status_cached_external(*, force_refresh: bool = False) -> dict[str, Any]:
+        """Always reads fresh arbiter bus/file state, but caches slow tasklist+PowerShell external process scans for 1.5s."""
+        st = eff_arbiter.status(check_external=False)
+        now_m = time.monotonic()
+        cached_ext: dict[str, Any] | None = None
+        if not force_refresh:
+            with _ext_bus_cache_lock:
+                if _ext_bus_cache["data"] is not None and (now_m - float(_ext_bus_cache["ts"])) < 1.5:
+                    cached_ext = dict(_ext_bus_cache["data"])
+        if cached_ext is None:
+            full_st = eff_arbiter.status(check_external=True)
+            ext_part = {
+                "external_bmw_processes": full_st.get("external_bmw_processes") or [],
+                "external_bus_state": full_st.get("external_bus_state") or {},
+            }
+            with _ext_bus_cache_lock:
+                _ext_bus_cache["ts"] = time.monotonic()
+                _ext_bus_cache["data"] = dict(ext_part)
+            return full_st
+        st["external_bmw_processes"] = cached_ext["external_bmw_processes"]
+        st["external_bus_state"] = cached_ext["external_bus_state"]
+        return st
+
     def _build_state_snapshot() -> dict[str, Any]:
         ai_st = eff_event_bus.read_live_state()
-        arb_st = eff_arbiter.status(check_external=True)
+        arb_st = _arbiter_status_cached_external()
         shield = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=arb_st, live_state=ai_st)
         vctx = arb_st.get("last_vehicle") or {}
         dme_addrs = (
@@ -691,7 +718,7 @@ def create_ui_app(
             if getattr(cfg.safety, "protect_dme", True)
             else []
         )
-        return {
+        return _sanitize_json_strict({
             "ok": True,
             "ts": time.time(),
             "zero_write_enforced": True,
@@ -714,7 +741,7 @@ def create_ui_app(
                 "default_enet_ip": cfg.vehicle.default_enet_ip,
             },
             "ecu_catalog": UNIVERSAL_ECU_ADDR_MAP[:28],
-        }
+        })
 
     # --- Static frontend ---
     async def index_page(_request: Request) -> Response:
@@ -772,7 +799,7 @@ def create_ui_app(
                     last_sig = sig
                     heartbeat_at = now
                     snap = await asyncio.to_thread(_build_state_snapshot)
-                    payload = json.dumps(snap, ensure_ascii=False, default=str)
+                    payload = json.dumps(snap, ensure_ascii=False, allow_nan=False, default=str)
                     yield f"event: state\ndata: {payload}\n\n"
                 if _shutdown_flag.is_set():
                     break
@@ -1133,7 +1160,8 @@ def create_ui_app(
             validated_items.append({"label": label, "sgbd": sgbd, "job": job, "args": args_str, "prefer_key": prefer_key})
 
         # 2. Check AI-Priority Shield (never interfere with AI, pending plans, or active bus!)
-        shield = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus)
+        arb_pre = _arbiter_status_cached_external()
+        shield = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=arb_pre)
         if not shield["live_polling_allowed"]:
             return JSONResponse(
                 {
@@ -1179,7 +1207,7 @@ def create_ui_app(
 
         def _poll_once() -> tuple[int, dict[str, Any]]:
             # Re-verify shield right before bus acquire
-            sh2 = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus)
+            sh2 = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external())
             if not sh2["live_polling_allowed"]:
                 return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh2["reason_pl"], "shield": sh2}
             try:
@@ -1194,7 +1222,7 @@ def create_ui_app(
                         budget_exceeded = True
                         skipped_channels = [str(x["label"]) for x in validated_items[idx_it:]]
                         break
-                    sh_it = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus)
+                    sh_it = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external())
                     if not sh_it["live_polling_allowed"]:
                         return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh_it["reason_pl"], "shield": sh_it, "readings": readings, "scalars": scalars}
                     try:
@@ -1226,14 +1254,18 @@ def create_ui_app(
                             unres = _detect_unresolved_execution(rd)
                             if unres is not None:
                                 pid_val = unres.get("pid")
+                                raw_unres_ec = unres.get("error_code_str") or (
+                                    unres.get("error_code") if isinstance(unres.get("error_code"), str) and str(unres.get("error_code")).strip() else "ERR_EXECUTION_STATE_UNKNOWN"
+                                )
+                                raw_unres_err = unres.get("error_text") or unres.get("error") or "Read-only UI live gauge poll entered UNKNOWN state"
                                 eff_arbiter.mark_unresolved_operation(
                                     operation=f"ui_live_{it['sgbd']}_{it['job']}",
                                     owner="ediabas",
                                     process_name=str(unres.get("process_name") or "BmwIstaBridge.exe"),
                                     pid=int(pid_val) if isinstance(pid_val, int) and pid_val > 0 else None,
                                     vin=vin_hint,
-                                    error_code=str(unres.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
-                                    reason=str(unres.get("error") or "Read-only UI live gauge poll entered UNKNOWN state"),
+                                    error_code=str(raw_unres_ec),
+                                    reason=str(raw_unres_err),
                                 )
                                 return 503, {
                                     "ok": False,
@@ -1280,14 +1312,14 @@ def create_ui_app(
                     "enet_ip": enet_ip,
                     "scalars": scalars,
                     "readings": readings,
-                    "shield": check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus),
+                    "shield": check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external()),
                 }
             except BusConflictError as bce:
                 return 409, {
                     "ok": False,
                     "error_code": "ERR_AI_PRIORITY_YIELD",
                     "error": f"Magistrala zajęta — UI ustąpiło: {bce}",
-                    "shield": check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus),
+                    "shield": check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external()),
                 }
             except Exception as exc:
                 return 502, {"ok": False, "error_code": "ERR_LIVE_READ_FAILED", "error": f"{type(exc).__name__}: {exc}"}

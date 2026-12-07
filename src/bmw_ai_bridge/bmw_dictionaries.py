@@ -440,12 +440,16 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
                 hx = (child.get(attr_hx) or "").strip()
                 if hx:
                     n = normalize_ecu_hex(hx)
-                    if n:
-                        hex_val = n
-                        break
+                    if not n:
+                        return ""
+                    hex_val = n
+                    break
             for attr_dec in ("physicalOffset", "offset"):
-                dec_cand = _parse_ascii_dec_byte(child.get(attr_dec) or "")
-                if dec_cand:
+                raw_dec = (child.get(attr_dec) or "").strip()
+                if raw_dec:
+                    dec_cand = _parse_ascii_dec_byte(raw_dec)
+                    if not dec_cand:
+                        return ""
                     dec_val = dec_cand
                     break
             # Detect conflicting hex vs decimal diagnosticAddress attributes (#355)
@@ -463,11 +467,11 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
                         if n:
                             candidates.add(n)
                     else:
-                        n_hex = normalize_ecu_hex(txt)
+                        # Per BMW svt.xsd, bare <diagnosticAddress> text is xsd:unsignedByte (decimal) — parse decimal FIRST
+                        # so <ecu diagAddress="0x18"><diagnosticAddress>18</diagnosticAddress></ecu> detects 0x18 vs 0x12 conflict!
                         dec_txt = _parse_ascii_dec_byte(txt)
-                        if n_hex and n_hex in candidates:
-                            candidates.add(n_hex)
-                        elif dec_txt:
+                        n_hex = normalize_ecu_hex(txt)
+                        if dec_txt:
                             candidates.add(dec_txt)
                         elif n_hex:
                             candidates.add(n_hex)

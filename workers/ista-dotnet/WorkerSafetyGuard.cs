@@ -331,6 +331,12 @@ namespace BmwIstaBridge
                     $"WorkerSafetyGuard blocked mutating EDIABAS job '{sgbd}.{job}' with empty interface while an active session uses '{activeIface}'.");
             }
 
+            if (args != null && args.IndexOf('\0') >= 0)
+            {
+                return Blocked(
+                    "ERR_INVALID_INPUT",
+                    $"WorkerSafetyGuard rejected EDIABAS job '{sgbd}.{job}' with embedded NUL (\\0) byte in args.");
+            }
             string argsSha = ComputeSha256Hex(args ?? "");
             string transportSha = ComputeSha256Hex($"{(iface ?? "").Trim().ToUpperInvariant()}|{(remoteHost ?? "").Trim().ToLowerInvariant()}");
             string scope = $"ediabas_job|{(sgbd ?? "").Trim().ToLowerInvariant()}|{(job ?? "").Trim().ToUpperInvariant()}|{argsSha}|{transportSha}|{(allowDmeWrite ? "1" : "0")}";
@@ -361,7 +367,9 @@ namespace BmwIstaBridge
         private static string NormalizeGuardIface(string raw)
         {
             string s = (raw ?? "").Trim().ToUpperInvariant();
-            if (s == "ETHERNET") return "ENET";
+            if (s == "ETHERNET" || s == "DOIP" || s == "ENET_LOCAL" || s == "ENET_DIRECT") return "ENET";
+            if (s == "ICOM_ENET" || s == "ICOM_DIRECT" || s == "ICOM_P") return "ICOM";
+            if (s == "ICOM_D") return "ICOM_DCAN";
             if (s == "KDCAN" || s == "K+DCAN" || s == "KCAN" || s == "STD:OBD" || s == "OBD" || s == "SERIAL") return "DCAN";
             return s;
         }

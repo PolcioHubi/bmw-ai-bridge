@@ -527,7 +527,7 @@ class _CafdTable:
             if hit is not None:
                 return hit
             for vk, vspec, vhit in self.ver_comm_groups:
-                if vk == a and (caf_version is None or not versions_spec or version_specs_overlap(versions_spec, vspec)):
+                if vk == a and (not versions_spec or version_specs_overlap(versions_spec, vspec)):
                     return vhit
             if not lhash:
                 for bgk, bname in self.bmw_groups.items():
@@ -553,7 +553,7 @@ class _CafdTable:
             if hit is not None:
                 return hit
             for vfk, vspec, vhit in self.ver_comm_funcs:
-                if vfk == fkey and (caf_version is None or not versions_spec or version_specs_overlap(versions_spec, vspec)):
+                if vfk == fkey and (not versions_spec or version_specs_overlap(versions_spec, vspec)):
                     return vhit
             if not lhash:
                 for bfk, bname in self.bmw_funcs.items():
@@ -574,7 +574,7 @@ class _CafdTable:
         if hit is not None:
             return hit
         for vvk, vspec, vhit in self.ver_comm_vals:
-            if vvk == vkey and (caf_version is None or not versions_spec or version_specs_overlap(versions_spec, vspec)):
+            if vvk == vkey and (not versions_spec or version_specs_overlap(versions_spec, vspec)):
                 return vhit
         if not lhash:
             for bvk, bname in self.bmw_vals.items():
@@ -1277,7 +1277,7 @@ class OpenCafdMapStore:
                             tbl.my_comments.setdefault(fkey, (comment, verified))
                     elif bucket_kind == "community_versioned" and versions:
                         tbl.ver_comm_comments.append((fkey, versions, comment))
-                    elif bucket_kind == "community_tsv":
+                    elif bucket_kind in ("community_tsv", "community_versioned"):
                         tbl.comm_comments.setdefault(fkey, comment)
                 if name:
                     _store_tsv_hit(
@@ -1938,6 +1938,7 @@ class OpenCafdMapStore:
         caf_structure: dict[str, Any],
         *,
         allow_unverified: bool = False,
+        preserve_function_name: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
         """Resolves symbolic `function_name` and/or `option_name` in patches on trimmed CAFDs via OpenCAFDMap.
 
@@ -2050,7 +2051,9 @@ class OpenCafdMapStore:
                     if matched_rec["index"] is not None:
                         p["function_index"] = matched_rec["index"]
                     # Remove symbolic function_name so Java PSdZ patches by exact resolved coordinates/index on trimmed CAFDs
-                    p.pop("function_name", None)
+                    # (unless caller explicitly wants to preserve symbolic names, e.g. save_cheatsheet=True).
+                    if not preserve_function_name:
+                        p.pop("function_name", None)
                     audit_notes.append({
                         "patch_index": idx_p,
                         "resolved_function": req_fname,
@@ -2082,8 +2085,18 @@ class OpenCafdMapStore:
                     )
                     resolved_out.append(p)
                     continue
-                if p_mask_arg or p.get("mask_bin"):
-                    mk_v = norm_mask_bin(p_mask_arg, p.get("mask_bin"))
+                has_mask_val = (
+                    (p_mask_arg is not None and str(p_mask_arg).strip() != "")
+                    or (p.get("mask_bin") is not None and str(p.get("mask_bin")).strip() != "")
+                    or (p.get("mask_hex") is not None and str(p.get("mask_hex")).strip() != "")
+                )
+                if has_mask_val:
+                    raw_mh_arg = p.get("mask_hex")
+                    eff_mask_arg = p_mask_arg
+                    if (eff_mask_arg is None or str(eff_mask_arg).strip() == "") and raw_mh_arg is not None and str(raw_mh_arg).strip() != "":
+                        mh_s = str(raw_mh_arg).strip()
+                        eff_mask_arg = mh_s if mh_s.lower().startswith("0x") else f"0x{mh_s}"
+                    mk_v = norm_mask_bin(eff_mask_arg, p.get("mask_bin"))
                     matched_rec = by_coord.get((req_did, st_v, en_v, mk_v))
                 else:
                     coord_matches = [

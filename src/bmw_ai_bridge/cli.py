@@ -92,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             return run_ui_server(cfg, host=args.host, port=args.port, open_browser=bool(args.open_browser))
         except SystemExit as se:
+            if se.code in (None, 0):
+                return 0
             code = se.code if isinstance(se.code, int) and se.code != 0 else 1
             print(json.dumps({"ok": False, "error_code": "ERR_UI_SERVER", "error": f"UI server exited during startup (code={se.code})"}, indent=2, ensure_ascii=False))
             return code

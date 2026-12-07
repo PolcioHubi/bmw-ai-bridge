@@ -275,27 +275,40 @@ class _CrossProcessBusMutex:
                     pass
                 self._unresolved_ev_handle = None
 
-    def signal_unresolved(self) -> None:
+    def signal_unresolved(self) -> bool:
         """Signals a cross-session OS kernel Manual-Reset Event so editing bus_state.json cannot clear an active unresolved latch."""
         if not (self._is_win and self._kernel32 is not None and self._unresolved_event_name):
-            return
+            return False
         with self._ev_lock:
             if self._unresolved_ev_handle:
-                self._kernel32.SetEvent(self._unresolved_ev_handle)
-                return
+                return bool(self._kernel32.SetEvent(self._unresolved_ev_handle))
             sd = ctypes.c_void_p()
             sa_ptr: Any = None
             if self._unresolved_event_name.startswith("Global\\") and self._advapi32 is not None:
+                user_sid = _get_current_user_sid()
+                eff_sddl = (
+                    f"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})(A;;GA;;;OW)(A;;0x00100000;;;AU)"
+                    if user_sid
+                    else _WIN_UNRESOLVED_EVENT_SDDL
+                )
                 if self._advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    _WIN_UNRESOLVED_EVENT_SDDL, _WIN_SDDL_REVISION_1, ctypes.byref(sd), None
+                    eff_sddl, _WIN_SDDL_REVISION_1, ctypes.byref(sd), None
                 ):
                     sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), sd.value, 0)
                     sa_ptr = ctypes.byref(sa)
             try:
                 h = self._kernel32.CreateEventW(sa_ptr, True, True, self._unresolved_event_name)
+                if not h and ctypes.get_last_error() == _WIN_ERROR_ACCESS_DENIED:
+                    h = self._kernel32.OpenEventW(
+                        _WIN_EVENT_MODIFY_STATE | _WIN_SYNCHRONIZE_ONLY,
+                        False,
+                        self._unresolved_event_name,
+                    )
                 if h:
-                    self._kernel32.SetEvent(h)
+                    ok_set = bool(self._kernel32.SetEvent(h))
                     self._unresolved_ev_handle = h
+                    return ok_set
+                return False
             finally:
                 if sd.value:
                     self._kernel32.LocalFree(sd)

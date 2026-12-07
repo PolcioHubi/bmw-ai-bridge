@@ -10,7 +10,7 @@ _CAFD_DOT_CAF_RE = re.compile(r"(?:^|[^0-9A-Fa-f])([0-9A-Fa-f]{8})\.caf\.", re.I
 _CAFD_EXPLICIT_RE = re.compile(r"(?:^|[^0-9A-Fa-f])cafd[_-]?(?:0x)?([0-9A-Fa-f]{8})(?:$|[^0-9A-Fa-f])", re.IGNORECASE)
 _CAFD_FALLBACK_RE = re.compile(r"(?:^|[^0-9A-Fa-f])(?:cafd[_-]?)?(?:0x)?([0-9A-Fa-f]{8})(?:\.caf\.|[_.\-]|[^0-9A-Fa-f]|$)", re.IGNORECASE)
 _CAFD_VER_RE = re.compile(
-    r"(?:\.caf\.|(?:cafd[_-]?)?[0-9A-Fa-f]{8}[_.\-])(\d{1,3})[_.](\d{1,3})[_.](\d{1,3})\b",
+    r"(?:\.caf\.|(?:cafd[_-]?)?[0-9A-Fa-f]{8}[_.\-])(\d{1,3})[_.\-](\d{1,3})[_.\-](\d{1,3})(?![0-9])",
     re.IGNORECASE,
 )
 
@@ -43,17 +43,25 @@ def extract_cafd_id(raw: str) -> str:
 
 
 def extract_cafd_version(raw: str) -> tuple[int, int, int] | None:
-    """Extracts `(main, sub, patch)` integer version tuple from e.g. 'cafd_00007083.caf.031_020_010'."""
-    m = _CAFD_VER_RE.search(raw or "")
+    """Extracts `(main, sub, patch)` integer version tuple (0..255 each) from e.g. 'cafd_00007083.caf.031_020_010'."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    parts = [seg for seg in re.split(r"[/\\]+", s) if seg]
+    base = parts[-1] if parts else s
+    m = _CAFD_VER_RE.search(base)
     if not m:
         return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    ma, su, pa = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255):
+        return None
+    return (ma, su, pa)
 
 
 def extract_cafd_version_str(raw: str) -> str:
     """Extracts `'031_020_010'` version string from e.g. 'cafd_00007083.caf.031_020_010', or ''."""
-    m = _CAFD_VER_RE.search(raw or "")
-    return f"{m.group(1)}_{m.group(2)}_{m.group(3)}" if m else ""
+    ver = extract_cafd_version(raw)
+    return f"{ver[0]:03d}_{ver[1]:03d}_{ver[2]:03d}" if ver is not None else ""
 
 
 def normalize_did(raw: Any, *, with_prefix: bool = False, strict: bool = True) -> str:

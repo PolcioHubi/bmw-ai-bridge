@@ -351,6 +351,31 @@ def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> 
 
     p = _require_table("paths", required=True)
     w = _require_table("workers", required=True)
+    req_paths = {
+        "esys_home",
+        "psdz_home",
+        "ista_home",
+        "ediabas_bin",
+        "ediabas_ecu",
+        "ista_sqlitedbs",
+        "ista_testmodules",
+        "java_home",
+        "data_dir",
+    }
+    missing_p = sorted(req_paths - set(p.keys()))
+    if missing_p:
+        raise ValueError(f"Missing required key(s) in [paths] of '{cfg_path}': {missing_p}")
+    unknown_p = sorted(set(p.keys()) - req_paths)
+    if unknown_p:
+        raise ValueError(f"Unknown key(s) in [paths] of '{cfg_path}': {unknown_p}")
+    req_workers = {"ista_dotnet_exe", "esys_java_classes"}
+    allowed_workers = req_workers | {"java_heap_mb"}
+    missing_w = sorted(req_workers - set(w.keys()))
+    if missing_w:
+        raise ValueError(f"Missing required key(s) in [workers] of '{cfg_path}': {missing_w}")
+    unknown_w = sorted(set(w.keys()) - allowed_workers)
+    if unknown_w:
+        raise ValueError(f"Unknown key(s) in [workers] of '{cfg_path}': {unknown_w}")
     v = _require_table("vehicle")
     s = _require_table("safety")
     if isinstance(s.get("bus_state_file"), str) and s["bus_state_file"].strip():

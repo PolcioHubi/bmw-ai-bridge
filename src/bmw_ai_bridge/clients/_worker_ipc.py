@@ -16,8 +16,6 @@ def rotate_log_if_large(path: Path, *, max_bytes: int = MAX_WORKER_LOG_BYTES) ->
     try:
         if path.exists() and path.stat().st_size > max_bytes:
             backup = path.with_suffix(path.suffix + ".1")
-            if backup.exists():
-                backup.unlink()
             path.replace(backup)
     except OSError:
         pass

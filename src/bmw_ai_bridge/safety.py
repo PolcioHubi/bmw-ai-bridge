@@ -1640,7 +1640,6 @@ class SafetyGate:
             )
             checks.append({"name": "target_ecus_syntax", "ok": False, "invalid_ecus": invalid_ecu_targets})
         hit_dme_addrs = sorted(protected_dme_set & norm_targets)
-        targets_dme_addr = bool(hit_dme_addrs)
         sgbd_candidates = list(pre_sgbd_candidates)
         is_broadcast = any(is_functional_broadcast_sgbd(sg) for sg in sgbd_candidates)
         any_dme_sgbd = bool(discovered_dme_sgbd) or any(is_dme_sgbd(sg) for sg in sgbd_candidates)
@@ -1655,6 +1654,12 @@ class SafetyGate:
             and not is_broadcast
             and (all_jobs_safe_dme or bool(safe_dme_maintenance))
         )
+        targets_dme_addr = (
+            dme_prot_enabled
+            and risk in ("service_actuation", "coding", "flash", "fsc", "security_lifecycle")
+            and bool(hit_dme_addrs)
+            and not is_safe_dme_maint_allowed
+        )
         targets_dme_sgbd = (
             dme_prot_enabled
             and risk in ("service_actuation", "coding", "flash", "fsc", "security_lifecycle")
@@ -1662,7 +1667,7 @@ class SafetyGate:
             and not is_safe_dme_maint_allowed
         )
 
-        if risk in ("flash", "security_lifecycle", "coding", "fsc") or targets_dme_sgbd or targets_dme_addr or (any_dme_sgbd and risk == "service_actuation"):
+        if risk in ("flash", "security_lifecycle", "coding", "fsc") or targets_dme_sgbd or targets_dme_addr or ((any_dme_sgbd or bool(hit_dme_addrs)) and risk == "service_actuation"):
             if (targets_dme_addr or targets_dme_sgbd) and not allow_dme_flash:
                 hit_str = ", ".join(f"0x{a.upper()}" for a in hit_dme_addrs) if hit_dme_addrs else "/".join(protected_labels)
                 sg_lbl = target_sgbd or fallback_sgbd
@@ -1674,7 +1679,7 @@ class SafetyGate:
                 checks.append({"name": "dme_protection", "ok": False, "protected_ecus": protected_labels, "matched_ecus": [f"0x{a.upper()}" for a in hit_dme_addrs]})
             else:
                 mode_lbl = (
-                    "safe_dme_maintenance" if (any_dme_sgbd and is_safe_dme_maint_allowed and not allow_dme_flash)
+                    "safe_dme_maintenance" if ((any_dme_sgbd or bool(hit_dme_addrs)) and is_safe_dme_maint_allowed and not allow_dme_flash)
                     else ("explicit_override" if allow_dme_flash else ("excluded_via_talfilter" if risk == "flash" else "not_targeted"))
                 )
                 checks.append({

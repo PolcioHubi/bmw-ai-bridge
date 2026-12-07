@@ -415,9 +415,30 @@ class EdiabasScanner:
                     m_adr = re.fullmatch(r"(?:0x)?([0-9a-f]{1,4})", s_adr)
                     ecu_addr_raw = f"0x{int(m_adr.group(1), 16):02x}" if m_adr else s_adr
                 ecu_id_key: tuple[str, str] | None = (real_prg, ecu_addr_raw) if (real_prg and ecu_addr_raw) else None
-                raw_ident_vin = str(extract_first_value(ident_res, ("FGNR", "FG_NR", "VIN", "FAHRGESTELL", "AIF_FG_NR")) or "").strip().upper()
-                if len(raw_ident_vin) == 18:
-                    raw_ident_vin = raw_ident_vin[:17]
+                raw_ident_vin = ""
+                for _vk in (
+                    "AIF_FG_NR_LANG",
+                    "FGNUMMER",
+                    "STAT_FGNR17_WERT",
+                    "FGNR17",
+                    "VIN17",
+                    "FAHRGESTELLNUMMER_LANG",
+                    "FAHRGESTELLNUMMER",
+                    "FGNR",
+                    "FG_NR",
+                    "VIN",
+                    "FAHRGESTELL",
+                    "AIF_FG_NR",
+                    "ID_FGN",
+                ):
+                    _cand_v = str(extract_first_value(ident_res, (_vk,)) or "").strip().upper()
+                    if len(_cand_v) == 18:
+                        _cand_v = _cand_v[:17]
+                    if len(_cand_v) == 17 and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", _cand_v):
+                        raw_ident_vin = _cand_v
+                        break
+                    if _cand_v and not raw_ident_vin:
+                        raw_ident_vin = _cand_v
                 # Deduplicate alias targets ONLY when an earlier alias already completed cleanly for the exact same physical ECU (#483, #484)
                 # Still forward any newly observed or conflicting IDENT VIN to on_ident_hook so VIN mismatch checks never miss it (#497 [P1]).
                 if ecu_id_key is not None and ecu_id_key in seen_ecu_identities:
@@ -770,7 +791,7 @@ class EdiabasScanner:
                 if (
                     not e.responding
                     and e.group.strip().lower() in ("g_motor", "g_mrmot")
-                    and not is_ecu_transport_error(e.ident)
+                    and is_ecu_not_fitted_response(e.ident)
                 ):
                     skipped_optional_unfitted_count += 1
 

@@ -9,8 +9,24 @@
     <RootNamespace>BmwIstaBridge</RootNamespace>
     <AssemblyName>BmwIstaBridge</AssemblyName>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
-    <IstaBinDir Condition="'$(IstaBinDir)' == ''">D:\BMW\ISPI\TRIC\ISTA\TesterGUI\bin\Release</IstaBinDir>
+    <!-- Auto-detect standard BMW ISTA+ installations when -p:IstaBinDir=... is not explicitly passed -->
+    <IstaBinDir Condition="'$(IstaBinDir)' == '' And '$(ISTA_HOME)' != '' And Exists('$(ISTA_HOME)\TesterGUI\bin\Release\System.Data.SQLite.dll')">$(ISTA_HOME)\TesterGUI\bin\Release</IstaBinDir>
+    <IstaBinDir Condition="'$(IstaBinDir)' == '' And Exists('C:\EC-APPS\ISTA\TesterGUI\bin\Release\System.Data.SQLite.dll')">C:\EC-APPS\ISTA\TesterGUI\bin\Release</IstaBinDir>
+    <IstaBinDir Condition="'$(IstaBinDir)' == '' And Exists('C:\Program Files\BMW\ISPI\TRIC\ISTA\TesterGUI\bin\Release\System.Data.SQLite.dll')">C:\Program Files\BMW\ISPI\TRIC\ISTA\TesterGUI\bin\Release</IstaBinDir>
+    <IstaBinDir Condition="'$(IstaBinDir)' == '' And Exists('C:\ISTA\TesterGUI\bin\Release\System.Data.SQLite.dll')">C:\ISTA\TesterGUI\bin\Release</IstaBinDir>
+    <IstaBinDir Condition="'$(IstaBinDir)' == '' And Exists('D:\BMW\ISPI\TRIC\ISTA\TesterGUI\bin\Release\System.Data.SQLite.dll')">D:\BMW\ISPI\TRIC\ISTA\TesterGUI\bin\Release</IstaBinDir>
+    <IstaBinDir Condition="'$(IstaBinDir)' == ''">C:\EC-APPS\ISTA\TesterGUI\bin\Release</IstaBinDir>
   </PropertyGroup>
+
+  <Target Name="CheckIstaBinDir" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(IstaBinDir)\System.Data.SQLite.dll')"
+           Text="System.Data.SQLite.dll not found at '$(IstaBinDir)'. Pass -p:IstaBinDir=&quot;&lt;ISTA_HOME&gt;\TesterGUI\bin\Release&quot; or set ISTA_HOME." />
+  </Target>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all"
+                      Condition="!Exists('$(MSBuildProgramFiles32)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8.1\mscorlib.dll')" />
+  </ItemGroup>
 
   <ItemGroup>
     <Reference Include="System.Data" />

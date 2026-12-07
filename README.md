@@ -13,7 +13,7 @@ Connect **Claude Desktop, Cursor, Codex, Antigravity**, or any **Model Context P
 [![Java](https://img.shields.io/badge/PSdZ%20Worker-Java%2011-ED8B00?style=flat-square&logo=openjdk&logoColor=white)](#architecture)
 [![.NET](https://img.shields.io/badge/ISTA%20Worker-.NET%204.8.1%20x64-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#architecture)
 [![MCP Tools](https://img.shields.io/badge/MCP-40%20Tools%20%7C%2010%20Resources%20%7C%206%20Prompts-10B981?style=flat-square)](#feature-matrix)
-[![Tests](https://img.shields.io/badge/Automated%20Tests-76%2F76%20Passing-22C55E?style=flat-square)](#quick-setup-one-command)
+[![Tests](https://img.shields.io/badge/Automated%20Tests-77%2F77%20Passing-22C55E?style=flat-square)](#quick-setup-one-command)
 [![Live HIL](https://img.shields.io/badge/Live%20Vehicle%20Tested-BMW%20F48%20(ENET)-0EA5E9?style=flat-square)](#feature-matrix)
 [![UI Cockpit](https://img.shields.io/badge/Web%20UI-Zero--Write%20(PL%20%2F%20EN)-6366F1?style=flat-square)](#zero-write-web-ui-cockpit)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-F59E0B?style=flat-square)](LICENSE)
@@ -26,7 +26,7 @@ Connect **Claude Desktop, Cursor, Codex, Antigravity**, or any **Model Context P
 
 > [!TIP]
 > **Live Vehicle Verification (BMW F48 X1 xDrive28i — ENET / BN2020):**
-> Tested live on a real BMW F48 across **read-only diagnostics, live telemetry, E-Sys/PSdZ VCM/SVT/NCD backup, ISTA KB test plans, FDL patching/signing, and SafetyGate interlocks** (`76/76` automated tests passing):
+> Tested live on a real BMW F48 across **read-only diagnostics, live telemetry, E-Sys/PSdZ VCM/SVT/NCD backup, ISTA KB test plans, FDL patching/signing, and SafetyGate interlocks** (`77/77` automated tests passing):
 > - **Verified live on vehicle:** `bridge_doctor`, `vehicle_discover_enet`, `vehicle_connect`, `ista_vin_decode`, `vehicle_health_report` (`19/19` ECUs `complete`), `ediabas_live_telemetry` (all 5 presets — `54/54` reads OK), `vehicle_pre_purchase_audit`, `esys_read_vcm` (Java 11 PSdZ — VIN, I-Step, FA, `20/20` ECUs SVT), `vehicle_snapshot_backup` (`full_backup=True`, SHA-256 verified **22× `.ncd`** + FA/SVT/FP/FSC/I-Step/DTC), `esys_cafd_inspect_search` (`inspect` + `ncd_to_fdl`), `esys_fdl_patch_ncd` (CPS + BTLD signing), `esys_coding_plan_diff`, `esys_svt_tal_calculate`, `esys_coding_execute` (`dry_run=True` + live SafetyGate `< 12.2 V` protection), `ista_calculate_test_plan`, and Zero-Write Web UI Cockpit.
 > - **Next step:** Live ECU write (`esys_coding_execute(dry_run=False)`) with an external battery power supply / maintainer connected. If you hit any edge cases on other chassis/ECUs, please [open a GitHub Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues) with logs!
 
@@ -224,7 +224,8 @@ This repository includes only open community coding metadata (no proprietary BMW
 
 This project is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`).
 - You are free to use, study, fork, and modify this software for **personal, educational, and non-commercial purposes**.
-- **Commercial use is not permitted** without explicit written permission from the author (e.g., paid workshops, commercial coding services, or selling derivative products).
+- **Commercial use is not permitted** without explicit written permission from the author (e.g., commercial workshops, paid coding services, or selling derivative products).
+- **Independent BMW workshops:** Open a [GitHub Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new) with your workshop name — I gladly grant **free written permission** for internal workshop diagnostics/coding use (while still prohibiting selling/sublicensing `bmw-ai-bridge` or modified forks as a standalone software product or hosted/SaaS service).
 - Bundled third-party community data under `data/opencafdmap/` remains subject to its own upstream license in `data/opencafdmap/LICENSE`.
 
 ---

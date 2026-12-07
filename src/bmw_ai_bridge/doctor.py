@@ -254,8 +254,14 @@ def check_enet_routing_conflict(routes: list[dict[str, Any]] | None = None) -> d
         if any(tok in combined_low for tok in extra_virtual_tokens) or hw_flag is False:
             vpn_adapters.append(entry)
         elif hw_flag is True:
-            # Exclude wireless/Bluetooth hardware adapters from wired ENET Ethernet candidates
-            if "802.11" in media or "bluetooth" in media or any(wt in combined_low for wt in wifi_tokens):
+            # Exclude wireless/Bluetooth hardware adapters from wired ENET Ethernet candidates.
+            # On Windows Get-NetAdapter, NdisPhysicalMedium is UInt32: 9 = Native 802.11 Wi-Fi, 10 = Bluetooth, 14 = 802.3 Ethernet.
+            if (
+                media in ("9", "10", "native 802.11", "bluetooth")
+                or "802.11" in media
+                or "bluetooth" in media
+                or any(wt in combined_low for wt in wifi_tokens)
+            ):
                 continue
             eth_adapters.append(entry)
         elif any(tok in combined_low for tok in ("ethernet", "enet", "lan", "realtek", "intel", "usb", "local area", "lokalne")):
@@ -436,11 +442,19 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         severity="warning",
     )
 
-    # 4. ISTA Registry & ISPIDATA
-    reg_install = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\ISTA", "InstallLocation")
-    reg_ver = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\ISTA", "ProductVersion")
-    reg_prog = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.Enabled")
-    reg_psdz = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath")
+    # 4. ISTA Registry & ISPIDATA (fall back to WOW6432Node on 64-bit Windows for standalone installs)
+    reg_install = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\ISTA", "InstallLocation") or _read_reg_value(
+        winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\ISTA", "InstallLocation"
+    )
+    reg_ver = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\ISTA", "ProductVersion") or _read_reg_value(
+        winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\ISTA", "ProductVersion"
+    )
+    reg_prog = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.Enabled") or _read_reg_value(
+        winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.Enabled"
+    )
+    reg_psdz = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath") or _read_reg_value(
+        winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath"
+    )
     ispidata = os.environ.get("ISPIDATA") or _read_reg_value(
         winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "ISPIDATA"
     )
@@ -507,9 +521,9 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
 
     # 6. Toolchains & Compiled Bridge Workers
     import re as _re
-    java_exe = cfg.paths.java_home / "bin" / "java.exe"
-    if not java_exe.exists():
-        java_exe = Path(shutil.which("java") or "java")
+    cfg_java_exe = cfg.paths.java_home / "bin" / "java.exe"
+    java_home_exists = cfg_java_exe.is_file()
+    java_exe = cfg_java_exe if java_home_exists else Path(shutil.which("java") or "java")
     java_ver = _run_version([str(java_exe), "-version"])
     dotnet_ver = _run_version(["dotnet", "--version"])
     dotnet_built = _is_valid_pe_exe(cfg.workers.ista_dotnet_exe)
@@ -526,7 +540,13 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     add(
         "toolchains",
         bool(java_ver) and (bool(dotnet_ver) or dotnet_built),
-        {"java": java_ver, "java_major": java_runtime_major, "dotnet_sdk": dotnet_ver},
+        {
+            "java": java_ver,
+            "java_major": java_runtime_major,
+            "java_home_exists": java_home_exists,
+            "java_exe": str(java_exe),
+            "dotnet_sdk": dotnet_ver,
+        },
     )
 
     add(

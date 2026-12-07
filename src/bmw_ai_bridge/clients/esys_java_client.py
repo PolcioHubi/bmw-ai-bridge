@@ -450,31 +450,11 @@ class EsysJavaWorkerClient(BusGuardMixin):
                             msg.pop("_req_id", None)
                             return msg
                         if resp_id is None and msg.get("ok") is False:
-                            # Record unmatched protocol/process error, then drain briefly in case our
-                            # real response for `req_id` is already queued behind it (#104).
+                            # Record unmatched protocol/process error and keep waiting in the main loop until
+                            # either the matching req_id arrives, EOF triggers cleanup/UNKNOWN latch, or timeout.
                             if unmatched_err is None:
                                 unmatched_err = msg
-                            grace_deadline = min(total_deadline, time.monotonic() + 0.25)
-                            while True:
-                                rem_g = grace_deadline - time.monotonic()
-                                if rem_g <= 0:
-                                    return unmatched_err
-                                try:
-                                    nxt = q.get(timeout=rem_g)
-                                except queue.Empty:
-                                    return unmatched_err
-                                if nxt is None:
-                                    return unmatched_err
-                                ns = nxt.strip()
-                                if not ns.startswith("{"):
-                                    continue
-                                try:
-                                    nmsg = json.loads(ns)
-                                except json.JSONDecodeError:
-                                    continue
-                                if isinstance(nmsg, dict) and nmsg.get("_req_id") == req_id:
-                                    nmsg.pop("_req_id", None)
-                                    return nmsg
+                            continue
                 except BaseException as exc:
                     if not isinstance(exc, (TimeoutError, RuntimeError)):
                         if mutating and self._on_unresolved_hook is not None:
