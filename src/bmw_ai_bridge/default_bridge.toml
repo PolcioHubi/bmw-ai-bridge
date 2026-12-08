@@ -10,7 +10,7 @@ java_home = "C:\\EC-APPS\\E-Sys2510\\jre"
 data_dir = "./data"
 
 [workers]
-ista_dotnet_exe = "./workers/ista-dotnet/bin/x64/Release/net481/BmwIstaBridge.exe"
+ista_dotnet_exe = "./workers/ista-dotnet/bin/x64/Release/net48/BmwIstaBridge.exe"
 esys_java_classes = "./workers/esys-java/build"
 java_heap_mb = 2048
 

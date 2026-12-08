@@ -11,7 +11,7 @@ Connect **Claude Desktop, Cursor, Codex, Antigravity**, or any **Model Context P
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square&logo=windows)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#requirements)
 [![Java](https://img.shields.io/badge/PSdZ%20Worker-Java%2011-ED8B00?style=flat-square&logo=openjdk&logoColor=white)](#architecture)
-[![.NET](https://img.shields.io/badge/ISTA%20Worker-.NET%204.8.1%20x64-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#architecture)
+[![.NET](https://img.shields.io/badge/ISTA%20Worker-.NET%204.8%20x64-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#architecture)
 [![MCP Tools](https://img.shields.io/badge/MCP-40%20Tools%20%7C%2010%20Resources%20%7C%206%20Prompts-10B981?style=flat-square)](#feature-matrix)
 [![Tests](https://img.shields.io/badge/Automated%20Tests-77%2F77%20Passing-22C55E?style=flat-square)](#quick-setup-one-command)
 [![Live HIL](https://img.shields.io/badge/Live%20Vehicle%20Tested-BMW%20F48%20(ENET)-0EA5E9?style=flat-square)](#feature-matrix)
@@ -94,7 +94,7 @@ flowchart LR
 
     MCP --> Safety
     Safety --> JAVA["Java 11 PSdZ Worker<br/>E-Sys 25.10 + PSdZData 4.62"]
-    Safety --> DOTNET["C# .NET 4.8.1 x64 Worker<br/>ISTA+ 4.62 + EDIABAS 7.7.3<br/>WorkerSafetyGuard (HMAC-SHA256)"]
+    Safety --> DOTNET["C# .NET 4.8 x64 Worker<br/>ISTA+ 4.62 + EDIABAS 7.7.3<br/>WorkerSafetyGuard (HMAC-SHA256)"]
     MCP --> KB["Offline SQLite KB<br/>ISTA+ FTS5 + OpenCAFDMap<br/>+ 23 XML Cheat Sheets"]
 
     JAVA <-->|ENET / ICOM| CAR["BMW / MINI / RR Vehicle"]
@@ -134,7 +134,7 @@ Every vehicle-mutating operation passes through multiple independent **fail-clos
 | OS | Windows 10 / 11 (64-bit) |
 | Python | 3.11+ (64-bit) |
 | JDK (to compile Java worker) | JDK 11+ or 21 (e.g. Eclipse Temurin) |
-| .NET SDK (to compile C# worker) | .NET SDK 8/9 + **.NET Framework 4.8.1 Developer Pack** |
+| .NET SDK (to compile C# worker) | .NET SDK 8/9 + **.NET Framework 4.8 Developer Pack** |
 | BMW E-Sys | **25.10** (local installation required) |
 | BMW PSdZData | **4.62.12** (Lite for coding / Full for flashing) |
 | BMW ISTA+ | **4.62.11** (with `SQLiteDBs` & `Testmodule`) |

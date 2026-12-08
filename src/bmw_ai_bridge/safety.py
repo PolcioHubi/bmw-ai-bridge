@@ -366,6 +366,18 @@ def validate_fa_svt_vin_binding(
                 "target_vin": tgt_vin,
             }
         svt_vins = extract_svt_xml_vins(svt_root)
+        if len(svt_vins) > 1:
+            return cur_fa_vin, {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_VIN_MISMATCH",
+                "error": (
+                    f"SVT XML ({svt_p.name}) contains multiple conflicting VINs ({svt_vins}); "
+                    f"refusing cross-vehicle {op_label}."
+                ),
+                "svt_xml_vins": svt_vins,
+                "target_vin": tgt_vin,
+            }
         if tgt_vin and is_valid_vin(tgt_vin):
             svt_err = svt_vins_match_target(svt_vins, tgt_vin)
             if svt_err:

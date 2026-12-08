@@ -320,9 +320,12 @@ namespace BmwIstaBridge
                 {
                     try
                     {
-                        var asmName = new AssemblyName(ev.Name).Name + ".dll";
-                        var p = Path.Combine(istaReleaseDir, asmName);
-                        if (File.Exists(p)) return Assembly.ReflectionOnlyLoadFrom(p);
+                        string shortName = new AssemblyName(ev.Name).Name;
+                        foreach (string ext in new[] { ".dll", ".exe" })
+                        {
+                            var p = Path.Combine(istaReleaseDir, shortName + ext);
+                            if (File.Exists(p)) return Assembly.ReflectionOnlyLoadFrom(p);
+                        }
                     }
                     catch { }
                     try { return Assembly.ReflectionOnlyLoad(ev.Name); } catch { }
@@ -404,9 +407,12 @@ namespace BmwIstaBridge
                 {
                     try
                     {
-                        var asmName = new AssemblyName(ev.Name).Name + ".dll";
-                        var p = Path.Combine(istaReleaseDir, asmName);
-                        if (File.Exists(p)) return Assembly.ReflectionOnlyLoadFrom(p);
+                        string shortName = new AssemblyName(ev.Name).Name;
+                        foreach (string ext in new[] { ".dll", ".exe" })
+                        {
+                            var p = Path.Combine(istaReleaseDir, shortName + ext);
+                            if (File.Exists(p)) return Assembly.ReflectionOnlyLoadFrom(p);
+                        }
                     }
                     catch { }
                     try { return Assembly.ReflectionOnlyLoad(ev.Name); } catch { }
@@ -2618,9 +2624,25 @@ namespace BmwIstaBridge
                     {
                         if (eb) acc.HasErrors = true;
                     }
-                    else if (decimal.TryParse(kv.Value.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out decimal errNum))
+                    else if (kv.Value is int ei)
                     {
-                        if (errNum != 0m) acc.HasErrors = true;
+                        if (ei != 0) acc.HasErrors = true;
+                    }
+                    else if (kv.Value is long el)
+                    {
+                        if (el != 0L) acc.HasErrors = true;
+                    }
+                    else if (kv.Value is decimal em)
+                    {
+                        if (em != 0m) acc.HasErrors = true;
+                    }
+                    else if (kv.Value is double ed)
+                    {
+                        if (double.IsNaN(ed) || double.IsInfinity(ed) || ed != 0.0) acc.HasErrors = true;
+                    }
+                    else if (kv.Value is float ef)
+                    {
+                        if (float.IsNaN(ef) || float.IsInfinity(ef) || ef != 0.0f) acc.HasErrors = true;
                     }
                     else if (TryAsJsonSequence(kv.Value, out var errSeq))
                     {
@@ -2630,9 +2652,25 @@ namespace BmwIstaBridge
                     {
                         if (errDict.Count > 0) acc.HasErrors = true;
                     }
-                    else if (kv.Value is string es && !string.IsNullOrWhiteSpace(es) && !es.Equals("false", StringComparison.OrdinalIgnoreCase) && es != "0")
+                    else if (kv.Value is string es)
                     {
-                        acc.HasErrors = true;
+                        string est = es.Trim();
+                        if (est.Length == 0 || est.Equals("false", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // empty / explicit false -> no error
+                        }
+                        else if (decimal.TryParse(est, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal errNum))
+                        {
+                            if (errNum != 0m) acc.HasErrors = true;
+                        }
+                        else if (double.TryParse(est, NumberStyles.Float, CultureInfo.InvariantCulture, out double errDbl))
+                        {
+                            if (double.IsNaN(errDbl) || double.IsInfinity(errDbl) || errDbl != 0.0) acc.HasErrors = true;
+                        }
+                        else
+                        {
+                            acc.HasErrors = true;
+                        }
                     }
                 }
                 else if ((k == "ok" || k == "success") && kv.Value != null)
@@ -3269,11 +3307,23 @@ namespace BmwIstaBridge
             int slashIdx = s.IndexOfAny(new[] { '/', '?', '#' });
             if (slashIdx >= 0) s = s.Substring(0, slashIdx);
             s = s.Trim();
+            if (s.IndexOf('@') >= 0) return "";
             if (s.StartsWith("[", StringComparison.Ordinal))
             {
                 int endBr = s.IndexOf(']');
                 if (endBr <= 1) return "";
+                string rest = s.Substring(endBr + 1);
+                if (!string.IsNullOrEmpty(rest))
+                {
+                    if (!rest.StartsWith(":", StringComparison.Ordinal)) return "";
+                    string portPart = rest.Substring(1);
+                    if (!int.TryParse(portPart, NumberStyles.None, CultureInfo.InvariantCulture, out int p) || p < 1 || p > 65535)
+                        return "";
+                }
                 s = s.Substring(1, endBr - 1).Trim();
+                if (!System.Net.IPAddress.TryParse(s, out var v6) || v6.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+                    return "";
+                return s;
             }
             else
             {
@@ -3283,7 +3333,7 @@ namespace BmwIstaBridge
                 if (firstColon > 0 && firstColon == lastColon)
                 {
                     string portPart = s.Substring(firstColon + 1);
-                    if (int.TryParse(portPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out int p) && p > 0 && p <= 65535)
+                    if (int.TryParse(portPart, NumberStyles.None, CultureInfo.InvariantCulture, out int p) && p > 0 && p <= 65535)
                         s = s.Substring(0, firstColon).Trim();
                     else
                         return "";

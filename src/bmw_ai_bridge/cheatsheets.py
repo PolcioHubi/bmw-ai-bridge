@@ -27,6 +27,15 @@ from .presets import normalize_chassis_code
 
 _MAX_CHEATSHEET_BYTES = 15 * 1024 * 1024  # 15 MB safety ceiling per XML file
 _HEX_BYTE_RE = re.compile(r"^(?:0x)?([0-9a-fA-F]{2})$")
+_CODING23_GROUP_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+
+
+def _is_word_memory_layout(raw: Any) -> bool:
+    return "WORD" in str(raw or "").strip().upper()
+
+
+def _is_coding23_group_id(raw: str) -> bool:
+    return bool(raw and _CODING23_GROUP_ID_RE.fullmatch(raw.strip()))
 
 
 def normalize_did_hex(raw: str) -> str:
@@ -107,6 +116,7 @@ class CheatsheetPatch:
     value_hex: str = ""
     option_name: str = ""
     raw_value: str = ""
+    memory_layout: str = ""
 
     def to_worker_dict(self) -> dict[str, Any]:
         """Produces a patch payload compatible with EsysPsdzWorker `patch_ncd` (trimmed & untrimmed CAFD)."""
@@ -126,6 +136,8 @@ class CheatsheetPatch:
             # Allow bit-coordinate matching when installed PSdZData CAFD is trimmed (dotted '.' names)
             if self.function_name:
                 d["allow_trimmed_coord_fallback"] = True
+        if self.memory_layout:
+            d["memory_layout"] = self.memory_layout
         if self.value_hex:
             d["value_hex"] = self.value_hex
         elif self.option_name:
@@ -276,7 +288,10 @@ def _iter_cheatsheet_code_nodes(
                 if ctag == "group":
                     g_attrs = {k.lower(): v for k, v in child.attrib.items()}
                     raw_gid = (g_attrs.get("id", "") or g_attrs.get("did", "")).strip()
+                    g_kind = (g_attrs.get("kind", "") or "").strip().lower()
                     did_hex = normalize_did_hex(raw_gid)
+                    if not did_hex and g_kind == "coding23" and _is_coding23_group_id(raw_gid):
+                        did_hex = raw_gid
                     group_did_invalid = bool(raw_gid) and not did_hex
                     for fn_el in child.iter():
                         if _local_tag(fn_el.tag) != "function":
@@ -457,8 +472,8 @@ def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str, reject_missin
 
     unit_span = (end - start + 1) if (start is not None and end is not None and end >= start) else None
     mem_layout_attr = (f_attrs.get("memory_layout") or f_attrs.get("memorylayout") or "").strip().upper()
-    # Support ML_WORD (16-bit word-addressed) CAFDs where each unit is 2 bytes (16-bit mask)
-    is_word_fn = mem_layout_attr == "ML_WORD" or (
+    # Support ML_WORD / WORDLSB / WORDMSB (16-bit word-addressed) CAFDs where each unit is 2 bytes
+    is_word_fn = _is_word_memory_layout(mem_layout_attr) or (
         unit_span is not None and mask_bin and len(mask_bin) == 16 and unit_span == 1
     )
     byte_len = (unit_span * 2) if (unit_span is not None and is_word_fn) else unit_span
@@ -492,6 +507,7 @@ def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str, reject_missin
         value_hex=val_hex,
         option_name=opt_name,
         raw_value=raw_val,
+        memory_layout=(mem_layout_attr or ("ML_WORD" if is_word_fn else "")),
     )
 
 
@@ -686,24 +702,31 @@ class CheatsheetCatalog:
             raise ValueError("patches must be a non-empty list of parameter patch objects.")
 
         # Validate & normalize every patch before touching disk
-        norm_patches: list[tuple[str, dict[str, str], str]] = []  # (group_id_4hex, fn_attrs, text_value)
+        norm_patches: list[tuple[str, bool, dict[str, str], str]] = []  # (group_id, is_c23_non_hex, fn_attrs, text_value)
         for idx, raw_p in enumerate(patches):
             if not isinstance(raw_p, dict):
                 raise ValueError(f"Patch #{idx} must be a JSON object.")
             did_raw = str(raw_p.get("did_hex") or raw_p.get("group") or raw_p.get("did") or "").strip()
             did_norm = normalize_did_hex(did_raw)
-            if not did_norm:
+            is_c23_non_hex = False
+            if did_norm:
+                group_id = did_norm.removeprefix("0x").upper()
+            elif _is_coding23_group_id(did_raw):
+                group_id = did_raw
+                is_c23_non_hex = True
+            else:
                 raise ValueError(f"Patch #{idx} requires a valid hex did_hex/group (e.g. '3020' or '0x3020').")
-            group_id = did_norm.removeprefix("0x").upper()
 
             start_val = raw_p.get("start")
             end_val = raw_p.get("end")
             start_int: int | None = None
             end_int: int | None = None
             if start_val is not None and str(start_val).strip() != "":
+                if is_c23_non_hex:
+                    raise ValueError(f"Patch #{idx}: non-hex group id '{did_raw}' is only valid for Coding 2/3 symbolic patches (without byte start/end offsets).")
                 start_int = parse_strict_int(start_val, field_name="start", context=f"Patch #{idx}", min_value=0)
                 if end_val is not None and str(end_val).strip() != "":
-                    end_int = parse_strict_int(end_val, field_name="end", context=f"Patch #{idx}")
+                    end_int = parse_strict_int(end_val, field_name="end", context=f"Patch #{idx}", min_value=0)
                 else:
                     end_int = start_int
                 if end_int < start_int:
@@ -729,7 +752,7 @@ class CheatsheetCatalog:
                 mask_raw = f"0x{mask_raw}"
             mask_bin = ""
             mask_int: int | None = None
-            is_word_patch = str(raw_p.get("memory_layout") or "").strip().upper() == "ML_WORD"
+            is_word_patch = _is_word_memory_layout(raw_p.get("memory_layout"))
             if mask_val_obj is not None:
                 if isinstance(mask_val_obj, bool):
                     raise ValueError(f"Patch #{idx}: mask cannot be a bool.")
@@ -808,9 +831,11 @@ class CheatsheetCatalog:
                 fn_attrs["comment"] = fn_name
             if mask_bin:
                 fn_attrs["mask"] = f"{mask_bin}b"
+            if is_word_patch:
+                fn_attrs["memory_layout"] = "ML_WORD"
             if is_explicit_opt:
                 fn_attrs["value_kind"] = "option"
-            norm_patches.append((group_id, fn_attrs, text_val))
+            norm_patches.append((group_id, is_c23_non_hex, fn_attrs, text_val))
 
         target_path = self._resolve_safe_xml_path(filename)
         series_list = _split_series(",".join(series) if isinstance(series, list) else str(series or ""))
@@ -899,16 +924,19 @@ class CheatsheetCatalog:
                 code_attrs["series"] = ",".join(series_list)
             code_el = ET.SubElement(cafd_el, "code", code_attrs)
             groups_by_id: dict[str, ET.Element] = {}
-            grouped_patches_by_id: dict[str, list[tuple[str, dict[str, str], str]]] = {}
-            for group_id, fn_attrs, text_val in norm_patches:
+            grouped_patches_by_id: dict[str, list[tuple[str, bool, dict[str, str], str]]] = {}
+            for group_id, is_c23_non_hex, fn_attrs, text_val in norm_patches:
                 grp_el = groups_by_id.get(group_id)
                 if grp_el is None:
-                    grp_el = ET.SubElement(code_el, "group", {"id": group_id})
+                    grp_attrs = {"id": group_id}
+                    if is_c23_non_hex:
+                        grp_attrs["kind"] = "coding23"
+                    grp_el = ET.SubElement(code_el, "group", grp_attrs)
                     groups_by_id[group_id] = grp_el
                     grouped_patches_by_id[group_id] = []
                 fn_el = ET.SubElement(grp_el, "function", fn_attrs)
                 fn_el.text = text_val
-                grouped_patches_by_id[group_id].append((group_id, fn_attrs, text_val))
+                grouped_patches_by_id[group_id].append((group_id, is_c23_non_hex, fn_attrs, text_val))
 
             # Atomic write with pre-replace size + XML parse validation (#150) and rollback on round-trip failure (#638)
             atomic_write_xml(
@@ -922,8 +950,8 @@ class CheatsheetCatalog:
             # Build exact expected patch signature in the grouped DID XML write order (#151)
             expected_sig_parts: list[str] = []
             for grp_patches in grouped_patches_by_id.values():
-                for grp_id_s, f_attrs_s, txt_v_s in grp_patches:
-                    d_h = normalize_did_hex(grp_id_s)
+                for grp_id_s, is_c23_s, f_attrs_s, txt_v_s in grp_patches:
+                    d_h = grp_id_s if is_c23_s else normalize_did_hex(grp_id_s)
                     st_s = f_attrs_s.get("start")
                     en_s = f_attrs_s.get("end")
                     mk_s = parse_bitmask(f_attrs_s.get("mask", ""))[0]
@@ -1183,11 +1211,17 @@ def validate_and_enrich_patches_with_caf(
         req_end: int | None = None
         try:
             if p.get("start") is not None and str(p.get("start")).strip() != "":
-                req_start = parse_strict_int(p["start"], field_name="start")
+                req_start = parse_strict_int(p["start"], field_name="start", min_value=0)
             if p.get("end") is not None and str(p.get("end")).strip() != "":
-                req_end = parse_strict_int(p["end"], field_name="end")
+                req_end = parse_strict_int(p["end"], field_name="end", min_value=0)
         except (TypeError, ValueError) as exc:
             errors.append(f"Patch #{idx}: invalid start/end coordinate ({exc}).")
+            continue
+        if req_end is not None and req_start is None:
+            errors.append(f"Patch #{idx}: end coordinate ({req_end}) requires start coordinate.")
+            continue
+        if req_start is not None and req_end is not None and req_end < req_start:
+            errors.append(f"Patch #{idx}: end ({req_end}) cannot be less than start ({req_start}).")
             continue
         raw_mask_obj: Any = None
         raw_mask_key = ""
@@ -1234,8 +1268,18 @@ def validate_and_enrich_patches_with_caf(
         for fn in fns:
             f_name = str(fn.get("name") or "").strip()
             f_trimmed = (not f_name) or (f_name == ".")
-            f_start = int(fn.get("start", -1))
-            f_end = int(fn.get("end", -1))
+            raw_f_st = fn.get("start")
+            raw_f_en = fn.get("end")
+            f_start: int | None = None
+            f_end: int | None = None
+            try:
+                if raw_f_st is not None and str(raw_f_st).strip() != "":
+                    f_start = int(raw_f_st)
+                if raw_f_en is not None and str(raw_f_en).strip() != "":
+                    f_end = int(raw_f_en)
+            except (TypeError, ValueError):
+                f_start = None
+                f_end = None
             _, f_mask = _fn_mask_int(fn)
 
             ok_m = False
@@ -1243,13 +1287,13 @@ def validate_and_enrich_patches_with_caf(
                 # Reject conflicting explicit function_name when schema has a real non-trimmed name (#153)
                 if f_name.lower() == req_fn.lower():
                     ok_m = True
-            elif req_start is not None and f_start == req_start:
+            elif req_start is not None and f_start is not None and f_start == req_start:
                 ok_m = True
             if not ok_m:
                 continue
-            if req_start is not None and f_start != req_start:
+            if req_start is not None and (f_start is None or f_start != req_start):
                 continue
-            if req_end is not None and f_end != req_end:
+            if req_end is not None and (f_end is None or f_end != req_end):
                 continue
             if req_mask_int is not None and f_mask != req_mask_int:
                 continue
@@ -1273,7 +1317,9 @@ def validate_and_enrich_patches_with_caf(
         m_end: int | None = int(mfn["end"]) if has_storage_coords else None
         f_mask_bin, f_mask_int = _fn_mask_int(mfn)
         is_word_layout = (
-            str(dg.get("memory_layout") or mfn.get("memory_layout") or "").strip().upper() == "ML_WORD"
+            _is_word_memory_layout(dg.get("memory_layout"))
+            or _is_word_memory_layout(mfn.get("memory_layout"))
+            or _is_word_memory_layout(p.get("memory_layout"))
             or (m_start is not None and m_end is not None and m_end == m_start and len(f_mask_bin) == 16)
         )
         unit_bytes = 2 if is_word_layout else 1

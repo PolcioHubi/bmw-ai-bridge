@@ -348,23 +348,48 @@ class EsysJavaWorkerClient(BusGuardMixin):
                     raise RuntimeError(f"EsysPsdzWorker pipe failed during '{cmd}': {e}") from e
 
                 unmatched_err: dict[str, Any] | None = None
+                unmatched_deadline: float | None = None
                 try:
                     while True:
-                        remaining = total_deadline - time.monotonic()
+                        now = time.monotonic()
+                        remaining = total_deadline - now
+                        if unmatched_deadline is not None and now >= unmatched_deadline:
+                            assert unmatched_err is not None
+                            if mutating:
+                                err_msg = str(unmatched_err.get("error") or unmatched_err)
+                                self._cleanup_handles(kill_if_alive=False)
+                                return make_unknown_state_result(
+                                    (
+                                        f"EsysPsdzWorker emitted unmatched error during mutating '{cmd}' (req_id={req_id}) "
+                                        f"and no matching response arrived: {err_msg}"
+                                    ),
+                                    process_name="java.exe",
+                                    pid=worker_pid,
+                                    process_left_running=(proc.poll() is None),
+                                )
+                            return unmatched_err
                         if remaining <= 0:
                             err_tail = _read_log_tail(self._stderr_log_path, 2048)
                             if mutating:
                                 # Detach without killing a live mutating PSdZ JVM operation
                                 self._cleanup_handles(kill_if_alive=False)
+                                extra_err = (
+                                    f" unmatched_error={unmatched_err.get('error')}"
+                                    if isinstance(unmatched_err, dict) and unmatched_err.get("error")
+                                    else ""
+                                )
                                 return make_unknown_state_result(
                                     (
                                         f"EsysPsdzWorker timed out after {timeout_s:.1f}s during mutating '{cmd}' (req_id={req_id}). "
-                                        f"Worker was NOT terminated. Execution state is UNKNOWN. stderr={err_tail[-500:]}"
+                                        f"Worker was NOT terminated. Execution state is UNKNOWN.{extra_err} stderr={err_tail[-500:]}"
                                     ),
                                     process_name="java.exe",
                                     pid=worker_pid,
                                     timed_out=True,
                                 )
+                            if unmatched_err is not None:
+                                self._cleanup_handles(kill_if_alive=True)
+                                return unmatched_err
                             self._cleanup_handles(kill_if_alive=True)
                             if is_live_cmd and proc.poll() is None:
                                 # Live PSdZ JVM failed to terminate after timeout -> latch UNKNOWN so ENET session cannot collide
@@ -380,8 +405,11 @@ class EsysJavaWorkerClient(BusGuardMixin):
                             raise TimeoutError(
                                 f"EsysPsdzWorker timed out after {timeout_s:.1f}s waiting for '{cmd}' (req_id={req_id}). stderr={err_tail[-800:]}"
                             )
+                        wait_slice = min(remaining, 1.0)
+                        if unmatched_deadline is not None:
+                            wait_slice = min(wait_slice, max(0.05, unmatched_deadline - now))
                         try:
-                            line = q.get(timeout=min(remaining, 1.0))
+                            line = q.get(timeout=wait_slice)
                         except queue.Empty:
                             if proc.poll() is not None:
                                 # Briefly drain any final response already flushed before exit
@@ -392,6 +420,11 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                     rc = proc.returncode
                                     self._cleanup_handles(kill_if_alive=True)
                                     if mutating:
+                                        extra_err = (
+                                            f" unmatched_error={unmatched_err.get('error')}"
+                                            if isinstance(unmatched_err, dict) and unmatched_err.get("error")
+                                            else ""
+                                        )
                                         return {
                                             "ok": False,
                                             "execution_state": "UNKNOWN",
@@ -399,8 +432,10 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                             "process_left_running": False,
                                             "pid": worker_pid,
                                             "process_name": "java.exe",
-                                            "error": f"EsysPsdzWorker exited ({rc}) during mutating '{cmd}'. Execution state is UNKNOWN. stderr={err_tail[-500:]}",
+                                            "error": f"EsysPsdzWorker exited ({rc}) during mutating '{cmd}'. Execution state is UNKNOWN.{extra_err} stderr={err_tail[-500:]}",
                                         }
+                                    if unmatched_err is not None:
+                                        return unmatched_err
                                     if attempt == 0 and not is_live_cmd:
                                         last_err = RuntimeError(f"EsysPsdzWorker exited ({rc}) during '{cmd}'. stderr={err_tail[-800:]}")
                                         break
@@ -413,6 +448,11 @@ class EsysJavaWorkerClient(BusGuardMixin):
                             still_alive = proc.poll() is None
                             self._cleanup_handles(kill_if_alive=not mutating)
                             if mutating:
+                                extra_err = (
+                                    f" unmatched_error={unmatched_err.get('error')}"
+                                    if isinstance(unmatched_err, dict) and unmatched_err.get("error")
+                                    else ""
+                                )
                                 return {
                                     "ok": False,
                                     "execution_state": "UNKNOWN",
@@ -420,7 +460,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                     "process_left_running": still_alive,
                                     "pid": worker_pid,
                                     "process_name": "java.exe",
-                                    "error": f"EsysPsdzWorker EOF during mutating '{cmd}'. Execution state is UNKNOWN. stderr={err_tail[-500:]}",
+                                    "error": f"EsysPsdzWorker EOF during mutating '{cmd}'. Execution state is UNKNOWN.{extra_err} stderr={err_tail[-500:]}",
                                 }
                             if is_live_cmd and proc.poll() is None:
                                 return make_unknown_state_result(
@@ -450,10 +490,11 @@ class EsysJavaWorkerClient(BusGuardMixin):
                             msg.pop("_req_id", None)
                             return msg
                         if resp_id is None and msg.get("ok") is False:
-                            # Record unmatched protocol/process error and keep waiting in the main loop until
-                            # either the matching req_id arrives, EOF triggers cleanup/UNKNOWN latch, or timeout.
+                            # Record unmatched protocol/process error and allow a brief grace window
+                            # for any already-queued matching req_id or EOF before returning/latching.
                             if unmatched_err is None:
                                 unmatched_err = msg
+                                unmatched_deadline = min(total_deadline, time.monotonic() + 0.5)
                             continue
                 except BaseException as exc:
                     if not isinstance(exc, (TimeoutError, RuntimeError)):

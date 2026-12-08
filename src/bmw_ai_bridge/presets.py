@@ -123,11 +123,11 @@ def resolve_bmw_platform(series_or_verbund: str, *, prefer_chassis: bool = False
     )
     is_motorrad = verbund in ("K001", "K024", "KE01", "KS01", "X001", "XE01", "XS01") or bool(re.fullmatch(r"K[A-Z0-9]{2,3}", short))
     if is_eseries:
-        # Note: pre-CAS DS2 E-series (E36/E38/E39/E46/E52/E53/E83/E85/E86) have no CAS and cannot use d_exx.grp functional broadcast;
-        # leave functional_prg="" so scans use direct ECU groups (d_motor/d_kombi/d_dsc/d_egs).
+        # Note: pre-CAS DS2 E-series (E36/E38/E39/E46/E52/E53/E83/E85/E86) and 1st-gen DS2 MINI (R50/R52/R53)
+        # have no CAS and cannot use d_exx.grp/r56.prg functional broadcast; leave functional_prg="" so scans use direct ECU groups.
         func_prg = (
             "rr1" if (verbund == "RR01" or short in ("RR01", "RR02", "RR03"))
-            else ("" if short in ("E36", "E38", "E39", "E46", "E52", "E53", "E83", "E85", "E86")
+            else ("" if short in ("E36", "E38", "E39", "E46", "E52", "E53", "E83", "E85", "E86", "R50", "R52", "R53")
             else ("e89x" if verbund == "E89X"
             else ("e60" if verbund == "E060"
             else ("e70" if verbund == "E070"
@@ -187,7 +187,7 @@ UNIVERSAL_ECU_ADDR_MAP: list[dict[str, Any]] = [
     {"diag_hex": "0x06", "name": "TRSVC / ICAM", "grp": "g_trsvc", "role": "Surround / Rear View Camera", "protected": False},
     {"diag_hex": "0x07", "name": "SME", "grp": "g_sme", "role": "High-Voltage Battery Management (PHEV/BEV)", "protected": False},
     {"diag_hex": "0x0D", "name": "HKFM", "grp": "g_hkfm", "role": "Power Tailgate Module", "protected": False},
-    {"diag_hex": "0x10", "name": "ZGW / BDC_GW", "grp": "g_zgw", "role": "Central Gateway Module", "protected": False},
+    {"diag_hex": "0x10", "name": "ZGW / BDC_GW / BCP", "grp": "g_zgw", "role": "Central Gateway / SP21 Basic Central Platform", "protected": False},
     {"diag_hex": "0x12", "name": "DME / DDE", "grp": "g_motor", "role": "Engine Control Unit Bank 1 [PROTECTED BY DEFAULT]", "protected": True},
     {"diag_hex": "0x13", "name": "DME2 / DDE2", "grp": "g_motor2", "role": "Engine Control Unit Bank 2 (V8/V12) [PROTECTED BY DEFAULT]", "protected": True},
     {"diag_hex": "0x15", "name": "KLE", "grp": "g_kle", "role": "Convenience Charging Electronics (PHEV/BEV)", "protected": False},
@@ -199,7 +199,7 @@ UNIVERSAL_ECU_ADDR_MAP: list[dict[str, Any]] = [
     {"diag_hex": "0x2C", "name": "PMA", "grp": "g_pma", "role": "Parking Maneuvering Assistant", "protected": False},
     {"diag_hex": "0x30", "name": "EPS", "grp": "g_eps", "role": "Electric Power Steering", "protected": False},
     {"diag_hex": "0x3A", "name": "CCU / EME2", "grp": "g_ccu", "role": "Combined Charging Unit / Secondary EME (PHEV/BEV)", "protected": False},
-    {"diag_hex": "0x40", "name": "CAS / FEM / BDC / BCP", "grp": "g_cas", "role": "Body Domain Controller / Car Access System", "protected": False},
+    {"diag_hex": "0x40", "name": "CAS / FEM / BDC", "grp": "g_cas", "role": "Body Domain Controller / Car Access System", "protected": False},
     {"diag_hex": "0x43", "name": "FLEL / FLM_L", "grp": "g_lhm_l", "role": "Left LED/Laser Headlight Driver", "protected": False},
     {"diag_hex": "0x44", "name": "FLER / FLM_R", "grp": "g_lhm_r", "role": "Right LED/Laser Headlight Driver", "protected": False},
     {"diag_hex": "0x56", "name": "FZD", "grp": "g_fzd", "role": "Roof Function Center / Sunroof / Alarm", "protected": False},

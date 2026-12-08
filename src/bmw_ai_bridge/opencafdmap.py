@@ -513,6 +513,9 @@ class _CafdTable:
     ) -> NameHit | None:
         """Checks whether an official/verified non-local source already names this exact group/function/value."""
         a = norm_did_addr(addr)
+        # When versions_spec is explicitly given, version overlap is checked strictly via version_specs_overlap below;
+        # do NOT also match ver_comm_* against an unrelated caf_version from caf_id!
+        eff_caf_ver = None if (versions_spec or "").strip() else caf_version
         if start is None:
             hit = self._resolve_official_tier(
                 a,
@@ -521,7 +524,7 @@ class _CafdTable:
                 comm=self.comm_groups,
                 bmw=self.bmw_groups,
                 xml=self.xml_groups,
-                caf_version=caf_version,
+                caf_version=eff_caf_ver,
                 bmw_fallback_key=(a, "*"),
             )
             if hit is not None:
@@ -548,7 +551,7 @@ class _CafdTable:
                 comm=self.comm_funcs,
                 bmw=self.bmw_funcs,
                 xml=self.xml_funcs,
-                caf_version=caf_version,
+                caf_version=eff_caf_ver,
             )
             if hit is not None:
                 return hit
@@ -569,7 +572,7 @@ class _CafdTable:
             comm=self.comm_vals,
             bmw=self.bmw_vals,
             xml=self.xml_vals,
-            caf_version=caf_version,
+            caf_version=eff_caf_ver,
         )
         if hit is not None:
             return hit

@@ -11,7 +11,7 @@ Podłącz **Claude Desktop, Cursor, Codex, Antigravity** lub dowolnego klienta *
 [![Platform](https://img.shields.io/badge/System-Windows%20x64-0078D6?style=flat-square&logo=windows)](#wymagania)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#wymagania)
 [![Java](https://img.shields.io/badge/Worker%20PSdZ-Java%2011-ED8B00?style=flat-square&logo=openjdk&logoColor=white)](#architektura)
-[![.NET](https://img.shields.io/badge/Worker%20ISTA-.NET%204.8.1%20x64-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#architektura)
+[![.NET](https://img.shields.io/badge/Worker%20ISTA-.NET%204.8%20x64-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#architektura)
 [![MCP Tools](https://img.shields.io/badge/MCP-40%20Narzędzi%20%7C%2010%20Zasobów%20%7C%206%20Promptów-10B981?style=flat-square)](#macierz-funkcji)
 [![Tests](https://img.shields.io/badge/Testy%20automatyczne-77%2F77%20OK-22C55E?style=flat-square)](#szybka-instalacja-1-komenda)
 [![Live HIL](https://img.shields.io/badge/Testowane%20na%20żywym%20aucie-BMW%20F48%20(ENET)-0EA5E9?style=flat-square)](#macierz-funkcji)
@@ -94,7 +94,7 @@ flowchart LR
 
     MCP --> Safety
     Safety --> JAVA["Worker Java 11 PSdZ<br/>E-Sys 25.10 + PSdZData 4.62"]
-    Safety --> DOTNET["Worker C# .NET 4.8.1 x64<br/>ISTA+ 4.62 + EDIABAS 7.7.3<br/>WorkerSafetyGuard (HMAC-SHA256)"]
+    Safety --> DOTNET["Worker C# .NET 4.8 x64<br/>ISTA+ 4.62 + EDIABAS 7.7.3<br/>WorkerSafetyGuard (HMAC-SHA256)"]
     MCP --> KB["Baza Offline SQLite<br/>ISTA+ FTS5 + OpenCAFDMap<br/>+ 23 pliki Cheat Sheets XML"]
 
     JAVA <-->|ENET / ICOM| CAR["Pojazd BMW / MINI / RR"]
@@ -134,7 +134,7 @@ Każda operacja zapisująca cokolwiek do auta przechodzi przez niezależne warst
 | System | Windows 10 / 11 (64-bit) |
 | Python | 3.11+ (64-bit) |
 | JDK (do kompilacji workera Java) | JDK 11+ lub 21 (np. Eclipse Temurin) |
-| .NET SDK (do kompilacji workera C#) | .NET SDK 8/9 + **.NET Framework 4.8.1 Developer Pack** |
+| .NET SDK (do kompilacji workera C#) | .NET SDK 8/9 + **.NET Framework 4.8 Developer Pack** |
 | BMW E-Sys | **25.10** (wymagana lokalna instalacja) |
 | BMW PSdZData | **4.62.12** (Lite do kodowania / Full do flashowania) |
 | BMW ISTA+ | **4.62.11** (z `SQLiteDBs` i `Testmodule`) |

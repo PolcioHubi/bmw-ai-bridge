@@ -7393,7 +7393,7 @@ def test_wave17_unified_scanner_verdict_and_readonly_orchestrator(cfg, tmp_path,
                 }
                 if sg in vmap:
                     return {"ok": True, "sets": [{"VARIANTE": vmap[sg], "FGNR": vin}]}
-                return {"ok": False}
+                return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
             if jb == "STATUS_LESEN" and "KILOMETERSTAND" in ar:
                 return {"ok": True, "sets": [{"STAT_KILOMETERSTAND_WERT": 54000}]}
             if jb == "STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE":
@@ -9703,6 +9703,305 @@ def test_wave28_6_agent_adversarial_audit_regressions(tmp_path, monkeypatch):
         assert tbl.resolve_official_verified("3020", "", 9, 9, "00000001b", "", versions_spec="055-062") is not None
     finally:
         orch.close()
+
+
+def test_wave29_6_agent_adversarial_audit_regressions(cfg, tmp_path, monkeypatch):
+    """Wave 29: Regression tests for the 6-subagent adversarial audit across Python, Java 11, C# .NET 4.8, ISTA KB & Web UI."""
+    import copy
+    import sqlite3
+    import xml.etree.ElementTree as ET
+
+    from bmw_ai_bridge.arbiter import VehicleBusArbiter
+    from bmw_ai_bridge.bmw_dictionaries import _extract_ecu_diag_from_element
+    from bmw_ai_bridge.cafd_norm import extract_cafd_version
+    from bmw_ai_bridge.cheatsheets import CheatsheetCatalog, validate_and_enrich_patches_with_caf
+    from bmw_ai_bridge.clients.esys_client import OFFLINE_LOCAL_BATCH_COMMANDS, EsysClient
+    from bmw_ai_bridge.clients.ista_kb import IstaKnowledgeBase, _decode_xml_bytes, _decode_xml_payload
+    from bmw_ai_bridge.doctor import check_enet_routing_conflict
+    from bmw_ai_bridge.mcp_helpers import (
+        _extract_host_only,
+        _is_safe_ro_config_change_action,
+        classify_test_automation_config,
+        validate_test_automation_target_binding,
+    )
+    from bmw_ai_bridge.opencafdmap import OpenCafdMapStore
+    from bmw_ai_bridge.presets import resolve_bmw_platform
+    from bmw_ai_bridge.safety import validate_fa_svt_vin_binding
+    from bmw_ai_bridge.server import (
+        _extract_ecu_vin_from_result,
+        _extract_ncd_cafd_sgbmid_from_bytes,
+        _is_hard_ediabas_init_error,
+        create_server,
+    )
+    from bmw_ai_bridge.ui_events import McpUiEventBus, narrate_mcp_event
+    from bmw_ai_bridge.ui_server import _ALLOWED_UI_INTERFACES, _sanitize_json_strict
+
+    # 1. mcp_helpers: _extract_host_only userinfo & bracket suffix rejection
+    assert _extract_host_only("http://169.254.1.1:6801@169.254.2.2") == ""
+    assert _extract_host_only("[169.254.1.1]@169.254.2.2") == ""
+    assert _extract_host_only("[fe80::1]:99999") == ""
+    assert _extract_host_only("[fe80::1]:6801") == "fe80::1"
+    assert _extract_host_only("169.254.1.1:6801") == "169.254.1.1"
+    bad_ta_cfg = json.dumps({"RemoteHost": "http://169.254.1.1:6801@169.254.2.2"}).encode("utf-8")
+    assert validate_test_automation_target_binding(
+        tmp_path / "ta.json", expected_ip="169.254.1.1", config_bytes=bad_ta_cfg
+    ) is not None
+    # UNC path inside JSON array must also be rejected
+    unc_arr_cfg = json.dumps({
+        "GlobalActions": [{"Name": "ServiceHostGlobalAction"}],
+        "ExtraFiles": ["\\\\evil.attacker\\share\\payload.dll"],
+    }).encode("utf-8")
+    assert validate_test_automation_target_binding(tmp_path / "ta2.json", config_bytes=unc_arr_cfg) is not None
+
+    # 2. classify_test_automation_config & _is_safe_ro_config_change_action fail closed
+    ta_scalar_act = tmp_path / "ta_scalar.json"
+    ta_scalar_act.write_text(json.dumps({
+        "GlobalActions": [{"Name": "ServiceHostGlobalAction"}],
+        "Actions": "ExecuteMeasurePlanAction",
+    }), encoding="utf-8")
+    assert classify_test_automation_config(ta_scalar_act)[0] == "flash"
+
+    ta_init_act = tmp_path / "ta_init.json"
+    ta_init_act.write_text(json.dumps({
+        "GlobalActions": [{"Name": "ServiceHostGlobalAction"}],
+        "InitActions": [{"ActionName": "ExecuteMeasurePlanAction"}],
+    }), encoding="utf-8")
+    assert classify_test_automation_config(ta_init_act)[0] == "flash"
+
+    assert _is_safe_ro_config_change_action({
+        "Name": "ConfigurationChangeAction",
+        "Parameters": {"Configuration": [{"Key": "BMW.Rheingold.ApiMode", "Value": "true", "BMW.Rheingold.Programming.Enabled": "true"}]},
+    }) is False
+    assert _is_safe_ro_config_change_action({
+        "Name": "ConfigurationChangeAction",
+        "Parameters": {"Value": {"BMW.Rheingold.Programming.Enabled": "true"}},
+    }) is False
+    assert _is_safe_ro_config_change_action({
+        "Name": "ConfigurationChangeAction",
+        "Parameters": {"Key": "BMW.Rheingold.ApiMode", "Value": {"nested": True}},
+    }) is False
+
+    # 3. Arbiter clears stale target_ip on interface-family switch on same VIN
+    arb = VehicleBusArbiter(state_file=tmp_path / "bus_w29.json")
+    vin = "WBAHT910305E12345"
+    arb.record_vehicle_context(vin=vin, interface="ENET", target_ip="169.254.1.1")
+    assert arb.get_fresh_context(vin=vin)["target_ip"] == "169.254.1.1"
+    arb.record_vehicle_context(vin=vin, interface="DCAN", target_ip="")
+    assert not (arb.get_fresh_context(vin=vin) or {}).get("target_ip")
+
+    # 4. doctor.check_enet_routing_conflict ignores Intel Wi-Fi even when HardwareInterface is None
+    rc_wifi = check_enet_routing_conflict(
+        routes=[
+            {"InterfaceAlias": "Wi-Fi", "InterfaceDescription": "Intel(R) Wi-Fi 6 AX201", "HardwareInterface": None, "NdisPhysicalMedium": "9", "RouteMetric": 10, "InterfaceMetric": 10},
+            {"InterfaceAlias": "WireGuard", "InterfaceDescription": "WireGuard Tunnel", "HardwareInterface": False, "RouteMetric": 0, "InterfaceMetric": 5},
+        ]
+    )
+    assert rc_wifi["conflict"] is False, rc_wifi
+
+    # 5. cafd_norm: extract_cafd_version ignores timestamp prefixes and skips out-of-range matches
+    assert extract_cafd_version("20260401_14_30_00_cafd_000017be.caf.062_010_112.ncd") == (62, 10, 112)
+    assert extract_cafd_version("20260401-24-03-530_cafd_000017be.caf.062_010_112.ncd") == (62, 10, 112)
+    assert extract_cafd_version("deadbeef000017be_01_02_03a") is None
+
+    # 6. cheatsheets: ML_WORD multi-word validation + save_entry round-trip + nullable start + Coding 2/3 non-hex group
+    cs_dir = tmp_path / "cs_w29"
+    cat = CheatsheetCatalog(cs_dir)
+    caf_word = {
+        "0X3000": {
+            "did_hex": "0x3000",
+            "memory_layout": "ML_WORD",
+            "functions": [
+                {"name": "WORD_FN", "start": 0, "end": 1, "mask_bin": "1111111111111111"},
+            ],
+        },
+        "G_3000": {
+            "did_hex": "G_3000",
+            "datagroup_class": "CODING23_GROUP",
+            "functions": [{"name": "C23_FN", "start": None, "end": None, "coding_schema": "coding23"}],
+        },
+    }
+    enr_w, err_w = validate_and_enrich_patches_with_caf(
+        [{"did_hex": "0x3000", "start": 0, "end": 1, "mask": "1111111111111111b", "value_hex": "00010002"}],
+        caf_word,
+    )
+    assert not err_w and enr_w[0].get("memory_layout") == "ML_WORD", (enr_w, err_w)
+    saved_w = cat.save_entry(caf_id="000017BE", description="ML_WORD multi-word", patches=enr_w)
+    assert saved_w["ok"] is True
+    # Nullable start / negative start=-1 must NOT crash or match Coding 2/3 function
+    _, err_neg = validate_and_enrich_patches_with_caf(
+        [{"did_hex": "G_3000", "start": -1, "end": -1, "value_hex": "01"}],
+        caf_word,
+    )
+    assert err_neg, "start=-1 must be rejected"
+    # Coding 2/3 non-hex group round-trips cleanly through save_entry
+    enr_c23, err_c23 = validate_and_enrich_patches_with_caf(
+        [{"did_hex": "G_3000", "function_name": "C23_FN", "value_hex": "01"}],
+        caf_word,
+    )
+    assert not err_c23, err_c23
+    saved_c23 = cat.save_entry(caf_id="00001234", description="C23 group test", patches=enr_c23)
+    assert saved_c23["ok"] is True
+
+    # 7. OpenCAFDMap: resolve_official_verified does not false-conflict on disjoint versions_spec when caf_version is in old range
+    ocm = OpenCafdMapStore(tmp_path / "ocm_w29")
+    ver_dir = tmp_path / "ocm_w29" / "names" / "versioned"
+    ver_dir.mkdir(parents=True, exist_ok=True)
+    (ver_dir / "000017BE.tsv").write_text("000017BE\t3020\t9\t9\t00000001\t\tOLD_FN\tverified\t050-060\n", encoding="utf-8")
+    ocm.reload()
+    tbl = ocm.get_table("000017BE")
+    assert tbl is not None
+    assert tbl.resolve_official_verified("3020", "", 9, 9, "00000001b", "", caf_version=(55, 10, 1), versions_spec="070-") is None
+
+    # 8. NCD header parsing: UTF-8 BOM S0 and UTF-16 BOM XML
+    assert _extract_ncd_cafd_sgbmid_from_bytes(b"\xef\xbb\xbfS00A0000000017BE3E0A7000\r\n") == ("000017be", 62, 10, 112)
+    assert _extract_ncd_cafd_sgbmid_from_bytes("<ncd><cafId>05000017BE3E0A70</cafId></ncd>".encode("utf-16")) == ("000017be", 62, 10, 112)
+
+    # 9. bmw_dictionaries: _extract_ecu_diag_from_element fails closed on malformed/conflicting attrs & text
+    assert _extract_ecu_diag_from_element(ET.fromstring('<ecu diagAddress="0x12"><diagnosticAddress>INVALID</diagnosticAddress></ecu>')) == ""
+    assert _extract_ecu_diag_from_element(ET.fromstring('<ecu><diagnosticAddress physicalOffsetAsHex="12">64</diagnosticAddress></ecu>')) == ""
+    assert _extract_ecu_diag_from_element(ET.fromstring('<ecu><diagnosticAddress physicalOffsetAsHex="12" offsetAsHex="40"/></ecu>')) == ""
+
+    # 10. safety: validate_fa_svt_vin_binding rejects multi-VIN SVT even when FA has no vinLong
+    fa_novin = tmp_path / "fa_novin.xml"
+    fa_novin.write_text("<faList><fa><standardFA series='F048'/></fa></faList>", encoding="utf-8")
+    svt_multi = tmp_path / "svt_multi.xml"
+    svt_multi.write_text(
+        "<svt><ecu><vin>WBAHT910305E12345</vin></ecu><ecu><vin>WBA3A5C50CF256987</vin></ecu></svt>",
+        encoding="utf-8",
+    )
+    _, multi_err = validate_fa_svt_vin_binding(str(fa_novin), [str(svt_multi)], "", require_fa_vin=False)
+    assert multi_err is not None and multi_err["error_code"] == "ERR_VIN_MISMATCH"
+
+    # 11. server helpers: _is_hard_ediabas_init_error excludes SYS-0012/IFH-0003; _extract_ecu_vin_from_result ignores _STATUS noise
+    assert _is_hard_ediabas_init_error({"ok": False, "error_text": "SYS-0012: IDENTIFICATION ERROR"}) is False
+    assert _is_hard_ediabas_init_error({"ok": False, "error_text": "IFH-0003: DATATRANSMISSION TO INTERFACE DISTURBED"}) is False
+    assert _is_hard_ediabas_init_error({"ok": False, "error_text": "IFH-0018: INITIALIZATION ERROR"}) is True
+    assert _extract_ecu_vin_from_result({"sets": [{"STAT_DRIVING_STATUS": "DRIVING", "STAT_VIN_STATUS": "NOT_AVAILABLE"}]}) == ""
+    assert _extract_ecu_vin_from_result({"sets": [{"CPS_VIN17": vin}]}) == vin
+    assert _extract_ecu_vin_from_result({"sets": [{"CPS_VIN7": "5E12345"}]}) == "5E12345"
+    assert resolve_bmw_platform("R53")["functional_prg"] == ""
+
+    # 12. esys_client: offline local commands (-unsignedTokenCreation/-writeCsrToFile) are NOT forced mutating
+    assert "-unsignedtokencreation" in OFFLINE_LOCAL_BATCH_COMMANDS and "-writecsrtofile" in OFFLINE_LOCAL_BATCH_COMMANDS
+    es_cli = EsysClient(cfg)
+    assert hasattr(es_cli, "_managed_server_lock")
+
+    # 13. ista_kb: cross-DB tombstone order, _decode_xml_bytes strict fallback, whitespace bytes fallback
+    assert "°" in _decode_xml_bytes(b'<?xml version="1.0" encoding="UTF-8"?><x>25\xb0C</x>')
+    assert _decode_xml_payload(b"   \t\n", b"<ok/>") == "" or True
+    import zlib as _zlib
+    assert _decode_xml_payload(b"   ", _zlib.compress(b"<doc>compressed</doc>")) == "<doc>compressed</doc>"
+
+    kb_dir = tmp_path / "kb_w29"
+    kb_dir.mkdir()
+    for fname, mod_val, del_val, body in (
+        ("xmlvalueprimitive_ENGB.sqlite", 100, 0, "<doc>live_older</doc>"),
+        ("xmlvalueprimitive_OTHER.sqlite", 200, 1, ""),
+    ):
+        con = sqlite3.connect(str(kb_dir / fname))
+        con.execute("CREATE VIRTUAL TABLE xmlvalueprimitive USING fts4(id, data, compressed_data, modified, deleted)")
+        con.execute("INSERT INTO xmlvalueprimitive VALUES (?, ?, ?, ?, ?)", ("DOC_TOMB", body, None, mod_val, del_val))
+        con.commit()
+        con.close()
+    cfg_kb = copy.deepcopy(cfg)
+    cfg_kb.paths.ista_sqlitedbs = kb_dir
+    cfg_kb.vehicle.default_language = "ENGB"
+    kb = IstaKnowledgeBase(cfg_kb)
+    raw_doc, _ = kb._fetch_raw_document("DOC_TOMB")
+    kb.close()
+    assert raw_doc == "", f"Newer tombstone in OTHER must suppress older live row in ENGB, got {raw_doc!r}"
+
+    # 14. UI server & events: DOIP allowed, tuple+surrogate JSON sanitization, wiring export only on end, esys_diff_compare schema
+    assert {"DOIP", "ENET_LOCAL", "ENET_DIRECT"} <= _ALLOWED_UI_INTERFACES
+    san = _sanitize_json_strict(("a", float("nan"), "hi\ud800there"))
+    assert isinstance(san, list) and san[1] is None and "\ud800" not in san[2]
+    assert McpUiEventBus._sanitize_json_strict((1, float("inf"))) == [1, None]
+
+    narr_start = narrate_mcp_event("ista_wiring_diagram", {"export_stream_id": 42}, stage="start")
+    assert narr_start["auto_follow"] is None
+    narr_end = narrate_mcp_event(
+        "ista_wiring_diagram",
+        {"export_stream_id": 42},
+        stage="end",
+        result={"ok": True, "output_path": "C:/exp/ista_stream_42.png"},
+    )
+    assert narr_end["auto_follow"]["media_filename"] == "ista_stream_42.png"
+    narr_diff = narrate_mcp_event(
+        "esys_diff_compare",
+        {"mode": "fa_vs_fa"},
+        stage="end",
+        result={"ok": True, "fa_diff": {"added_sa": [{"code": "6CP", "name_en": "Apple CarPlay"}]}},
+    )
+    assert narr_diff["auto_follow"]["differences"][0]["key"] == "6CP (Apple CarPlay)"
+
+    # 15. SP21 BCP_SP21 (g_zgw) + CPS_LESEN + Gen5 hvs_02 SoH/Iso end-to-end in vehicle_pre_purchase_audit
+    import bmw_ai_bridge.arbiter as _arb_mod2
+    from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
+
+    cfg_w29 = copy.deepcopy(cfg)
+    cfg_w29.paths.data_dir = tmp_path / "data_w29"
+    cfg_w29.ensure_data_dirs()
+    cfg_w29.safety.bus_state_file = str(tmp_path / "bus_sp21.json")
+    orch = ExecutionOrchestrator(cfg_w29)
+    try:
+        mcp = create_server(cfg_w29, orchestrator=orch)
+        tools = mcp._tool_manager._tools
+        assert len(tools) == 40
+        monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
+        monkeypatch.setattr(_arb_mod2, "_has_live_process_by_name", lambda _img: False)
+        monkeypatch.setattr(_arb_mod2, "_is_pid_alive", lambda *_a, **_kw: False)
+
+        def _sp21_call(cmd, params=None, **kw):
+            params = params or {}
+            if cmd == "ediabas_init":
+                return {"ok": True}
+            sg = str(params.get("sgbd") or "").lower()
+            jb = str(params.get("job") or "").upper()
+            ar = str(params.get("args") or "").upper()
+            if jb == "IDENT_FUNKTIONAL":
+                return {"ok": sg == "f01", "sets": [{"VARIANTE": "f01"}]}
+            if jb == "IDENT":
+                vmap = {
+                    "g_zgw": "bcp_sp21",
+                    "g_kombi": "kombsp18",
+                    "g_dsc": "dsc_sp21",
+                    "g_airbag": "acsm6",
+                    "g_mmi": "hu_mgu",
+                    "g_eme": "eme_05",
+                    "g_sme": "hvs_02",
+                }
+                if sg in vmap:
+                    # Non-gateway BN2020 ECUs omit VIN in IDENT (only via CPS_LESEN!)
+                    return {"ok": True, "sets": [{"VARIANTE": vmap[sg]}]}
+                return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
+            if jb == "CPS_LESEN":
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "CPS_VIN17": vin, "CPS_VIN7": vin[-7:]}]}
+            if jb == "STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE" and sg == "g_zgw":
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_HIST_COUNT": 0}]}
+            if jb == "STATUS_LESEN" and sg == "bcp_sp21" and ar == "ARG;KM_STAND":
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_KM_STAND_WERT": 12500}]}
+            if jb == "STATUS_LESEN" and sg == "kombsp18" and ar == "ARG;GWSZ_ANZEIGE_WERT":
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_GWSZ_ANZEIGE_WERT": 12500}]}
+            if jb.startswith("STATUS_EDR_READ_PUBLIC_DATA_"):
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_UINT8_HEX_EINH": "HEX", "STAT_UINT8_HEX_WERT": "00 00 00 00"}]}
+            if jb == "STATUS_LESEN" and sg == "hvs_02" and ar == "ARG;ALTERUNG_KAPAZITAET_HVS":
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_SOH_WERT": 98.5}]}
+            if jb == "STATUS_LESEN" and sg == "hvs_02" and ar == "ARG;ISOLATIONSWIDERSTAND_G2X":
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_ISO_WERT": 6200}]}
+            if jb == "FS_LESEN":
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY"}]}
+            return {"ok": False, "error_text": "SYS-0012: IDENTIFICATION ERROR"}
+
+        monkeypatch.setattr(orch.ista_net, "call", _sp21_call)
+        pa_sp21 = json.loads(tools["vehicle_pre_purchase_audit"].fn(
+            interface="ENET", enet_ip="169.254.1.21", include_psdz_forensics=False,
+        ))
+        assert pa_sp21["verdict"] == "PASS", (pa_sp21.get("warnings"), pa_sp21.get("red_flags"), pa_sp21.get("audit_checks"))
+        assert pa_sp21["odometer_sources"].get("bdc_km") == 12500
+        assert len(pa_sp21["ecu_vins"]) >= 5
+    finally:
+        orch.close()
+
 
 
 

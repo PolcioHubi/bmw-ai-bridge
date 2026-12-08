@@ -2562,7 +2562,7 @@ def test_wave27_real_binary_happy_path_fixes(tmp_path: Path, monkeypatch: pytest
         assert isinstance(fsc_data["swt_status"], list) and len(fsc_data["swt_status"]) == 1, fsc_data
 
         # 14. Bug #2 & #15: Live BmwIstaBridge.exe emits HideStartCommand=true, HideStopCommand=true & valid zip_results!
-        ista_exe = Path(__file__).resolve().parent.parent / "workers" / "ista-dotnet" / "bin" / "Release" / "net481" / "BmwIstaBridge.exe"
+        ista_exe = Path(__file__).resolve().parent.parent / "workers" / "ista-dotnet" / "bin" / "Release" / "net48" / "BmwIstaBridge.exe"
         if ista_exe.is_file():
             r_ta_build = orch.ista_net.call("ista_build_ta_config", {
                 "workflow": "zip_results",
@@ -3020,7 +3020,7 @@ def test_wave28_audit_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             pass
 
         # 13. Live C# BmwIstaBridge.exe zip_results contract
-        ista_exe = Path(__file__).resolve().parent.parent / "workers" / "ista-dotnet" / "bin" / "Release" / "net481" / "BmwIstaBridge.exe"
+        ista_exe = Path(__file__).resolve().parent.parent / "workers" / "ista-dotnet" / "bin" / "Release" / "net48" / "BmwIstaBridge.exe"
         if ista_exe.is_file():
             r_zip_no_vin = orch.ista_net.call("ista_build_ta_config", {
                 "workflow": "zip_results", "interface": "ENET", "enet_ip": IP_A,

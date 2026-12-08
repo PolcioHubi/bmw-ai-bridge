@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bmw-ai-bridge"
-version = "0.2.5"
+version = "0.2.6"
 description = "Native AI MCP Bridge for BMW E-Sys 25.10 + PSdZData 4.62 + ISTA+ 4.62 + EDIABAS"
 requires-python = ">=3.11"
 dependencies = [

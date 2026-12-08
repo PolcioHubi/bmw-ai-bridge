@@ -20,7 +20,7 @@ OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS: frozenset[str] = frozenset({
     "g_tcb", "g_atm", "g_ecall", "g_lhm_l", "g_lhm_r",
     "g_fzd", "g_smfa", "g_smbf", "g_vdp", "g_edc", "g_hkl",
     "d_zgm", "d_mmi", "d_lmv", "d_pdc", "d_frm", "d_amp", "d_tcb", "d_fzd", "d_smfa", "d_smbf",
-    "g_mrobc", "g_mresa", "g_mrdwa", "g_mrrdc", "g_mrtpm", "g_mrsaf", "g_mrslz", "g_mrbca", "g_mrbco",
+    "g_mrzgw", "g_mrobc", "g_mresa", "g_mrdwa", "g_mrrdc", "g_mrtpm", "g_mrsaf", "g_mrslz", "g_mrbca", "g_mrbco",
 })
 
 _FS_LESEN_META_KEYS: frozenset[str] = frozenset({
@@ -418,6 +418,7 @@ class EdiabasScanner:
                 raw_ident_vin = ""
                 for _vk in (
                     "AIF_FG_NR_LANG",
+                    "CPS_VIN17",
                     "FGNUMMER",
                     "STAT_FGNR17_WERT",
                     "FGNR17",
@@ -428,16 +429,26 @@ class EdiabasScanner:
                     "FG_NR",
                     "VIN",
                     "FAHRGESTELL",
+                    "CPS_VIN7",
                     "AIF_FG_NR",
                     "ID_FGN",
                 ):
                     _cand_v = str(extract_first_value(ident_res, (_vk,)) or "").strip().upper()
-                    if len(_cand_v) == 18:
+                    if not _cand_v or len(set(_cand_v)) <= 1:
+                        continue
+                    if len(_cand_v) == 18 and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", _cand_v[:17]) and len(set(_cand_v[:17])) > 1:
                         _cand_v = _cand_v[:17]
-                    if len(_cand_v) == 17 and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", _cand_v):
+                    # Strip 10-char placeholder padding around 7-char BMW short VINs (e.g. '00000000005E12345')
+                    if len(_cand_v) == 17 and set(_cand_v[:10]) <= set("0FXYZ"):
+                        _tail7 = _cand_v[10:]
+                        if re.fullmatch(r"[A-HJ-NPR-Z0-9]{7}", _tail7) and len(set(_tail7)) > 1:
+                            if not raw_ident_vin:
+                                raw_ident_vin = _tail7
+                            continue
+                    if len(_cand_v) == 17 and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", _cand_v) and len(set(_cand_v)) > 1:
                         raw_ident_vin = _cand_v
                         break
-                    if _cand_v and not raw_ident_vin:
+                    if len(_cand_v) == 7 and re.fullmatch(r"[A-HJ-NPR-Z0-9]{7}", _cand_v) and not raw_ident_vin:
                         raw_ident_vin = _cand_v
                 # Deduplicate alias targets ONLY when an earlier alias already completed cleanly for the exact same physical ECU (#483, #484)
                 # Still forward any newly observed or conflicting IDENT VIN to on_ident_hook so VIN mismatch checks never miss it (#497 [P1]).
@@ -793,6 +804,36 @@ class EdiabasScanner:
                     and e.group.strip().lower() in ("g_motor", "g_mrmot")
                     and is_ecu_not_fitted_response(e.ident)
                 ):
+                    skipped_optional_unfitted_count += 1
+
+        # SP21/SP25 vs F/G gateway mutual exclusivity:
+        # - On F/G with FEM/BDC/CAS4 (0x40), g_cas responds and unfitted g_zgw cleanly returns IFH-0009.
+        # - On SP21/SP25 with BCP_SP21 (0x10), g_zgw responds as bcp*/ipb* and unfitted g_cas cleanly returns IFH-0009.
+        has_g_cas = any(e.responding and e.group.strip().lower() == "g_cas" for e in ecus)
+        has_sp21_bcp_gw = any(
+            e.responding
+            and e.group.strip().lower() == "g_zgw"
+            and (e.sgbd or "").strip().lower().startswith(("bcp", "ipb"))
+            for e in ecus
+        )
+        if has_g_cas:
+            for e in ecus:
+                if not e.responding and e.group.strip().lower() == "g_zgw" and is_ecu_not_fitted_response(e.ident):
+                    skipped_optional_unfitted_count += 1
+        if has_sp21_bcp_gw:
+            for e in ecus:
+                if not e.responding and e.group.strip().lower() == "g_cas" and is_ecu_not_fitted_response(e.ident):
+                    skipped_optional_unfitted_count += 1
+
+        # Pre-CAS DS2 E-series (E36/E38/E39/E46/E52/E53/E83/E85/E86) & R50/R52/R53 have no d_cas:
+        # when d_motor plus another core E-series ECU responds cleanly, treat unfitted IFH-0009 d_cas as optional.
+        has_eseries_core_no_cas = (
+            any(e.responding and e.group.strip().lower() == "d_motor" for e in ecus)
+            and any(e.responding and e.group.strip().lower() in ("d_kombi", "d_dsc", "d_airbag", "d_klima") for e in ecus)
+        )
+        if has_eseries_core_no_cas:
+            for e in ecus:
+                if not e.responding and e.group.strip().lower() == "d_cas" and is_ecu_not_fitted_response(e.ident):
                     skipped_optional_unfitted_count += 1
 
         raw_probed = max(0, len(targets) - skipped_alias_count)

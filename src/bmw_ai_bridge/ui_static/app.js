@@ -501,11 +501,12 @@
         body.innerHTML = `<div class="empty-box"><p>Schemat ${esc(af.doc_id)} nie zawiera grafiki SVG.</p></div>`;
       }
     } else if (af.type === "wiring") {
-      if (af.stream_id) {
-        const sUrl = `/api/media/ista_stream_${encodeURIComponent(af.stream_id)}.svg`;
+      if (af.media_filename || af.stream_id) {
+        const fname = af.media_filename || `ista_stream_${af.stream_id}.svg`;
+        const sUrl = `/api/media/${encodeURIComponent(fname)}`;
         body.innerHTML = `
-          <div class="media-item" data-media-url="${esc(sUrl)}" data-media-cap="${esc(af.title || `Stream ${af.stream_id}`)}">
-            <img src="${esc(sUrl)}" alt="${esc(af.title || `Stream ${af.stream_id}`)}" style="height:260px;" />
+          <div class="media-item" data-media-url="${esc(sUrl)}" data-media-cap="${esc(af.title || `Stream ${af.stream_id || fname}`)}">
+            <img src="${esc(sUrl)}" alt="${esc(af.title || `Stream ${af.stream_id || fname}`)}" style="height:260px;" />
           </div>
         `;
         wireMediaClicks(body);
@@ -519,7 +520,7 @@
             <div class="doc-card">
               <div class="doc-title">${esc(h.title || h.doc_id)}</div>
               <div class="doc-meta"><span class="badge">${esc(h.doc_type || "SSP")}</span><span class="mono">${esc(h.doc_id || "")}</span></div>
-              <button class="btn btn-sm" data-open-doc="${esc(h.doc_id || "")}" type="button">Otwórz w ISTA+</button>
+              <button class="btn btn-sm" data-open-doc="${esc(h.doc_id || "")}" data-open-kind="wiring" data-source-db="${esc(h.source_db || "")}" type="button">Otwórz w ISTA+</button>
             </div>
           `).join("");
           wireDocOpenClicks(body);

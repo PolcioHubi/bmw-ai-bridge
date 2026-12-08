@@ -244,14 +244,21 @@ def _is_safe_ro_config_change_action(obj: dict[str, Any]) -> bool:
                     if not isinstance(entry, dict):
                         return False
                     e_low = {str(k).lower(): v for k, v in entry.items()}
+                    if set(e_low.keys()) - {"key", "value"}:
+                        return False
                     items.append((str(e_low.get("key") or ""), e_low.get("value")))
             else:
                 return False
+        has_key_field = "key" in p_low
         for k, v in p_low.items():
-            if k in ("restartfzgsimulation", "configuration", "key", "value"):
+            if k in ("restartfzgsimulation", "configuration", "key"):
+                continue
+            if k == "value" and has_key_field:
                 continue
             items.append((str(k), v))
-    for ck, _ in items:
+    for ck, cv in items:
+        if isinstance(cv, (dict, list)):
+            return False
         kl = ck.strip().lower()
         if not kl:
             return False
@@ -310,19 +317,34 @@ def _extract_host_only(raw_val: str) -> str:
     authority = re.split(r"[/?#]", s_no_scheme, maxsplit=1)[0].strip()
     if not authority:
         return ""
+    # Reject userinfo (@), whitespace, or control chars to prevent URL authority host confusion
+    if "@" in authority or any(ch.isspace() or ord(ch) < 32 for ch in authority):
+        return ""
     # Bracketed IPv6: [fe80::1]:6801 or [::1]
     if authority.startswith("["):
         end_br = authority.find("]")
-        if end_br > 1:
-            return authority[1:end_br].strip().lower()
-        return ""
+        if end_br <= 1:
+            return ""
+        suffix = authority[end_br + 1 :]
+        if suffix:
+            if not re.fullmatch(r":\d{1,5}", suffix):
+                return ""
+            port_n = int(suffix[1:])
+            if not (1 <= port_n <= 65535):
+                return ""
+        return authority[1:end_br].strip().lower()
     # Bare IPv6 (contains >= 2 colons, e.g. fe80::1)
     if authority.count(":") >= 2:
         return authority.lower()
     # Leading colon (e.g. ":6801") -> empty host!
     if authority.startswith(":"):
         return ""
-    return authority.split(":", 1)[0].strip().lower()
+    if ":" in authority:
+        host_part, port_part = authority.split(":", 1)
+        if not re.fullmatch(r"\d{1,5}", port_part) or not (1 <= int(port_part) <= 65535):
+            return ""
+        return host_part.strip().lower()
+    return authority.strip().lower()
 
 
 def validate_test_automation_target_binding(
@@ -479,6 +501,11 @@ def validate_test_automation_target_binding(
             for item in node:
                 if isinstance(item, (dict, list)):
                     _walk(item, depth + 1)
+                elif isinstance(item, str):
+                    vs = item.strip()
+                    if "\x00" in vs or vs.replace("/", "\\").startswith("\\\\"):
+                        violations.append(f"Config array contains disallowed UNC/unsafe path '{vs}'.")
+                        return
 
     _walk(data)
     if violations:
@@ -587,11 +614,18 @@ def classify_test_automation_config(
                         return False
                     action_names.append(vs)
                 found_action_here = True
+            if "actionname" in lower_map:
+                v_an = lower_map["actionname"]
+                if not isinstance(v_an, str) or not v_an.strip():
+                    return False
+                ans = v_an.strip()
+                if not _TA_ACTION_IDENT_RE.fullmatch(ans):
+                    return False
+                action_names.append(ans)
+                found_action_here = True
             if in_action_list:
-                for nk in ("name", "actionname"):
-                    if nk not in lower_map:
-                        continue
-                    v_name = lower_map[nk]
+                if "name" in lower_map:
+                    v_name = lower_map["name"]
                     if not isinstance(v_name, str) or not v_name.strip():
                         return False
                     ns = v_name.strip()
@@ -615,12 +649,10 @@ def classify_test_automation_config(
                 saw_unsafe_config_change = True
             action_list_keys = ("globalactions", "actions", "subactions", "preactions", "postactions", "steps", "tasks", "children")
             for sub_k, sub_v in lower_map.items():
-                if not isinstance(sub_v, (dict, list)):
-                    continue
                 if sub_k in action_list_keys:
                     if not _collect(sub_v, in_action_list=True, depth=depth + 1):
                         return False
-                else:
+                elif isinstance(sub_v, (dict, list)):
                     if not _collect(sub_v, in_action_list=False, depth=depth + 1):
                         return False
         elif isinstance(obj, list):

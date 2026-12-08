@@ -391,6 +391,13 @@ def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> 
             ) from exc
     else:
         heap_val = w.get("java_heap_mb", 2048)
+    ista_exe_resolved = _resolve_cfg_path(w["ista_dotnet_exe"])
+    # Backward-compat upgrade fallback: if an older bridge.toml points to net481/BmwIstaBridge.exe
+    # which no longer exists after rebuilding on net48, transparently resolve to sibling net48/.
+    if not ista_exe_resolved.is_file() and ista_exe_resolved.parent.name.lower() == "net481":
+        net48_sibling = ista_exe_resolved.parent.parent / "net48" / ista_exe_resolved.name
+        if net48_sibling.is_file():
+            ista_exe_resolved = net48_sibling
     cfg = BridgeConfig(
         paths=PathsConfig(
             esys_home=_resolve_cfg_path(p["esys_home"]),
@@ -404,7 +411,7 @@ def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> 
             data_dir=_resolve_cfg_path(p["data_dir"]),
         ),
         workers=WorkersConfig(
-            ista_dotnet_exe=_resolve_cfg_path(w["ista_dotnet_exe"]),
+            ista_dotnet_exe=ista_exe_resolved,
             esys_java_classes=_resolve_cfg_path(w["esys_java_classes"]),
             java_heap_mb=heap_val,
         ),

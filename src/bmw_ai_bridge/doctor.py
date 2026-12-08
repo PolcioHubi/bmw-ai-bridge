@@ -253,16 +253,17 @@ def check_enet_routing_conflict(routes: list[dict[str, Any]] | None = None) -> d
         combined_low = f"{al_low} {desc_low}"
         if any(tok in combined_low for tok in extra_virtual_tokens) or hw_flag is False:
             vpn_adapters.append(entry)
+        elif (
+            media in ("1", "8", "9", "10", "wirelesslan", "wirelesswan", "native 802.11", "bluetooth")
+            or "802.11" in media
+            or "wireless" in media
+            or "bluetooth" in media
+            or any(wt in combined_low for wt in wifi_tokens)
+        ):
+            # Exclude wireless/WWAN/Bluetooth adapters regardless of whether HardwareInterface was populated.
+            # On Windows Get-NetAdapter, NdisPhysicalMedium: 1=WirelessLan, 8=WirelessWan, 9=Native 802.11, 10=Bluetooth, 14=802.3 Ethernet.
+            continue
         elif hw_flag is True:
-            # Exclude wireless/Bluetooth hardware adapters from wired ENET Ethernet candidates.
-            # On Windows Get-NetAdapter, NdisPhysicalMedium is UInt32: 9 = Native 802.11 Wi-Fi, 10 = Bluetooth, 14 = 802.3 Ethernet.
-            if (
-                media in ("9", "10", "native 802.11", "bluetooth")
-                or "802.11" in media
-                or "bluetooth" in media
-                or any(wt in combined_low for wt in wifi_tokens)
-            ):
-                continue
             eth_adapters.append(entry)
         elif any(tok in combined_low for tok in ("ethernet", "enet", "lan", "realtek", "intel", "usb", "local area", "lokalne")):
             eth_adapters.append(entry)

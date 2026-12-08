@@ -490,7 +490,8 @@ namespace BmwIstaBridge
                          !s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
                          !s.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
                          !s.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase) &&
-                         !s.StartsWith("STD:", StringComparison.OrdinalIgnoreCase))
+                         !s.StartsWith("STD:", StringComparison.OrdinalIgnoreCase) &&
+                         !(System.Net.IPAddress.TryParse(s, out var ipV6) && ipV6.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6))
                 {
                     return true;
                 }

@@ -426,8 +426,8 @@ def _decode_xml_bytes(raw: bytes) -> str:
         decl_enc = m_enc.group(1).decode("ascii", errors="ignore").strip()
         if decl_enc:
             try:
-                return raw.decode(decl_enc, errors="replace")
-            except LookupError:
+                return raw.decode(decl_enc, errors="strict")
+            except (LookupError, UnicodeDecodeError):
                 pass
     try:
         return raw.decode("utf-8", errors="strict")
@@ -439,7 +439,9 @@ def _decode_xml_payload(data: Any, compressed_data: Any) -> str:
     if isinstance(data, str) and data.strip():
         return data
     if isinstance(data, (bytes, bytearray)) and len(data) > 0:
-        return _decode_xml_bytes(bytes(data))
+        decoded_raw = _decode_xml_bytes(bytes(data))
+        if decoded_raw.strip():
+            return decoded_raw
     if isinstance(compressed_data, (bytes, bytearray)) and len(compressed_data) > 0:
         raw = bytes(compressed_data)
         if raw[:2] == b"\x1f\x8b":
@@ -1731,9 +1733,10 @@ class IstaKnowledgeBase:
                 ("xmlvalueprimitive_OTHER", self.xml_other_path),
             )
 
-        # Evaluate newest revision across candidate DBs so a newer tombstone (deleted=1) in one DB
-        # cannot be resurrected by an older live row in the secondary DB!
-        best_tombstone_mod: int | None = None
+        # Evaluate newest revision across ALL candidate DBs FIRST so a newer tombstone (deleted=1) in DB #2
+        # can NEVER be resurrected by an older live row in DB #1!
+        max_tombstone_mod: int | None = None
+        live_candidates: list[tuple[str, sqlite3.Connection, int, int]] = []
         for db_label, db_path in db_order:
             if not db_path.exists():
                 continue
@@ -1746,11 +1749,16 @@ class IstaKnowledgeBase:
                     continue
                 win_rowid, win_mod, is_live = latest_state
                 if not is_live:
-                    if best_tombstone_mod is None or win_mod > best_tombstone_mod:
-                        best_tombstone_mod = win_mod
+                    if max_tombstone_mod is None or win_mod > max_tombstone_mod:
+                        max_tombstone_mod = win_mod
                     continue
-                if best_tombstone_mod is not None and win_mod <= best_tombstone_mod:
-                    continue
+                live_candidates.append((db_label, con, win_rowid, win_mod))
+            except sqlite3.DatabaseError:
+                continue
+        for db_label, con, win_rowid, win_mod in live_candidates:
+            if max_tombstone_mod is not None and win_mod <= max_tombstone_mod:
+                continue
+            try:
                 best = con.execute(
                     "SELECT data, compressed_data FROM xmlvalueprimitive WHERE rowid = ?",
                     (win_rowid,),
@@ -1928,24 +1936,30 @@ class IstaKnowledgeBase:
 
                 # Enforce accurate doc_type filtering (while allowing multi-container types like AZD/SBS/TD)
                 if want_type:
-                    head_up = xml_text[:1800].upper()
+                    full_up = xml_text.upper()
+                    head_up = full_up[:1800]
                     if want_type == "AZD":
                         has_tigh_in_head = (
                             meta["doc_type"] in ("AZD", "REP")
-                            or "INCLUDE_TIGHTENING" in head_up
-                            or "TIGHTENING_DATA" in head_up
-                            or "<TIGH:" in xml_text.upper()
+                            or "INCLUDE_TIGHTENING" in full_up
+                            or "TIGHTENING_DATA" in full_up
+                            or "TIGHTENINGTORQUE" in full_up
+                            or "<TIGH:" in full_up
                         )
                         if not has_tigh_in_head and cdata is None and data_head is not None and len(data_head) >= 8000:
-                            # Long uncompressed doc may carry <tigh:...> / INCLUDE_TIGHTENING past the 8000-char preview
-                            chk_tigh = con.execute(
-                                "SELECT 1 FROM xmlvalueprimitive WHERE rowid = ? AND ("
-                                "instr(upper(cast(data as text)), '<TIGH:') > 0 "
-                                "OR instr(upper(cast(data as text)), 'INCLUDE_TIGHTENING') > 0 "
-                                "OR instr(upper(cast(data as text)), 'TIGHTENING_DATA') > 0)",
+                            # Long uncompressed doc (including UTF-16 BLOBs) may carry tightening markers past the 8000-byte preview
+                            full_row = con.execute(
+                                "SELECT data FROM xmlvalueprimitive WHERE rowid = ?",
                                 (win_rid,),
                             ).fetchone()
-                            has_tigh_in_head = chk_tigh is not None
+                            if full_row is not None and full_row[0] is not None:
+                                full_doc_up = _decode_xml_payload(full_row[0], None).upper()
+                                has_tigh_in_head = (
+                                    "<TIGH:" in full_doc_up
+                                    or "INCLUDE_TIGHTENING" in full_doc_up
+                                    or "TIGHTENING_DATA" in full_doc_up
+                                    or "TIGHTENINGTORQUE" in full_doc_up
+                                )
                         if not has_tigh_in_head:
                             continue
                     elif want_type == "TD":
@@ -2341,14 +2355,15 @@ class IstaKnowledgeBase:
         except ValueError:
             return {"ok": False, "error": f"Invalid stream_id '{stream_id}' (must be a positive 64-bit integer)"}
 
-        # Collect all revisions across OTHER & <LANG> stream DBs, sort numerically by (_safe_int(modified), rowid),
-        # and honor tombstones (deleted != 0) across DBs so a newer tombstone is never resurrected by an older live blob.
-        best_entry: tuple[int, int, str, bytes | None, bool] | None = None
+        # Pick the newest revision WITHIN each SQLite DB by (modified, rowid), then compare DB winners
+        # strictly by modified (never comparing unrelated rowids across two separate SQLite files!).
+        # On equal modified across DBs, a tombstone wins over live; otherwise DB priority (OTHER then LANG) breaks ties.
+        db_winners: list[tuple[int, int, str, bytes | None, bool]] = []  # (r_mod, db_prio, label, r_blob, r_live)
         stream_db_errors: list[str] = []
-        for label, db_path in (
+        for db_idx, (label, db_path) in enumerate((
             ("streamdataprimitive_OTHER", self.stream_other_path),
             (self.stream_engb_label, self.stream_engb_path),
-        ):
+        )):
             if not db_path.exists():
                 continue
             try:
@@ -2360,13 +2375,21 @@ class IstaKnowledgeBase:
             except (OverflowError, sqlite3.DatabaseError) as exc:
                 stream_db_errors.append(f"{label}: {exc}")
                 continue
+            local_best: tuple[int, int, bytes | None, bool] | None = None
             for r in rows:
                 r_rid = int(r[0])
                 r_mod = _safe_int(r[2], 0)
                 r_live = str(r[3]) in ("0", "", "None")
                 r_blob = bytes(r[1]) if (r_live and r[1]) else None
-                if best_entry is None or (r_mod, r_rid) > (best_entry[0], best_entry[1]):
-                    best_entry = (r_mod, r_rid, label, r_blob, r_live)
+                if local_best is None or (r_mod, r_rid) > (local_best[0], local_best[1]):
+                    local_best = (r_mod, r_rid, r_blob, r_live)
+            if local_best is not None:
+                db_winners.append((local_best[0], -db_idx, label, local_best[2], local_best[3]))
+
+        best_entry: tuple[int, int, str, bytes | None, bool] | None = None
+        if db_winners:
+            # Sort key: highest modified first; on tie, tombstone (not r_live) beats live; then earlier DB priority
+            best_entry = max(db_winners, key=lambda e: (e[0], 0 if e[4] else 1, e[1]))
 
         blob: bytes | None = best_entry[3] if (best_entry is not None and best_entry[4]) else None
         source_db = best_entry[2] if best_entry is not None else ""
@@ -3581,8 +3604,12 @@ class IstaKnowledgeBase:
         non_engine_oil_kw = (
             "transmission", "atf", "gear", "diff", "axle", "transfer", "haldex", "brake", "steering", "hydraulic", "coolant", "refrigerant",
             "getriebe", "kühlmittel", "bremsflüssigkeit", "achsgetriebe", "verteilergetriebe",
+            "skrzyn", "przekładn", "przekladn", "dyfer", "mostu", "hamulc", "chłodnic", "chlodnic", "wspomagan",
+            "boîte", "boite", "pont", "différentiel", "differentiel", "transfert", "frein", "refroidissement",
         )
-        is_engine_oil_query = bool(re.search(r"\b(?:oil|öl|olej|huile)\b", q_low)) and not any(k in q_low for k in non_engine_oil_kw)
+        is_engine_oil_query = bool(
+            re.search(r"\b(?:oil|öl|olej|huile|motorenöl|motoröl|motorenoel|motoroel)\b", q_low)
+        ) and not any(k in q_low for k in non_engine_oil_kw)
         if engine_fams:
             eng_clause = " OR ".join(f'"{e}"' for e in engine_fams)
             q_enc = '("Longlife" OR "engine oils" OR "engine oil" OR "Motorenöle" OR "Motoröl")' if is_engine_oil_query else f"({q_fts})"

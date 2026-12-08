@@ -9,8 +9,16 @@ _HEX8_OPT_0X_RE = re.compile(r"^(?:0x)?([0-9A-Fa-f]{8})$", re.IGNORECASE)
 _CAFD_DOT_CAF_RE = re.compile(r"(?:^|[^0-9A-Fa-f])([0-9A-Fa-f]{8})\.caf\.", re.IGNORECASE)
 _CAFD_EXPLICIT_RE = re.compile(r"(?:^|[^0-9A-Fa-f])cafd[_-]?(?:0x)?([0-9A-Fa-f]{8})(?:$|[^0-9A-Fa-f])", re.IGNORECASE)
 _CAFD_FALLBACK_RE = re.compile(r"(?:^|[^0-9A-Fa-f])(?:cafd[_-]?)?(?:0x)?([0-9A-Fa-f]{8})(?:\.caf\.|[_.\-]|[^0-9A-Fa-f]|$)", re.IGNORECASE)
-_CAFD_VER_RE = re.compile(
-    r"(?:\.caf\.|(?:cafd[_-]?)?[0-9A-Fa-f]{8}[_.\-])(\d{1,3})[_.\-](\d{1,3})[_.\-](\d{1,3})(?![0-9])",
+_CAFD_VER_DOT_CAF_RE = re.compile(
+    r"\.caf\.(\d{1,3})[_.\-](\d{1,3})[_.\-](\d{1,3})(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+_CAFD_VER_EXPLICIT_RE = re.compile(
+    r"(?:^|[^0-9A-Fa-f])cafd[_-]?[0-9A-Fa-f]{8}[_.\-](\d{1,3})[_.\-](\d{1,3})[_.\-](\d{1,3})(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+_CAFD_VER_FALLBACK_RE = re.compile(
+    r"(?:^|[^0-9A-Fa-f])[0-9A-Fa-f]{8}[_.\-](\d{1,3})[_.\-](\d{1,3})[_.\-](\d{1,3})(?![0-9A-Za-z])",
     re.IGNORECASE,
 )
 
@@ -49,13 +57,12 @@ def extract_cafd_version(raw: str) -> tuple[int, int, int] | None:
         return None
     parts = [seg for seg in re.split(r"[/\\]+", s) if seg]
     base = parts[-1] if parts else s
-    m = _CAFD_VER_RE.search(base)
-    if not m:
-        return None
-    ma, su, pa = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    if not (0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255):
-        return None
-    return (ma, su, pa)
+    for pat in (_CAFD_VER_DOT_CAF_RE, _CAFD_VER_EXPLICIT_RE, _CAFD_VER_FALLBACK_RE):
+        for m in pat.finditer(base):
+            ma, su, pa = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if 0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255:
+                return (ma, su, pa)
+    return None
 
 
 def extract_cafd_version_str(raw: str) -> str:

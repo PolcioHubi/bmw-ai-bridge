@@ -457,11 +457,12 @@ class EsysClient(BusGuardMixin):
         self.cfg = cfg
         self._pre_live_guard: Callable[[str, dict[str, Any]], None] | None = None
         self._on_unresolved_hook: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
+        self._managed_server_lock = threading.Lock()
         self._managed_server_proc: subprocess.Popen[Any] | None = None
         self._managed_server_procs: list[subprocess.Popen[Any]] = []
         self._managed_server_pids: set[int] = set()
 
-    def _prune_managed_servers(self) -> None:
+    def _prune_managed_servers_locked(self) -> None:
         alive_procs: list[subprocess.Popen[Any]] = []
         for p in self._managed_server_procs:
             if p.poll() is None:
@@ -476,8 +477,9 @@ class EsysClient(BusGuardMixin):
 
     def get_managed_server_pids(self) -> set[int]:
         """Returns the live PID set of our own managed E-Sys Batch Server (if started by this client)."""
-        self._prune_managed_servers()
-        return set(self._managed_server_pids)
+        with self._managed_server_lock:
+            self._prune_managed_servers_locked()
+            return set(self._managed_server_pids)
 
     def build_tal_filter_xml(
         self,
@@ -988,11 +990,12 @@ class EsysClient(BusGuardMixin):
                     chk = self.run_batch(["-check"], use_server=True, dry_run=False, timeout_s=chk_timeout, log_prefix="esys_start_check", mutating=False)
                     last_check = chk
                     if chk.get("ok"):
-                        self._prune_managed_servers()
-                        self._managed_server_proc = proc
-                        self._managed_server_procs.append(proc)
-                        if isinstance(proc.pid, int) and proc.pid > 0:
-                            self._managed_server_pids.add(proc.pid)
+                        with self._managed_server_lock:
+                            self._prune_managed_servers_locked()
+                            self._managed_server_proc = proc
+                            self._managed_server_procs.append(proc)
+                            if isinstance(proc.pid, int) and proc.pid > 0:
+                                self._managed_server_pids.add(proc.pid)
                         return {"ok": True, "ready": True, "dry_run": False, "pid": proc.pid, "command": cmd, "check": chk}
                     rc = proc.poll()
                     if rc is not None:
@@ -1149,7 +1152,7 @@ class EsysClient(BusGuardMixin):
             | {"-check", "-version", "-help", "-properties", "-openconnection", "-closeconnection", "-stop", "-aborttalexecution"}
         )
         always_mutating_flags = (
-            {c.lower() for c in HIGH_RISK_BATCH_COMMANDS}
+            ({c.lower() for c in HIGH_RISK_BATCH_COMMANDS} - OFFLINE_LOCAL_BATCH_COMMANDS)
             | {"-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
         )
         has_mandatory_mut_flag = any(f in always_mutating_flags for f in cmd_flags)
@@ -1208,7 +1211,7 @@ class EsysClient(BusGuardMixin):
             | {"-check", "-version", "-help", "-properties", "-openconnection", "-closeconnection", "-stop", "-aborttalexecution"}
         )
         always_mutating_flags = (
-            {c.lower() for c in HIGH_RISK_BATCH_COMMANDS}
+            ({c.lower() for c in HIGH_RISK_BATCH_COMMANDS} - OFFLINE_LOCAL_BATCH_COMMANDS)
             | {"-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
         )
         primary_cmd = str(args[0]).strip().lower() if args else ""

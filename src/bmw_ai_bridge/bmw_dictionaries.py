@@ -429,58 +429,51 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
         raw_attr = (ecu_el.attrib.get(attr_name) or "").strip()
         if raw_attr:
             n = normalize_ecu_hex(raw_attr)
-            if n:
-                candidates.add(n)
+            if not n:
+                return ""
+            candidates.add(n)
     for child in ecu_el.iter():
         tag = child.tag.split("}")[-1].lower()
         if tag == "diagnosticaddress":
-            hex_val = ""
-            dec_val = ""
             for attr_hx in ("physicalOffsetAsHex", "offsetAsHex"):
                 hx = (child.get(attr_hx) or "").strip()
                 if hx:
                     n = normalize_ecu_hex(hx)
                     if not n:
                         return ""
-                    hex_val = n
-                    break
+                    candidates.add(n)
             for attr_dec in ("physicalOffset", "offset"):
                 raw_dec = (child.get(attr_dec) or "").strip()
                 if raw_dec:
                     dec_cand = _parse_ascii_dec_byte(raw_dec)
                     if not dec_cand:
                         return ""
-                    dec_val = dec_cand
-                    break
-            # Detect conflicting hex vs decimal diagnosticAddress attributes (#355)
-            if hex_val and dec_val and hex_val != dec_val:
-                return ""
-            if hex_val:
-                candidates.add(hex_val)
-            elif dec_val:
-                candidates.add(dec_val)
-            else:
-                txt = (child.text or "").strip()
-                if txt:
-                    if txt.lower().startswith("0x"):
-                        n = normalize_ecu_hex(txt)
-                        if n:
-                            candidates.add(n)
+                    candidates.add(dec_cand)
+            txt = (child.text or "").strip()
+            if txt:
+                if txt.lower().startswith("0x"):
+                    n = normalize_ecu_hex(txt)
+                    if not n:
+                        return ""
+                    candidates.add(n)
+                else:
+                    # Per BMW svt.xsd, bare <diagnosticAddress> text is xsd:unsignedByte (decimal) — parse decimal FIRST
+                    # so <ecu diagAddress="0x18"><diagnosticAddress>18</diagnosticAddress></ecu> detects 0x18 vs 0x12 conflict!
+                    dec_txt = _parse_ascii_dec_byte(txt)
+                    n_hex = normalize_ecu_hex(txt)
+                    if dec_txt:
+                        candidates.add(dec_txt)
+                    elif n_hex:
+                        candidates.add(n_hex)
                     else:
-                        # Per BMW svt.xsd, bare <diagnosticAddress> text is xsd:unsignedByte (decimal) — parse decimal FIRST
-                        # so <ecu diagAddress="0x18"><diagnosticAddress>18</diagnosticAddress></ecu> detects 0x18 vs 0x12 conflict!
-                        dec_txt = _parse_ascii_dec_byte(txt)
-                        n_hex = normalize_ecu_hex(txt)
-                        if dec_txt:
-                            candidates.add(dec_txt)
-                        elif n_hex:
-                            candidates.add(n_hex)
+                        return ""
         elif tag in ("diagaddress", "diagaddr"):
             txt = (child.text or "").strip()
             if txt:
                 n = normalize_ecu_hex(txt)
-                if n:
-                    candidates.add(n)
+                if not n:
+                    return ""
+                candidates.add(n)
     if len(candidates) == 1:
         return next(iter(candidates))
     return ""

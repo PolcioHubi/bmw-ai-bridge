@@ -196,14 +196,35 @@ def narrate_mcp_event(
         detail_pl = "Przegląd pinoutów, połączeń magistrali i schematu SVG."
         if kw.get("export_stream_id") is not None:
             sid_str = str(kw["export_stream_id"]).strip()
-            auto_follow = {"type": "wiring", "stream_id": sid_str, "title": f"Schemat SSP stream {sid_str}"}
+            if stage == "end" and res.get("ok"):
+                raw_out_p = str(res.get("output_path") or res.get("export_path") or res.get("saved_path") or "").strip()
+                media_fname = Path(raw_out_p).name if raw_out_p else ""
+                if not media_fname:
+                    ext = str(res.get("ext") or res.get("format") or "svg").strip().lstrip(".").lower() or "svg"
+                    media_fname = f"ista_stream_{sid_str}.{ext}"
+                auto_follow = {
+                    "type": "wiring",
+                    "stream_id": sid_str,
+                    "media_filename": media_fname,
+                    "title": f"Schemat SSP stream {sid_str}",
+                }
         elif stage == "end" and res.get("ok"):
             top_doc = ""
+            top_dtype = ""
+            top_source_db = ""
             top_matches = res.get("matches") or res.get("results") or []
             if isinstance(top_matches, list) and top_matches and isinstance(top_matches[0], dict):
                 top_doc = str(top_matches[0].get("doc_id") or top_matches[0].get("id") or "").strip()
+                top_dtype = str(top_matches[0].get("doc_type") or top_matches[0].get("info_type") or "").strip().upper()
+                top_source_db = str(top_matches[0].get("source_db") or "").strip()
             if top_doc:
-                auto_follow = {"type": "wiring", "doc_id": top_doc, "title": f"Schemat SSP {top_doc}"}
+                is_ssp_hit = (not top_dtype) or ("SSP" in top_dtype)
+                auto_follow = {
+                    "type": "wiring" if is_ssp_hit else "document",
+                    "doc_id": top_doc,
+                    **({"source_db": top_source_db} if top_source_db else {}),
+                    "title": f"{'Schemat SSP' if is_ssp_hit else 'Dokument ISTA+'} {top_doc}",
+                }
             elif w_ref:
                 auto_follow = {"type": "wiring", "query": w_ref, "title": f"Schemat SSP ({w_ref})"}
         elif w_ref:
@@ -291,7 +312,22 @@ def narrate_mcp_event(
                     norm_diffs.append({"group": "SVT", "key": str(item.get("diag_addr") or item.get("base_variant") or item) if isinstance(item, dict) else str(item), "before": "PRESENT", "after": "REMOVED"})
                 for item in res.get("changed_ecus") or []:
                     if isinstance(item, dict):
-                        norm_diffs.append({"group": str(item.get("diag_addr") or "SVT"), "key": str(item.get("base_variant") or item.get("ecu") or "ECU"), "before": str(item.get("before") or item.get("removed_sgbmids") or ""), "after": str(item.get("after") or item.get("added_sgbmids") or "")})
+                        cbc = item.get("changes_by_class")
+                        if isinstance(cbc, dict) and cbc:
+                            for cls_name, cls_diff in cbc.items():
+                                if isinstance(cls_diff, dict):
+                                    b_list = cls_diff.get("a") or cls_diff.get("before") or cls_diff.get("removed") or []
+                                    a_list = cls_diff.get("b") or cls_diff.get("after") or cls_diff.get("added") or []
+                                    b_str = ", ".join(str(x) for x in b_list) if isinstance(b_list, list) else str(b_list)
+                                    a_str = ", ".join(str(x) for x in a_list) if isinstance(a_list, list) else str(a_list)
+                                    norm_diffs.append({
+                                        "group": f"{item.get('diag_addr') or 'SVT'} {item.get('base_variant') or ''}".strip(),
+                                        "key": str(cls_name),
+                                        "before": b_str or "—",
+                                        "after": a_str or "—",
+                                    })
+                        else:
+                            norm_diffs.append({"group": str(item.get("diag_addr") or "SVT"), "key": str(item.get("base_variant") or item.get("ecu") or "ECU"), "before": str(item.get("before") or item.get("removed_sgbmids") or ""), "after": str(item.get("after") or item.get("added_sgbmids") or "")})
                 if diff_total is None:
                     diff_total = len(norm_diffs)
             elif isinstance(res.get("fa_diff"), dict):
@@ -305,13 +341,28 @@ def narrate_mcp_event(
                     ("added_ho", "HO-WORD", True), ("removed_ho", "HO-WORD", False),
                 ):
                     for c_val in fd.get(code_k) or []:
-                        norm_diffs.append({"group": grp_lbl, "key": str(c_val), "before": "—" if is_add else str(c_val), "after": str(c_val) if is_add else "—"})
+                        if isinstance(c_val, dict):
+                            code_s = str(c_val.get("code") or "")
+                            name_s = str(c_val.get("name_en") or c_val.get("name") or "").strip()
+                            lbl_s = f"{code_s} ({name_s})" if (code_s and name_s) else (code_s or name_s or str(c_val))
+                        else:
+                            lbl_s = str(c_val)
+                        norm_diffs.append({"group": grp_lbl, "key": lbl_s, "before": "—" if is_add else lbl_s, "after": lbl_s if is_add else "—"})
                 if diff_total is None:
                     diff_total = len(norm_diffs)
             elif isinstance(res.get("lines"), list):
                 for ln in res["lines"]:
                     if isinstance(ln, dict):
-                        norm_diffs.append({"group": str(ln.get("diag_addr") or "TAL"), "key": str(ln.get("base_variant") or ln.get("category") or "line"), "before": str(ln.get("status") or ""), "after": str(ln.get("categories") or ln.get("sgbmids") or "")})
+                        cats = ln.get("categories")
+                        cats_str = ", ".join(str(x) for x in cats) if isinstance(cats, list) else str(cats or ln.get("category") or "")
+                        sgbms = ln.get("sgbmids")
+                        sgbms_str = ", ".join(str(x) for x in sgbms) if isinstance(sgbms, list) else str(sgbms or "")
+                        norm_diffs.append({
+                            "group": str(ln.get("diag_addr") or "TAL"),
+                            "key": str(ln.get("base_variant") or ln.get("category") or "line"),
+                            "before": cats_str or str(ln.get("status") or ""),
+                            "after": sgbms_str or cats_str,
+                        })
                 if diff_total is None:
                     raw_lc = res.get("line_count")
                     diff_total = int(raw_lc) if isinstance(raw_lc, int) else len(norm_diffs)
@@ -450,9 +501,13 @@ class McpUiEventBus:
         import math as _math
         if isinstance(obj, float):
             return obj if _math.isfinite(obj) else None
+        if isinstance(obj, str):
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in obj):
+                return obj.encode("utf-8", errors="replace").decode("utf-8")
+            return obj
         if isinstance(obj, dict):
             return {k: McpUiEventBus._sanitize_json_strict(v) for k, v in obj.items()}
-        if isinstance(obj, list):
+        if isinstance(obj, (list, tuple)):
             return [McpUiEventBus._sanitize_json_strict(v) for v in obj]
         return obj
 
@@ -957,6 +1012,18 @@ class McpUiEventBus:
                             merged["ai_active"] = False
                             merged["ai_live_bus_active"] = False
                             merged["inflight_count"] = 0
+                            merged["current_tool"] = ""
+                        elif len(live_abp) < len(raw_abp):
+                            # Recompute aggregate flags when a subset of tracked PIDs died
+                            merged["ai_active"] = True
+                            merged["ai_live_bus_active"] = any(
+                                bool(ev.get("is_live_bus")) for ev in live_abp.values()
+                            )
+                            merged["inflight_count"] = sum(
+                                max(1, int(ev.get("inflight_count") or 1)) for ev in live_abp.values()
+                            )
+                            newest_ev = max(live_abp.values(), key=lambda ev: float(ev.get("ts") or 0.0))
+                            merged["current_tool"] = str(newest_ev.get("tool") or merged.get("current_tool") or "")
                     elif merged.get("ai_active") and (now - float(merged.get("last_event_ts") or 0.0)) > 600.0:
                         merged["ai_active"] = False
                         merged["ai_live_bus_active"] = False

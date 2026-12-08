@@ -80,7 +80,7 @@ UI_GAUGE_PRESETS: dict[str, dict[str, Any]] = {
 
 
 _ALLOWED_UI_INTERFACES = frozenset({
-    "ENET", "ETHERNET",
+    "ENET", "ETHERNET", "DOIP", "ENET_LOCAL", "ENET_DIRECT",
     "ICOM", "ICOM_ENET", "ICOM_DIRECT", "ICOM_P", "ICOM_DCAN", "ICOM_D", "ICOM_VCPI", "ICOM_DOIP",
     "DCAN", "KDCAN", "K+DCAN", "KCAN", "STD:OBD", "OBD", "OMITEC", "SERIAL",
 })
@@ -243,12 +243,16 @@ def _rel_media_url(exports_dir: Path, file_path: str) -> str:
 
 
 def _sanitize_json_strict(obj: Any) -> Any:
-    """Recursively replaces non-finite floats (NaN/Inf) with None so strict Starlette JSONResponse never 500s (#185)."""
+    """Recursively replaces non-finite floats (NaN/Inf), tuples, and lone UTF-16 surrogates so strict Starlette JSONResponse never 500s (#185)."""
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
+    if isinstance(obj, str):
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in obj):
+            return obj.encode("utf-8", errors="replace").decode("utf-8")
+        return obj
     if isinstance(obj, dict):
         return {k: _sanitize_json_strict(v) for k, v in obj.items()}
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
         return [_sanitize_json_strict(v) for v in obj]
     return obj
 
@@ -1159,21 +1163,25 @@ def create_ui_app(
             prefer_key = str(it.get("prefer_key") or "").strip()[:64]
             validated_items.append({"label": label, "sgbd": sgbd, "job": job, "args": args_str, "prefer_key": prefer_key})
 
-        # 2. Check AI-Priority Shield (never interfere with AI, pending plans, or active bus!)
-        arb_pre = _arbiter_status_cached_external()
-        shield = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=arb_pre)
+        # 2. Check AI-Priority Shield in a worker thread (never block asyncio loop with tasklist/PowerShell!)
+        def _precheck_shield() -> tuple[dict[str, Any], dict[str, Any]]:
+            arb_p = _arbiter_status_cached_external()
+            sh_p = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=arb_p)
+            return arb_p, sh_p
+
+        arb_pre, shield = await asyncio.to_thread(_precheck_shield)
         if not shield["live_polling_allowed"]:
             return JSONResponse(
-                {
+                _sanitize_json_strict({
                     "ok": False,
                     "error_code": "ERR_AI_PRIORITY_YIELD",
                     "error": shield["reason_pl"],
                     "shield": shield,
-                },
+                }),
                 status_code=409,
             )
 
-        raw_vctx = eff_arbiter.status().get("last_vehicle")
+        raw_vctx = arb_pre.get("last_vehicle")
         vctx: dict[str, Any] = raw_vctx if isinstance(raw_vctx, dict) else {}
         interface = str(body.get("interface") or vctx.get("interface") or cfg.vehicle.default_interface or "ENET").strip().upper()
         if interface not in _ALLOWED_UI_INTERFACES:
@@ -1325,7 +1333,7 @@ def create_ui_app(
                 return 502, {"ok": False, "error_code": "ERR_LIVE_READ_FAILED", "error": f"{type(exc).__name__}: {exc}"}
 
         status_code, payload = await asyncio.to_thread(_poll_once)
-        return JSONResponse(payload, status_code=status_code)
+        return JSONResponse(_sanitize_json_strict(payload), status_code=status_code)
 
     routes = [
         Route("/", index_page, methods=["GET"]),

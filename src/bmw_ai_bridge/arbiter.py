@@ -699,6 +699,13 @@ def _is_pid_alive(
                 # ERROR_ACCESS_DENIED (5) -> fall back to tasklist below
             else:
                 try:
+                    # Check WaitForSingleObject FIRST so a signaled (exited) process with exit code 259 (STILL_ACTIVE)
+                    # can never masquerade as alive even when expected_creation_time is supplied.
+                    wrc: int | None = None
+                    if has_sync:
+                        wrc = int(k32.WaitForSingleObject(h, 0))
+                        if wrc == 0:
+                            return False
                     code = ctypes.c_uint32(0)
                     if k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value != _STILL_ACTIVE:
                         return False
@@ -708,14 +715,10 @@ def _is_pid_alive(
                             actual_ct = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
                             return actual_ct == int(expected_creation_time)
                         return None
-                    # Alive without expected_creation_time: verify via WaitForSingleObject + image name without spawning tasklist
-                    if has_sync:
-                        wrc = int(k32.WaitForSingleObject(h, 0))
-                        if wrc == 0:
-                            return False
-                        if wrc == _WIN_WAIT_TIMEOUT:
-                            actual_img = _get_process_image_name(pid) or ""
-                            return _image_matches_expected(actual_img, expected_process)
+                    # Alive without expected_creation_time: verify image name without spawning tasklist
+                    if wrc == _WIN_WAIT_TIMEOUT:
+                        actual_img = _get_process_image_name(pid) or ""
+                        return _image_matches_expected(actual_img, expected_process)
                 finally:
                     k32.CloseHandle(h)
         except Exception:  # noqa: BLE001
@@ -1916,6 +1919,10 @@ class VehicleBusArbiter:
                 self._last_vehicle["interface"] = interface
             if new_ip:
                 self._last_vehicle["target_ip"] = new_ip
+            elif new_if_fam and prev_if_fam and new_if_fam != prev_if_fam:
+                # Interface family switched on the same VIN without a new target_ip (e.g. ENET -> DCAN or DCAN -> ENET autodetect):
+                # clear the stale previous-interface target_ip so it cannot trigger false ip_mismatch write blocks.
+                self._last_vehicle.pop("target_ip", None)
             if series:
                 self._last_vehicle["series"] = series.strip().upper()
             if mainseries:

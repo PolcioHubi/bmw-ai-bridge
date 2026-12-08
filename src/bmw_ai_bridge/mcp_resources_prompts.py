@@ -95,7 +95,7 @@ def register_resources_and_prompts(
     )
     def res_platforms() -> str:
         ms_dir = cfg.paths.psdzdata_dir / "mainseries"
-        installed_ms = sorted(d.name for d in ms_dir.iterdir() if d.is_dir()) if ms_dir.exists() else []
+        installed_ms = sorted(d.name for d in ms_dir.iterdir() if d.is_dir()) if ms_dir.is_dir() else []
         return json_dumps({
             "installed_psdzdata_mainseries": installed_ms,
             "series_to_verbund_count": len(BMW_SERIES_TO_VERBUND),

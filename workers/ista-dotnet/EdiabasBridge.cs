@@ -355,9 +355,11 @@ namespace BmwIstaBridge
             cleanHost = cleanHost.Trim();
         }
 
-        private static string NormalizeInterface(string interfaceType)
+        private string DefaultInterface => _isDcanWorker ? "STD:OBD" : "ENET";
+
+        private string NormalizeInterface(string interfaceType)
         {
-            string iface = string.IsNullOrWhiteSpace(interfaceType) ? "ENET" : interfaceType.Trim().ToUpperInvariant();
+            string iface = string.IsNullOrWhiteSpace(interfaceType) ? DefaultInterface : interfaceType.Trim().ToUpperInvariant();
             if (iface == "KDCAN" || iface == "K+DCAN" || iface == "KCAN" || iface == "DCAN" || iface == "OBD" || iface == "SERIAL")
                 return "STD:OBD";
             if (iface == "ETHERNET" || iface == "DOIP" || iface == "ENET_LOCAL" || iface == "ENET_DIRECT")
@@ -369,7 +371,7 @@ namespace BmwIstaBridge
             return iface;
         }
 
-        public Dictionary<string, object> Init(string interfaceType = "ENET", string remoteHost = "")
+        public Dictionary<string, object> Init(string interfaceType = "", string remoteHost = "")
         {
             string iface = NormalizeInterface(interfaceType);
             ParseHostAndPort(remoteHost, out string host, out int explicitPort);
@@ -442,24 +444,28 @@ namespace BmwIstaBridge
                     var cm = ValidComPortRegex.Match(host);
                     if (!cm.Success || !int.TryParse(cm.Groups[1].Value, out int comNum) || comNum < 1 || comNum > 256)
                     {
+                        string comMsg = $"Invalid COM port for STD:OBD: '{host}' (expected COM1..COM256).";
                         return new Dictionary<string, object>
                         {
                             ["ok"] = false,
                             ["interface"] = iface,
                             ["error_code"] = -1,
-                            ["error_text"] = $"Invalid COM port for STD:OBD: '{host}' (expected COM1..COM256)."
+                            ["error_text"] = comMsg,
+                            ["error"] = comMsg
                         };
                     }
                     host = $"COM{comNum}";
                 }
                 else if (!ValidRemoteHostRegex.IsMatch(host))
                 {
+                    string hostMsg = $"Invalid remote_host '{host}' (illegal characters; must match [A-Za-z0-9._-]).";
                     return new Dictionary<string, object>
                     {
                         ["ok"] = false,
                         ["interface"] = iface,
                         ["error_code"] = -1,
-                        ["error_text"] = $"Invalid remote_host '{host}' (illegal characters; must match [A-Za-z0-9._-])."
+                        ["error_text"] = hostMsg,
+                        ["error"] = hostMsg
                     };
                 }
             }
@@ -699,7 +705,7 @@ namespace BmwIstaBridge
 
             bool hasActive = _initialized && _handle != 0 && !string.IsNullOrEmpty(_activeInterface);
             string wantIface = string.IsNullOrWhiteSpace(interfaceType)
-                ? (hasActive ? _activeInterface : "ENET")
+                ? (hasActive ? _activeInterface : DefaultInterface)
                 : NormalizeInterface(interfaceType);
 
             string wantHost;
