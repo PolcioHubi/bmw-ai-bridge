@@ -41,14 +41,16 @@ from .ui_events import McpUiEventBus, check_ai_priority_shield
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 _ALLOWED_MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp", ".pdf"})
-_ALLOWED_STATIC_FILES = frozenset({"index.html", "styles.css", "app.js"})
+_ALLOWED_STATIC_FILES = frozenset({"index.html", "styles.css", "app.js", "boot-lang.js"})
 _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 # Curated fast-polling Read-Only Live Gauges presets (every job is exact-allowlisted in _READ_ONLY_EXACT_JOBS!)
 UI_GAUGE_PRESETS: dict[str, dict[str, Any]] = {
     "cockpit_sport_gauges": {
         "name": "Sport Gauges (RPM / Prędkość / Boost / Temp / IBS)",
+        "name_en": "Sport Gauges (RPM / Speed / Boost / Temp / IBS)",
         "description": "Pełny pakiet 5 zegarów głównych: obroty silnika, prędkość pojazdu (DSC), doładowanie (boost), temp. cieczy i oleju, napięcie KL30/IBS.",
+        "description_en": "Full 5-gauge main package: engine RPM, vehicle speed (DSC), boost pressure, coolant and oil temperature, KL30/IBS voltage.",
         "items": [
             {"label": "rpm", "sgbd": "g_motor", "job": "STATUS_LESEN", "args": "ARG;INMOT"},
             {"label": "vehicle_speed", "sgbd": "g_dsc", "job": "STATUS_LESEN", "args": "ARG;GESCHWINDIGKEIT_RAD", "prefer_key": "STAT_GESCHWINDIGKEIT_FZG_WERT"},
@@ -60,7 +62,9 @@ UI_GAUGE_PRESETS: dict[str, dict[str, Any]] = {
     },
     "cockpit_zf8hp_drivetrain": {
         "name": "ZF 8HP + Napęd (Bieg / ATF / Obroty)",
+        "name_en": "ZF 8HP + Drivetrain (Gear / ATF / RPM)",
         "description": "Temperatura oleju skrzyni ATF, aktualny bieg, sprzęgło hydrokinetyczne i obroty wej/wyj.",
+        "description_en": "ATF transmission oil temperature, current gear, torque converter and input/output shaft speeds.",
         "items": [
             {"label": "rpm", "sgbd": "g_motor", "job": "STATUS_LESEN", "args": "ARG;INMOT"},
             {"label": "atf_c", "sgbd": "gsb231", "job": "STATUS_LESEN", "args": "ARG;GETRIEBEOELTMEPERATUR_WERT"},
@@ -70,7 +74,9 @@ UI_GAUGE_PRESETS: dict[str, dict[str, Any]] = {
     },
     "cockpit_diesel_dpf": {
         "name": "Diesel DDE / DPF Monitor",
+        "name_en": "Diesel DDE / DPF Monitor",
         "description": "Ciśnienie różnicowe DPF, temperatura spalin, stan regeneracji.",
+        "description_en": "DPF differential pressure, exhaust gas temperature, regeneration state.",
         "items": [
             {"label": "rpm", "sgbd": "g_motor", "job": "STATUS_LESEN", "args": "ARG;INMOT"},
             {"label": "dpf_diff", "sgbd": "d70bx7a0", "job": "STATUS_DIFFERENZDRUCK_CSF", "args": ""},
@@ -749,6 +755,7 @@ def create_ui_app(
                 "default_enet_ip": cfg.vehicle.default_enet_ip,
             },
             "ecu_catalog": UNIVERSAL_ECU_ADDR_MAP[:28],
+            "ui_language": getattr(getattr(cfg, "ui", None), "language", "pl"),
         })
 
     # --- Static frontend ---
@@ -1245,6 +1252,7 @@ def create_ui_app(
                                 "ok": False,
                                 "error_code": "ERR_VEHICLE_NOT_FOUND",
                                 "error": "Nie wykryto BMW po ENET (HSFZ/DoIP). Sprawdź kabel ENET i zapłon lub wpisz IP.",
+                                "error_en": "No BMW found over ENET (HSFZ/DoIP). Check the ENET cable and ignition, or enter an IP.",
                                 "shield": check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external()),
                             }
                         chosen_v = valid_vs[0]
@@ -1408,6 +1416,7 @@ def create_ui_app(
                     "ok": False,
                     "error_code": "ERR_AI_PRIORITY_YIELD",
                     "error": f"Magistrala zajęta — UI ustąpiło: {bce}",
+                    "error_en": f"Bus busy — the UI yielded: {bce}",
                     "shield": check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external()),
                 }
             except Exception as exc:

@@ -5,6 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BMW AI COCKPIT (ZERO-WRITE)</title>
   <link rel="stylesheet" href="styles.css" />
+  <!-- #7: resolves the cockpit language before first paint so <html lang> is never wrong.
+       Must be an external file: the UI server's CSP is `default-src 'self'`, which blocks inline
+       scripts, so an inline resolver fails silently with only a console violation to show for it. -->
+  <script src="boot-lang.js"></script>
 </head>
 <body>
   <!-- TOP INSTRUMENT BAR -->
@@ -18,11 +22,11 @@
       </svg>
       <div class="brand-copy">
         <span class="brand-name">BMW Bridge</span>
-        <span class="readonly-tag" data-i18n="readonly_tag" title="Serwer UI nie zawiera żadnych endpointów zapisu do pojazdu">Tylko odczyt</span>
+        <span class="readonly-tag" data-i18n="readonly_tag" data-i18n-title="readonly_tag_title" title="Serwer UI nie zawiera żadnych endpointów zapisu do pojazdu">Tylko odczyt</span>
       </div>
     </div>
 
-    <div class="vehicle-strip" aria-label="Bieżący stan pojazdu">
+    <div class="vehicle-strip" data-i18n-aria="aria_vehicle_strip" aria-label="Bieżący stan pojazdu">
       <div class="v-cell">
         <span class="v-label">VIN</span>
         <span class="v-value mono" id="top-vin" data-i18n="no_session">Brak sesji</span>
@@ -50,11 +54,11 @@
         <span class="status-dot" aria-hidden="true"></span>
         <span id="shield-text" data-i18n="bus_free">Magistrala wolna</span>
       </div>
-      <div class="segmented" role="group" aria-label="Tryb komunikacji UI">
+      <div class="segmented" role="group" data-i18n-aria="aria_ui_mode" aria-label="Tryb komunikacji UI">
         <button id="btn-mode-observer" class="seg-btn active" type="button" aria-pressed="true" data-i18n="mode_observer">Obserwator</button>
         <button id="btn-mode-live" class="seg-btn" type="button" aria-pressed="false" data-i18n="mode_live">Odczyt live</button>
       </div>
-      <div class="segmented" role="group" aria-label="Language / Język">
+      <div class="segmented" role="group" aria-label="Language">
         <button id="btn-lang-pl" class="seg-btn active" type="button" aria-pressed="true">PL</button>
         <button id="btn-lang-en" class="seg-btn" type="button" aria-pressed="false">EN</button>
       </div>
@@ -67,13 +71,13 @@
       <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.75" />
       <path d="M10 9v6M14 9v6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
     </svg>
-    <span id="yield-banner-text">Odczyt live wstrzymany. AI przejęło magistralę pojazdu.</span>
+    <span id="yield-banner-text" data-i18n="yield_default">Odczyt live wstrzymany. AI przejęło magistralę pojazdu.</span>
   </div>
 
   <!-- WORKBENCH SHELL -->
   <div class="workbench">
     <!-- PRIMARY NAVIGATION RAIL -->
-    <nav class="rail" aria-label="Sekcje stanowiska">
+    <nav class="rail" data-i18n-aria="aria_rail" aria-label="Sekcje stanowiska">
       <div class="rail-group">
         <button class="rail-btn active" data-tab="overview" type="button" aria-current="page">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -145,7 +149,7 @@
             <p class="view-lead" id="ai-detail" data-i18n="lead_overview">Nasłuch strumienia MCP w trybie pasywnym. Wywołania narzędzi pojawiają się na żywo.</p>
           </div>
           <div class="view-bar-meta">
-            <span class="tag tag-neutral mono" id="ai-call-count">0 wywołań</span>
+            <span class="tag tag-neutral mono" id="ai-call-count">0</span>
             <span class="tag tag-danger mono" id="hero-dme-lock" data-i18n="dme_protected">DME 0x12 / 0x13 chronione</span>
             <label class="check-inline">
               <input type="checkbox" id="chk-autofollow" checked />
@@ -158,12 +162,12 @@
         <div class="ai-strip" id="ai-strip" role="status" aria-live="polite">
           <div class="ai-strip-main">
             <span class="phase-tag" id="ai-phase">IDLE</span>
-            <span class="ai-headline" id="ai-narration">Gotowy. Oczekiwanie na polecenie MCP.</span>
+            <span class="ai-headline" id="ai-narration" data-i18n="ai_idle_narration">Gotowy. Oczekiwanie na polecenie MCP.</span>
           </div>
           <div class="ai-strip-right">
-            <span class="tag tag-neutral mono" id="ai-tool">brak narzędzia</span>
-            <span class="tag tag-info" id="ai-badge">Czuwanie</span>
-            <span class="tag tag-warn mono hidden" id="ai-plan-badge">Plan: brak</span>
+            <span class="tag tag-neutral mono" id="ai-tool" data-i18n="no_tool">brak narzędzia</span>
+            <span class="tag tag-info" id="ai-badge" data-i18n="standby">Czuwanie</span>
+            <span class="tag tag-warn mono hidden" id="ai-plan-badge" data-i18n="plan_none">Plan: brak</span>
           </div>
         </div>
 
@@ -196,14 +200,14 @@
             </div>
           </div>
 
-          <aside class="pane stream-pane" aria-label="Strumień zdarzeń MCP">
+          <aside class="pane stream-pane" data-i18n-aria="aria_mcp_stream" aria-label="Strumień zdarzeń MCP">
             <div class="pane-head">
               <h2 data-i18n="h2_mcp_stream">Strumień MCP</h2>
-              <span class="tag tag-neutral mono" id="timeline-count">0 zdarzeń</span>
+              <span class="tag tag-neutral mono" id="timeline-count">0</span>
             </div>
             <div class="stream-list" id="mcp-timeline">
               <div class="empty-box">
-                <p>Brak zarejestrowanych wywołań w tej sesji. Uruchom narzędzie MCP w czacie, aby zobaczyć jego przebieg i czas wykonania.</p>
+                <p data-i18n="empty_stream">Brak zarejestrowanych wywołań w tej sesji. Uruchom narzędzie MCP w czacie, aby zobaczyć jego przebieg i czas wykonania.</p>
               </div>
             </div>
           </aside>
@@ -222,7 +226,7 @@
         </div>
 
         <form class="query-bar" id="ista-search-form" autocomplete="off">
-          <label class="sr-only" for="ista-mode">Typ zapytania ISTA+</label>
+          <label class="sr-only" for="ista-mode" data-i18n="lbl_ista_mode">Typ zapytania ISTA+</label>
           <select id="ista-mode" class="field">
             <option value="fault" data-i18n="ista_opt_fault">Kod błędu DTC</option>
             <option value="docs" data-i18n="ista_opt_docs">Instrukcje i procedury</option>
@@ -230,47 +234,47 @@
             <option value="torques" data-i18n="ista_opt_torques">Momenty dokręcania i płyny</option>
             <option value="vin" data-i18n="ista_opt_vin">Dekoder VIN</option>
           </select>
-          <label class="sr-only" for="ista-query">Szukana fraza</label>
+          <label class="sr-only" for="ista-query" data-i18n="lbl_ista_query">Szukana fraza</label>
           <input id="ista-query" class="field field-grow" type="search" data-i18n-placeholder="ista_query_ph" placeholder="Wpisz kod hex (np. 8041B6), hasło (np. spark plug, BDC) lub 17-znakowy VIN..." />
-          <label class="sr-only" for="ista-model">Filtr modelu</label>
+          <label class="sr-only" for="ista-model" data-i18n="lbl_ista_model">Filtr modelu</label>
           <input id="ista-model" class="field field-sm" type="text" data-i18n-placeholder="ista_model_ph" placeholder="Model (np. F48)" />
           <button id="btn-ista-search" class="btn btn-primary" type="submit" data-i18n="btn_search">Szukaj</button>
         </form>
 
-        <div class="shortcut-row" aria-label="Przykładowe wyszukiwania">
-          <span class="shortcut-label">Przykłady:</span>
+        <div class="shortcut-row" data-i18n-aria="aria_examples" aria-label="Przykładowe wyszukiwania">
+          <span class="shortcut-label" data-i18n="examples_label">Przykłady:</span>
           <button class="link-chip" data-ista-q="8041B6" data-ista-m="fault" type="button">DTC 8041B6</button>
-          <button class="link-chip" data-ista-q="spark plug" data-ista-m="docs" type="button">Świece zapłonowe</button>
-          <button class="link-chip" data-ista-q="brake pad" data-ista-m="torques" type="button">Momenty hamulców</button>
-          <button class="link-chip" data-ista-q="BDC" data-ista-m="wiring" type="button">Schemat BDC</button>
-          <button class="link-chip" data-ista-q="WBXHT3C30G5E48324" data-ista-m="vin" type="button">Dekoder VIN F48</button>
+          <button class="link-chip" data-ista-q="spark plug" data-ista-m="docs" type="button" data-i18n="chip_spark_plugs">Świece zapłonowe</button>
+          <button class="link-chip" data-ista-q="brake pad" data-ista-m="torques" type="button" data-i18n="chip_brake_torques">Momenty hamulców</button>
+          <button class="link-chip" data-ista-q="BDC" data-ista-m="wiring" type="button" data-i18n="chip_bdc_diagram">Schemat BDC</button>
+          <button class="link-chip" data-ista-q="WBXHT3C30G5E48324" data-ista-m="vin" type="button" data-i18n="chip_vin_f48">Dekoder VIN F48</button>
         </div>
 
         <div class="split-master-detail">
           <div class="pane">
             <div class="pane-head">
-              <h2>Wyniki</h2>
+              <h2 data-i18n="h2_results">Wyniki</h2>
               <span class="tag tag-neutral mono" id="ista-results-count">0</span>
             </div>
             <div class="list-scroll" id="ista-results-list">
               <div class="empty-box">
-                <p>Wpisz zapytanie powyżej lub wybierz przykład. Kliknięcie wyniku otworzy pełną instrukcję ze zdjęciami lub interaktywny schemat SVG.</p>
+                <p data-i18n="empty_ista_results">Wpisz zapytanie powyżej lub wybierz przykład. Kliknięcie wyniku otworzy pełną instrukcję ze zdjęciami lub interaktywny schemat SVG.</p>
               </div>
             </div>
           </div>
 
           <div class="pane">
             <div class="pane-head">
-              <h2 id="ista-doc-title">Podgląd dokumentu</h2>
+              <h2 id="ista-doc-title" data-i18n="doc_preview">Podgląd dokumentu</h2>
               <div class="btn-group hidden" id="svg-controls">
-                <button class="btn btn-sm" id="btn-svg-zoom-in" type="button" aria-label="Powiększ schemat">+</button>
-                <button class="btn btn-sm" id="btn-svg-zoom-out" type="button" aria-label="Pomniejsz schemat">−</button>
+                <button class="btn btn-sm" id="btn-svg-zoom-in" type="button" data-i18n-aria="aria_zoom_in" aria-label="Powiększ schemat">+</button>
+                <button class="btn btn-sm" id="btn-svg-zoom-out" type="button" data-i18n-aria="aria_zoom_out" aria-label="Pomniejsz schemat">−</button>
                 <button class="btn btn-sm" id="btn-svg-reset" type="button">100%</button>
               </div>
             </div>
             <div class="pane-body detail-scroll" id="ista-viewer-body">
               <div class="empty-box">
-                <p>Wybierz dokument z listy po lewej. Ilustracje naprawcze otwierają się w powiększeniu, a schematy SSP obsługują zoom rolką i przeciąganie.</p>
+                <p data-i18n="empty_ista_viewer">Wybierz dokument z listy po lewej. Ilustracje naprawcze otwierają się w powiększeniu, a schematy SSP obsługują zoom rolką i przeciąganie.</p>
               </div>
             </div>
           </div>
@@ -293,9 +297,9 @@
         </div>
 
         <div class="query-bar">
-          <label class="sr-only" for="gauge-preset">Zestaw parametrów EDIABAS</label>
+          <label class="sr-only" for="gauge-preset" data-i18n="lbl_gauge_preset">Zestaw parametrów EDIABAS</label>
           <select id="gauge-preset" class="field field-grow"></select>
-          <label class="sr-only" for="gauge-interval">Interwał próbkowania</label>
+          <label class="sr-only" for="gauge-interval" data-i18n="lbl_gauge_interval">Interwał próbkowania</label>
           <select id="gauge-interval" class="field field-sm">
             <option value="500">500 ms</option>
             <option value="1000" selected>1000 ms</option>
@@ -307,7 +311,7 @@
         </div>
 
         <!-- 5 PRECISION INSTRUMENT CELLS (FLAT WORKBENCH STRIP, INLINE PEAKS) -->
-        <div class="instrument-strip" aria-label="Wskaźniki bieżące">
+        <div class="instrument-strip" data-i18n-aria="aria_instruments" aria-label="Wskaźniki bieżące">
           <div class="inst-cell" id="inst-rpm"></div>
           <div class="inst-cell" id="inst-speed"></div>
           <div class="inst-cell" id="inst-boost"></div>
@@ -316,7 +320,7 @@
         </div>
 
         <!-- COMPACT PERFORMANCE SUMMARY LINE -->
-        <div class="summary-bar" aria-label="Wartości szczytowe sesji">
+        <div class="summary-bar" data-i18n-aria="aria_peaks" aria-label="Wartości szczytowe sesji">
           <div class="sum-item"><span data-i18n="pk_rpm">Maks. obroty</span><strong class="mono" id="pk-rpm">0 rpm</strong></div>
           <div class="sum-item"><span data-i18n="pk_speed">Maks. prędkość</span><strong class="mono" id="pk-speed">0 km/h</strong></div>
           <div class="sum-item"><span data-i18n="pk_boost">Maks. doładowanie</span><strong class="mono" id="pk-boost">0.00 bar</strong></div>
@@ -336,7 +340,7 @@
               </div>
             </div>
             <div class="chart-wrap">
-              <canvas id="chart-speed-rpm" width="600" height="230" aria-label="Wykres prędkości i obrotów w czasie"></canvas>
+              <canvas id="chart-speed-rpm" width="600" height="230" data-i18n-aria="aria_chart_speed_rpm" aria-label="Wykres prędkości i obrotów w czasie"></canvas>
             </div>
           </div>
 
@@ -350,7 +354,7 @@
               </div>
             </div>
             <div class="chart-wrap">
-              <canvas id="chart-boost-temp" width="600" height="230" aria-label="Wykres doładowania i temperatur w czasie"></canvas>
+              <canvas id="chart-boost-temp" width="600" height="230" data-i18n-aria="aria_chart_boost_temp" aria-label="Wykres doładowania i temperatur w czasie"></canvas>
             </div>
           </div>
         </div>
@@ -359,11 +363,11 @@
         <div class="pane">
           <div class="pane-head">
             <h2 data-i18n="h2_last_sample">Ostatnia próbka EDIABAS</h2>
-            <span class="tag tag-neutral mono" id="gauge-sample-meta">0 próbek</span>
+            <span class="tag tag-neutral mono" id="gauge-sample-meta">0</span>
           </div>
           <div class="pane-body" id="raw-readings-grid">
             <div class="empty-box">
-              <p>Uruchom odczyt z podłączonego samochodu albo włącz Symulację biurkową, aby przetestować wskaźniki i wykresy bez pojazdu.</p>
+              <p data-i18n="empty_raw_readings">Uruchom odczyt z podłączonego samochodu albo włącz Symulację biurkową, aby przetestować wskaźniki i wykresy bez pojazdu.</p>
             </div>
           </div>
         </div>
@@ -381,7 +385,7 @@
           <button id="btn-esys-refresh" class="btn btn-sm" type="button" data-i18n="btn_refresh">Odśwież dane</button>
         </div>
 
-        <div class="subnav" role="tablist" aria-label="Moduły E-Sys Offline">
+        <div class="subnav" role="tablist" data-i18n-aria="aria_esys_subnav" aria-label="Moduły E-Sys Offline">
           <button class="subnav-btn active" data-sub="svt" type="button" role="tab" aria-selected="true" data-i18n="sub_svt">Drzewo SVT</button>
           <button class="subnav-btn" data-sub="cheats" type="button" role="tab" aria-selected="false">Cheat Sheets XML</button>
           <button class="subnav-btn" data-sub="ocm" type="button" role="tab" aria-selected="false" data-i18n="sub_ocm">OpenCAFDMap i RE</button>
@@ -392,11 +396,11 @@
         <div class="subview active" id="sub-svt">
           <div class="pane">
             <div class="pane-head">
-              <h2>Moduły w pliku SVT</h2>
-              <span class="tag tag-neutral mono" id="svt-source">Brak pliku SVT</span>
+              <h2 data-i18n="h2_svt_modules">Moduły w pliku SVT</h2>
+              <span class="tag tag-neutral mono" id="svt-source" data-i18n="no_svt_file">Brak pliku SVT</span>
             </div>
             <div class="pane-body" id="svt-tree-container">
-              <div class="empty-box"><p>Ładowanie drzewa SVT...</p></div>
+              <div class="empty-box"><p data-i18n="loading_svt">Ładowanie drzewa SVT...</p></div>
             </div>
           </div>
         </div>
@@ -419,8 +423,8 @@
           <div class="summary-bar" id="ocm-summary-grid"></div>
           <div class="pane">
             <div class="pane-head">
-              <h2>Własne definicje reverse-engineering (my_names.tsv)</h2>
-              <span class="tag tag-accent" id="ocm-badge">Sprawdzanie</span>
+              <h2 data-i18n="h2_re_defs">Własne definicje reverse-engineering (my_names.tsv)</h2>
+              <span class="tag tag-accent" id="ocm-badge" data-i18n="checking">Sprawdzanie</span>
             </div>
             <div class="table-scroll" id="ocm-custom-table"></div>
           </div>
@@ -430,17 +434,17 @@
           <div class="split-master-detail">
             <div class="pane">
               <div class="pane-head">
-                <h2>Kopie zapasowe i eksporty</h2>
+                <h2 data-i18n="h2_backups_exports">Kopie zapasowe i eksporty</h2>
                 <span class="tag tag-neutral mono" id="esys-files-count">0</span>
               </div>
               <div class="list-scroll" id="esys-files-list"></div>
             </div>
             <div class="pane">
               <div class="pane-head">
-                <h2 id="esys-file-title">Podgląd pliku</h2>
+                <h2 id="esys-file-title" data-i18n="file_preview">Podgląd pliku</h2>
               </div>
               <div class="pane-body detail-scroll" id="esys-file-viewer">
-                <div class="empty-box"><p>Wybierz kopię zapasową lub eksport z listy, aby wyświetlić zawartość w trybie tylko do odczytu.</p></div>
+                <div class="empty-box"><p data-i18n="empty_file_viewer">Wybierz kopię zapasową lub eksport z listy, aby wyświetlić zawartość w trybie tylko do odczytu.</p></div>
               </div>
             </div>
           </div>
@@ -448,16 +452,16 @@
 
         <div class="subview" id="sub-dicts">
           <div class="query-bar">
-            <label class="sr-only" for="dict-filter">Filtruj kody FSC i SFA</label>
-            <input id="dict-filter" class="field field-grow" type="search" placeholder="Filtruj kod hex lub opis (np. 0143, CarPlay, 011F, KAFAS)..." />
+            <label class="sr-only" for="dict-filter" data-i18n="lbl_dict_filter">Filtruj kody FSC i SFA</label>
+            <input id="dict-filter" class="field field-grow" type="search" data-i18n-placeholder="dict_filter_ph" placeholder="Filtruj kod hex lub opis (np. 0143, CarPlay, 011F, KAFAS)..." />
           </div>
           <div class="charts-pair">
             <div class="pane">
-              <div class="pane-head"><h2>Kody FSC / SWT (AppID)</h2></div>
+              <div class="pane-head"><h2 data-i18n="h2_fsc_codes">Kody FSC / SWT (AppID)</h2></div>
               <div class="table-scroll" id="dict-fsc-table"></div>
             </div>
             <div class="pane">
-              <div class="pane-head"><h2>Tokeny SFA (Secure Feature Activation)</h2></div>
+              <div class="pane-head"><h2 data-i18n="h2_sfa_tokens">Tokeny SFA (Secure Feature Activation)</h2></div>
               <div class="table-scroll" id="dict-sfa-table"></div>
             </div>
           </div>
@@ -496,7 +500,7 @@
         <div class="pane">
           <div class="pane-head">
             <h2 data-i18n="h2_audit_log">Dziennik audytu bezpieczeństwa</h2>
-            <span class="tag tag-neutral mono" id="audit-count">0 wpisów</span>
+            <span class="tag tag-neutral mono" id="audit-count">0</span>
           </div>
           <div class="table-scroll" id="audit-log-table"></div>
         </div>
@@ -508,8 +512,8 @@
   <!-- NATIVE DIALOG FOR ISTA+ ILLUSTRATION ZOOM (NO EMPTY <img> TAG IN INITIAL DOM) -->
   <dialog class="media-dialog" id="media-dialog" aria-labelledby="media-dialog-cap">
     <div class="dialog-head">
-      <span id="media-dialog-cap">Podgląd grafiki ISTA+</span>
-      <button class="btn btn-sm" id="media-dialog-close" type="button">Zamknij</button>
+      <span id="media-dialog-cap" data-i18n="ista_media_preview">Podgląd grafiki ISTA+</span>
+      <button class="btn btn-sm" id="media-dialog-close" type="button" data-i18n="btn_close">Zamknij</button>
     </div>
     <div class="dialog-stage" id="media-dialog-stage"></div>
   </dialog>
