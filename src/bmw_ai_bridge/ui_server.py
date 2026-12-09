@@ -1186,7 +1186,10 @@ def create_ui_app(
                 _sanitize_json_strict({
                     "ok": False,
                     "error_code": "ERR_AI_PRIORITY_YIELD",
+                    # The shield verdict is bilingual at the source (ui_events.check_ai_priority_shield);
+                    # both arms must be forwarded or the cockpit banner falls back to Polish (#9).
                     "error": shield["reason_pl"],
+                    "error_en": shield["reason_en"],
                     "shield": shield,
                 }),
                 status_code=409,
@@ -1228,7 +1231,7 @@ def create_ui_app(
             # Re-verify shield right before bus acquire
             sh2 = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external())
             if not sh2["live_polling_allowed"]:
-                return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh2["reason_pl"], "shield": sh2}
+                return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh2["reason_pl"], "error_en": sh2["reason_en"], "shield": sh2}
             try:
                 client = _get_ista_net()
                 eff_enet_ip = enet_ip
@@ -1266,6 +1269,7 @@ def create_ui_app(
                                     "ok": False,
                                     "error_code": "ERR_AMBIGUOUS_VEHICLE",
                                     "error": f"Wykryto {len(valid_vs)} pojazdy po ENET — podaj konkretne IP pojazdu.",
+                                    "error_en": f"Discovered {len(valid_vs)} vehicles over ENET — specify the exact vehicle IP.",
                                     "shield": check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external()),
                                 }
                             chosen_v = matched[0]
@@ -1303,7 +1307,7 @@ def create_ui_app(
                         break
                     sh_it = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external())
                     if not sh_it["live_polling_allowed"]:
-                        return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh_it["reason_pl"], "shield": sh_it, "readings": readings, "scalars": scalars}
+                        return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh_it["reason_pl"], "error_en": sh_it["reason_en"], "shield": sh_it, "readings": readings, "scalars": scalars}
                     try:
                         with eff_arbiter.acquire(
                             "ediabas",

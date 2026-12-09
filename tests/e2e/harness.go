@@ -100,7 +100,10 @@ func pythonBin(t *testing.T) string {
 }
 
 // startUI boots the production UI server via the Python harness and blocks until it is serving.
-func startUI(t *testing.T, uiLanguage string, seedEvents bool) *uiServer {
+// startUI boots the real UI server. extraArgs are passed through to serve_test_ui.py, which is how
+// a test asks for a specific server-side precondition (e.g. --seed-ai-active) rather than faking the
+// response it wants to see.
+func startUI(t *testing.T, uiLanguage string, seedEvents bool, extraArgs ...string) *uiServer {
 	t.Helper()
 	root := repoRoot(t)
 	port := freePort(t)
@@ -113,6 +116,7 @@ func startUI(t *testing.T, uiLanguage string, seedEvents bool) *uiServer {
 	if seedEvents {
 		args = append(args, "--seed-events")
 	}
+	args = append(args, extraArgs...)
 
 	cmd := exec.Command(pythonBin(t), args...)
 	cmd.Dir = root
@@ -218,12 +222,13 @@ func (b *browser) waitFor(t *testing.T, desc, predicate string, timeout time.Dur
 
 // browser is a per-test Playwright browser plus page, with console errors captured.
 type browser struct {
-	pw       *playwright.Playwright
-	br       playwright.Browser
-	ctx      playwright.BrowserContext
-	page     playwright.Page
-	errMu    sync.Mutex
-	pageErrs []string
+	pw          *playwright.Playwright
+	br          playwright.Browser
+	ctx         playwright.BrowserContext
+	page        playwright.Page
+	errMu       sync.Mutex
+	pageErrs    []string
+	allowedErrs []string
 }
 
 func newBrowser(t *testing.T, opts ...func(*playwright.BrowserNewContextOptions)) *browser {
@@ -277,13 +282,36 @@ func newBrowser(t *testing.T, opts ...func(*playwright.BrowserNewContextOptions)
 	return b
 }
 
+// allowPageError whitelists console entries a test provokes on purpose. Chromium logs every failed
+// HTTP response to the console, so a test that deliberately fulfills a 409 would otherwise trip
+// assertNoPageErrors on its own fixture. Keep the substrings narrow -- the point of the check is to
+// catch a JS exception inside applyUiLang() that would leave half the DOM translated.
+func (b *browser) allowPageError(substrs ...string) {
+	b.errMu.Lock()
+	defer b.errMu.Unlock()
+	b.allowedErrs = append(b.allowedErrs, substrs...)
+}
+
 func (b *browser) assertNoPageErrors(t *testing.T) {
 	t.Helper()
 	b.errMu.Lock()
 	defer b.errMu.Unlock()
-	if len(b.pageErrs) > 0 {
+	unexpected := make([]string, 0, len(b.pageErrs))
+	for _, e := range b.pageErrs {
+		allowed := false
+		for _, a := range b.allowedErrs {
+			if strings.Contains(e, a) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			unexpected = append(unexpected, e)
+		}
+	}
+	if len(unexpected) > 0 {
 		t.Errorf("page reported %d JS error(s), so any DOM assertion above is unreliable:\n  %s",
-			len(b.pageErrs), strings.Join(b.pageErrs, "\n  "))
+			len(unexpected), strings.Join(unexpected, "\n  "))
 	}
 }
 
@@ -379,14 +407,22 @@ var allViews = []struct {
 	{Tab: "safety"},
 }
 
+// gotoView activates one view by its rail tab and waits for it to be the active pane. Controls in an
+// inactive view are not clickable, so any test touching one (#btn-gauge-start, for instance) must go
+// through here first.
+func (b *browser) gotoView(t *testing.T, tab string) {
+	t.Helper()
+	b.click(t, fmt.Sprintf(`.rail-btn[data-tab=%q]`, tab))
+	b.waitFor(t, fmt.Sprintf("view %q to become active", tab),
+		fmt.Sprintf(`() => !!document.querySelector('#view-%s')?.classList.contains('active')`, tab),
+		10*time.Second)
+}
+
 // visitEveryView walks all views and sub-tabs, calling fn after each is made visible.
 func (b *browser) visitEveryView(t *testing.T, fn func(label string)) {
 	t.Helper()
 	for _, v := range allViews {
-		b.click(t, fmt.Sprintf(`.rail-btn[data-tab=%q]`, v.Tab))
-		b.waitFor(t, fmt.Sprintf("view %q to become active", v.Tab),
-			fmt.Sprintf(`() => !!document.querySelector('#view-%s')?.classList.contains('active')`, v.Tab),
-			10*time.Second)
+		b.gotoView(t, v.Tab)
 		if len(v.SubIDs) == 0 {
 			fn(v.Tab)
 			continue

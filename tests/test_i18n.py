@@ -502,3 +502,94 @@ def test_applyuilang_rerenders_every_cached_panel() -> None:
     assert "rerenderLocalizedPanels()" in js[js.index("function applyUiLang"):], (
         "applyUiLang() does not call rerenderLocalizedPanels()"
     )
+
+
+# --------------------------------------------------------------------------------------------------
+# #9: ui_server.py must forward the bilingual shield verdict, not just its Polish arm.
+#
+# These guards are source-level on purpose. Every payload below requires real bus state to produce --
+# an engaged AI-priority shield, a latched bus, or two ENET vehicles answering discovery -- so the
+# browser suite in tests/e2e cannot reach any of them: it drives the UI server against a throwaway
+# data dir with no vehicle, and /api/live/sample never returns a 409 yield. The suite was 100% green
+# while all four paths rendered Polish to an EN operator.
+# --------------------------------------------------------------------------------------------------
+
+UI_SERVER_PY = SRC / "bmw_ai_bridge" / "ui_server.py"
+
+# Polish that a diacritic scan cannot see. Three of the four #9 sites hold no Polish in the source at
+# all (it arrives at runtime via shield["reason_pl"]), and the fourth -- "Wykryto N pojazdy po ENET --
+# podaj konkretne IP pojazdu." -- is a Polish literal with zero Polish diacritics, so POLISH_CHARS
+# returns nothing for it. tests/e2e/harness.go documents the same blind spot for the DOM assertions
+# (`Brak pliku SVT`, `Aktywny`, `Tak`/`Nie`); this is its server-side counterpart.
+POLISH_WORDS_NO_DIACRITICS = re.compile(
+    r"\b(Wykryto|pojazdy|pojazdu|podaj|konkretne|Magistrala|Brak|Sprawdz|Nie|Tak|Blad|"
+    r"zajeta|wolna|Dozwolony|Zablokowany|Sterownik|Zdarzenie|Odswiez|Aktywny|Nieaktywny)\b"
+)
+
+
+def test_ui_server_forwards_both_shield_arms() -> None:
+    """ui_events.check_ai_priority_shield returns reason_pl AND reason_en on all 7 branches, but
+    ui_server.py read reason_en zero times -- it piped reason_pl straight into the operator-facing
+    `error` field. The English text already existed and was simply never read."""
+    text = UI_SERVER_PY.read_text(encoding="utf-8")
+    pl_uses = text.count('reason_pl"]')
+    en_uses = text.count('reason_en"]')
+    assert pl_uses > 0, "no shield reason is forwarded at all; this test targets the wrong module"
+    assert en_uses == pl_uses, (
+        f"ui_server.py forwards reason_pl {pl_uses}x but reason_en {en_uses}x -- "
+        f"{pl_uses - en_uses} yield payload(s) are Polish-only (#9)"
+    )
+
+
+def test_every_ai_priority_yield_payload_is_bilingual() -> None:
+    """ERR_AI_PRIORITY_YIELD rendered English on one code path and Polish on three others, into the
+    same DOM node (#yield-banner-text). Same error code, same banner, different language."""
+    text = UI_SERVER_PY.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    offenders: list[str] = []
+    for idx, line in enumerate(lines):
+        if "ERR_AI_PRIORITY_YIELD" not in line:
+            continue
+        # The payload is either a single-line dict literal or a few lines of one; look at the window.
+        window = "\n".join(lines[max(0, idx - 4): idx + 8])
+        if '"error"' not in window:
+            continue  # error_code constant only, no operator-facing text here
+        if '"error_en"' not in window:
+            offenders.append(f"{UI_SERVER_PY.name}:{idx + 1}")
+    assert not offenders, (
+        "ERR_AI_PRIORITY_YIELD payloads with no error_en arm: " + ", ".join(offenders)
+    )
+
+
+def test_no_polish_error_payload_lacks_an_english_arm() -> None:
+    """Catches a Polish `error` string shipped without error_en, using both detectors -- diacritics
+    and the diacritic-free word list. A diacritics-only scan passes while ERR_AMBIGUOUS_VEHICLE is
+    still Polish-only, which is exactly how #9 survived the #3-#7 pass."""
+    lines = UI_SERVER_PY.read_text(encoding="utf-8").splitlines()
+    offenders: list[str] = []
+    for idx, line in enumerate(lines):
+        if '"error":' not in line and '"error_en":' in line:
+            continue
+        if '"error":' not in line:
+            continue
+        if not (POLISH_CHARS.search(line) or POLISH_WORDS_NO_DIACRITICS.search(line)):
+            continue
+        window = "\n".join(lines[idx: idx + 3])
+        if '"error_en"' not in window:
+            offenders.append(f"{UI_SERVER_PY.name}:{idx + 1}: {line.strip()[:110]}")
+    assert not offenders, "Polish error payload(s) with no error_en arm (#9):\n" + "\n".join(offenders)
+
+
+def test_client_picks_error_arm_through_the_shared_helper() -> None:
+    """The client was correct but duplicated: two copies of `state.lang === "en" ? (x_en || x) : x`,
+    which is precisely what pickNarration() already does. One code path, not three."""
+    js = APP_JS.read_text(encoding="utf-8")
+    assert 'pickNarration(data.error, data.error_en)' in js, (
+        "the yield banner / raw-readings pane no longer route the error arms through pickNarration()"
+    )
+    assert js.count('pickNarration(data.error, data.error_en)') == 2, (
+        "expected both error-rendering sites (yield banner, raw-readings pane) to use the helper"
+    )
+    assert 'error_en || data.error' not in js, (
+        "the hand-rolled error_en ternary is back; use pickNarration() so the fallback lives in one place"
+    )

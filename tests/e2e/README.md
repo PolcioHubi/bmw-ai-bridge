@@ -46,6 +46,20 @@ Environment:
 | `TestConfigUiLanguageDefault` | #7 | Install-wide `[ui] language` in `bridge.toml` |
 | `TestTimestampLocaleFollowsSelection` | #7 | `fmtTime()` hardcoded `pl-PL` for all users |
 | `TestI18nDictionaryIntegrity` | #7 | `UI_I18N.pl`/`.en` key parity and that every `data-i18n*` node is actually reached (`applyUiLang` silently skips unknown keys) |
+| `TestYieldBannerRendersEnglishOnServerYield` | #9 | `ui_server.py` sent `error` (Polish) with no `error_en` on 3 of 4 yield paths, so the client's `|| data.error` fallback rendered Polish |
+| `TestYieldBannerRendersEnglishOnPreflightShield` | #9 | The pre-flight short-circuit in `pollLiveSample()` assigned `shield.reason_pl` with no language check at all |
+
+## Note on the yield-banner tests
+
+Both `#yield-banner` writers need real bus state, which this harness has none of: no vehicle, so
+`/api/live/sample` never returns a 409. They are reached by request interception instead.
+
+Both pin `/api/state`'s `shield` explicitly via `routeStateWithShield`, rather than using whatever
+the host reports. Which of the two writers fires is decided entirely by `shield.live_polling_allowed`
+— and a bare build container reports `EXTERNAL_BMW_TOOL` (blocked) often enough that leaving it to
+the environment makes the test assert a different code path from run to run. Each test also asserts
+that the *other* writer did not fire (`sampleCalls == 0` / `escaped`), so a test whose premise
+silently inverts fails instead of passing against the wrong code.
 
 ## Note on the Polish detectors
 

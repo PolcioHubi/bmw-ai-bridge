@@ -111,6 +111,26 @@ def seed_mcp_events(cfg: BridgeConfig) -> None:
                 raise SystemExit(f"harness: narrate_mcp_event({tool!r}) is missing {field}")
 
 
+def seed_ai_active(cfg: BridgeConfig) -> None:
+    """Leaves a real MCP call open so check_ai_priority_shield() reports AI_ACTIVE.
+
+    This is how a test gets a *genuine* 409 ERR_AI_PRIORITY_YIELD out of /api/live/sample. Faking the
+    409 with request interception pins only the client's handling of it -- the pre-fix client already
+    rendered an `error_en` correctly when one was present, so an intercepted response passes against
+    the very bug it is meant to catch (#9). Only the real server exercises whether `error_en` is
+    actually emitted.
+    """
+    bus = McpUiEventBus(cfg.paths.audit_dir)
+    # Deliberately no matching on_tool_end: the shield keys off an in-flight call.
+    bus.on_tool_start("esys_coding_write", {"ecu": "FEM_BODY", "dry_run": False})
+    state = bus.read_live_state()
+    if not (state.get("ai_active") or state.get("ai_live_bus_active")):
+        raise SystemExit(
+            "harness: --seed-ai-active did not put the bus in an AI-active state; "
+            f"read_live_state() gave keys {sorted(state)!r}"
+        )
+
+
 def wait_for_port(host: str, port: int, timeout: float = 25.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -129,6 +149,7 @@ def main() -> int:
     ap.add_argument("--data-dir", default="")
     ap.add_argument("--ui-language", default="pl", choices=["pl", "en"])
     ap.add_argument("--seed-events", action="store_true")
+    ap.add_argument("--seed-ai-active", action="store_true")
     args = ap.parse_args()
 
     tmp_holder = None
@@ -143,6 +164,8 @@ def main() -> int:
     cfg.ensure_data_dirs()
     if args.seed_events:
         seed_mcp_events(cfg)
+    if args.seed_ai_active:
+        seed_ai_active(cfg)
 
     # Record the resolved config so a failing test can be reproduced by hand.
     (data_dir / "harness.json").write_text(

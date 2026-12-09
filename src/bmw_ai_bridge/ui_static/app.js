@@ -1303,7 +1303,11 @@
     try {
       if (state.latest?.shield && !state.latest.shield.live_polling_allowed) {
         state.pollingYielded = true;
-        $("#yield-banner-text").textContent = state.latest.shield.reason_pl;
+        // Same banner as the snapshot path above; it must pick the arm, not hardcode reason_pl (#9).
+        $("#yield-banner-text").textContent = pickNarration(
+          state.latest.shield.reason_pl || "Odczyt live wstrzymany. AI przejęło magistralę.",
+          state.latest.shield.reason_en || "Live read paused. AI acquired the vehicle bus.",
+        );
         $("#yield-banner").classList.remove("hidden");
         return;
       }
@@ -1320,7 +1324,7 @@
       if (ac.signal.aborted || !state.pollingActive || myGen !== state.pollingGen) return;
       if (data._http_status === 409 || data.error_code === "ERR_AI_PRIORITY_YIELD") {
         state.pollingYielded = true;
-        $("#yield-banner-text").textContent = (state.lang === "en" ? (data.error_en || data.error) : data.error) || L("AI przejęło magistralę. Odczyt live wstrzymany.", "AI acquired the vehicle bus. Live read paused.");
+        $("#yield-banner-text").textContent = pickNarration(data.error, data.error_en) || L("AI przejęło magistralę. Odczyt live wstrzymany.", "AI acquired the vehicle bus. Live read paused.");
         $("#yield-banner").classList.remove("hidden");
         return;
       }
@@ -1331,7 +1335,7 @@
         updateInstrument("inst-boost", null, -0.8, 2.2, 2);
         updateInstrument("inst-volt", null, 10.0, 15.5, 2);
         updateInstrument("inst-temp", null, 40, 140, 0);
-        $("#raw-readings-grid").innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc((state.lang === "en" ? (data.error_en || data.error) : data.error) || L("Błąd odczytu EDIABAS.", "EDIABAS read error."))}</p></div>`;
+        $("#raw-readings-grid").innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(pickNarration(data.error, data.error_en) || L("Błąd odczytu EDIABAS.", "EDIABAS read error."))}</p></div>`;
         if (data.bus_latched_unresolved) stopLivePolling();
         return;
       }
