@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 from pathlib import Path
 from typing import Any
 
@@ -359,6 +359,26 @@ def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> 
             raise ValueError(f"Config section [{sec_name}] must be a TOML table/dict, got {type(val).__name__}")
         return dict(val)
 
+    def _checked_table(sec_name: str, tbl: dict[str, Any], dc: type) -> dict[str, Any]:
+        """Rejects unknown keys in a section that is splatted into its dataclass.
+
+        [paths] and [workers] validate their keys by hand; the other four sections used to splat
+        straight into the dataclass, so a typo surfaced as `TypeError: UiConfig.__init__() got an
+        unexpected keyword argument 'lang'` -- naming neither the file nor the section, leaking an
+        internal class name, and raising the type Python reserves for programming errors rather than
+        the ValueError every other check in this function raises (#10).
+
+        The allowed set is derived from the dataclass fields rather than hardcoded, so it cannot
+        drift as fields are added.
+        """
+        allowed = {f.name for f in dataclass_fields(dc) if f.init}
+        unknown = sorted(set(tbl) - allowed)
+        if unknown:
+            raise ValueError(
+                f"Unknown key(s) in [{sec_name}] of '{cfg_path}': {unknown} (allowed: {sorted(allowed)})"
+            )
+        return tbl
+
     def _resolve_cfg_path(raw_val: Any) -> Path:
         if not isinstance(raw_val, str) or not raw_val.strip():
             raise ValueError(f"Config path value must be a non-empty string, got {raw_val!r}")
@@ -432,10 +452,10 @@ def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> 
             esys_java_classes=_resolve_cfg_path(w["esys_java_classes"]),
             java_heap_mb=heap_val,
         ),
-        vehicle=VehicleConfig(**v),
-        safety=SafetyConfig(**s),
-        psdz=PsdzIdentityConfig(**ps),
-        ui=UiConfig(**ui_tbl),
+        vehicle=VehicleConfig(**_checked_table("vehicle", v, VehicleConfig)),
+        safety=SafetyConfig(**_checked_table("safety", s, SafetyConfig)),
+        psdz=PsdzIdentityConfig(**_checked_table("psdz", ps, PsdzIdentityConfig)),
+        ui=UiConfig(**_checked_table("ui", ui_tbl, UiConfig)),
         config_path=cfg_path,
     )
     if ensure_dirs:
