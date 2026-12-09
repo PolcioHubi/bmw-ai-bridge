@@ -9,8 +9,12 @@ name: UI localization
 #                               attribute or <option> survives in EN mode across every view.
 #
 # The project's main Python suite (tests/test_bridge.py, tests/test_invariant_matrix.py) is NOT run
-# here: it imports bmw_ai_bridge.server, which imports doctor.py, which does `import winreg` at
-# module scope. Those need a Windows runner. The localization code paths do not.
+# here. Today it cannot even be collected off Windows: it imports bmw_ai_bridge.server, which imports
+# doctor.py, which does `import winreg` at module scope (#11, fixed separately). Even with that
+# guarded, 33 of its 79 tests still need a Windows host or a built worker artifact -- they want
+# `tasklist`, a C:\Windows\System32 path, BmwIstaBridge.exe, or a local install's config/bridge.toml.
+# Adding them here is a deliberate follow-up: it needs those marked or given a Windows runner first,
+# otherwise this workflow goes permanently red. The suites below need none of that.
 
 on:
   push:
