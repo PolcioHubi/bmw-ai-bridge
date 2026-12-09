@@ -32,9 +32,9 @@ from .cheatsheets import CheatsheetCatalog
 from .clients.ista_client import IstaDotNetClient, normalize_com_port
 from .clients.ista_kb import IstaKnowledgeBase
 from .config import BridgeConfig
+from .diagnostics import is_unresolved_response
 from .mcp_helpers import is_ediabas_job_mutating
 from .opencafdmap import OpenCafdMapStore
-from .orchestrator import _detect_unresolved_execution
 from .presets import ALL_TELEMETRY_PRESETS, UNIVERSAL_ECU_ADDR_MAP
 from .safety import is_valid_sgbd_name, is_valid_vin
 from .ui_events import McpUiEventBus, check_ai_priority_shield
@@ -47,10 +47,12 @@ _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # Curated fast-polling Read-Only Live Gauges presets (every job is exact-allowlisted in _READ_ONLY_EXACT_JOBS!)
 UI_GAUGE_PRESETS: dict[str, dict[str, Any]] = {
     "cockpit_sport_gauges": {
-        "name": "Sport Gauges (RPM / Temp / KL30 / IBS)",
-        "description": "Szybki pakiet zegarów głównych: obroty silnika, temp. cieczy, temp. oleju, napięcie KL30/IBS.",
+        "name": "Sport Gauges (RPM / Prędkość / Boost / Temp / IBS)",
+        "description": "Pełny pakiet 5 zegarów głównych: obroty silnika, prędkość pojazdu (DSC), doładowanie (boost), temp. cieczy i oleju, napięcie KL30/IBS.",
         "items": [
             {"label": "rpm", "sgbd": "g_motor", "job": "STATUS_LESEN", "args": "ARG;INMOT"},
+            {"label": "vehicle_speed", "sgbd": "g_dsc", "job": "STATUS_LESEN", "args": "ARG;GESCHWINDIGKEIT_RAD", "prefer_key": "STAT_GESCHWINDIGKEIT_FZG_WERT"},
+            {"label": "boost_actual", "sgbd": "g_motor", "job": "STATUS_LESEN", "args": "ARG;IPLAD", "prefer_key": "STAT_LADEDRUCK_WERT"},
             {"label": "coolant_c", "sgbd": "g_motor", "job": "STATUS_LESEN", "args": "ARG;ITKUM"},
             {"label": "oil_c", "sgbd": "g_motor", "job": "STATUS_LESEN", "args": "ARG;ITOEL"},
             {"label": "ibs", "sgbd": "g_motor", "job": "STATUS_MESSWERTE_IBS", "args": "", "prefer_key": "STAT_U_BATT_WERT"},
@@ -633,6 +635,8 @@ def create_ui_app(
     _ista_net_lock = threading.Lock()
     _ista_net_holder: dict[str, IstaDotNetClient | None] = {"client": ista_net}
     _owns_ista_net = ista_net is None
+    _ui_enet_cache_lock = threading.Lock()
+    _ui_enet_cache: dict[str, Any] = {"ip": "", "vin": "", "ts": 0.0}
     _shutdown_flag = threading.Event()
     _shutdown_holder: dict[str, Any] = {"ev": None, "loop": None}
 
@@ -1220,11 +1224,70 @@ def create_ui_app(
                 return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh2["reason_pl"], "shield": sh2}
             try:
                 client = _get_ista_net()
+                eff_enet_ip = enet_ip
+                eff_vin_hint = vin_hint
+                # Auto-discover ENET/DoIP vehicle IP when UI process has no cached/configured target IP
+                if _owns_ista_net and _ui_iface_family(interface) == "enet" and not eff_enet_ip:
+                    now_m = time.monotonic()
+                    with _ui_enet_cache_lock:
+                        if _ui_enet_cache["ip"] and (now_m - float(_ui_enet_cache["ts"])) < 30.0:
+                            eff_enet_ip = str(_ui_enet_cache["ip"])
+                            if not eff_vin_hint and _ui_enet_cache["vin"]:
+                                eff_vin_hint = str(_ui_enet_cache["vin"])
+                    if not eff_enet_ip:
+                        disc = client.call("enet_discover", {"timeout_ms": 1200}, timeout_s=5.0)
+                        valid_vs = [
+                            v for v in (disc.get("vehicles") or [])
+                            if isinstance(v, dict) and str(v.get("ip") or "").strip()
+                        ]
+                        if not valid_vs:
+                            return 503, {
+                                "ok": False,
+                                "error_code": "ERR_VEHICLE_NOT_FOUND",
+                                "error": "Nie wykryto BMW po ENET (HSFZ/DoIP). Sprawdź kabel ENET i zapłon lub wpisz IP.",
+                                "shield": check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external()),
+                            }
+                        chosen_v = valid_vs[0]
+                        if len(valid_vs) > 1:
+                            matched = [
+                                v for v in valid_vs
+                                if eff_vin_hint and str(v.get("vin") or "").strip().upper() == eff_vin_hint
+                            ]
+                            if len(matched) != 1:
+                                return 409, {
+                                    "ok": False,
+                                    "error_code": "ERR_AMBIGUOUS_VEHICLE",
+                                    "error": f"Wykryto {len(valid_vs)} pojazdy po ENET — podaj konkretne IP pojazdu.",
+                                    "shield": check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external()),
+                                }
+                            chosen_v = matched[0]
+                        cand_ip = str(chosen_v.get("ip") or "").strip()
+                        cand_err = _validate_ui_enet_target(interface, cand_ip)
+                        if cand_err is not None:
+                            return 403, {"ok": False, "error_code": "ERR_SAFETY_BLOCKED", "error": cand_err}
+                        cand_vin = str(chosen_v.get("vin") or "").strip().upper()
+                        if cand_vin and not is_valid_vin(cand_vin):
+                            cand_vin = ""
+                        eff_enet_ip = cand_ip
+                        if not eff_vin_hint and cand_vin:
+                            eff_vin_hint = cand_vin
+                        with _ui_enet_cache_lock:
+                            _ui_enet_cache["ip"] = cand_ip
+                            _ui_enet_cache["vin"] = cand_vin
+                            _ui_enet_cache["ts"] = time.monotonic()
+                        try:
+                            eff_arbiter.record_vehicle_context(
+                                interface=interface,
+                                target_ip=cand_ip,
+                                vin=cand_vin,
+                            )
+                        except Exception:
+                            pass
                 readings: dict[str, Any] = {}
                 scalars: dict[str, Any] = {}
                 skipped_channels: list[str] = []
                 budget_exceeded = False
-                loop_deadline = time.monotonic() + 10.0
+                loop_deadline = time.monotonic() + 18.0
                 for idx_it, it in enumerate(validated_items):
                     if time.monotonic() >= loop_deadline:
                         budget_exceeded = True
@@ -1238,7 +1301,7 @@ def create_ui_app(
                             "ediabas",
                             "ui_live_gauges_ro",
                             interface=interface,
-                            target_ip=enet_ip,
+                            target_ip=eff_enet_ip,
                             timeout_s=0.15,
                         ):
                             rd = client.call(
@@ -1248,7 +1311,7 @@ def create_ui_app(
                                     "job": it["job"],
                                     "args": it["args"],
                                     "interface": interface,
-                                    "remote_host": enet_ip,
+                                    "remote_host": eff_enet_ip,
                                     "timeout_ms": 3000,
                                 },
                                 timeout_s=4.0,
@@ -1259,19 +1322,18 @@ def create_ui_app(
                                 prefer_key=it.get("prefer_key", ""),
                                 label=it["label"],
                             )
-                            unres = _detect_unresolved_execution(rd)
-                            if unres is not None:
-                                pid_val = unres.get("pid")
-                                raw_unres_ec = unres.get("error_code_str") or (
-                                    unres.get("error_code") if isinstance(unres.get("error_code"), str) and str(unres.get("error_code")).strip() else "ERR_EXECUTION_STATE_UNKNOWN"
+                            if is_unresolved_response(rd):
+                                pid_val = rd.get("pid")
+                                raw_unres_ec = rd.get("error_code_str") or (
+                                    rd.get("error_code") if isinstance(rd.get("error_code"), str) and str(rd.get("error_code")).strip() else "ERR_EXECUTION_STATE_UNKNOWN"
                                 )
-                                raw_unres_err = unres.get("error_text") or unres.get("error") or "Read-only UI live gauge poll entered UNKNOWN state"
+                                raw_unres_err = rd.get("error_text") or rd.get("error") or "Read-only UI live gauge poll entered UNKNOWN state"
                                 eff_arbiter.mark_unresolved_operation(
                                     operation=f"ui_live_{it['sgbd']}_{it['job']}",
                                     owner="ediabas",
-                                    process_name=str(unres.get("process_name") or "BmwIstaBridge.exe"),
+                                    process_name=str(rd.get("process_name") or "BmwIstaBridge.exe"),
                                     pid=int(pid_val) if isinstance(pid_val, int) and pid_val > 0 else None,
-                                    vin=vin_hint,
+                                    vin=eff_vin_hint,
                                     error_code=str(raw_unres_ec),
                                     reason=str(raw_unres_err),
                                 )
@@ -1308,6 +1370,25 @@ def create_ui_app(
                 )
                 all_failed = (len(readings) > 0 and ok_channels == 0) or (len(readings) == 0 and budget_exceeded)
                 partial_failed = (0 < ok_channels < len(readings)) or (budget_exceeded and ok_channels > 0)
+                if all_failed and _owns_ista_net and _ui_iface_family(interface) == "enet":
+                    # Invalidate cached ENET IP so next poll re-discovers if car IP changed
+                    with _ui_enet_cache_lock:
+                        _ui_enet_cache["ts"] = 0.0
+                elif ok_channels > 0:
+                    try:
+                        rpm_sc = scalars.get("rpm") if isinstance(scalars.get("rpm"), dict) else None
+                        ibs_sc = scalars.get("ibs") if isinstance(scalars.get("ibs"), dict) else None
+                        spd_sc = scalars.get("vehicle_speed") if isinstance(scalars.get("vehicle_speed"), dict) else None
+                        eff_arbiter.record_vehicle_context(
+                            interface=interface,
+                            target_ip=eff_enet_ip,
+                            vin=eff_vin_hint,
+                            rpm=float(rpm_sc["value"]) if (rpm_sc and rpm_sc.get("ok") and isinstance(rpm_sc.get("value"), (int, float))) else None,
+                            vehicle_speed_kmh=float(spd_sc["value"]) if (spd_sc and spd_sc.get("ok") and isinstance(spd_sc.get("value"), (int, float))) else None,
+                            voltage_v=float(ibs_sc["value"]) if (ibs_sc and ibs_sc.get("ok") and isinstance(ibs_sc.get("value"), (int, float)) and str(ibs_sc.get("unit") or "").strip().lower() == "v") else None,
+                        )
+                    except Exception:
+                        pass
                 return 200, {
                     "ok": not all_failed,
                     **({"error_code": "ERR_ALL_CHANNELS_FAILED", "error": "All telemetry channel reads failed."} if all_failed else {}),
@@ -1317,7 +1398,7 @@ def create_ui_app(
                     "ts": time.time(),
                     "preset": preset_key,
                     "interface": interface,
-                    "enet_ip": enet_ip,
+                    "enet_ip": eff_enet_ip,
                     "scalars": scalars,
                     "readings": readings,
                     "shield": check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external()),

@@ -844,6 +844,11 @@ namespace BmwIstaBridge
                     errResp["pid"] = Process.GetCurrentProcess().Id;
                     errResp["process_name"] = "BmwIstaBridge.exe";
                 }
+                else if (timedOut)
+                {
+                    // apiBreak() cancelled this strictly read-only job cleanly (postState != APIBUSY)
+                    errResp["process_left_running"] = false;
+                }
                 return errResp;
             }
 

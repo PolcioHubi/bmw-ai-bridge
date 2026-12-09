@@ -10003,6 +10003,109 @@ def test_wave29_6_agent_adversarial_audit_regressions(cfg, tmp_path, monkeypatch
         orch.close()
 
 
+def test_ui_live_road_test_enet_autodiscovery_speed_boost_and_ro_timeout(cfg, tmp_path, monkeypatch):
+    """Live road-test regressions: Sport Gauges speed+boost, ENET auto-discovery in UI, and non-latching clean RO apiBreak."""
+    import copy
+    from starlette.testclient import TestClient
+    import bmw_ai_bridge.ui_server as ui_mod
+    from bmw_ai_bridge.arbiter import VehicleBusArbiter
+    from bmw_ai_bridge.ui_events import McpUiEventBus
+
+    # 1. Sport Gauges preset MUST include vehicle_speed (g_dsc) & boost_actual (g_motor)
+    sport_items = ui_mod.UI_GAUGE_PRESETS["cockpit_sport_gauges"]["items"]
+    labels = {it["label"]: it for it in sport_items}
+    assert "vehicle_speed" in labels and labels["vehicle_speed"]["sgbd"] == "g_dsc"
+    assert "boost_actual" in labels and labels["boost_actual"]["sgbd"] == "g_motor"
+
+    cfg_u = copy.deepcopy(cfg)
+    cfg_u.paths.data_dir = tmp_path
+    cfg_u.safety.bus_state_file = str(tmp_path / "bus_state.json")
+    cfg_u.safety.bus_mutex_name = f"Local\\TestUiRoad_{tmp_path.name}"
+    cfg_u.vehicle.default_enet_ip = ""
+    cfg_u.ensure_data_dirs()
+
+    arb = VehicleBusArbiter(mutex_name=cfg_u.safety.bus_mutex_name, state_file=Path(cfg_u.safety.bus_state_file))
+    eb = McpUiEventBus(cfg_u.paths.audit_dir)
+
+    calls: list[dict] = []
+
+    class _FakeOwnedClient:
+        def __init__(self, _cfg):
+            self.mode = "ok"
+
+        def close(self):
+            pass
+
+        def call(self, cmd, params=None, **kw):
+            p = dict(params or {})
+            calls.append({"cmd": cmd, "params": p})
+            if cmd == "enet_discover":
+                return {
+                    "ok": True,
+                    "vehicles": [{"ip": "169.254.3.10", "vin": "WBXHT3C30G5E48324", "protocol": "HSFZ"}],
+                }
+            if self.mode == "ro_clean_break":
+                return {
+                    "ok": False,
+                    "timed_out": True,
+                    "process_left_running": False,
+                    "error_code": 1,
+                    "error_text": "API-0001: USER BREAK",
+                    "error": "API-0001: USER BREAK",
+                }
+            args_u = str(p.get("args") or "").upper()
+            if "INMOT" in args_u:
+                return {"ok": True, "sets": [{"STAT_MOTORDREHZAHL_WERT": 1515.0, "STAT_MOTORDREHZAHL_EINH": "1/min"}]}
+            if "GESCHWINDIGKEIT_RAD" in args_u:
+                return {"ok": True, "sets": [{"STAT_GESCHWINDIGKEIT_FZG_WERT": 40.0, "STAT_GESCHWINDIGKEIT_FZG_EINH": "km/h"}]}
+            if "IPLAD" in args_u:
+                return {"ok": True, "sets": [{"STAT_LADEDRUCK_WERT": 1171.4, "STAT_LADEDRUCK_EINH": "hPa"}]}
+            if "ITKUM" in args_u:
+                return {"ok": True, "sets": [{"STAT_KUEHLMITTELTEMPERATUR_WERT": 103.5, "STAT_KUEHLMITTELTEMPERATUR_EINH": "°C"}]}
+            if "ITOEL" in args_u:
+                return {"ok": True, "sets": [{"STAT_OELTEMPERATUR_WERT": 101.25, "STAT_OELTEMPERATUR_EINH": "°C"}]}
+            return {"ok": True, "sets": [{"STAT_U_BATT_WERT": 14.845, "STAT_U_BATT_EINH": "V"}]}
+
+    holder: list[_FakeOwnedClient] = []
+
+    def _make_fake(c):
+        inst = _FakeOwnedClient(c)
+        holder.append(inst)
+        return inst
+
+    monkeypatch.setattr(ui_mod, "IstaDotNetClient", _make_fake)
+    app = ui_mod.create_ui_app(cfg_u, arbiter=arb, event_bus=eb)
+    client = TestClient(app)
+
+    # 2. First poll auto-discovers 169.254.3.10 + VIN and records RPM, speed & voltage in vehicle context
+    r1 = client.post("/api/live/sample", json={"preset": "cockpit_sport_gauges"})
+    assert r1.status_code == 200 and r1.json()["ok"] is True, r1.text
+    d1 = r1.json()
+    assert d1["enet_ip"] == "169.254.3.10"
+    assert d1["scalars"]["vehicle_speed"]["value"] == 40.0
+    assert d1["scalars"]["boost_actual"]["value"] == 1171.4
+    lv = arb.last_vehicle()
+    assert lv.get("vin") == "WBXHT3C30G5E48324"
+    assert lv.get("target_ip") == "169.254.3.10"
+    assert lv.get("rpm") == 1515.0
+    assert lv.get("vehicle_speed_kmh") == 40.0
+    assert lv.get("voltage_v") == 14.845
+    assert sum(1 for c in calls if c["cmd"] == "enet_discover") == 1
+
+    # 3. Second poll reuses cached ENET IP (no redundant enet_discover broadcast)
+    r2 = client.post("/api/live/sample", json={"preset": "cockpit_sport_gauges"})
+    assert r2.status_code == 200 and r2.json()["ok"] is True
+    assert sum(1 for c in calls if c["cmd"] == "enet_discover") == 1
+
+    # 4. Clean read-only apiBreak timeout (process_left_running=False) MUST NOT latch unresolved_operation!
+    holder[0].mode = "ro_clean_break"
+    r3 = client.post("/api/live/sample", json={"items": [{"label": "rpm", "sgbd": "g_motor", "job": "STATUS_LESEN", "args": "ARG;INMOT"}]})
+    assert r3.status_code == 200 and r3.json()["ok"] is False
+    assert r3.json().get("bus_latched_unresolved") is not True
+    assert not (arb.status().get("unresolved_operation") or {}).get("active")
+
+
+
 
 
 
