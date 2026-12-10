@@ -38,7 +38,7 @@ jobs:
     # To move this onto a self-hosted builder, set the repository variable UI_CI_RUNNER to a JSON
     # array of labels, e.g. ["self-hosted","fucina"]. That requires a runner group for this repo to
     # exist first; until then the hosted runner is used.
-    runs-on: ${{ fromJSON(vars.UI_CI_RUNNER || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON(vars.UI_CI_RUNNER || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -59,7 +59,7 @@ jobs:
 
   browser:
     needs: invariants
-    runs-on: ${{ fromJSON(vars.UI_CI_RUNNER || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON(vars.UI_CI_RUNNER || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@v4
 
