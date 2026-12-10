@@ -1,0 +1,109 @@
+name: UI localization
+
+# Guards the cockpit's PL/EN localization (issues #3-#7).
+#
+# Two suites, both of which run on Linux:
+#   * tests/test_i18n.py      - structural invariants (dictionary parity, narrator _pl/_en parity,
+#                               no untagged Polish in index.html / app.js). Fast, no browser.
+#   * tests/e2e (playwright-go) - drives the real UI server in Chromium and asserts no Polish text,
+#                               attribute or <option> survives in EN mode across every view.
+#
+# The project's main Python suite (tests/test_bridge.py, tests/test_invariant_matrix.py) is NOT run
+# here. Today it cannot even be collected off Windows: it imports bmw_ai_bridge.server, which imports
+# doctor.py, which does `import winreg` at module scope (#11, fixed separately). Even with that
+# guarded, 33 of its 79 tests still need a Windows host or a built worker artifact -- they want
+# `tasklist`, a C:\Windows\System32 path, BmwIstaBridge.exe, or a local install's config/bridge.toml.
+# Adding them here is a deliberate follow-up: it needs those marked or given a Windows runner first,
+# otherwise this workflow goes permanently red. The suites below need none of that.
+
+on:
+  push:
+    paths:
+      - "src/bmw_ai_bridge/ui_static/**"
+      - "src/bmw_ai_bridge/ui_server.py"
+      - "src/bmw_ai_bridge/ui_events.py"
+      - "src/bmw_ai_bridge/config.py"
+      - "config/bridge.example.toml"
+      - "src/bmw_ai_bridge/default_bridge.toml"
+      - "tests/test_i18n.py"
+      - "tests/test_config_validation.py"
+      - "tests/e2e/**"
+      - ".github/workflows/ui-localization.yml"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # Cheap gate: if the structural invariants fail there is no point spending a browser run.
+  invariants:
+    # To move this onto a self-hosted builder, set the repository variable UI_CI_RUNNER to a JSON
+    # array of labels, e.g. ["self-hosted","fucina"]. That requires a runner group for this repo to
+    # exist first; until then the hosted runner is used.
+    runs-on: ${{ fromJSON(vars.UI_CI_RUNNER || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pytest starlette uvicorn
+
+      - name: Localization invariants
+        run: python -m pytest tests/test_i18n.py -v
+
+      - name: Config validation invariants
+        run: python -m pytest tests/test_config_validation.py -v
+
+  browser:
+    needs: invariants
+    runs-on: ${{ fromJSON(vars.UI_CI_RUNNER || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: tests/e2e/go.sum
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . starlette uvicorn
+
+      - name: Assemble the Playwright driver and install Chromium
+        # playwright-go's own `playwright install` fetches the driver bundle from
+        # playwright.azureedge.net, which Microsoft retired — every mirror answers 404/400. The Go
+        # bindings only need `node` plus `package/cli.js` under PLAYWRIGHT_DRIVER_PATH (see run.go
+        # getNodeExecutable / getDriverCliJs), and the playwright-core npm tarball is exactly that
+        # tree. Keep PLAYWRIGHT_CLI_VERSION in step with the playwright-go pin in tests/e2e/go.mod
+        # and with tests/e2e/ci/Containerfile.
+        env:
+          PLAYWRIGHT_CLI_VERSION: 1.52.0
+        run: |
+          set -eux
+          mkdir -p "$HOME/.playwright-go-driver"
+          npm pack "playwright-core@${PLAYWRIGHT_CLI_VERSION}"
+          tar -xzf "playwright-core-${PLAYWRIGHT_CLI_VERSION}.tgz" -C "$HOME/.playwright-go-driver"
+          test -f "$HOME/.playwright-go-driver/package/cli.js"
+          ln -sf "$(command -v node)" "$HOME/.playwright-go-driver/node"
+          node "$HOME/.playwright-go-driver/package/cli.js" install --with-deps chromium
+          echo "PLAYWRIGHT_DRIVER_PATH=$HOME/.playwright-go-driver" >> "$GITHUB_ENV"
+
+      - name: go vet
+        working-directory: tests/e2e
+        run: go vet ./...
+
+      - name: Browser localization suite
+        working-directory: tests/e2e
+        env:
+          BMW_UI_E2E_PYTHON: python
+        # -count=1 disables the test result cache: these assert against static assets the Go build
+        # graph does not know about, so a cached PASS would be meaningless after a UI-only change.
+        run: go test ./... -v -count=1 -timeout 20m

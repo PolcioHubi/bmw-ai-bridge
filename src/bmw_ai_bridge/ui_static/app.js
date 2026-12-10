@@ -18,7 +18,8 @@
 
   function fmtTime(ts) {
     if (!ts) return "";
-    return new Date(Number(ts) * 1000).toLocaleTimeString("pl-PL", { hour12: false });
+    // #7: locale must follow the operator's selection; en-GB keeps the 24h clock used in diagnostics.
+    return new Date(Number(ts) * 1000).toLocaleTimeString(state.lang === "en" ? "en-GB" : "pl-PL", { hour12: false });
   }
 
   function fmtBytes(n) {
@@ -64,26 +65,16 @@
     return state.lang === "en" ? en : pl;
   }
 
-  function localizeNarration(plText, toolName) {
-    if (state.lang !== "en") return cleanUiCopy(plText || "");
-    const raw = cleanUiCopy(plText || "");
-    const map = [
-      ["Obliczanie różnic planu kodowania (VO/FA vs aktualne NCD)", "Computing coding plan diff (VO/FA vs current NCD)"],
-      ["Dekodowanie i przeszukiwanie CAFD przez OpenCAFDMap", "Decoding & searching CAFD via OpenCAFDMap"],
-      ["Analiza bazy PSdZ KIS / I-Level / SWE", "Inspecting PSdZ KIS / I-Level / SWE database"],
-      ["Analiza offline plików E-Sys.", "Offline E-Sys file analysis."],
-      ["Rozwiązywanie skróconych nazw ('.') i mapowanie opcji FDL offline.", "Resolving trimmed names ('.') and mapping FDL options offline."],
-      ["Gotowy. Oczekiwanie na polecenie MCP.", "Ready. Waiting for MCP command."],
-      ["Nasłuch strumienia MCP w trybie pasywnym.", "Passive MCP event stream monitor."],
-    ];
-    let out = raw;
-    for (const [p, e] of map) {
-      if (out.includes(p)) out = out.replace(p, e);
-    }
-    if (out === raw && /[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]/.test(out) && toolName) {
-      return `MCP tool: ${toolName}`;
-    }
-    return out;
+  /* #3: the server now emits a full English arm for every narration string, so the cockpit simply picks
+     the matching field. The previous implementation string-matched Polish against a 7-entry table and
+     discarded the narration as `MCP tool: <name>` whenever it missed (~88% of calls). `enText` may be
+     absent when reading a state file written by an older bridge build; fall back to the Polish arm then,
+     which is still strictly better than dropping the narration. */
+  function pickNarration(plText, enText) {
+    const pl = cleanUiCopy(plText || "");
+    if (state.lang !== "en") return pl;
+    const en = cleanUiCopy(enText || "");
+    return en || pl;
   }
 
   function renderPeaks() {
@@ -94,6 +85,13 @@
     $("#pk-oil").textContent = state.peaks.oil != null ? `${Math.round(state.peaks.oil)} °C` : na;
     $("#pk-volt").textContent = state.peaks.minVolt != null ? `${state.peaks.minVolt.toFixed(2)} V` : na;
     $("#pk-0100").textContent = state.peaks.zero100 != null ? `${state.peaks.zero100.toFixed(2)} s` : na;
+  }
+
+  // #6: single writer for the sample-count badge, so applyUiLang() can repaint it from state rather
+  // than waiting for the next sample — which never arrives once polling stops or in Observer mode.
+  function renderSampleMeta() {
+    const n = state.samples.length;
+    $("#gauge-sample-meta").textContent = L(`${n} próbek`, `${n} samples`);
   }
 
   function resetPeaks() {
@@ -110,8 +108,16 @@
     mode: "observer",
     latest: null,
     lastAutoFollowKey: "",
+    lastAutoFollowPayload: null,
     esysLoaded: false,
     esysData: null,
+    // #6: caches that let applyUiLang() repaint already-rendered panels without a refetch
+    presets: null,
+    istaLast: null,
+    dictFilter: "",
+    esysFileLast: null,
+    lastEdiabasScalars: null,
+    lastRawReadingRows: null,
 
     pollingTimer: null,
     pollingActive: false,
@@ -208,9 +214,9 @@
     stage.innerHTML = "";
     const img = document.createElement("img");
     img.src = url;
-    img.alt = caption || "Ilustracja ISTA+";
+    img.alt = caption || L("Ilustracja ISTA+", "ISTA+ illustration");
     stage.appendChild(img);
-    $("#media-dialog-cap").textContent = caption || "Podgląd grafiki ISTA+";
+    $("#media-dialog-cap").textContent = caption || L("Podgląd grafiki ISTA+", "ISTA+ image preview");
     mediaDialog.showModal();
   }
   function closeMediaDialog() {
@@ -291,12 +297,15 @@
       };
       $("#shield-text").textContent = `${labels[shState] || shState}${rem}`;
     }
-    sp.title = shield.reason_pl || "";
+    sp.title = L(shield.reason_pl || "", shield.reason_en || shield.reason_pl || "");
 
     // AI-Priority Yield banner
     if (state.pollingActive && !shield.live_polling_allowed) {
       state.pollingYielded = true;
-      $("#yield-banner-text").textContent = L(shield.reason_pl || "Odczyt live wstrzymany. AI przejęło magistralę.", "Live read paused. AI acquired the vehicle bus.");
+      $("#yield-banner-text").textContent = pickNarration(
+        shield.reason_pl || "Odczyt live wstrzymany. AI przejęło magistralę.",
+        shield.reason_en || "Live read paused. AI acquired the vehicle bus.",
+      );
       $("#yield-banner").classList.remove("hidden");
     } else if (state.pollingActive && shield.live_polling_allowed && state.pollingYielded) {
       state.pollingYielded = false;
@@ -310,8 +319,14 @@
     strip.classList.toggle("is-active", Boolean(ai.ai_active));
     strip.classList.toggle("is-danger", ai.severity === "danger" || shState === "UNRESOLVED_LATCH");
     $("#ai-phase").textContent = ai.current_phase || "IDLE";
-    $("#ai-narration").textContent = localizeNarration(ai.narration_pl || "Gotowy. Oczekiwanie na polecenie MCP.", ai.current_tool);
-    $("#ai-detail").textContent = localizeNarration(ai.detail_pl || "Nasłuch strumienia MCP w trybie pasywnym.", "");
+    $("#ai-narration").textContent = pickNarration(
+      ai.narration_pl || "Gotowy. Oczekiwanie na polecenie MCP.",
+      ai.narration_en || "Ready. Waiting for MCP command.",
+    );
+    $("#ai-detail").textContent = pickNarration(
+      ai.detail_pl || "Nasłuch strumienia MCP w trybie pasywnym.",
+      ai.detail_en || "Passive MCP event stream monitor.",
+    );
     $("#ai-tool").textContent = ai.current_tool || L("brak narzędzia", "no tool");
     const badge = $("#ai-badge");
     badge.textContent = ai.badge || L("Czuwanie", "Standby");
@@ -348,6 +363,10 @@
       const afKey = `${ai.last_auto_follow.ts}:${ai.last_auto_follow.type}:${ai.last_auto_follow.doc_id || ai.last_auto_follow.stream_id || ai.last_auto_follow.query || ai.last_auto_follow.fault_hex || ""}`;
       if (afKey !== state.lastAutoFollowKey) {
         state.lastAutoFollowKey = afKey;
+        // #6: remember the payload so a language switch can repaint the pane. The guard above exists
+        // to stop every /api/state poll from refetching the spotlight's document, but it also meant
+        // applyStateSnapshot() skipped the pane entirely when called from applyUiLang().
+        state.lastAutoFollowPayload = ai.last_auto_follow;
         renderAutoFollow(ai.last_auto_follow);
       }
     }
@@ -408,7 +427,7 @@
       }
       const shortQuery = String(ec.name || "").split("/")[0].trim();
       return `
-        <button class="${cls}" type="button" data-ecu-query="${esc(shortQuery)}" title="${esc(ec.role)} (${esc(ec.grp)}). Kliknij, aby wyszukać schematy w ISTA+.">
+        <button class="${cls}" type="button" data-ecu-query="${esc(shortQuery)}" title="${esc(ec.role)} (${esc(ec.grp)}). ${esc(L("Kliknij, aby wyszukać schematy w ISTA+.", "Click to search ISTA+ for diagrams."))}">
           <span class="ecu-row-top">
             <span class="ecu-name">${esc(ec.name)}</span>
             <span class="ecu-hex mono">${esc(ec.diag_hex)}</span>
@@ -450,8 +469,8 @@
             <span class="tag tag-${esc(sev)}">${esc(ev.badge || ev.phase || "MCP")}</span>
             <span class="mono" style="font-size:11.5px;color:var(--fg-muted);">${esc(fmtTime(ev.ts))}${dur ? ` (${esc(dur)})` : ""}</span>
           </div>
-          <div class="stream-title">${esc(localizeNarration(ev.title_pl || ev.tool, ev.tool))}</div>
-          ${ev.detail_pl ? `<div class="stream-detail">${esc(localizeNarration(ev.detail_pl, ev.tool))}</div>` : ""}
+          <div class="stream-title">${esc(pickNarration(ev.title_pl || ev.tool, ev.title_en || ev.tool))}</div>
+          ${ev.detail_pl ? `<div class="stream-detail">${esc(pickNarration(ev.detail_pl, ev.detail_en))}</div>` : ""}
           <div class="stream-meta mono">
             <span>${esc(ev.tool || "")}</span>
             ${ev.target_ecu ? `<span>ECU ${esc(ev.target_ecu)}</span>` : ""}
@@ -465,28 +484,28 @@
   async function renderAutoFollow(af) {
     const myGen = (state.autoFollowGen = (state.autoFollowGen || 0) + 1);
     const body = $("#spotlight-body");
-    $("#spotlight-type").textContent = af.title || af.type || "Kontekst";
+    $("#spotlight-type").textContent = (state.lang === "en" ? (af.title_en || af.title) : af.title) || af.type || L("Kontekst", "Context");
 
     if (af.type === "fault" && af.fault_hex) {
-      body.innerHTML = `<div class="empty-box"><p>Wczytywanie opisu błędu ${esc(af.fault_hex)}...</p></div>`;
+      body.innerHTML = `<div class="empty-box"><p>${esc(L(`Wczytywanie opisu błędu ${af.fault_hex}...`, `Loading fault description ${af.fault_hex}...`))}</p></div>`;
       const data = await fetchJson(`/api/ista/fault/${encodeURIComponent(af.fault_hex)}`);
       if (myGen !== state.autoFollowGen) return;
       body.innerHTML = buildFaultHtml(data, true);
       wireDocOpenClicks(body);
     } else if (af.type === "document" && af.doc_id) {
-      body.innerHTML = `<div class="empty-box"><p>Wczytywanie dokumentu ${esc(af.doc_id)}...</p></div>`;
+      body.innerHTML = `<div class="empty-box"><p>${esc(L(`Wczytywanie dokumentu ${af.doc_id}...`, `Loading document ${af.doc_id}...`))}</p></div>`;
       const data = await fetchJson(`/api/ista/document/${encodeURIComponent(af.doc_id)}`);
       if (myGen !== state.autoFollowGen) return;
       body.innerHTML = buildDocumentHtml(data);
       wireMediaClicks(body);
     } else if (af.type === "wiring" && af.doc_id) {
-      body.innerHTML = `<div class="empty-box"><p>Wczytywanie schematu ${esc(af.doc_id)}...</p></div>`;
+      body.innerHTML = `<div class="empty-box"><p>${esc(L(`Wczytywanie schematu ${af.doc_id}...`, `Loading diagram ${af.doc_id}...`))}</p></div>`;
       const data = await fetchJson(`/api/ista/wiring/${encodeURIComponent(af.doc_id)}`);
       if (myGen !== state.autoFollowGen) return;
       if (data.svg_url) {
         body.innerHTML = `
           <div style="margin-bottom:10px;">
-            <button class="btn btn-sm btn-primary" id="btn-af-wiring" type="button">Otwórz schemat z powiększeniem w ISTA+</button>
+            <button class="btn btn-sm btn-primary" id="btn-af-wiring" type="button">${esc(L("Otwórz schemat z powiększeniem w ISTA+", "Open the diagram zoomed in ISTA+"))}</button>
           </div>
           <div class="media-item" data-media-url="${esc(data.svg_url)}" data-media-cap="${esc(af.title)}">
             <img src="${esc(data.svg_url)}" alt="${esc(af.title)}" style="height:260px;" />
@@ -498,7 +517,7 @@
           openIstaWiring(af.doc_id);
         });
       } else {
-        body.innerHTML = `<div class="empty-box"><p>Schemat ${esc(af.doc_id)} nie zawiera grafiki SVG.</p></div>`;
+        body.innerHTML = `<div class="empty-box"><p>${esc(L(`Schemat ${af.doc_id} nie zawiera grafiki SVG.`, `Diagram ${af.doc_id} has no SVG graphic.`))}</p></div>`;
       }
     } else if (af.type === "wiring") {
       if (af.media_filename || af.stream_id) {
@@ -511,7 +530,7 @@
         `;
         wireMediaClicks(body);
       } else if (af.query) {
-        body.innerHTML = `<div class="empty-box"><p>Wyszukiwanie schematów SSP dla „${esc(af.query)}”...</p></div>`;
+        body.innerHTML = `<div class="empty-box"><p>${esc(L(`Wyszukiwanie schematów SSP dla „${af.query}”...`, `Searching SSP diagrams for “${af.query}”...`))}</p></div>`;
         const data = await fetchJson(`/api/ista/search?info_type=SSP&q=${encodeURIComponent(af.query)}&limit=8`);
         if (myGen !== state.autoFollowGen) return;
         const hits = data.results || [];
@@ -520,15 +539,15 @@
             <div class="doc-card">
               <div class="doc-title">${esc(h.title || h.doc_id)}</div>
               <div class="doc-meta"><span class="badge">${esc(h.doc_type || "SSP")}</span><span class="mono">${esc(h.doc_id || "")}</span></div>
-              <button class="btn btn-sm" data-open-doc="${esc(h.doc_id || "")}" data-open-kind="wiring" data-source-db="${esc(h.source_db || "")}" type="button">Otwórz w ISTA+</button>
+              <button class="btn btn-sm" data-open-doc="${esc(h.doc_id || "")}" data-open-kind="wiring" data-source-db="${esc(h.source_db || "")}" type="button">${esc(L("Otwórz w ISTA+", "Open in ISTA+"))}</button>
             </div>
           `).join("");
           wireDocOpenClicks(body);
         } else {
-          body.innerHTML = `<div class="empty-box"><p>Brak schematów SSP pasujących do „${esc(af.query)}”.</p></div>`;
+          body.innerHTML = `<div class="empty-box"><p>${esc(L(`Brak schematów SSP pasujących do „${af.query}”.`, `No SSP diagrams match “${af.query}”.`))}</p></div>`;
         }
       } else {
-        body.innerHTML = `<div class="empty-box"><p>Oczekiwanie na szczegóły schematu elektrycznego SSP...</p></div>`;
+        body.innerHTML = `<div class="empty-box"><p>${esc(L("Oczekiwanie na szczegóły schematu elektrycznego SSP...", "Waiting for SSP wiring diagram details..."))}</p></div>`;
       }
     } else if (af.type === "health_report") {
       const s = af.summary || {};
@@ -543,15 +562,15 @@
       }).join("");
       body.innerHTML = `
         <div class="summary-bar" style="margin-bottom:10px;">
-          <div class="sum-item"><span>Błędy DTC</span><strong class="mono">${esc(s.dtc_count ?? 0)}</strong></div>
-          <div class="sum-item"><span>Sterowniki</span><strong class="mono">${esc(s.ecus_scanned ?? 0)}</strong></div>
-          <div class="sum-item"><span>Napięcie KL30</span><strong class="mono">${s.voltage_v != null ? `${Number(s.voltage_v).toFixed(2)} V` : "brak"}</strong></div>
+          <div class="sum-item"><span>${esc(L("Błędy DTC", "DTC faults"))}</span><strong class="mono">${esc(s.dtc_count ?? 0)}</strong></div>
+          <div class="sum-item"><span>${esc(L("Sterowniki", "Control units"))}</span><strong class="mono">${esc(s.ecus_scanned ?? 0)}</strong></div>
+          <div class="sum-item"><span>${esc(L("Napięcie KL30", "KL30 voltage"))}</span><strong class="mono">${s.voltage_v != null ? `${Number(s.voltage_v).toFixed(2)} V` : esc(L("brak", "N/A"))}</strong></div>
         </div>
         ${dtcRows
-          ? `<table class="grid-table"><thead><tr><th>Kod</th><th>ECU</th><th>Opis</th><th>Akcja</th></tr></thead><tbody>${dtcRows}</tbody></table>`
+          ? `<table class="grid-table"><thead><tr><th>${esc(L("Kod", "Code"))}</th><th>ECU</th><th>${esc(L("Opis", "Description"))}</th><th>${esc(L("Akcja", "Action"))}</th></tr></thead><tbody>${dtcRows}</tbody></table>`
           : (Number(s.dtc_count || 0) > 0
-            ? `<div class="empty-box"><p>Wykryto ${esc(s.dtc_count)} błędów DTC (szczegóły w pełnym raporcie).</p></div>`
-            : `<div class="empty-box"><p>Nie wykryto błędów DTC.</p></div>`)}
+            ? `<div class="empty-box"><p>${esc(L(`Wykryto ${s.dtc_count} błędów DTC (szczegóły w pełnym raporcie).`, `${s.dtc_count} DTC faults detected (details in the full report).`))}</p></div>`
+            : `<div class="empty-box"><p>${esc(L("Nie wykryto błędów DTC.", "No DTC faults detected."))}</p></div>`)}
       `;
       body.querySelectorAll("[data-open-fault]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -571,8 +590,8 @@
         </tr>
       `).join("");
       body.innerHTML = rows
-        ? `<table class="grid-table"><thead><tr><th>Grupa</th><th>Parametr</th><th>Przed</th><th>Po</th></tr></thead><tbody>${rows}</tbody></table>`
-        : `<div class="empty-box"><p>Liczba wykrytych różnic: ${esc(af.diff_count ?? 0)}.</p></div>`;
+        ? `<table class="grid-table"><thead><tr><th>${esc(L("Grupa", "Group"))}</th><th>${esc(L("Parametr", "Parameter"))}</th><th>${esc(L("Przed", "Before"))}</th><th>${esc(L("Po", "After"))}</th></tr></thead><tbody>${rows}</tbody></table>`
+        : `<div class="empty-box"><p>${esc(L(`Liczba wykrytych różnic: ${af.diff_count ?? 0}.`, `Differences detected: ${af.diff_count ?? 0}.`))}</p></div>`;
     }
   }
 
@@ -585,29 +604,34 @@
     const badge = $("#arb-state-badge");
     const shState = shield.shield_state || "CLEAR";
     if (unres.active || shState === "UNRESOLVED_LATCH") {
-      badge.textContent = "Blokada UNKNOWN";
+      badge.textContent = L("Blokada UNKNOWN", "UNKNOWN latch");
       badge.className = "tag tag-danger";
     } else if (shState === "EXTERNAL_BMW_TOOL") {
-      badge.textContent = "Zewnętrzne narzędzie BMW";
+      badge.textContent = L("Zewnętrzne narzędzie BMW", "External BMW tool");
       badge.className = "tag tag-warn";
     } else if (arb.locked || holder || esysOpen || shState !== "CLEAR") {
       const shLabel = holder || (esysOpen ? "esys_server" : shState);
-      badge.textContent = `Zajęta (${shLabel})`;
+      badge.textContent = L(`Zajęta (${shLabel})`, `Busy (${shLabel})`);
       badge.className = "tag tag-warn";
     } else {
-      badge.textContent = "Wolna";
+      badge.textContent = L("Wolna", "Free");
       badge.className = "tag tag-ok";
     }
 
     const extProcs = Array.isArray(arb.external_bmw_processes) ? arb.external_bmw_processes : [];
     const extState = arb.external_bus_state?.state || "clear";
     const arbRows = [
-      ["Tarcza priorytetu AI", shield.shield_state || "CLEAR"],
-      ["Posiadacz magistrali", holder || "brak (wolna)"],
-      ["Sesja E-Sys Server", esysOpen ? "Aktywna" : "Zamknięta"],
-      ["Zewnętrzne procesy BMW", extProcs.length ? extProcs.join(", ") : extState],
-      ["Blokada unresolved", unres.active ? `Aktywna (${unres.operation || "nieznana"})` : "Brak"],
-      ["Tryb serwera UI", "Zero-Write (brak endpointów zapisu)"],
+      [L("Tarcza priorytetu AI", "AI priority shield"), shield.shield_state || "CLEAR"],
+      [L("Posiadacz magistrali", "Bus holder"), holder || L("brak (wolna)", "none (free)")],
+      [L("Sesja E-Sys Server", "E-Sys Server session"), esysOpen ? L("Aktywna", "Open") : L("Zamknięta", "Closed")],
+      [L("Zewnętrzne procesy BMW", "External BMW processes"), extProcs.length ? extProcs.join(", ") : extState],
+      [
+        L("Blokada unresolved", "Unresolved latch"),
+        unres.active
+          ? L(`Aktywna (${unres.operation || "nieznana"})`, `Active (${unres.operation || "unknown"})`)
+          : L("Brak", "None"),
+      ],
+      [L("Tryb serwera UI", "UI server mode"), L("Zero-Write (brak endpointów zapisu)", "Zero-Write (no write endpoints)")],
     ];
     $("#arbiter-details").innerHTML = renderKvTable(arbRows);
 
@@ -618,21 +642,27 @@
           ? L(`Aktywna (${(scfg.protected_dme_addresses || []).join(", ")})`, `Active (${(scfg.protected_dme_addresses || []).join(", ")})`)
           : L("Wyłączona — pełny dostęp", "Disabled — full access"),
       ],
-      ["Minimalne napięcie (kodowanie)", `${scfg.min_voltage_coding_v ?? 12.2} V`],
-      ["Minimalne napięcie (flash)", `${scfg.min_voltage_flash_v ?? 13.2} V`],
-      ["Wymagany Golden Backup", scfg.require_golden_backup ? "Tak" : "Nie"],
-      ["Wymagana świeża telemetria", scfg.require_measured_telemetry_for_live_writes ? "Tak (RPM=0, 0 km/h)" : "Nie"],
-      ["Mutujący TestAutomation", scfg.allow_mutating_test_automation ? "Dozwolony" : "Zablokowany"],
+      [L("Minimalne napięcie (kodowanie)", "Minimum voltage (coding)"), `${scfg.min_voltage_coding_v ?? 12.2} V`],
+      [L("Minimalne napięcie (flash)", "Minimum voltage (flash)"), `${scfg.min_voltage_flash_v ?? 13.2} V`],
+      [L("Wymagany Golden Backup", "Golden Backup required"), scfg.require_golden_backup ? L("Tak", "Yes") : L("Nie", "No")],
+      [
+        L("Wymagana świeża telemetria", "Fresh telemetry required"),
+        scfg.require_measured_telemetry_for_live_writes ? L("Tak (RPM=0, 0 km/h)", "Yes (RPM=0, 0 km/h)") : L("Nie", "No"),
+      ],
+      [
+        L("Mutujący TestAutomation", "Mutating TestAutomation"),
+        scfg.allow_mutating_test_automation ? L("Dozwolony", "Allowed") : L("Zablokowany", "Blocked"),
+      ],
     ];
     $("#safety-details").innerHTML = renderKvTable(safRows);
 
-    $("#audit-count").textContent = `${auditTail.length} wpisów`;
+    $("#audit-count").textContent = L(`${auditTail.length} wpisów`, `${auditTail.length} entries`);
     if (!auditTail.length) {
-      $("#audit-log-table").innerHTML = `<div class="empty-box"><p>Brak wpisów w dzienniku audytu.</p></div>`;
+      $("#audit-log-table").innerHTML = `<div class="empty-box"><p>${esc(L("Brak wpisów w dzienniku audytu.", "No entries in the audit log."))}</p></div>`;
     } else {
       $("#audit-log-table").innerHTML = `
         <table class="grid-table">
-          <thead><tr><th>Czas</th><th>Zdarzenie</th><th>Faza</th><th>VIN</th><th>Szczegóły</th></tr></thead>
+          <thead><tr><th>${esc(L("Czas", "Time"))}</th><th>${esc(L("Zdarzenie", "Event"))}</th><th>${esc(L("Faza", "Phase"))}</th><th>VIN</th><th>${esc(L("Szczegóły", "Details"))}</th></tr></thead>
           <tbody>
             ${auditTail.map((r) => {
               const p = (r && typeof r.payload === "object" && r.payload) ? r.payload : {};
@@ -659,13 +689,13 @@
   // ------------------------------------------------------------------------
   function buildFaultHtml(data, compact = false) {
     if (!data || !data.ok) {
-      return `<div class="empty-box"><p>Brak wyników w lokalnej bazie ISTA+: ${esc(data?.error || "nie znaleziono")}.</p></div>`;
+      return `<div class="empty-box"><p>${esc(L(`Brak wyników w lokalnej bazie ISTA+: ${data?.error || "nie znaleziono"}.`, `No results in the local ISTA+ database: ${data?.error || "not found"}.`))}</p></div>`;
     }
     const faults = data.fault_matches || data.faults || [];
     const docs = data.related_documents || data.documents || data.results || [];
     let html = "";
     if (faults.length) {
-      html += `<h3>Opisy błędu (${faults.length})</h3>`;
+      html += `<h3>${esc(L(`Opisy błędu (${faults.length})`, `Fault descriptions (${faults.length})`))}</h3>`;
       html += faults.slice(0, compact ? 5 : 20).map((f) => `
         <div class="list-row" style="cursor:default;">
           <div class="list-row-title mono">${esc(f.fault_code_hex || f.code || data.fault_hex || "")} ${esc(f.title || f.description || "")}</div>
@@ -675,18 +705,18 @@
       `).join("");
     }
     if (docs.length) {
-      html += `<h3>Powiązane dokumenty i procedury (${docs.length})</h3>`;
+      html += `<h3>${esc(L(`Powiązane dokumenty i procedury (${docs.length})`, `Related documents and procedures (${docs.length})`))}</h3>`;
       html += docs.slice(0, compact ? 8 : 30).map((d) => renderIstaDocRow(d, false, 170)).join("");
     }
     if (!html) {
-      html = `<div class="empty-box"><p>Brak bezpośrednich dokumentów dla kodu ${esc(data.fault_hex || "")} (dec ${esc(data.fault_decimal ?? "")}). Wyszukaj opis usterki w trybie Instrukcje i procedury.</p></div>`;
+      html = `<div class="empty-box"><p>${esc(L(`Brak bezpośrednich dokumentów dla kodu ${data.fault_hex || ""} (dec ${data.fault_decimal ?? ""}). Wyszukaj opis usterki w trybie Instrukcje i procedury.`, `No direct documents for code ${data.fault_hex || ""} (dec ${data.fault_decimal ?? ""}). Search for the fault description in Manuals & Procedures mode.`))}</p></div>`;
     }
     return html;
   }
 
   function buildDocumentHtml(data) {
     if (!data || !data.ok) {
-      return `<div class="empty-box"><p>Nie udało się otworzyć dokumentu: ${esc(data?.error || "błąd odczytu")}.</p></div>`;
+      return `<div class="empty-box"><p>${esc(L(`Nie udało się otworzyć dokumentu: ${data?.error || "błąd odczytu"}.`, `Could not open the document: ${data?.error || "read error"}.`))}</p></div>`;
     }
     const media = (data.exported_media || []).filter((m) => m.url);
     if (!media.length && data.exported_url) {
@@ -701,12 +731,12 @@
 
     const mediaHtml = media.length
       ? `
-        <h3>Ilustracje krok po kroku (${media.length}). Kliknij, aby powiększyć.</h3>
+        <h3>${esc(L(`Ilustracje krok po kroku (${media.length}). Kliknij, aby powiększyć.`, `Step-by-step illustrations (${media.length}). Click to enlarge.`))}</h3>
         <div class="media-grid">
           ${media.map((m, idx) => `
-            <button class="media-item" type="button" data-media-url="${esc(m.url)}" data-media-cap="${esc(data.title || data.doc_id)} (Ilustracja ${idx + 1})">
-              <img src="${esc(m.url)}" alt="Ilustracja ${idx + 1}" />
-              <span class="media-label">Ilustracja ${idx + 1}</span>
+            <button class="media-item" type="button" data-media-url="${esc(m.url)}" data-media-cap="${esc(data.title || data.doc_id)} (${esc(L(`Ilustracja ${idx + 1}`, `Illustration ${idx + 1}`))})">
+              <img src="${esc(m.url)}" alt="${esc(L(`Ilustracja ${idx + 1}`, `Illustration ${idx + 1}`))}" />
+              <span class="media-label">${esc(L(`Ilustracja ${idx + 1}`, `Illustration ${idx + 1}`))}</span>
             </button>
           `).join("")}
         </div>
@@ -717,20 +747,20 @@
     return `
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">${meta}</div>
       ${mediaHtml}
-      <h3>Treść procedury</h3>
-      <div class="prose-doc">${esc(bodyText || "Dokument nie zawiera warstwy tekstowej. Zobacz ilustracje powyżej.")}</div>
+      <h3>${esc(L("Treść procedury", "Procedure text"))}</h3>
+      <div class="prose-doc">${esc(bodyText || L("Dokument nie zawiera warstwy tekstowej. Zobacz ilustracje powyżej.", "This document has no text layer. See the illustrations above."))}</div>
     `;
   }
 
   async function openIstaDocument(docId, sourceDb = "") {
     const gen = (state.istaViewGen = (state.istaViewGen || 0) + 1);
     $("#svg-controls").classList.add("hidden");
-    $("#ista-doc-title").textContent = `Wczytywanie ${docId}...`;
-    $("#ista-viewer-body").innerHTML = `<div class="empty-box"><p>Pobieranie dokumentu i eksportowanie ilustracji z ISTA+ SQLite...</p></div>`;
+    $("#ista-doc-title").textContent = L(`Wczytywanie ${docId}...`, `Loading ${docId}...`);
+    $("#ista-viewer-body").innerHTML = `<div class="empty-box"><p>${esc(L("Pobieranie dokumentu i eksportowanie ilustracji z ISTA+ SQLite...", "Fetching the document and exporting illustrations from ISTA+ SQLite..."))}</p></div>`;
     const qs = sourceDb ? `?source_db=${encodeURIComponent(sourceDb)}` : "";
     const data = await fetchJson(`/api/ista/document/${encodeURIComponent(docId)}${qs}`);
     if (gen !== state.istaViewGen) return;
-    $("#ista-doc-title").textContent = data.title || `Dokument ${docId}`;
+    $("#ista-doc-title").textContent = data.title || L(`Dokument ${docId}`, `Document ${docId}`);
     $("#ista-viewer-body").innerHTML = buildDocumentHtml(data);
     wireMediaClicks($("#ista-viewer-body"));
   }
@@ -771,12 +801,12 @@
 
   async function openIstaWiring(docId, sourceDb = "") {
     const gen = (state.istaViewGen = (state.istaViewGen || 0) + 1);
-    $("#ista-doc-title").textContent = `Wczytywanie schematu ${docId}...`;
-    $("#ista-viewer-body").innerHTML = `<div class="empty-box"><p>Eksportowanie schematu elektrycznego SSP...</p></div>`;
+    $("#ista-doc-title").textContent = L(`Wczytywanie schematu ${docId}...`, `Loading diagram ${docId}...`);
+    $("#ista-viewer-body").innerHTML = `<div class="empty-box"><p>${esc(L("Eksportowanie schematu elektrycznego SSP...", "Exporting the SSP wiring diagram..."))}</p></div>`;
     const qs = sourceDb ? `?source_db=${encodeURIComponent(sourceDb)}` : "";
     const data = await fetchJson(`/api/ista/wiring/${encodeURIComponent(docId)}${qs}`);
     if (gen !== state.istaViewGen) return;
-    $("#ista-doc-title").textContent = data.title || `Schemat ${docId}`;
+    $("#ista-doc-title").textContent = data.title || L(`Schemat ${docId}`, `Diagram ${docId}`);
     if (data.ok && data.svg_url) {
       $("#svg-controls").classList.remove("hidden");
       state.svgDragging = false;
@@ -793,18 +823,21 @@
       $("#ista-viewer-body").innerHTML = `
         <div class="svg-viewport" id="svg-viewport">
           <div class="svg-stage" id="svg-stage">
-            <img src="${esc(data.svg_url)}" alt="Schemat SSP ${esc(docId)}" draggable="false" />
+            <img src="${esc(data.svg_url)}" alt="${esc(L(`Schemat SSP ${docId}`, `SSP diagram ${docId}`))}" draggable="false" />
           </div>
         </div>
-        ${comps.length ? `<h3>Komponenty na schemacie</h3><div style="display:flex;gap:5px;flex-wrap:wrap;">${comps.map((c) => `<span class="tag tag-neutral mono">${esc(c)}</span>`).join("")}${hiddenComps > 0 ? `<span class="tag tag-warn mono">+${hiddenComps} więcej (łącznie ${allComps.length})</span>` : ""}</div>` : ""}
+        ${comps.length ? `<h3>${esc(L("Komponenty na schemacie", "Components in the diagram"))}</h3><div style="display:flex;gap:5px;flex-wrap:wrap;">${comps.map((c) => `<span class="tag tag-neutral mono">${esc(c)}</span>`).join("")}${hiddenComps > 0 ? `<span class="tag tag-warn mono">${esc(L(`+${hiddenComps} więcej (łącznie ${allComps.length})`, `+${hiddenComps} more (${allComps.length} total)`))}</span>` : ""}</div>` : ""}
       `;
       initSvgPanZoom();
     } else {
       $("#svg-controls").classList.add("hidden");
-      $("#ista-viewer-body").innerHTML = `<div class="empty-box"><p>Ten wpis nie zawiera warstwy graficznej SVG. ${esc(data.error || "")}</p></div>`;
+      $("#ista-viewer-body").innerHTML = `<div class="empty-box"><p>${esc(L("Ten wpis nie zawiera warstwy graficznej SVG.", "This entry has no SVG graphics layer."))} ${esc(data.error || "")}</p></div>`;
     }
   }
 
+  /* #6: split fetch from render so a language switch can repaint the ISTA+ panel from the cached
+     response (state.istaLast) instead of leaving the previous language on screen until the operator
+     re-submits the search. runIstaSearch() fetches and caches; renderIstaSearch() is pure. */
   async function runIstaSearch() {
     const mode = $("#ista-mode").value;
     const q = ($("#ista-query").value || "").trim();
@@ -812,18 +845,34 @@
     if (!q) return;
 
     const gen = (state.istaViewGen = (state.istaViewGen || 0) + 1);
+    $("#svg-controls").classList.add("hidden");
+    $("#ista-results-list").innerHTML = `<div class="empty-box"><p>${esc(L("Przeszukiwanie lokalnej bazy ISTA+...", "Searching the local ISTA+ database..."))}</p></div>`;
+
+    const url = mode === "vin"
+      ? `/api/ista/vin/${encodeURIComponent(q)}`
+      : mode === "fault"
+        ? `/api/ista/fault/${encodeURIComponent(q)}?model=${encodeURIComponent(model)}`
+        : mode === "torques"
+          ? `/api/ista/torques?q=${encodeURIComponent(q)}&model=${encodeURIComponent(model)}`
+          : `/api/ista/search?q=${encodeURIComponent(q)}&info_type=${encodeURIComponent(mode === "wiring" ? "SSP" : "")}&model=${encodeURIComponent(model)}&limit=30`;
+    const data = await fetchJson(url);
+    if (gen !== state.istaViewGen) return;
+    state.istaLast = { mode, q, model, data };
+    renderIstaSearch();
+  }
+
+  function renderIstaSearch() {
+    const cached = state.istaLast;
+    if (!cached) return;
+    const { mode, q, data } = cached;
     const listEl = $("#ista-results-list");
     const viewerEl = $("#ista-viewer-body");
-    $("#svg-controls").classList.add("hidden");
-    listEl.innerHTML = `<div class="empty-box"><p>Przeszukiwanie lokalnej bazy ISTA+...</p></div>`;
 
     if (mode === "vin") {
-      const data = await fetchJson(`/api/ista/vin/${encodeURIComponent(q)}`);
-      if (gen !== state.istaViewGen) return;
       const tci = data.type_code_info || {};
       $("#ista-results-count").textContent = data.ok ? "1" : "0";
       listEl.innerHTML = `<button class="list-row selected" type="button"><span class="list-row-title mono">${esc(q.toUpperCase())}</span><span class="list-row-sub">${esc(`${tci.chassis || ""} ${tci.model || data.manufacturer || ""}`.trim())}</span></button>`;
-      $("#ista-doc-title").textContent = `Dekoder VIN ${q.toUpperCase()}`;
+      $("#ista-doc-title").textContent = L(`Dekoder VIN ${q.toUpperCase()}`, `VIN decoder ${q.toUpperCase()}`);
       const flat = { ...data, ...tci };
       const rows = Object.entries(flat).filter(([k, v]) => k !== "ok" && v !== null && v !== "" && typeof v !== "object");
       viewerEl.innerHTML = renderKvTable(rows);
@@ -831,36 +880,32 @@
     }
 
     if (mode === "fault") {
-      const data = await fetchJson(`/api/ista/fault/${encodeURIComponent(q)}?model=${encodeURIComponent(model)}`);
-      if (gen !== state.istaViewGen) return;
       if (data.ok === false) {
         $("#ista-results-count").textContent = "0";
-        listEl.innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>Błąd wyszukiwania błędu DTC: ${esc(data.error || "nieznany błąd")}</p></div>`;
+        listEl.innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(L(`Błąd wyszukiwania błędu DTC: ${data.error || "nieznany błąd"}`, `DTC fault search failed: ${data.error || "unknown error"}`))}</p></div>`;
         return;
       }
       const docs = data.related_documents || data.documents || data.results || [];
       $("#ista-results-count").textContent = String(docs.length || (data.fault_matches || []).length);
       listEl.innerHTML = buildFaultHtml(data, false);
       wireDocOpenClicks(listEl);
-      $("#ista-doc-title").textContent = `Błąd DTC ${q.toUpperCase()}`;
+      $("#ista-doc-title").textContent = L(`Błąd DTC ${q.toUpperCase()}`, `DTC fault ${q.toUpperCase()}`);
       viewerEl.innerHTML = docs.length
-        ? `<div class="empty-box"><p>Znaleziono ${docs.length} dokumentów. Wybierz wpis po lewej, aby otworzyć instrukcję naprawy i ilustracje.</p></div>`
+        ? `<div class="empty-box"><p>${esc(L(`Znaleziono ${docs.length} dokumentów. Wybierz wpis po lewej, aby otworzyć instrukcję naprawy i ilustracje.`, `Found ${docs.length} documents. Pick an entry on the left to open the repair manual and illustrations.`))}</p></div>`
         : buildFaultHtml(data, false);
       return;
     }
 
     if (mode === "torques") {
-      const data = await fetchJson(`/api/ista/torques?q=${encodeURIComponent(q)}&model=${encodeURIComponent(model)}`);
-      if (gen !== state.istaViewGen) return;
       const isPartial = Boolean(data.partial_ok || data.partial);
       if (data.ok === false && !isPartial) {
         $("#ista-results-count").textContent = "0";
-        listEl.innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>Błąd wyszukiwania specyfikacji: ${esc(data.error || "nieznany błąd")}</p></div>`;
+        listEl.innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(L(`Błąd wyszukiwania specyfikacji: ${data.error || "nieznany błąd"}`, `Specification search failed: ${data.error || "unknown error"}`))}</p></div>`;
         return;
       }
-      const warnText = (Array.isArray(data.warnings) && data.warnings.length ? data.warnings.join(" | ") : "") || data.error || "jedna z baz (momenty/płyny) zwróciła błąd";
+      const warnText = (Array.isArray(data.warnings) && data.warnings.length ? data.warnings.join(" | ") : "") || data.error || L("jedna z baz (momenty/płyny) zwróciła błąd", "one of the databases (torques/fluids) returned an error");
       const partialBanner = isPartial
-        ? `<div class="empty-box" style="color:var(--warn,#e0a030);margin-bottom:8px;padding:8px;"><p>Wyniki częściowe: ${esc(warnText)}</p></div>`
+        ? `<div class="empty-box" style="color:var(--warn,#e0a030);margin-bottom:8px;padding:8px;"><p>${esc(L("Wyniki częściowe:", "Partial results:"))} ${esc(warnText)}</p></div>`
         : "";
       const tItems = (Array.isArray(data.torques?.torques) && data.torques.torques.length ? data.torques.torques : null)
         || (Array.isArray(data.torques?.documents) && data.torques.documents.length ? data.torques.documents : null)
@@ -868,10 +913,10 @@
       const fItems = (Array.isArray(data.fluids_and_specs?.specs) && data.fluids_and_specs.specs.length ? data.fluids_and_specs.specs : null)
         || (Array.isArray(data.fluids_and_specs?.results) && data.fluids_and_specs.results.length ? data.fluids_and_specs.results : null)
         || data.fluids_and_specs?.documents || [];
-      const all = [...tItems.map((x) => ({ ...x, _cat: "Moment" })), ...fItems.map((x) => ({ ...x, _cat: "Specyfikacja" }))];
+      const all = [...tItems.map((x) => ({ ...x, _cat: L("Moment", "Torque") })), ...fItems.map((x) => ({ ...x, _cat: L("Specyfikacja", "Spec") }))];
       $("#ista-results-count").textContent = String(all.length);
       if (!all.length) {
-        listEl.innerHTML = `${partialBanner}<div class="empty-box"><p>Brak momentów dokręcania lub płynów dla zapytania "${esc(q)}".</p></div>`;
+        listEl.innerHTML = `${partialBanner}<div class="empty-box"><p>${esc(L(`Brak momentów dokręcania lub płynów dla zapytania "${q}".`, `No tightening torques or fluids for query "${q}".`))}</p></div>`;
         return;
       }
       listEl.innerHTML = partialBanner + all.map((it) => `
@@ -881,23 +926,20 @@
         </button>
       `).join("");
       wireDocOpenClicks(listEl);
-      $("#ista-doc-title").textContent = `Momenty dokręcania (${q})`;
-      viewerEl.innerHTML = `<div class="empty-box"><p>Wybierz wpis po lewej, aby wyświetlić pełny dokument z momentami i ilustracjami.</p></div>`;
+      $("#ista-doc-title").textContent = L(`Momenty dokręcania (${q})`, `Tightening torques (${q})`);
+      viewerEl.innerHTML = `<div class="empty-box"><p>${esc(L("Wybierz wpis po lewej, aby wyświetlić pełny dokument z momentami i ilustracjami.", "Pick an entry on the left to display the full document with torques and illustrations."))}</p></div>`;
       return;
     }
 
-    const infoType = mode === "wiring" ? "SSP" : "";
-    const data = await fetchJson(`/api/ista/search?q=${encodeURIComponent(q)}&info_type=${encodeURIComponent(infoType)}&model=${encodeURIComponent(model)}&limit=30`);
-    if (gen !== state.istaViewGen) return;
     if (data.ok === false || (data._http_status && data._http_status >= 400)) {
       $("#ista-results-count").textContent = "0";
-      listEl.innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>Błąd wyszukiwania w bazie ISTA+: ${esc(data.error || `HTTP ${data._http_status}`)}</p></div>`;
+      listEl.innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(L(`Błąd wyszukiwania w bazie ISTA+: ${data.error || `HTTP ${data._http_status}`}`, `ISTA+ database search failed: ${data.error || `HTTP ${data._http_status}`}`))}</p></div>`;
       return;
     }
     const rows = data.results || data.documents || data.matches || [];
     $("#ista-results-count").textContent = String(rows.length);
     if (!rows.length) {
-      listEl.innerHTML = `<div class="empty-box"><p>Brak dokumentów dla zapytania "${esc(q)}".</p></div>`;
+      listEl.innerHTML = `<div class="empty-box"><p>${esc(L(`Brak dokumentów dla zapytania "${q}".`, `No documents for query "${q}".`))}</p></div>`;
       return;
     }
     listEl.innerHTML = rows.map((d) => renderIstaDocRow(d, mode === "wiring", 140)).join("");
@@ -955,9 +997,9 @@
     const stEl = document.getElementById(`status-${id}`);
     if (!cfg || !numEl || !barEl) return;
     if (val == null || Number.isNaN(Number(val))) {
-      numEl.textContent = "brak";
+      numEl.textContent = L("brak", "N/A");
       barEl.style.width = "0%";
-      if (stEl) stEl.textContent = "brak";
+      if (stEl) stEl.textContent = L("brak", "N/A");
       return;
     }
     const n = Number(val);
@@ -967,10 +1009,10 @@
 
     let zone = cfg.cls;
     let stText = "OK";
-    if (cfg.danger != null && n >= cfg.danger) { zone = "zone-danger"; stText = "WYSOKIE"; }
-    else if (cfg.warn != null && n >= cfg.warn) { zone = "zone-warn"; stText = "UWAGA"; }
-    else if (cfg.dangerLow != null && n <= cfg.dangerLow) { zone = "zone-danger"; stText = "NISKIE"; }
-    else if (cfg.warnLow != null && n <= cfg.warnLow) { zone = "zone-warn"; stText = "UWAGA"; }
+    if (cfg.danger != null && n >= cfg.danger) { zone = "zone-danger"; stText = L("WYSOKIE", "HIGH"); }
+    else if (cfg.warn != null && n >= cfg.warn) { zone = "zone-warn"; stText = L("UWAGA", "CAUTION"); }
+    else if (cfg.dangerLow != null && n <= cfg.dangerLow) { zone = "zone-danger"; stText = L("NISKIE", "LOW"); }
+    else if (cfg.warnLow != null && n <= cfg.warnLow) { zone = "zone-warn"; stText = L("UWAGA", "CAUTION"); }
 
     barEl.className = `inst-bar-fill ${zone}`;
     if (stEl) stEl.textContent = stText;
@@ -1009,7 +1051,7 @@
     }
 
     renderPeaks();
-    $("#gauge-sample-meta").textContent = L(`${state.samples.length} próbek`, `${state.samples.length} samples`);
+    renderSampleMeta();
 
     drawAllCharts();
   }
@@ -1045,7 +1087,7 @@
     if (pts.length < 2) {
       ctx.fillStyle = "#948db3";
       ctx.font = '13px "IBM Plex Sans", sans-serif';
-      ctx.fillText("Oczekiwanie na próbki telemetrii (uruchom odczyt lub symulację biurkową).", 16, h / 2);
+      ctx.fillText(L("Oczekiwanie na próbki telemetrii (uruchom odczyt lub symulację biurkową).", "Waiting for telemetry samples (start polling or desk simulation).") , 16, h / 2);
       return;
     }
 
@@ -1115,24 +1157,40 @@
   }
   window.addEventListener("resize", drawAllCharts);
 
-  async function loadTelemetryPresets() {
-    const data = await fetchJson("/api/telemetry/presets");
-    if (!data.ok) return;
+  /* #6: the preset <select> is rebuilt from the cached response rather than refetched, so switching
+     language relabels the optgroups and options without another round-trip, and the operator's current
+     selection survives. Previously this ran once from boot() and its labels were permanently Polish. */
+  function renderTelemetryPresets() {
+    const data = state.presets;
+    if (!data || !data.ok) return;
     const sel = $("#gauge-preset");
+    const prevValue = sel.value;
     sel.innerHTML = "";
     const addGroup = (label, mapObj) => {
+      if (!mapObj || !Object.keys(mapObj).length) return;
       const og = document.createElement("optgroup");
       og.label = label;
-      Object.entries(mapObj || {}).forEach(([k, v]) => {
+      Object.entries(mapObj).forEach(([k, v]) => {
         const opt = document.createElement("option");
         opt.value = k;
-        opt.textContent = v.name || `${k} (${(v.description || "").slice(0, 52)})`;
+        const name = (state.lang === "en" ? (v.name_en || v.name) : v.name) || "";
+        const desc = (state.lang === "en" ? (v.description_en || v.description) : v.description) || "";
+        opt.textContent = name || `${k} (${desc.slice(0, 52)})`;
+        if (desc) opt.title = desc;
         og.appendChild(opt);
       });
       sel.appendChild(og);
     };
-    addGroup("Zestawy szybkich wskaźników (Read-Only)", data.gauge_presets);
-    addGroup("Presety EDIABAS mostka", data.bridge_presets);
+    addGroup(L("Zestawy szybkich wskaźników (Read-Only)", "Fast gauge sets (Read-Only)"), data.gauge_presets);
+    addGroup(L("Presety EDIABAS mostka", "Bridge EDIABAS presets"), data.bridge_presets);
+    if (prevValue && Array.from(sel.options).some((o) => o.value === prevValue)) sel.value = prevValue;
+  }
+
+  async function loadTelemetryPresets() {
+    const data = await fetchJson("/api/telemetry/presets");
+    if (!data.ok) return;
+    state.presets = data;
+    renderTelemetryPresets();
   }
 
   function stopDemoMode() {
@@ -1147,7 +1205,7 @@
     if (force || (state.telemetryMode && state.telemetryMode !== newMode)) {
       state.samples = [];
       resetPeaks();
-      $("#gauge-sample-meta").textContent = L("0 próbek", "0 samples");
+      renderSampleMeta();
       drawAllCharts();
     }
     state.telemetryMode = newMode;
@@ -1190,7 +1248,11 @@
       const volt = 14.26 + Math.sin(t / 7) * 0.12;
       pushTelemetryPoint({ ts: Date.now() / 1000, rpm, speed, boost, volt, oil, coolant });
 
-      const rows = [
+      /* #6: the row LABELS are localized, so the closure must rebuild them from the raw values at
+         call time rather than capture already-translated strings. Otherwise a language switch after
+         the simulation is stopped would repaint the table with the previous language's labels. */
+      state.lastEdiabasScalars = null;
+      state.lastRawReadingRows = () => [
         [L("Źródło", "Source"), L("Symulacja biurkowa (0 pakietów na magistrali)", "Desk Simulation (0 bus packets)")],
         [L("Bieg (ZF 8HP)", "Gear (ZF 8HP)"), gear],
         [L("Obroty silnika", "Engine RPM"), `${Math.round(rpm)} rpm`],
@@ -1199,8 +1261,35 @@
         [L("Temperatura oleju / cieczy", "Oil / Coolant Temp"), `${oil.toFixed(1)} °C / ${coolant.toFixed(1)} °C`],
         [L("Napięcie KL30", "KL30 Voltage"), `${volt.toFixed(2)} V`],
       ];
-      $("#raw-readings-grid").innerHTML = renderKvTable(rows);
+      $("#raw-readings-grid").innerHTML = renderKvTable(state.lastRawReadingRows());
     }, 220);
+  }
+
+  /* #6: extracted so applyUiLang() can repaint the last EDIABAS sample table (its three column
+     headers and the per-row "no value" marker are localized) without waiting for the next poll —
+     which never arrives once polling is stopped or in Observer mode. */
+  function renderEdiabasSampleTable() {
+    const sc = state.lastEdiabasScalars;
+    if (!sc) return;
+    $("#raw-readings-grid").innerHTML = `
+      <table class="grid-table">
+        <thead><tr><th>${esc(L("Parametr", "Parameter"))}</th><th>${esc(L("Klucz EDIABAS", "EDIABAS key"))}</th><th>${esc(L("Wartość", "Value"))}</th></tr></thead>
+        <tbody>
+          ${Object.entries(sc).map(([label, obj]) => {
+            const hasVal = obj?.ok && obj.value != null;
+            const dispVal = hasVal
+              ? (typeof obj.value === "number" ? `${obj.value.toFixed(2)} ${esc(obj.unit || "")}` : `${esc(String(obj.value))} ${esc(obj.unit || "")}`)
+              : esc(obj?.error || L("brak", "N/A"));
+            return `
+            <tr>
+              <td>${esc(label)}</td>
+              <td class="mono" style="color:var(--fg-muted);">${esc(obj?.key || "")}</td>
+              <td class="mono">${dispVal}</td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table>
+    `;
   }
 
   async function pollLiveOnce(expectedGen) {
@@ -1214,7 +1303,11 @@
     try {
       if (state.latest?.shield && !state.latest.shield.live_polling_allowed) {
         state.pollingYielded = true;
-        $("#yield-banner-text").textContent = state.latest.shield.reason_pl;
+        // Same banner as the snapshot path above; it must pick the arm, not hardcode reason_pl (#9).
+        $("#yield-banner-text").textContent = pickNarration(
+          state.latest.shield.reason_pl || "Odczyt live wstrzymany. AI przejęło magistralę.",
+          state.latest.shield.reason_en || "Live read paused. AI acquired the vehicle bus.",
+        );
         $("#yield-banner").classList.remove("hidden");
         return;
       }
@@ -1231,7 +1324,7 @@
       if (ac.signal.aborted || !state.pollingActive || myGen !== state.pollingGen) return;
       if (data._http_status === 409 || data.error_code === "ERR_AI_PRIORITY_YIELD") {
         state.pollingYielded = true;
-        $("#yield-banner-text").textContent = data.error || "AI przejęło magistralę. Odczyt live wstrzymany.";
+        $("#yield-banner-text").textContent = pickNarration(data.error, data.error_en) || L("AI przejęło magistralę. Odczyt live wstrzymany.", "AI acquired the vehicle bus. Live read paused.");
         $("#yield-banner").classList.remove("hidden");
         return;
       }
@@ -1242,7 +1335,7 @@
         updateInstrument("inst-boost", null, -0.8, 2.2, 2);
         updateInstrument("inst-volt", null, 10.0, 15.5, 2);
         updateInstrument("inst-temp", null, 40, 140, 0);
-        $("#raw-readings-grid").innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(data.error || "Błąd odczytu EDIABAS.")}</p></div>`;
+        $("#raw-readings-grid").innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(pickNarration(data.error, data.error_en) || L("Błąd odczytu EDIABAS.", "EDIABAS read error."))}</p></div>`;
         if (data.bus_latched_unresolved) stopLivePolling();
         return;
       }
@@ -1339,25 +1432,8 @@
         extras: extraScalars,
       });
 
-      $("#raw-readings-grid").innerHTML = `
-        <table class="grid-table">
-          <thead><tr><th>Parametr</th><th>Klucz EDIABAS</th><th>Wartość</th></tr></thead>
-          <tbody>
-            ${Object.entries(sc).map(([label, obj]) => {
-              const hasVal = obj?.ok && obj.value != null;
-              const dispVal = hasVal
-                ? (typeof obj.value === "number" ? `${obj.value.toFixed(2)} ${esc(obj.unit || "")}` : `${esc(String(obj.value))} ${esc(obj.unit || "")}`)
-                : esc(obj?.error || "brak");
-              return `
-              <tr>
-                <td>${esc(label)}</td>
-                <td class="mono" style="color:var(--fg-muted);">${esc(obj?.key || "")}</td>
-                <td class="mono">${dispVal}</td>
-              </tr>`;
-            }).join("")}
-          </tbody>
-        </table>
-      `;
+      state.lastEdiabasScalars = sc;
+      renderEdiabasSampleTable();
     } finally {
       if (state.pollingInFlightGen === myGen) {
         state.pollingInFlight = false;
@@ -1462,21 +1538,21 @@
   function renderSvtTree(svt) {
     const el = $("#svt-tree-container");
     if (!svt || !svt.ecus || !svt.ecus.length) {
-      $("#svt-source").textContent = "Brak pliku SVT";
-      el.innerHTML = `<div class="empty-box"><p>Wykonaj kopię zapasową pojazdu przez MCP (vehicle_snapshot_backup), aby wyświetlić drzewo modułów SVT.</p></div>`;
+      $("#svt-source").textContent = L("Brak pliku SVT", "No SVT file");
+      el.innerHTML = `<div class="empty-box"><p>${esc(L("Wykonaj kopię zapasową pojazdu przez MCP (vehicle_snapshot_backup), aby wyświetlić drzewo modułów SVT.", "Take a vehicle backup via MCP (vehicle_snapshot_backup) to display the SVT module tree."))}</p></div>`;
       return;
     }
     $("#svt-source").textContent = svt.source || "SVT XML";
     el.innerHTML = `
       <div class="table-scroll">
         <table class="grid-table">
-          <thead><tr><th>Adres</th><th>Sterownik</th><th>Opis</th><th>Pliki SWE / CAFD</th></tr></thead>
+          <thead><tr><th>${esc(L("Adres", "Address"))}</th><th>${esc(L("Sterownik", "Control unit"))}</th><th>${esc(L("Opis", "Description"))}</th><th>${esc(L("Pliki SWE / CAFD", "SWE / CAFD files"))}</th></tr></thead>
           <tbody>
             ${svt.ecus.map((e) => {
               const allSwes = e.swes || e.standard_svk || [];
               const hiddenCount = Math.max(0, allSwes.length - 8);
               const sweHtml = allSwes.slice(0, 8).map((s) => `<span class="tag tag-neutral" style="margin:1px;">${esc(typeof s === "string" ? s : `${s.process_class || ""}_${s.id || ""}`)}</span>`).join(" ")
-                + (hiddenCount > 0 ? ` <span class="tag tag-warn" style="margin:1px;">+${hiddenCount} więcej</span>` : "");
+                + (hiddenCount > 0 ? ` <span class="tag tag-warn" style="margin:1px;">${esc(L(`+${hiddenCount} więcej`, `+${hiddenCount} more`))}</span>` : "");
               return `
               <tr>
                 <td class="mono" style="color:var(--accent-hi);font-weight:600;">${esc(e.diag_hex || e.diag_addr_hex || e.diag_address || "")}</td>
@@ -1495,12 +1571,12 @@
   function renderCheatSheets(cs) {
     const el = $("#cs-list-container");
     if (cs && cs.ok === false) {
-      el.innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>Błąd wyszukiwania Cheat Sheets: ${esc(cs.error || "niepoprawny filtr")}</p></div>`;
+      el.innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(L(`Błąd wyszukiwania Cheat Sheets: ${cs.error || "niepoprawny filtr"}`, `Cheat Sheet search failed: ${cs.error || "invalid filter"}`))}</p></div>`;
       return;
     }
     const entries = cs?.entries || cs?.matches || [];
     if (!entries.length) {
-      el.innerHTML = `<div class="empty-box"><p>Brak pasujących wpisów w plikach Cheat Sheets XML.</p></div>`;
+      el.innerHTML = `<div class="empty-box"><p>${esc(L("Brak pasujących wpisów w plikach Cheat Sheets XML.", "No matching entries in the Cheat Sheet XML files."))}</p></div>`;
       return;
     }
     el.innerHTML = `
@@ -1533,20 +1609,20 @@
   function renderOcm(ocm) {
     const sum = ocm?.summary || {};
     const custom = ocm?.custom_names?.entries || [];
-    $("#ocm-badge").textContent = sum.available ? "Aktywny" : "Brak bazy";
+    $("#ocm-badge").textContent = sum.available ? L("Aktywny", "Active") : L("Brak bazy", "No database");
     $("#ocm-summary-grid").innerHTML = [
-      ["Tabele CAFD", sum.cafd_files_count ?? sum.cafd_tables ?? ((sum.bmw_untrimmed_cafds || 0) + (sum.transferred_cafds || 0))],
-      ["Kody SA (VO)", sum.sa_codes_count ?? sum.sa_titles_count ?? 0],
+      [L("Tabele CAFD", "CAFD tables"), sum.cafd_files_count ?? sum.cafd_tables ?? ((sum.bmw_untrimmed_cafds || 0) + (sum.transferred_cafds || 0))],
+      [L("Kody SA (VO)", "SA codes (VO)"), sum.sa_codes_count ?? sum.sa_titles_count ?? 0],
       ["TypeKeys", sum.typekeys_count ?? 0],
-      ["Własne wpisy RE", ocm?.custom_names?.total_custom_entries ?? custom.length],
+      [L("Własne wpisy RE", "Custom RE entries"), ocm?.custom_names?.total_custom_entries ?? custom.length],
     ].map(([k, v]) => `<div class="sum-item"><span>${esc(k)}</span><strong class="mono">${esc(v)}</strong></div>`).join("");
 
     if (!custom.length) {
-      $("#ocm-custom-table").innerHTML = `<div class="empty-box"><p>Plik my_names.tsv nie zawiera jeszcze własnych definicji. Wpisy zapisane przez AI (esys_cafd_inspect_search mode="save_name") pojawią się tutaj automatycznie.</p></div>`;
+      $("#ocm-custom-table").innerHTML = `<div class="empty-box"><p>${esc(L('Plik my_names.tsv nie zawiera jeszcze własnych definicji. Wpisy zapisane przez AI (esys_cafd_inspect_search mode="save_name") pojawią się tutaj automatycznie.', 'my_names.tsv has no custom definitions yet. Entries saved by the AI (esys_cafd_inspect_search mode="save_name") will appear here automatically.'))}</p></div>`;
     } else {
       $("#ocm-custom-table").innerHTML = `
         <table class="grid-table">
-          <thead><tr><th>CAFD</th><th>DID / Mask</th><th>Nazwa funkcji</th><th>Status</th><th>Komentarz</th></tr></thead>
+          <thead><tr><th>CAFD</th><th>DID / Mask</th><th>${esc(L("Nazwa funkcji", "Function name"))}</th><th>Status</th><th>${esc(L("Komentarz", "Comment"))}</th></tr></thead>
           <tbody>
             ${custom.map((r) => `
               <tr>
@@ -1568,11 +1644,13 @@
     const items = [];
     backups.forEach((b) => {
       const badgeCls = b.manifest_corrupt ? "tag-danger" : (b.ok === false ? "tag-warn" : "tag-ok");
-      const badgeTxt = b.manifest_corrupt ? "Uszkodzony manifest" : (b.ok === false ? "Niepełny backup" : "Backup");
+      const badgeTxt = b.manifest_corrupt
+        ? L("Uszkodzony manifest", "Corrupt manifest")
+        : (b.ok === false ? L("Niepełny backup", "Incomplete backup") : "Backup");
       items.push(`
         <button class="list-row" type="button" data-fscope="backups" data-frel="${esc(b.svt_rel || b.manifest_rel || `${b.name}/golden_manifest.json`)}">
           <span class="list-row-title"><span class="tag ${badgeCls}">${badgeTxt}</span> ${esc(b.name)}</span>
-          <span class="list-row-sub mono">VIN ${esc(b.vin || "brak")} (${b.file_count} plików)</span>
+          <span class="list-row-sub mono">VIN ${esc(b.vin || L("brak", "none"))} (${esc(L(`${b.file_count} plików`, `${b.file_count} files`))})</span>
         </button>
       `);
     });
@@ -1585,7 +1663,7 @@
       `);
     });
     $("#esys-files-count").textContent = String(items.length);
-    el.innerHTML = items.length ? items.join("") : `<div class="empty-box"><p>Brak kopii zapasowych i eksportów w katalogu data/.</p></div>`;
+    el.innerHTML = items.length ? items.join("") : `<div class="empty-box"><p>${esc(L("Brak kopii zapasowych i eksportów w katalogu data/.", "No backups or exports in the data/ directory."))}</p></div>`;
     el.querySelectorAll("[data-frel]").forEach((row) => {
       row.addEventListener("click", () => openEsysFile(row.dataset.fscope, row.dataset.frel));
     });
@@ -1593,32 +1671,34 @@
 
   async function openEsysFile(scope, rel) {
     const myGen = (state.esysFileGen = (state.esysFileGen || 0) + 1);
+    // #6: remember the open file so applyUiLang() can repaint its chrome (truncation banner, headers)
+    state.esysFileLast = { scope, rel };
     $("#esys-file-title").textContent = `${scope}/${rel}`;
     if (scope === "exports" && String(rel || "").toLowerCase().endsWith(".svg")) {
       const mediaUrl = "/api/media/" + String(rel).split("/").map(encodeURIComponent).join("/");
       $("#esys-file-viewer").innerHTML = `
         <div class="media-item" data-media-url="${esc(mediaUrl)}" data-media-cap="${esc(rel)}">
           <img src="${esc(mediaUrl)}" alt="${esc(rel)}" style="max-height:420px;" />
-          <span class="media-label">Kliknij, aby powiększyć grafikę SVG</span>
+          <span class="media-label">${esc(L("Kliknij, aby powiększyć grafikę SVG", "Click to enlarge the SVG graphic"))}</span>
         </div>
       `;
       wireMediaClicks($("#esys-file-viewer"));
       return;
     }
-    $("#esys-file-viewer").innerHTML = `<div class="empty-box"><p>Wczytywanie zawartości pliku...</p></div>`;
+    $("#esys-file-viewer").innerHTML = `<div class="empty-box"><p>${esc(L("Wczytywanie zawartości pliku...", "Loading file contents..."))}</p></div>`;
     const data = await fetchJson(`/api/esys/file?scope=${encodeURIComponent(scope)}&rel=${encodeURIComponent(rel)}`);
     if (myGen !== state.esysFileGen) return;
     if (!data.ok) {
-      $("#esys-file-viewer").innerHTML = `<div class="empty-box"><p>${esc(data.error || "Błąd odczytu pliku.")}</p></div>`;
+      $("#esys-file-viewer").innerHTML = `<div class="empty-box"><p>${esc(data.error || L("Błąd odczytu pliku.", "File read error."))}</p></div>`;
       return;
     }
     const truncBanner = data.truncated
-      ? `<div class="empty-box" style="margin-bottom:8px;padding:8px 12px;color:var(--warn);">Podgląd został skrócony do 512 KB (pełny rozmiar: ${fmtBytes(data.size_bytes)}).</div>`
+      ? `<div class="empty-box" style="margin-bottom:8px;padding:8px 12px;color:var(--warn);">${esc(L(`Podgląd został skrócony do 512 KB (pełny rozmiar: ${fmtBytes(data.size_bytes)}).`, `Preview truncated to 512 KB (full size: ${fmtBytes(data.size_bytes)}).`))}</div>`
       : "";
     if (data.svt && data.svt.ecus) {
       $("#esys-file-viewer").innerHTML = truncBanner + `
         <table class="grid-table">
-          <thead><tr><th>Adres</th><th>Sterownik</th><th>Opis</th></tr></thead>
+          <thead><tr><th>${esc(L("Adres", "Address"))}</th><th>${esc(L("Sterownik", "Control unit"))}</th><th>${esc(L("Opis", "Description"))}</th></tr></thead>
           <tbody>${data.svt.ecus.map((e) => `<tr><td class="mono">${esc(e.diag_hex || e.diag_addr_hex || "")}</td><td>${esc(e.base_variant || "")}</td><td>${esc(e.description || "")}</td></tr>`).join("")}</tbody>
         </table>
       `;
@@ -1638,7 +1718,7 @@
       const rows = Object.entries(obj || {}).filter(([k, v]) => !f || k.toLowerCase().includes(f) || (fHex && k.toLowerCase().includes(fHex)) || JSON.stringify(v).toLowerCase().includes(f));
       return `
         <table class="grid-table">
-          <thead><tr><th>Kod</th><th>Nazwa</th><th>ECU / Kategoria</th></tr></thead>
+          <thead><tr><th>${esc(L("Kod", "Code"))}</th><th>${esc(L("Nazwa", "Name"))}</th><th>${esc(L("ECU / Kategoria", "ECU / Category"))}</th></tr></thead>
           <tbody>
             ${rows.slice(0, 120).map(([k, v]) => `
               <tr>
@@ -1656,7 +1736,8 @@
   }
 
   $("#dict-filter").addEventListener("input", (e) => {
-    if (state.esysData?.dictionaries) renderDictionaries(state.esysData.dictionaries, e.target.value);
+    state.dictFilter = e.target.value || "";
+    if (state.esysData?.dictionaries) renderDictionaries(state.esysData.dictionaries, state.dictFilter);
   });
 
   // ------------------------------------------------------------------------
@@ -1766,6 +1847,55 @@
       cs_query_ph: "Szukaj (np. start stop, carplay, mirror)...",
       cs_caf_ph: "CAFD (opcjonalnie)",
       btn_filter: "Filtruj",
+      // --- #4: keys added for previously-untranslatable static DOM ---
+      readonly_tag_title: "Serwer UI nie zawiera żadnych endpointów zapisu do pojazdu",
+      yield_default: "Odczyt live wstrzymany. AI przejęło magistralę pojazdu.",
+      ai_idle_narration: "Gotowy. Oczekiwanie na polecenie MCP.",
+      no_tool: "brak narzędzia",
+      standby: "Czuwanie",
+      plan_none: "Plan: brak",
+      empty_stream: "Brak zarejestrowanych wywołań w tej sesji. Uruchom narzędzie MCP w czacie, aby zobaczyć jego przebieg i czas wykonania.",
+      examples_label: "Przykłady:",
+      chip_spark_plugs: "Świece zapłonowe",
+      chip_brake_torques: "Momenty hamulców",
+      chip_bdc_diagram: "Schemat BDC",
+      chip_vin_f48: "Dekoder VIN F48",
+      h2_results: "Wyniki",
+      empty_ista_results: "Wpisz zapytanie powyżej lub wybierz przykład. Kliknięcie wyniku otworzy pełną instrukcję ze zdjęciami lub interaktywny schemat SVG.",
+      doc_preview: "Podgląd dokumentu",
+      empty_ista_viewer: "Wybierz dokument z listy po lewej. Ilustracje naprawcze otwierają się w powiększeniu, a schematy SSP obsługują zoom rolką i przeciąganie.",
+      empty_raw_readings: "Uruchom odczyt z podłączonego samochodu albo włącz Symulację biurkową, aby przetestować wskaźniki i wykresy bez pojazdu.",
+      h2_svt_modules: "Moduły w pliku SVT",
+      no_svt_file: "Brak pliku SVT",
+      loading_svt: "Ładowanie drzewa SVT...",
+      h2_re_defs: "Własne definicje reverse-engineering (my_names.tsv)",
+      checking: "Sprawdzanie",
+      h2_backups_exports: "Kopie zapasowe i eksporty",
+      file_preview: "Podgląd pliku",
+      empty_file_viewer: "Wybierz kopię zapasową lub eksport z listy, aby wyświetlić zawartość w trybie tylko do odczytu.",
+      dict_filter_ph: "Filtruj kod hex lub opis (np. 0143, CarPlay, 011F, KAFAS)...",
+      h2_fsc_codes: "Kody FSC / SWT (AppID)",
+      h2_sfa_tokens: "Tokeny SFA (Secure Feature Activation)",
+      ista_media_preview: "Podgląd grafiki ISTA+",
+      btn_close: "Zamknij",
+      lbl_ista_mode: "Typ zapytania ISTA+",
+      lbl_ista_query: "Szukana fraza",
+      lbl_ista_model: "Filtr modelu",
+      lbl_gauge_preset: "Zestaw parametrów EDIABAS",
+      lbl_gauge_interval: "Interwał próbkowania",
+      lbl_dict_filter: "Filtruj kody FSC i SFA",
+      aria_vehicle_strip: "Bieżący stan pojazdu",
+      aria_ui_mode: "Tryb komunikacji UI",
+      aria_rail: "Sekcje stanowiska",
+      aria_mcp_stream: "Strumień zdarzeń MCP",
+      aria_examples: "Przykładowe wyszukiwania",
+      aria_zoom_in: "Powiększ schemat",
+      aria_zoom_out: "Pomniejsz schemat",
+      aria_instruments: "Wskaźniki bieżące",
+      aria_peaks: "Wartości szczytowe sesji",
+      aria_chart_speed_rpm: "Wykres prędkości i obrotów w czasie",
+      aria_chart_boost_temp: "Wykres doładowania i temperatur w czasie",
+      aria_esys_subnav: "Moduły E-Sys Offline",
     },
     en: {
       readonly_tag: "Read-Only",
@@ -1844,8 +1974,94 @@
       cs_query_ph: "Search (e.g. start stop, carplay, mirror)...",
       cs_caf_ph: "CAFD (optional)",
       btn_filter: "Filter",
+      // --- #4: keys added for previously-untranslatable static DOM ---
+      readonly_tag_title: "The UI server exposes no vehicle write endpoints whatsoever",
+      yield_default: "Live read paused. AI acquired the vehicle bus.",
+      ai_idle_narration: "Ready. Waiting for MCP command.",
+      no_tool: "no tool",
+      standby: "Standby",
+      plan_none: "Plan: none",
+      empty_stream: "No tool calls recorded in this session. Run an MCP tool in chat to see its progress and execution time here.",
+      examples_label: "Examples:",
+      chip_spark_plugs: "Spark plugs",
+      chip_brake_torques: "Brake torques",
+      chip_bdc_diagram: "BDC diagram",
+      chip_vin_f48: "VIN decoder F48",
+      h2_results: "Results",
+      empty_ista_results: "Enter a query above or pick an example. Clicking a result opens the full manual with images, or an interactive SVG diagram.",
+      doc_preview: "Document preview",
+      empty_ista_viewer: "Pick a document from the list on the left. Repair illustrations open zoomed, and SSP diagrams support scroll-wheel zoom and drag.",
+      empty_raw_readings: "Start polling a connected vehicle, or enable Desk Simulation to exercise the instruments and charts without a car.",
+      h2_svt_modules: "Modules in the SVT file",
+      no_svt_file: "No SVT file",
+      loading_svt: "Loading SVT tree...",
+      h2_re_defs: "Custom reverse-engineering definitions (my_names.tsv)",
+      checking: "Checking",
+      h2_backups_exports: "Backups & exports",
+      file_preview: "File preview",
+      empty_file_viewer: "Pick a backup or export from the list to display its contents read-only.",
+      dict_filter_ph: "Filter by hex code or description (e.g. 0143, CarPlay, 011F, KAFAS)...",
+      h2_fsc_codes: "FSC / SWT codes (AppID)",
+      h2_sfa_tokens: "SFA tokens (Secure Feature Activation)",
+      ista_media_preview: "ISTA+ image preview",
+      btn_close: "Close",
+      lbl_ista_mode: "ISTA+ query type",
+      lbl_ista_query: "Search phrase",
+      lbl_ista_model: "Model filter",
+      lbl_gauge_preset: "EDIABAS parameter set",
+      lbl_gauge_interval: "Sampling interval",
+      lbl_dict_filter: "Filter FSC and SFA codes",
+      aria_vehicle_strip: "Current vehicle state",
+      aria_ui_mode: "UI communication mode",
+      aria_rail: "Workbench sections",
+      aria_mcp_stream: "MCP event stream",
+      aria_examples: "Example searches",
+      aria_zoom_in: "Zoom in on diagram",
+      aria_zoom_out: "Zoom out of diagram",
+      aria_instruments: "Current instrument readings",
+      aria_peaks: "Session peak values",
+      aria_chart_speed_rpm: "Chart of vehicle speed and engine RPM over time",
+      aria_chart_boost_temp: "Chart of boost pressure and temperatures over time",
+      aria_esys_subnav: "E-Sys Offline modules",
     },
   };
+
+  /* #6: repaint every panel that was already rendered. applyUiLang() previously refreshed only the
+     instruments, peaks, state snapshot and cheat sheets, leaving 10 panels — including the whole ISTA+
+     view, both chart placeholders and the preset dropdown — in the previous language until the operator
+     re-triggered the fetch that produced them. Each branch is guarded on its own cache, so this is a
+     no-op for panels the operator has not opened yet. */
+  function rerenderLocalizedPanels() {
+    initInstruments();
+    renderPeaks();
+    renderTelemetryPresets();
+    renderSampleMeta();
+    drawAllCharts();
+    if (state.latest) applyStateSnapshot(state.latest);
+    // applyStateSnapshot() short-circuits the spotlight when the auto_follow identity is unchanged,
+    // which is always the case on a language switch, so repaint it explicitly.
+    if (state.lastAutoFollowPayload) renderAutoFollow(state.lastAutoFollowPayload);
+    if (state.istaLast) renderIstaSearch();
+    if (state.esysLoaded && state.esysData) {
+      // Mirrors loadEsysOverview() exactly, including the absent-data cases: guarding each call on
+      // its payload being present would skip the empty states, and the empty states are where the
+      // stale copy is most visible (an operator with no SVT backup yet sees nothing else).
+      const esys = state.esysData;
+      renderSvtTree(esys.latest_svt);
+      renderCheatSheets(esys.cheatsheets);
+      renderOcm(esys.opencafdmap);
+      renderFilesList(esys.backups || [], esys.exports || []);
+      renderDictionaries(esys.dictionaries || {}, state.dictFilter);
+    }
+    if (state.esysFileLast) {
+      openEsysFile(state.esysFileLast.scope, state.esysFileLast.rel).catch(() => {});
+    }
+    if (state.lastEdiabasScalars) {
+      renderEdiabasSampleTable();
+    } else if (state.lastRawReadingRows) {
+      $("#raw-readings-grid").innerHTML = renderKvTable(state.lastRawReadingRows());
+    }
+  }
 
   function applyUiLang(lang) {
     const eff = lang === "en" ? "en" : "pl";
@@ -1861,6 +2077,16 @@
       const key = el.getAttribute("data-i18n-placeholder");
       if (key && dict[key] !== undefined) el.setAttribute("placeholder", dict[key]);
     });
+    // #4: title and aria-label had no translation path at all, so screen-reader users on EN got a
+    // fully Polish document (WCAG 3.1.2 failure in addition to the localization bug).
+    $$("[data-i18n-title]").forEach((el) => {
+      const key = el.getAttribute("data-i18n-title");
+      if (key && dict[key] !== undefined) el.setAttribute("title", dict[key]);
+    });
+    $$("[data-i18n-aria]").forEach((el) => {
+      const key = el.getAttribute("data-i18n-aria");
+      if (key && dict[key] !== undefined) el.setAttribute("aria-label", dict[key]);
+    });
     const bPl = $("#btn-lang-pl");
     const bEn = $("#btn-lang-en");
     if (bPl && bEn) {
@@ -1869,34 +2095,54 @@
       bEn.classList.toggle("active", eff === "en");
       bEn.setAttribute("aria-pressed", String(eff === "en"));
     }
-    initInstruments();
-    renderPeaks();
     const sseEl = $("#sse-status");
     if (sseEl && sseEl.classList.contains("connected")) {
       sseEl.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(L("Strumień SSE aktywny", "SSE stream active"))}</span>`;
     }
-    if (state.latest) applyStateSnapshot(state.latest);
-    if (state.esysData?.cheatsheets) renderCheatSheets(state.esysData.cheatsheets);
+    rerenderLocalizedPanels();
   }
 
   $("#btn-lang-pl")?.addEventListener("click", () => applyUiLang("pl"));
   $("#btn-lang-en")?.addEventListener("click", () => applyUiLang("en"));
 
+  /* #7: resolve the startup language explicitly instead of defaulting everyone to Polish.
+     Precedence: ?lang= URL param > operator's saved choice > install-wide [ui] language from
+     bridge.toml > browser language > "pl". index.html resolves the first, second and fourth
+     synchronously before first paint and leaves the result on window.__BMW_BOOT_LANG__; the
+     config default can only arrive with /api/state, so it is applied here when nothing more
+     specific was chosen. */
+  function hasExplicitLangChoice() {
+    try {
+      const q = new URLSearchParams(window.location.search).get("lang");
+      if (q && ["pl", "en"].includes(String(q).trim().toLowerCase().split(/[-_]/)[0])) return true;
+    } catch (_) {}
+    try {
+      return ["pl", "en"].includes(String(localStorage.getItem("bmw_bridge_lang") || "").trim().toLowerCase());
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function boot() {
-    let savedLang = "pl";
-    try { savedLang = localStorage.getItem("bmw_bridge_lang") || "pl"; } catch (_) {}
-    applyUiLang(savedLang);
+    const explicit = hasExplicitLangChoice();
+    applyUiLang(window.__BMW_BOOT_LANG__ || "pl");
     // Load presets asynchronously without blocking initial /api/state or SSE connection (#343)
     loadTelemetryPresets().catch(() => {});
     const initial = await fetchJson("/api/state");
     if (initial && initial.ok) {
+      // Only the install-wide default may be overridden here; an explicit URL param or a saved
+      // operator choice always wins, and a browser-language match is preferred over the config
+      // default only when the operator has made no choice at all.
+      if (!explicit && !window.__BMW_BOOT_LANG__ && ["pl", "en"].includes(initial.ui_language)) {
+        applyUiLang(initial.ui_language);
+      }
       applyStateSnapshot(initial);
     } else {
       const sp = $("#shield-pill");
       if (sp) {
         sp.classList.remove("state-ok", "state-danger");
         sp.classList.add("state-warn");
-        $("#shield-text").textContent = "Status magistrali nieznany";
+        $("#shield-text").textContent = L("Status magistrali nieznany", "Bus status unknown");
       }
     }
     drawAllCharts();

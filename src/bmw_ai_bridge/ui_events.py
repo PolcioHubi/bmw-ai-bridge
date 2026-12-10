@@ -100,7 +100,11 @@ def narrate_mcp_event(
     result: dict[str, Any] | None = None,
     duration_ms: float | None = None,
 ) -> dict[str, Any]:
-    """Deterministic Polish Mission-Control narrator for all 40 MCP tools (zero LLM tokens, zero latency)."""
+    """Deterministic bilingual (PL/EN) Mission-Control narrator for all 40 MCP tools (zero LLM tokens, zero latency).
+
+    Every branch MUST assign ``title_pl``/``title_en`` and ``detail_pl``/``detail_en`` in lockstep. The cockpit
+    picks the arm matching the operator's selected language; it never translates Polish on the client (#3).
+    """
     t = (tool_name or "").strip()
     kw = kwargs or {}
     res = result if isinstance(result, dict) else {}
@@ -121,36 +125,49 @@ def narrate_mcp_event(
     badge = "READ"
     severity = "info"
     title_pl = f"AI wywołuje narzędzie {t}"
+    title_en = f"AI is calling tool {t}"
     detail_pl = ""
+    detail_en = ""
     auto_follow: dict[str, Any] | None = None
 
     if t in ("bridge_doctor", "bridge_setup"):
         phase = "SYSTEM"
         title_pl = "Sprawdzanie kondycji mostka (E-Sys, PSdZData, ISTA+, EDIABAS)"
+        title_en = "Checking bridge health (E-Sys, PSdZData, ISTA+, EDIABAS)"
         detail_pl = "Weryfikacja workerów, baz SQLite i konfiguracji interfejsu."
+        detail_en = "Verifying workers, SQLite databases and interface configuration."
     elif t == "vehicle_discover_enet":
         phase = "CONNECT"
         title_pl = "Wykrywanie interfejsu i pojazdu w sieci (ENET / ICOM / K+DCAN)"
+        title_en = "Discovering interface and vehicle on the network (ENET / ICOM / K+DCAN)"
         detail_pl = "Skanowanie bramy ZGW/BDC i dostępnych portów diagnostycznych."
+        detail_en = "Scanning the ZGW/BDC gateway and available diagnostic ports."
     elif t == "vehicle_connect":
         phase = "CONNECT"
         title_pl = f"Łączenie z autem i odczyt telemetrii bazowej{f' ({vin})' if vin else ''}"
+        title_en = f"Connecting to the vehicle and reading baseline telemetry{f' ({vin})' if vin else ''}"
         detail_pl = "Odczyt VIN, napięcia akumulatora KL30, obrotów silnika i prędkości."
+        detail_en = "Reading VIN, KL30 battery voltage, engine RPM and road speed."
     elif t == "vehicle_safety_preflight":
         phase = "SAFETY"
         badge = "SAFETY"
         title_pl = f"Weryfikacja warunków bezpieczeństwa (SafetyGate){f' dla {vin}' if vin else ''}"
+        title_en = f"Verifying safety preconditions (SafetyGate){f' for {vin}' if vin else ''}"
         detail_pl = "Sprawdzanie KL30, RPM=0, prędkości 0 km/h, backupu i ochrony DME."
+        detail_en = "Checking KL30, RPM=0, 0 km/h road speed, backup presence and DME protection."
     elif t in ("vehicle_health_report", "vehicle_pre_purchase_audit"):
         phase = "DIAGNOSIS"
         title_pl = "Pełny skan zdrowia ECU i pamięci błędów DTC" if t == "vehicle_health_report" else "Audyt przedzakupowy pojazdu (DTC, przebiegi ECU, EDR/ACSM)"
+        title_en = "Full ECU health scan and DTC fault memory read" if t == "vehicle_health_report" else "Pre-purchase vehicle audit (DTC, ECU mileages, EDR/ACSM)"
         detail_pl = "Odpytywanie sterowników i korelacja błędów z bazą ISTA+."
+        detail_en = "Querying control units and correlating faults against the ISTA+ database."
         if stage == "end" and res.get("ok"):
             raw_dtcs = McpUiEventBus._extract_snapshot_dtcs(res)
             raw_ecus = res.get("ecus") or []
             auto_follow = {
                 "type": "health_report",
                 "title": "Raport zdrowia pojazdu",
+                "title_en": "Vehicle health report",
                 "vin": vin,
                 "export_path": res.get("export_json_path") or res.get("export_md_path") or res.get("export_path") or "",
                 "summary": {
@@ -174,26 +191,34 @@ def narrate_mcp_event(
         phase = "BACKUP"
         badge = "BACKUP"
         title_pl = "Tworzenie kopii zapasowej pojazdu (FA, SVT, NCD, FSC, DTC)" if t == "vehicle_snapshot_backup" else "Przegląd i weryfikacja integralności kopii zapasowych"
+        title_en = "Creating vehicle backup (FA, SVT, NCD, FSC, DTC)" if t == "vehicle_snapshot_backup" else "Reviewing and verifying backup integrity"
         detail_pl = f"Archiwizacja / kontrola SHA-256{f' dla VIN {vin}' if vin else ''}."
+        detail_en = f"Archiving / SHA-256 verification{f' for VIN {vin}' if vin else ''}."
     elif t == "ista_fault_lookup":
         phase = "ISTA_RESEARCH"
         fc = str(kw.get("fault_code") or kw.get("fault_hex") or "").strip().upper()
         title_pl = f"Analiza błędu DTC {fc or '(zapytanie)'} w bazie ISTA+ 4.62"
+        title_en = f"Analysing DTC fault {fc or '(query)'} in the ISTA+ 4.62 database"
         detail_pl = "Wyszukiwanie opisu usterki, możliwych przyczyn i powiązanych dokumentów naprawczych."
+        detail_en = "Looking up the fault description, likely causes and related repair documents."
         if fc:
-            auto_follow = {"type": "fault", "fault_hex": fc, "title": f"ISTA+ DTC {fc}"}
+            auto_follow = {"type": "fault", "fault_hex": fc, "title": f"ISTA+ DTC {fc}", "title_en": f"ISTA+ DTC {fc}"}
     elif t == "ista_get_document":
         phase = "ISTA_RESEARCH"
         doc_id = str(kw.get("doc_id") or "").strip()
         title_pl = f"Otwieranie dokumentu naprawczego ISTA+ ({doc_id or 'doc'})"
+        title_en = f"Opening ISTA+ repair document ({doc_id or 'doc'})"
         detail_pl = "Ładowanie instrukcji krok-po-kroku, procedur serwisowych i grafik."
+        detail_en = "Loading step-by-step instructions, service procedures and illustrations."
         if doc_id:
-            auto_follow = {"type": "document", "doc_id": doc_id, "title": f"Dokument ISTA+ {doc_id}"}
+            auto_follow = {"type": "document", "doc_id": doc_id, "title": f"Dokument ISTA+ {doc_id}", "title_en": f"ISTA+ document {doc_id}"}
     elif t == "ista_wiring_diagram":
         phase = "ISTA_RESEARCH"
         w_ref = str(kw.get("export_stream_id") or kw.get("query") or "").strip()
         title_pl = f"Analiza schematu elektrycznego SSP ({w_ref or 'szukanie'})"
+        title_en = f"Analysing SSP wiring diagram ({w_ref or 'search'})"
         detail_pl = "Przegląd pinoutów, połączeń magistrali i schematu SVG."
+        detail_en = "Reviewing pinouts, bus connections and the SVG diagram."
         if kw.get("export_stream_id") is not None:
             sid_str = str(kw["export_stream_id"]).strip()
             if stage == "end" and res.get("ok"):
@@ -207,6 +232,7 @@ def narrate_mcp_event(
                     "stream_id": sid_str,
                     "media_filename": media_fname,
                     "title": f"Schemat SSP stream {sid_str}",
+                    "title_en": f"SSP diagram stream {sid_str}",
                 }
         elif stage == "end" and res.get("ok"):
             top_doc = ""
@@ -224,11 +250,12 @@ def narrate_mcp_event(
                     "doc_id": top_doc,
                     **({"source_db": top_source_db} if top_source_db else {}),
                     "title": f"{'Schemat SSP' if is_ssp_hit else 'Dokument ISTA+'} {top_doc}",
+                    "title_en": f"{'SSP diagram' if is_ssp_hit else 'ISTA+ document'} {top_doc}",
                 }
             elif w_ref:
-                auto_follow = {"type": "wiring", "query": w_ref, "title": f"Schemat SSP ({w_ref})"}
+                auto_follow = {"type": "wiring", "query": w_ref, "title": f"Schemat SSP ({w_ref})", "title_en": f"SSP diagram ({w_ref})"}
         elif w_ref:
-            auto_follow = {"type": "wiring", "query": w_ref, "title": f"Schemat SSP ({w_ref})"}
+            auto_follow = {"type": "wiring", "query": w_ref, "title": f"Schemat SSP ({w_ref})", "title_en": f"SSP diagram ({w_ref})"}
     elif t in ("ista_search_documents", "ista_component_lookup", "ista_torques_and_specs", "ista_vin_decode"):
         phase = "ISTA_RESEARCH"
         q = _short_val(kw.get("query") or kw.get("component_id") or kw.get("doc_id") or kw.get("vin") or "")
@@ -238,11 +265,19 @@ def narrate_mcp_event(
             "ista_torques_and_specs": f"Sprawdzanie momentów dokręcania i płynów ({q})",
             "ista_vin_decode": f"Dekodowanie VIN offline ({q})",
         }
+        labels_en = {
+            "ista_search_documents": f"Searching the ISTA+ document database («{q}»)",
+            "ista_component_lookup": f"Analysing ISTA+ component / pinout ({q})",
+            "ista_torques_and_specs": f"Looking up tightening torques and fluids ({q})",
+            "ista_vin_decode": f"Decoding VIN offline ({q})",
+        }
         title_pl = labels[t]
+        title_en = labels_en[t]
         detail_pl = "Zapytanie do lokalnej bazy ISTA+ SQLite (zero ruchu na aucie)."
+        detail_en = "Query against the local ISTA+ SQLite database (zero vehicle bus traffic)."
         if t == "ista_component_lookup" and str(kw.get("mode") or "").strip().lower() == "inspect_svg" and kw.get("doc_id"):
             did_str = str(kw["doc_id"]).strip()
-            auto_follow = {"type": "wiring", "doc_id": did_str, "title": f"Schemat SSP {did_str}"}
+            auto_follow = {"type": "wiring", "doc_id": did_str, "title": f"Schemat SSP {did_str}", "title_en": f"SSP diagram {did_str}"}
     elif t in ("ista_vehicle_test", "ista_calculate_test_plan", "ista_measures_plan", "ista_service_functions_list"):
         phase = "DIAGNOSIS"
         title_pl = {
@@ -251,7 +286,14 @@ def narrate_mcp_event(
             "ista_measures_plan": "Analiza planu działań (Measures Plan / SVT)",
             "ista_service_functions_list": "Przegląd katalogu procedur serwisowych i ABL",
         }[t]
+        title_en = {
+            "ista_vehicle_test": "ISTA+ vehicle test (identification and fault read)",
+            "ista_calculate_test_plan": "Calculating the ISTA+ test plan for detected faults",
+            "ista_measures_plan": "Analysing the measures plan (Measures Plan / SVT)",
+            "ista_service_functions_list": "Browsing the service function and ABL catalog",
+        }[t]
         detail_pl = "Diagnostyka ekspercka ISTA+."
+        detail_en = "ISTA+ expert diagnostics."
     elif t in ("ista_abl_session", "ista_test_automation_workflow"):
         act = str(kw.get("workflow") or kw.get("mode") or kw.get("action") or "workflow").strip()
         if is_live_write:
@@ -259,12 +301,16 @@ def narrate_mcp_event(
             badge = "LIVE WRITE"
             severity = "warning"
             title_pl = f"Wykonanie procedury serwisowej ISTA/ABL na żywo ({act})"
+            title_en = f"Running live ISTA/ABL service procedure ({act})"
             detail_pl = "Aktywna komunikacja serwisowa — nie przerywaj zasilania ani połączenia."
+            detail_en = "Active service communication — do not interrupt power or the connection."
         else:
             phase = "DIAGNOSIS"
             badge = "DRY-RUN" if dry_run is True else "READ"
             title_pl = f"Przygotowanie / podgląd procedury ISTA ({act})"
+            title_en = f"Preparing / previewing ISTA procedure ({act})"
             detail_pl = "Tryb analizy lub symulacji (bez mutacji pojazdu)."
+            detail_en = "Analysis or simulation mode (no vehicle mutation)."
     elif t == "esys_cafd_inspect_search":
         mode = str(kw.get("mode") or "search").strip().lower()
         q = _short_val(kw.get("query") or kw.get("caf_id") or "")
@@ -272,24 +318,34 @@ def narrate_mcp_event(
             phase = "REVERSE_ENG"
             badge = "RE / OCM"
             title_pl = f"Zapisywanie odkrytej nazwy CAFD w OpenCAFDMap ({kw.get('caf_id') or ''})"
+            title_en = f"Saving discovered CAFD name to OpenCAFDMap ({kw.get('caf_id') or ''})"
             detail_pl = "Aktualizacja lokalnej bazy reverse-engineering my_names.tsv."
+            detail_en = "Updating the local reverse-engineering database my_names.tsv."
         else:
             phase = "CODING_RESEARCH"
             badge = "E-SYS"
             title_pl = f"Dekodowanie i przeszukiwanie CAFD przez OpenCAFDMap ({q})"
+            title_en = f"Decoding & searching CAFD via OpenCAFDMap ({q})"
             detail_pl = "Rozwiązywanie skróconych nazw ('.') i mapowanie opcji FDL offline."
+            detail_en = "Resolving trimmed names ('.') and mapping FDL options offline."
     elif t == "esys_fdl_patch_ncd":
         phase = "CODING_PREP"
         badge = "FDL / CHEAT"
         if kw.get("search_cheatsheets"):
             title_pl = f"Przeszukiwanie Cheat Sheetów FDL («{_short_val(kw.get('search_cheatsheets'))}»)"
+            title_en = f"Searching FDL Cheat Sheets («{_short_val(kw.get('search_cheatsheets'))}»)"
             detail_pl = "Dopasowywanie gotowych kodowań z 23 plików XML."
+            detail_en = "Matching ready-made coding recipes from 23 XML files."
         elif kw.get("save_cheatsheet"):
             title_pl = "Zapisywanie zweryfikowanego kodu FDL (+ [UNDO]) do Cheat Sheet XML"
+            title_en = "Saving verified FDL code (+ [UNDO]) to a Cheat Sheet XML"
             detail_pl = "Tworzenie trwałego przepisu kodowania zweryfikowanego przez PSdZ."
+            detail_en = "Creating a durable coding recipe verified against PSdZ."
         else:
             title_pl = f"Patchowanie pliku NCD offline ({ecu or 'CAFD'})"
+            title_en = f"Patching NCD file offline ({ecu or 'CAFD'})"
             detail_pl = "Podgląd / generowanie zmodyfikowanego pliku NCD bez zapisu do auta."
+            detail_en = "Previewing / generating a modified NCD file without writing to the vehicle."
     elif t in ("esys_diff_compare", "esys_coding_plan_diff", "esys_kis_explorer"):
         phase = "CODING_PREP"
         badge = "DIFF / E-SYS"
@@ -298,7 +354,13 @@ def narrate_mcp_event(
             "esys_coding_plan_diff": "Obliczanie różnic planu kodowania (VO/FA vs aktualne NCD)",
             "esys_kis_explorer": "Analiza bazy PSdZ KIS / I-Level / SWE",
         }[t]
+        title_en = {
+            "esys_diff_compare": f"Comparing before/after changes ({kw.get('mode') or 'diff'})",
+            "esys_coding_plan_diff": "Computing coding plan diff (VO/FA vs current NCD)",
+            "esys_kis_explorer": "Inspecting PSdZ KIS / I-Level / SWE database",
+        }[t]
         detail_pl = "Analiza offline plików E-Sys."
+        detail_en = "Offline E-Sys file analysis."
         if t == "esys_diff_compare" and stage == "end" and res.get("ok"):
             raw_diffs = res.get("diffs") or res.get("differences")
             norm_diffs: list[dict[str, Any]] = []
@@ -369,6 +431,7 @@ def narrate_mcp_event(
             auto_follow = {
                 "type": "diff",
                 "title": f"Porównanie {kw.get('mode') or 'NCD/SVT'}",
+                "title_en": f"{kw.get('mode') or 'NCD/SVT'} comparison",
                 "mode": kw.get("mode") or "",
                 "diff_count": diff_total if diff_total is not None else len(norm_diffs),
                 "differences": norm_diffs[:50],
@@ -380,24 +443,32 @@ def narrate_mcp_event(
             badge = "LIVE CODING"
             severity = "warning"
             title_pl = f"⚡ KODOWANIE ECU NA ŻYWO ({ecu or kw.get('coding_type') or 'NCD'})"
+            title_en = f"⚡ LIVE ECU CODING ({ecu or kw.get('coding_type') or 'NCD'})"
             detail_pl = "Trwa zapis kodowania przez E-Sys — NIE wyłączaj zapłonu i NIE dotykaj kabla!"
+            detail_en = "E-Sys coding write in progress — do NOT switch off the ignition and do NOT touch the cable!"
         else:
             phase = "CODING_SIM"
             badge = "DRY-RUN"
             title_pl = f"Symulacja planu kodowania E-Sys ({ecu or kw.get('coding_type') or 'NCD'})"
+            title_en = f"Simulating E-Sys coding plan ({ecu or kw.get('coding_type') or 'NCD'})"
             detail_pl = "Sprawdzanie SafetyGate i rejestracja jednorazowego plan_hash (bez zapisu)."
+            detail_en = "Checking SafetyGate and registering a single-use plan_hash (no write)."
     elif t == "esys_tal_execute":
         if dry_run is False:
             phase = "FLASH_LIVE"
             badge = "LIVE FLASH"
             severity = "danger"
             title_pl = "🔥 PROGRAMOWANIE / FLASH ECU (TAL) NA ŻYWO"
+            title_en = "🔥 LIVE ECU PROGRAMMING / FLASH (TAL)"
             detail_pl = "Krytyczna operacja flashowania — wymagany zasilacz podtrzymujący i bezwzględny spokój na magistrali!"
+            detail_en = "Critical flash operation — a battery support power supply is required and the bus must stay absolutely quiet!"
         else:
             phase = "FLASH_SIM"
             badge = "DRY-RUN"
             title_pl = "Symulacja i weryfikacja planu flashowania TAL"
+            title_en = "Simulating and verifying the TAL flash plan"
             detail_pl = "Kontrola ochrony DME, napięcia, prędkości i sum kontrolnych TAL."
+            detail_en = "Checking DME protection, voltage, road speed and TAL checksums."
     elif t in ("esys_read_vcm", "esys_fa_edit", "esys_svt_tal_calculate", "esys_fsc_swt", "esys_ecu_advanced", "esys_secure_diagnostics"):
         phase = "CODING_LIVE" if is_live_write else "CODING_PREP"
         badge = "LIVE WRITE" if is_live_write else ("DRY-RUN" if dry_run is True else "E-SYS")
@@ -411,13 +482,25 @@ def narrate_mcp_event(
             "esys_ecu_advanced": f"Zaawansowana komenda E-Sys ({kw.get('batch_command') or 'batch'})",
             "esys_secure_diagnostics": f"Diagnostyka Secure Feature Activation / SFA ({kw.get('action') or 'status'})",
         }
+        labels_e_en = {
+            "esys_read_vcm": f"VCM read / operation ({kw.get('vcm_target') or 'FA/SVT'})",
+            "esys_fa_edit": "Analysing / editing the vehicle order FA (VO)",
+            "esys_svt_tal_calculate": f"Processing SVT / calculating TAL ({kw.get('svt_action') or 'calculate'})",
+            "esys_fsc_swt": f"Handling FSC / SWT certificates ({kw.get('action') or 'status'})",
+            "esys_ecu_advanced": f"Advanced E-Sys command ({kw.get('batch_command') or 'batch'})",
+            "esys_secure_diagnostics": f"Secure Feature Activation / SFA diagnostics ({kw.get('action') or 'status'})",
+        }
         title_pl = labels_e[t]
+        title_en = labels_e_en[t]
         detail_pl = "Operacja E-Sys / PSdZData."
+        detail_en = "E-Sys / PSdZData operation."
     elif t == "ediabas_live_telemetry":
         phase = "TELEMETRY"
         badge = "TELEMETRY"
         title_pl = f"Odczyt telemetrii live EDIABAS ({kw.get('preset') or ecu or 'multi'})"
+        title_en = f"Reading live EDIABAS telemetry ({kw.get('preset') or ecu or 'multi'})"
         detail_pl = "Zbieranie parametrów pracy sterowników (wyniki trafiają prosto do kokpitu)."
+        detail_en = "Collecting control unit operating parameters (results stream straight into the cockpit)."
     elif t == "ediabas_run_job":
         job = str(kw.get("job") or "").strip().upper()
         phase = "SERVICE_LIVE" if is_live_write else "DIAGNOSIS"
@@ -425,18 +508,24 @@ def narrate_mcp_event(
         if is_live_write:
             severity = "warning"
         title_pl = f"Zapytanie EDIABAS {ecu or 'ECU'}.{job or 'JOB'}"
+        title_en = f"EDIABAS query {ecu or 'ECU'}.{job or 'JOB'}"
         detail_pl = "Bezpośrednia komunikacja diagnostyczna przez BmwIstaBridge."
+        detail_en = "Direct diagnostic communication via BmwIstaBridge."
     elif t == "ediabas_clear_faults":
         phase = "SERVICE_LIVE" if is_live_write else "DIAGNOSIS"
         badge = "CLEAR DTC" if is_live_write else "DRY-RUN"
         severity = "warning" if is_live_write else "info"
         title_pl = f"Kasowanie pamięci błędów DTC ({ecu or 'ECU'})" if is_live_write else "Plan kasowania pamięci błędów (podgląd)"
+        title_en = f"Clearing DTC fault memory ({ecu or 'ECU'})" if is_live_write else "Fault memory clear plan (preview)"
         detail_pl = "Operacja chroniona przez SafetyGate i plan_hash."
+        detail_en = "Operation guarded by SafetyGate and plan_hash."
     elif t in ("ediabas_sgbd_catalog", "ediabas_sgbd_inspect_deep"):
         phase = "ISTA_RESEARCH"
         badge = "SGBD"
         title_pl = f"Inspekcja plików PRG/GRP EDIABAS ({_short_val(kw.get('sgbd') or kw.get('query') or '')})"
+        title_en = f"Inspecting EDIABAS PRG/GRP files ({_short_val(kw.get('sgbd') or kw.get('query') or '')})"
         detail_pl = "Przegląd dostępnych jobów i parametrów SGBD offline."
+        detail_en = "Reviewing available SGBD jobs and parameters offline."
 
     # Stage & outcome overrides
     if stage == "end" and res:
@@ -444,29 +533,40 @@ def narrate_mcp_event(
             severity = "danger"
             badge = "BUS LATCHED"
             title_pl = f"⛔ ZATRZYMANIE: {title_pl} — nieznany stan operacji!"
-            detail_pl = str(res.get("error") or "Magistrala została trwale zablokowana do czasu weryfikacji operatora.")
+            title_en = f"⛔ HALTED: {title_en} — operation state unknown!"
+            raw_err = str(res.get("error") or "")
+            detail_pl = raw_err or "Magistrala została trwale zablokowana do czasu weryfikacji operatora."
+            detail_en = raw_err or "The vehicle bus is latched until an operator verifies the state."
         elif res.get("blocked_by_safety") or res.get("error_code") == "ERR_SAFETY_BLOCKED":
             severity = "warning"
             badge = "SAFETY BLOCKED"
-            detail_pl = f"SafetyGate zatrzymał operację: {_short_val(res.get('error') or 'niespełnione warunki bezpieczeństwa', 160)}"
+            raw_err = _short_val(res.get("error") or "", 160)
+            detail_pl = f"SafetyGate zatrzymał operację: {raw_err or 'niespełnione warunki bezpieczeństwa'}"
+            detail_en = f"SafetyGate blocked the operation: {raw_err or 'safety preconditions not met'}"
         elif res.get("ok") is False:
             severity = "danger"
             badge = str(res.get("error_code") or "ERROR")
-            detail_pl = _short_val(res.get("error") or "Operacja zakończyła się błędem.", 180)
+            raw_err = _short_val(res.get("error") or "", 180)
+            detail_pl = raw_err or "Operacja zakończyła się błędem."
+            detail_en = raw_err or "The operation failed."
         else:
             severity = "success" if not is_live_write else "success"
             if res.get("plan_registered") and res.get("plan_hash"):
                 badge = "PLAN READY"
                 detail_pl = f"Zarejestrowano plan_hash {str(res['plan_hash'])[:12]}… (gotowy do zatwierdzenia)."
+                detail_en = f"Registered plan_hash {str(res['plan_hash'])[:12]}… (ready to confirm)."
             elif duration_ms is not None:
                 detail_pl = f"{detail_pl} ({int(duration_ms)} ms)".strip()
+                detail_en = f"{detail_en} ({int(duration_ms)} ms)".strip()
 
     return {
         "phase": phase,
         "badge": badge,
         "severity": severity,
         "title_pl": title_pl,
+        "title_en": title_en,
         "detail_pl": detail_pl,
+        "detail_en": detail_en,
         "target_ecu": ecu,
         "vin": vin,
         "auto_follow": auto_follow,
@@ -676,7 +776,9 @@ class McpUiEventBus:
             "badge": narr["badge"],
             "severity": narr["severity"],
             "narration_pl": narr["title_pl"],
+            "narration_en": narr["title_en"],
             "detail_pl": narr["detail_pl"],
+            "detail_en": narr["detail_en"],
             "target_ecu": narr["target_ecu"],
             "vin": narr["vin"],
             "inflight_count": len(self._inflight),
@@ -978,7 +1080,9 @@ class McpUiEventBus:
             "badge": "STANDBY",
             "severity": "info",
             "narration_pl": "Gotowy — AI w trybie czuwania (oczekiwanie na polecenie MCP)",
+            "narration_en": "Ready — AI on standby (waiting for an MCP command)",
             "detail_pl": "Kokpit nasłuchuje strumienia MCP w trybie pasywnym Zero-Write.",
+            "detail_en": "The cockpit is listening to the MCP stream in passive Zero-Write mode.",
             "target_ecu": "",
             "vin": "",
             "inflight_count": 0,
@@ -1087,16 +1191,19 @@ def check_ai_priority_shield(
             "live_polling_allowed": False,
             "shield_state": "UNRESOLVED_LATCH",
             "reason_pl": "Magistrala zablokowana (stan UNKNOWN lub uszkodzony plik stanu szyny) — odczyt live zablokowany do czasu weryfikacji.",
+            "reason_en": "Bus latched (UNKNOWN state or corrupt bus state file) — live read blocked until verified.",
             "cooldown_remaining_s": 0.0,
         }
 
     ext = arb_st.get("external_bus_state")
     if isinstance(ext, dict) and str(ext.get("state") or "").strip().lower() != "clear":
         procs = ", ".join(ext.get("processes") or []) or "zewnętrzne narzędzie BMW"
+        procs_en = ", ".join(ext.get("processes") or []) or "external BMW tool"
         return {
             "live_polling_allowed": False,
             "shield_state": "EXTERNAL_BMW_TOOL",
             "reason_pl": f"Wykryto aktywny proces zewnętrzny ({procs}) — UI wstrzymało polling.",
+            "reason_en": f"Active external process detected ({procs_en}) — the UI paused polling.",
             "cooldown_remaining_s": 0.0,
         }
 
@@ -1108,6 +1215,7 @@ def check_ai_priority_shield(
             "live_polling_allowed": False,
             "shield_state": "BUS_LOCKED",
             "reason_pl": f"Magistrala zajęta przez {holder} — UI automatycznie ustępuje pierwszeństwa.",
+            "reason_en": f"Bus held by {holder} — the UI automatically yields priority.",
             "cooldown_remaining_s": 0.0,
         }
 
@@ -1117,6 +1225,7 @@ def check_ai_priority_shield(
             "live_polling_allowed": False,
             "shield_state": "PLAN_PENDING",
             "reason_pl": f"Tarcza Kodowania/Flash: AI zarejestrowało plan ({ai_st.get('pending_plan_tool') or 'mutacja'}, hash {ai_st['pending_plan_hash_prefix']}…) — polling wstrzymany.",
+            "reason_en": f"Coding/Flash shield: AI registered a plan ({ai_st.get('pending_plan_tool') or 'mutation'}, hash {ai_st['pending_plan_hash_prefix']}…) — polling paused.",
             "cooldown_remaining_s": rem,
         }
 
@@ -1125,6 +1234,7 @@ def check_ai_priority_shield(
             "live_polling_allowed": False,
             "shield_state": "AI_ACTIVE",
             "reason_pl": f"AI aktywnie wykonuje operację ({ai_st.get('current_tool') or 'MCP'}) — polling live wstrzymany.",
+            "reason_en": f"AI is actively running an operation ({ai_st.get('current_tool') or 'MCP'}) — live polling paused.",
             "cooldown_remaining_s": 0.0,
         }
 
@@ -1135,6 +1245,7 @@ def check_ai_priority_shield(
             "live_polling_allowed": False,
             "shield_state": "AI_COOLDOWN",
             "reason_pl": f"Okno ochronne po operacji AI ({rem:.1f} s) — automatyczny powrót po wyciszeniu.",
+            "reason_en": f"Guard window after the AI operation ({rem:.1f} s) — polling resumes automatically once quiet.",
             "cooldown_remaining_s": rem,
         }
 
@@ -1142,5 +1253,6 @@ def check_ai_priority_shield(
         "live_polling_allowed": True,
         "shield_state": "CLEAR",
         "reason_pl": "Magistrala wolna — odczyt Live Gauges (Read-Only) dozwolony.",
+        "reason_en": "Bus free — Live Gauges read (Read-Only) permitted.",
         "cooldown_remaining_s": 0.0,
     }

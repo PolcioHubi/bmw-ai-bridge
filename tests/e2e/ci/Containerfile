@@ -1,0 +1,37 @@
+# Runner image for the playwright-go localization suite (tests/e2e).
+#
+# Needs three things in one place: Go (the test driver), Python + starlette/uvicorn (the UI server
+# under test), and a Chromium build Playwright can drive. The project's main Python suite cannot run
+# here — doctor.py does `import winreg` at module scope — but ui_server.py is platform-neutral, and
+# the localization defects all live in ui_server.py / index.html / app.js.
+FROM docker.io/library/golang:1.23-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    GOFLAGS=-buildvcs=false \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    PLAYWRIGHT_DRIVER_PATH=/opt/ms-playwright-go
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-venv python3-pip nodejs npm ca-certificates unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# playwright-go v0.5200.0 drives Playwright 1.52.0. Its own `playwright install` helper fetches the
+# driver bundle from playwright.azureedge.net, which Microsoft retired — every mirror now answers
+# 404/400. So assemble the driver directory from npm instead: playwright-go only requires `node` and
+# `package/cli.js` under PLAYWRIGHT_DRIVER_PATH (see run.go getNodeExecutable/getDriverCliJs), and
+# the `playwright-core` npm tarball is exactly that `package/` tree.
+ARG PLAYWRIGHT_GO_VERSION=v0.5200.0
+ARG PLAYWRIGHT_CLI_VERSION=1.52.0
+RUN set -eux; \
+    mkdir -p "${PLAYWRIGHT_DRIVER_PATH}"; \
+    cd /tmp; \
+    npm pack "playwright-core@${PLAYWRIGHT_CLI_VERSION}"; \
+    tar -xzf "playwright-core-${PLAYWRIGHT_CLI_VERSION}.tgz" -C "${PLAYWRIGHT_DRIVER_PATH}"; \
+    test -f "${PLAYWRIGHT_DRIVER_PATH}/package/cli.js"; \
+    ln -sf "$(command -v node)" "${PLAYWRIGHT_DRIVER_PATH}/node"; \
+    rm -f "playwright-core-${PLAYWRIGHT_CLI_VERSION}.tgz"; \
+    # Browser binaries still come from the live CDN, which does serve those.
+    node "${PLAYWRIGHT_DRIVER_PATH}/package/cli.js" install --with-deps chromium; \
+    node "${PLAYWRIGHT_DRIVER_PATH}/package/cli.js" --version
+
+WORKDIR /work
