@@ -3,14 +3,42 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import winreg
 from pathlib import Path
 from typing import Any
 
 from .config import BridgeConfig
 
+# The bridge targets Windows (E-Sys, ISTA+ and EDIABAS are Windows-only), but this module-scope
+# import was the single reason nothing that reaches `server.py` could even be *imported* elsewhere --
+# which meant tests/test_bridge.py and tests/test_invariant_matrix.py could not run in CI at all, and
+# the platform-neutral two thirds of the codebase went unexercised. `clients/ista_client.py` already
+# imports winreg lazily inside the four functions that use it; this matches that pattern. Every
+# registry call below is inside a function, so nothing here needs winreg at import time.
+try:
+    import winreg
+except ImportError:  # not Windows. ImportError, not ModuleNotFoundError: it also covers a blocked
+    winreg = None  # type: ignore[assignment]  # import, which is how the test simulates non-Windows.
+
+# Hive handles resolved once, so call sites stay readable and do not need their own guard. The 0
+# fallback is never used: _read_reg_value and _require_winreg refuse before any call that would.
+_HKLM: int = getattr(winreg, "HKEY_LOCAL_MACHINE", 0)
+_HKCU: int = getattr(winreg, "HKEY_CURRENT_USER", 0)
+
+
+def _require_winreg(action: str) -> dict[str, Any] | None:
+    """Returns an error payload when a registry *write* is attempted off-Windows, else None."""
+    if winreg is None:
+        return {
+            "ok": False,
+            "error": f"{action} requires the Windows registry; this host has no winreg module.",
+            "actions": [],
+        }
+    return None
+
 
 def _read_reg_value(root: int, subkey: str, name: str) -> str | None:
+    if winreg is None:
+        return None
     try:
         with winreg.OpenKey(root, subkey) as k:
             val, _ = winreg.QueryValueEx(k, name)
@@ -444,20 +472,20 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     )
 
     # 4. ISTA Registry & ISPIDATA (fall back to WOW6432Node on 64-bit Windows for standalone installs)
-    reg_install = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\ISTA", "InstallLocation") or _read_reg_value(
-        winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\ISTA", "InstallLocation"
+    reg_install = _read_reg_value(_HKLM, r"SOFTWARE\BMWGroup\ISPI\ISTA", "InstallLocation") or _read_reg_value(
+        _HKLM, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\ISTA", "InstallLocation"
     )
-    reg_ver = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\ISTA", "ProductVersion") or _read_reg_value(
-        winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\ISTA", "ProductVersion"
+    reg_ver = _read_reg_value(_HKLM, r"SOFTWARE\BMWGroup\ISPI\ISTA", "ProductVersion") or _read_reg_value(
+        _HKLM, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\ISTA", "ProductVersion"
     )
-    reg_prog = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.Enabled") or _read_reg_value(
-        winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.Enabled"
+    reg_prog = _read_reg_value(_HKLM, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.Enabled") or _read_reg_value(
+        _HKLM, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.Enabled"
     )
-    reg_psdz = _read_reg_value(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath") or _read_reg_value(
-        winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath"
+    reg_psdz = _read_reg_value(_HKLM, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath") or _read_reg_value(
+        _HKLM, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath"
     )
     ispidata = os.environ.get("ISPIDATA") or _read_reg_value(
-        winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "ISPIDATA"
+        _HKLM, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "ISPIDATA"
     )
     prog_enabled = str(reg_prog or "").strip().lower() == "true"
     data_swi_ok = cfg.paths.ista_data_swi.is_dir()
@@ -729,12 +757,14 @@ def run_setup(
             actions.append(f"Verified existing data_swi link {cfg.paths.ista_data_swi} -> {cfg.paths.psdz_home}")
 
     if enable_ista_programming is not None:
+        if (blocked := _require_winreg("Toggling ISTA programming")) is not None:
+            return {**blocked, "actions": actions}
         val = "true" if enable_ista_programming else "false"
         psdz_rel = r"..\..\..\PSdZ\data_swi" if enable_ista_programming else r"..\..\..\PSdZ\data"
         written_subkeys: list[str] = []
         try:
             for subkey in (r"SOFTWARE\BMWGroup\ISPI\Rheingold", r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold"):
-                with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, subkey) as k:
+                with winreg.CreateKey(_HKLM, subkey) as k:
                     winreg.SetValueEx(k, "BMW.Rheingold.Programming.Enabled", 0, winreg.REG_SZ, val)
                     winreg.SetValueEx(k, "BMW.Rheingold.Programming.ExpertMode", 0, winreg.REG_SZ, val)
                     winreg.SetValueEx(k, "BMW.Rheingold.ISTAGUI.enableENETprogramming", 0, winreg.REG_SZ, val)
@@ -757,9 +787,11 @@ def run_setup(
             }
 
     if im_clean is not None:
+        if (blocked := _require_winreg("Setting the ISTA VCI default interface")) is not None:
+            return {**blocked, "actions": actions}
         vci_val = "ediabas" if im_clean == "DCAN" else "ivm"
         try:
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\BMWGroup\ISPI\Rheingold") as k:
+            with winreg.CreateKey(_HKCU, r"Software\BMWGroup\ISPI\Rheingold") as k:
                 winreg.SetValueEx(k, "TesterGUI.xVM_VCI_DefaultInterfaceType", 0, winreg.REG_SZ, vci_val)
             actions.append(f"Set ISTA VCI default interface to '{vci_val}' ({im_clean})")
         except OSError as e:
