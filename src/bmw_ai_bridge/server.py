@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -2096,7 +2097,20 @@ def create_server(
     from .mcp_helpers import wrap_tool_errors as _base_wrap_tool_errors
 
     def wrap_tool_errors(fn: Any) -> Any:
-        return _base_wrap_tool_errors(fn, observer=ui_bus)
+        wrapped = _base_wrap_tool_errors(fn, observer=ui_bus)
+
+        @functools.wraps(fn)
+        def _with_ediabas_handoff(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return wrapped(*args, **kwargs)
+            finally:
+                try:
+                    if not arbiter.get_unresolved_operation() and hasattr(ista_net, "release_ediabas_session"):
+                        ista_net.release_ediabas_session()
+                except Exception:
+                    pass
+
+        return _with_ediabas_handoff
 
     def _bounded(data: Any, prefix: str = "mcp_output", max_bytes: int = 80_000) -> str:
         return json_bounded(data, exports_dir=cfg.paths.exports_dir, max_bytes=max_bytes, spill_prefix=prefix)

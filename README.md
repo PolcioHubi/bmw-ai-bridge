@@ -13,7 +13,7 @@ Connect **Claude Desktop, Cursor, Codex, Antigravity**, or any **Model Context P
 [![Java](https://img.shields.io/badge/PSdZ%20Worker-Java%2011-ED8B00?style=flat-square&logo=openjdk&logoColor=white)](#architecture)
 [![.NET](https://img.shields.io/badge/ISTA%20Worker-.NET%204.8%20x64-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#architecture)
 [![MCP Tools](https://img.shields.io/badge/MCP-40%20Tools%20%7C%2010%20Resources%20%7C%206%20Prompts-10B981?style=flat-square)](#feature-matrix)
-[![Tests](https://img.shields.io/badge/Automated%20Tests-79%2F79%20Passing-22C55E?style=flat-square)](#quick-setup-one-command)
+[![Tests](https://img.shields.io/badge/Automated%20Tests-171%2F171%20Passing-22C55E?style=flat-square)](#quick-setup-one-command)
 [![Live HIL](https://img.shields.io/badge/Live%20Vehicle%20Tested-BMW%20F48%20(ENET)-0EA5E9?style=flat-square)](#feature-matrix)
 [![UI Cockpit](https://img.shields.io/badge/Web%20UI-Zero--Write%20(PL%20%2F%20EN)-6366F1?style=flat-square)](#zero-write-web-ui-cockpit)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-F59E0B?style=flat-square)](LICENSE)
@@ -75,7 +75,7 @@ Connect **Claude Desktop, Cursor, Codex, Antigravity**, or any **Model Context P
 | ✅ | **Tool32 BEST/2 Offline Inspector** | Inspect 1,433 `.prg` & 433 `.grp` files (jobs, arguments, results, tables) without a car (`ediabas_sgbd_catalog`, `ediabas_sgbd_inspect_deep`) |
 | ✅ | **Live Telemetry & Health / Pre-Purchase Audit** | Multi-ECU live telemetry, full Vehicle Health Report, and Pre-Purchase Forensic Audit (`ediabas_live_telemetry`, `vehicle_health_report`, `vehicle_pre_purchase_audit`) |
 | ✅ | **Zero-Write Web UI Cockpit (PL / EN)** | Local `127.0.0.1:8765` live dashboard, ECU matrix, SVG viewer & gauges (`bmw_ai_bridge.cli ui`) |
-| ✅ | **Live Vehicle Verification (ENET — Read / Telemetry / Backup)** | Verified live on BMW F48 (19/19 ECUs, 88/88 road telemetry reads, 22× NCD backup); automated tests 79/79 passing |
+| ✅ | **Live Vehicle Verification (ENET — Read / Telemetry / Backup)** | Verified live on BMW F48 (19/19 ECUs, 88/88 road telemetry reads, 22× NCD backup); automated tests 171/171 passing |
 | ☐ | **Modular Folder Refactor** | Splitting monolithic `server.py` & `EsysPsdzWorker.java` right after live testing |
 
 ---

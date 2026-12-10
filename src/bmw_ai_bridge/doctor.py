@@ -395,12 +395,12 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     lang = cfg.vehicle.default_language.upper()
     required_dbs = (
         "DiagDocDb.sqlite",
-        "ConWoyDb.sqlite",
         f"xmlvalueprimitive_{lang}.sqlite",
         "xmlvalueprimitive_OTHER.sqlite",
         "streamdataprimitive_OTHER.sqlite",
     )
-    optional_dbs = (f"streamdataprimitive_{lang}.sqlite",)
+    # ConWoyDb.sqlite is absent on some ISTA+ Standalone builds (e.g. 4.57.30, #2) and not required by ista_kb.py.
+    optional_dbs = ("ConWoyDb.sqlite", f"streamdataprimitive_{lang}.sqlite")
     encrypted_ista_dbs = {"DiagDocDb.sqlite", "ConWoyDb.sqlite"}
     dbs: dict[str, float | None] = {}
     db_valid: dict[str, bool] = {}
@@ -499,9 +499,14 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             reg_install_matches = os.path.normcase(os.path.normpath(reg_install)) == os.path.normcase(
                 os.path.normpath(str(cfg.paths.ista_home))
             )
+    reg_ok = bool(reg_install) and reg_install_matches and bool(ispidata) and (not prog_enabled or data_swi_ok)
+    # Standalone ISTA+ installs (e.g. 4.57.30, #2) often omit HKLM InstallLocation/ISPIDATA even when
+    # ISTAGUI.exe + SQLiteDBs + Ediabas are valid on disk -> downgrade missing-only registry to warning,
+    # while keeping mismatch or broken programming data_swi as a hard error.
+    reg_hard_error = (bool(reg_install) and not reg_install_matches) or (prog_enabled and not data_swi_ok) or (not ista_gui_ok)
     add(
         "ista_registry_and_env",
-        bool(reg_install) and reg_install_matches and bool(ispidata) and (not prog_enabled or data_swi_ok),
+        reg_ok,
         {
             "InstallLocation": reg_install,
             "InstallLocationMatchesConfig": reg_install_matches,
@@ -511,6 +516,7 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             "ISPIDATA": ispidata,
             "data_swi_exists": data_swi_ok,
         },
+        severity="error" if reg_hard_error else "warning",
     )
 
     # 5. EDIABAS & SGBD (.prg / .grp) catalog

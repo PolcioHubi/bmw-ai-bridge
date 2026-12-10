@@ -2459,6 +2459,38 @@ namespace BmwIstaBridge
             return false;
         }
 
+        public Dictionary<string, object> EndSession()
+        {
+            lock (_apiLock)
+            {
+                if (_hasDetachedBusyHandle)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = false,
+                        ["released"] = false,
+                        ["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN",
+                        ["error"] = "Cannot call __apiEnd while a detached APIBUSY handle exists; recycle worker process."
+                    };
+                }
+                bool wasActive = _initialized || _handle != 0;
+                if (wasActive && _apiEnd != null)
+                {
+                    try { _apiEnd(_handle); } catch { }
+                }
+                _initialized = false;
+                _handle = 0;
+                _activeInterface = "";
+                _activeRemoteHost = "";
+                _activeExplicitPort = 0;
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = true,
+                    ["released"] = wasActive
+                };
+            }
+        }
+
         public void Dispose()
         {
             lock (_apiLock)

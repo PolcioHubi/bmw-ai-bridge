@@ -1232,6 +1232,9 @@ def create_ui_app(
             sh2 = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external())
             if not sh2["live_polling_allowed"]:
                 return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh2["reason_pl"], "error_en": sh2["reason_en"], "shield": sh2}
+            ran_ediabas_job = False
+            latched_unresolved = False
+            client: IstaDotNetClient | None = None
             try:
                 client = _get_ista_net()
                 eff_enet_ip = enet_ip
@@ -1316,6 +1319,7 @@ def create_ui_app(
                             target_ip=eff_enet_ip,
                             timeout_s=0.15,
                         ):
+                            ran_ediabas_job = True
                             rd = client.call(
                                 "ediabas_job",
                                 {
@@ -1335,6 +1339,7 @@ def create_ui_app(
                                 label=it["label"],
                             )
                             if is_unresolved_response(rd):
+                                latched_unresolved = True
                                 pid_val = rd.get("pid")
                                 raw_unres_ec = rd.get("error_code_str") or (
                                     rd.get("error_code") if isinstance(rd.get("error_code"), str) and str(rd.get("error_code")).strip() else "ERR_EXECUTION_STATE_UNKNOWN"
@@ -1425,6 +1430,14 @@ def create_ui_app(
                 }
             except Exception as exc:
                 return 502, {"ok": False, "error_code": "ERR_LIVE_READ_FAILED", "error": f"{type(exc).__name__}: {exc}"}
+            finally:
+                # Immediately warm-release HSFZ TCP 6801 / COM handle so MCP/AI never gets blocked by an idle UI worker
+                if _owns_ista_net and ran_ediabas_job and not latched_unresolved and client is not None:
+                    try:
+                        if hasattr(client, "release_ediabas_session"):
+                            client.release_ediabas_session()
+                    except Exception:
+                        pass
 
         status_code, payload = await asyncio.to_thread(_poll_once)
         return JSONResponse(_sanitize_json_strict(payload), status_code=status_code)

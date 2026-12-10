@@ -326,6 +326,9 @@ namespace BmwIstaBridge
                                     GetStr(p, "interface"),
                                     GetStr(p, "remote_host"));
                                 break;
+                            case "ediabas_end":
+                                res = ediabas.EndSession();
+                                break;
                             case "ediabas_job":
                                 {
                                     string sgbdArg = GetStr(p, "sgbd");

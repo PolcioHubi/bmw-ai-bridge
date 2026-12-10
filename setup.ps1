@@ -348,10 +348,34 @@ if (-not $SkipBuild) {
 
     $esysLibDir = Join-Path $BuildEsysHome "lib"
     $jars = if (Test-Path -LiteralPath $esysLibDir) { @(Get-ChildItem -LiteralPath $esysLibDir -Recurse -File -Filter "*.jar" | ForEach-Object { $_.FullName }) } else { @() }
+    # Pre-check psdz-api.jar for modern PSdZ 5.x APIs (E-Sys 3.x / Java 8 like 3.30.1 lacks SecureCoding/SFA/KDS, #2)
+    $psdzLegacy3x = $false
+    $psdzApiJar = $jars | Where-Object { [System.IO.Path]::GetFileName($_) -match '^psdz-api.*\.jar$' } | Select-Object -First 1
+    if ($psdzApiJar) {
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+            $zf = [System.IO.Compression.ZipFile]::OpenRead($psdzApiJar)
+            try {
+                $hasSecureCoding = $false
+                foreach ($entry in $zf.Entries) {
+                    if ($entry.FullName -eq "com/bmw/psdz/api/SecureCoding.class") {
+                        $hasSecureCoding = $true
+                        break
+                    }
+                }
+                if (-not $hasSecureCoding) { $psdzLegacy3x = $true }
+            } finally {
+                $zf.Dispose()
+            }
+        } catch { }
+    }
     if (-not $javac) {
         Write-Warn "JDK 11+ (javac.exe >= 11) not found — skipping Java PSdZ worker build. Install Temurin JDK 11+ or 21."
     } elseif ($jars.Count -eq 0) {
         Write-Warn "No E-Sys JAR files found under '$esysLibDir' — skipping Java PSdZ worker build."
+    } elseif ($psdzLegacy3x) {
+        Write-Warn "Detected legacy E-Sys 3.x psdz-api.jar ('$psdzApiJar' lacks com.bmw.psdz.api.SecureCoding / PSdZ 5.x packages)."
+        Write-Warn "Skipping Java 11 PSdZ worker build (requires E-Sys 22.x-25.x / Java 11+). All ISTA+, EDIABAS, Live Telemetry, Health Report, Pre-Purchase Audit & Web UI Cockpit features work normally!"
     } else {
         $cp = ($jars -join ";")
         $javaBuildDir = Join-Path $RepoRoot "workers\esys-java\build"

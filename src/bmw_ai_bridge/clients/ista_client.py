@@ -1058,6 +1058,28 @@ class IstaDotNetClient(BusGuardMixin):
                     raise
             raise RuntimeError(f"BmwIstaBridge failed during '{cmd}': {last_err}")
 
+    def release_ediabas_session(self) -> bool:
+        """Warm-release active EDIABAS handle (__apiEnd) without killing BmwIstaBridge.exe,
+        immediately freeing single-client BMW HSFZ TCP 6801 sockets & K+DCAN COM ports between UI and MCP calls."""
+        with self._lock:
+            if self._closed:
+                return False
+            targets: list[bool] = []
+            for is_dcan, proc in ((False, self._proc), (True, self._dcan_proc)):
+                if proc is not None and proc.poll() is None:
+                    targets.append(is_dcan)
+        if not targets:
+            return False
+        released_any = False
+        for is_dcan in targets:
+            try:
+                res = self.call("ediabas_end", {}, timeout_s=2.0, use_dcan_worker=is_dcan)
+                if isinstance(res, dict) and res.get("released") is True:
+                    released_any = True
+            except Exception:
+                pass
+        return released_any
+
     def release_enet_session(self) -> bool:
         """Gracefully close active ENET/ICOM and D-CAN EDIABAS workers so single-client gateways (e.g. F48 BDC 0x10 TCP 6801)
         and exclusive COM ports are free before handing the bus over to E-Sys / PSdZ / TestAutomation. Keeps this client open
