@@ -658,9 +658,16 @@ final class PsdzFaService {
     }
 
     private static String normalizeSalapaCode(String code) {
-        String c = code.trim().toUpperCase(Locale.ROOT);
-        if (c.startsWith("$") || c.startsWith("+") || c.startsWith("-")) c = c.substring(1);
-        if (c.length() == 4 && (c.startsWith("S") || c.startsWith("0"))) c = c.substring(1);
+        String c = code.trim().toUpperCase(Locale.ROOT).replaceFirst("^[$+-]+", "");
+        if (c.length() == 6 && c.startsWith("S0") && c.endsWith("A")) {
+            c = c.substring(2, 5);
+        } else if (c.length() == 6 && c.startsWith("SA0")) {
+            c = c.substring(3);
+        } else if (c.length() == 5 && (c.startsWith("S0") || c.startsWith("SA"))) {
+            c = c.substring(2);
+        } else if (c.length() == 4 && (c.startsWith("S") || c.startsWith("0"))) {
+            c = c.substring(1);
+        }
         return c;
     }
 
@@ -880,8 +887,9 @@ final class PsdzFaService {
             throw new IllegalArgumentException("Invalid BMW FA XML: unexpected root element <" + rootLocal + ">");
         }
 
-        // Reject ambiguous multi-entry FAList files instead of silently ignoring 2nd+ <fa> entries (#232)
+        // Reject ambiguous multi-entry FAList files instead of silently ignoring 2nd+ <fa> / <standardFA> entries (#232)
         int faCount = 0;
+        int stdFaCount = 0;
         NodeList allNodes = doc.getElementsByTagName("*");
         for (int i = 0; i < allNodes.getLength(); i++) {
             Node nd = allNodes.item(i);
@@ -891,12 +899,19 @@ final class PsdzFaService {
                 if (colon >= 0) ln = ln.substring(colon + 1);
                 if ("fa".equalsIgnoreCase(ln)) {
                     faCount++;
+                } else if ("standardFA".equalsIgnoreCase(ln)) {
+                    stdFaCount++;
                 }
             }
         }
         if (faCount > 1) {
             throw new IllegalArgumentException(
                 "Ambiguous FAList XML contains " + faCount + " <fa> entries; provide a single-entry FA XML."
+            );
+        }
+        if (stdFaCount > 1) {
+            throw new IllegalArgumentException(
+                "Ambiguous FA XML contains " + stdFaCount + " <standardFA> blocks; provide a single <standardFA>."
             );
         }
 

@@ -185,7 +185,7 @@ def version_specs_overlap(spec_a: str, spec_b: str) -> bool:
 
 
 def _sanitize_tsv_cell(val: Any) -> str:
-    return re.sub(r"[\t\r\n]+", " ", str(val or "")).strip()
+    return re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", str(val or "")).strip()
 
 
 def _is_unverified_comment(comment: str) -> bool:

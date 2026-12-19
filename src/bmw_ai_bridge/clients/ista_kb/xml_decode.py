@@ -107,7 +107,9 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 
 def _clean_xml_inline(fragment: str) -> str:
-    txt = re.sub(r"<[^>]+>", " ", fragment)
+    txt = re.sub(r"<!--.*?-->", " ", fragment, flags=re.DOTALL)
+    txt = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", txt, flags=re.DOTALL)
+    txt = re.sub(r"<[^>]+>", " ", txt)
     return re.sub(r"\s+", " ", html.unescape(txt)).strip()
 
 
@@ -149,7 +151,9 @@ def _decode_xml_bytes(raw: bytes) -> str:
                 pass
     try:
         return raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as exc:
+        if exc.start >= len(raw) - 3 and exc.end == len(raw) and exc.reason == "unexpected end of data":
+            return raw[: exc.start].decode("utf-8")
         return raw.decode("cp1252", errors="replace")
 
 
@@ -192,61 +196,100 @@ def _extract_validity_attr(attrs: str, *, fallback: str = "", collapse_ws: bool 
     return val or fallback
 
 
-def _extract_doc_meta(xml_text: str) -> dict[str, str]:
-    root_m = re.search(r"<([A-Za-z0-9_:-]+)[\s>]", xml_text.lstrip()[:400])
-    root_tag = root_m.group(1) if root_m else ""
-    if root_tag.startswith("?xml"):
-        m2 = re.search(r"<(?!\?)([A-Za-z0-9_:-]+)[\s>]", xml_text[:600])
-        root_tag = m2.group(1) if m2 else root_tag
+_ROOT_TAG_TO_DOC_TYPE: dict[str, str] = {
+    "SVG": "SSP",
+    "WIRINGDIAGRAM": "SSP",
+    "INSTALLATIONLOCATION": "EBO",
+    "PLUGIMAGE": "CON",
+    "PINASSIGNMENTS": "PIB",
+    "FUNCTIONALDESCRIPTION": "FUB",
+    "FUNKTIONSBESCHREIBUNG": "FUB",
+    "SPECIALTOOLDOCUMENT": "TOOL",
+    "REPAIRMANUALHINT": "HINT",
+    "INTRODUCTION": "INTRO",
+    "TIGHTENINGTORQUES": "AZD",
+    "TIGHTENINGTORQUE": "AZD",
+    "SERVICEDOCUMENT": "SIT",
+    "SI-ENCLOSURE": "SIT",
+    "TECHNICALDATA": "TD",
+    "TECHNISCHEDATEN": "TD",
+    "TD_OVERVIEW": "TD",
+    "TD_GENERAL": "TD",
+    "REPAIRMANUALDOCUMENT": "REP",
+    "REPAIRMANUALDOCUMENT_MOD": "REP",
+    "FKB": "FEB",
+    "FEHLERBESCHREIBUNG": "FEB",
+    "TEXTCOLLECTION": "SPE",
+}
 
+
+def _extract_doc_meta(xml_text: str) -> dict[str, str]:
+    head_raw = xml_text[:1800]
+    head_no_comments = re.sub(r"<!--.*?-->", " ", head_raw, flags=re.DOTALL)
+    head_no_pi = re.sub(
+        r"<\?.*?\?>|<!DOCTYPE\b(?:\[[^\]]*\]|[^>])*>",
+        " ",
+        head_no_comments,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    root_m = re.search(r"<([A-Za-z0-9_:-]+)[\s/>]", head_no_pi)
+    root_tag = root_m.group(1) if root_m else ""
     root_local_u = root_tag.split(":")[-1].upper()
-    head = xml_text[:1800].upper()
+    head = head_no_comments.upper()
     head_slice = xml_text[:8000]
 
-    # Classify doc_type in priority order by root element first (embedded <svg> or text "WIRINGDIAGRAM" inside REP must NOT turn REP into SSP, #397!)
-    doc_type = "OTHER"
-    if root_local_u == "SVG" or "<WIRINGDIAGRAM" in head:
-        doc_type = "SSP"
-    elif "<INSTALLATIONLOCATION" in head:
-        doc_type = "EBO"
-    elif "<PLUGIMAGE" in head:
-        doc_type = "CON"
-    elif "<PINASSIGNMENTS" in head or "PINASSIGNMENTS" in head:
-        doc_type = "PIB"
-    elif "<FUNCTIONALDESCRIPTION" in head or "FUNKTIONSBESCHREIBUNG" in head:
-        doc_type = "FUB"
-    elif "SPECIALTOOLDOCUMENT" in head:
-        doc_type = "TOOL"
-    elif "REPAIRMANUALHINT" in head:
-        doc_type = "HINT"
-    elif "<INTRODUCTION" in head:
-        doc_type = "INTRO"
-    elif "<TIGHTENINGTORQUES" in head or "<TIGHTENINGTORQUE" in head:
-        doc_type = "AZD"
-    elif "<SERVICEDOCUMENT" in head or "<SI-ENCLOSURE" in head:
-        doc_type = "SIT"
-    elif (
-        "<TECHNICALDATA" in head
-        or "<TED:TD_OVERVIEW" in head
-        or "<TD:TD_GENERAL" in head
-        or "TECHNISCHEDATEN" in head
-    ):
-        doc_type = "TD"
-    elif "REPAIRMANUALDOCUMENT" in head:
-        doc_type = "REP"
-    elif "<FKB" in head or "FEHLERBESCHREIBUNG" in head:
-        doc_type = "FEB"
-    elif "TEXTCOLLECTION" in head:
-        doc_type = "SPE"
-    elif "DIAGNOSISDOCUMENT" in head:
-        doc_type = "DIAG"
+    # Classify doc_type by root element first (embedded <svg>, <INSTALLATIONLOCATION>, or "WIRINGDIAGRAM" inside REP must NOT misclassify REP, #397!).
+    # Note: <DIAGNOSISDOCUMENT> is BMW ISTA+'s generic wrapper around <INSTALLATIONLOCATION> (EBO),
+    # <PLUGIMAGE> (CON), <PINASSIGNMENTS> (PIB), <FUNCTIONALDESCRIPTION> (FUB), etc. — check its direct child tag first.
+    doc_type = _ROOT_TAG_TO_DOC_TYPE.get(root_local_u, "OTHER")
+    if doc_type == "OTHER" and root_local_u == "DIAGNOSISDOCUMENT" and root_m is not None:
+        child_m = re.search(r"<([A-Za-z0-9_:-]+)[\s/>]", head_no_pi[root_m.end():])
+        if child_m:
+            child_local_u = child_m.group(1).split(":")[-1].upper()
+            doc_type = _ROOT_TAG_TO_DOC_TYPE.get(child_local_u, "OTHER")
+    if doc_type == "OTHER":
+        if "<WIRINGDIAGRAM" in head:
+            doc_type = "SSP"
+        elif "<INSTALLATIONLOCATION" in head:
+            doc_type = "EBO"
+        elif "<PLUGIMAGE" in head:
+            doc_type = "CON"
+        elif "<PINASSIGNMENTS" in head or "PINASSIGNMENTS" in head:
+            doc_type = "PIB"
+        elif "<FUNCTIONALDESCRIPTION" in head or "FUNKTIONSBESCHREIBUNG" in head:
+            doc_type = "FUB"
+        elif "SPECIALTOOLDOCUMENT" in head:
+            doc_type = "TOOL"
+        elif "REPAIRMANUALHINT" in head:
+            doc_type = "HINT"
+        elif "<INTRODUCTION" in head:
+            doc_type = "INTRO"
+        elif "<TIGHTENINGTORQUES" in head or "<TIGHTENINGTORQUE" in head:
+            doc_type = "AZD"
+        elif "<SERVICEDOCUMENT" in head or "<SI-ENCLOSURE" in head:
+            doc_type = "SIT"
+        elif (
+            "<TECHNICALDATA" in head
+            or "<TED:TD_OVERVIEW" in head
+            or "<TD:TD_GENERAL" in head
+            or "TECHNISCHEDATEN" in head
+        ):
+            doc_type = "TD"
+        elif "REPAIRMANUALDOCUMENT" in head:
+            doc_type = "REP"
+        elif "<FKB" in head or "FEHLERBESCHREIBUNG" in head:
+            doc_type = "FEB"
+        elif "TEXTCOLLECTION" in head:
+            doc_type = "SPE"
+        elif "DIAGNOSISDOCUMENT" in head:
+            doc_type = "DIAG"
 
     # Extract accurate, human-readable title per document type
     title = ""
     if doc_type == "TD":
         # <TECHNICALDATA><SPLITTITLE><SUBGROUPTITLE> or <ted:TD_OVERVIEW><ted:TITLE>
         m_sub = re.search(
-            r"<SPLITTITLE[^>]*>.*?<SUBGROUPTITLE[^>]*>(.*?)</SUBGROUPTITLE>",
+            r"<SPLITTITLE\b(?:[^>/]|/(?!>))*>.*?<SUBGROUPTITLE\b(?:[^>/]|/(?!>))*>(.*?)</SUBGROUPTITLE>",
             head_slice,
             re.IGNORECASE | re.DOTALL,
         )
@@ -270,7 +313,7 @@ def _extract_doc_meta(xml_text: str) -> dict[str, str]:
         else:
             # <SERVICEDOCUMENT>: <TOPIC><SUBJECT> + optional <SI-NUMBER>, ignoring generic "BMW Service" heading
             si_num = _tag_text(head_slice, "SI-NUMBER")
-            m_topic = re.search(r"<TOPIC[^>]*>(.*?)</TOPIC>", head_slice, re.IGNORECASE | re.DOTALL)
+            m_topic = re.search(r"<TOPIC\b(?:[^>/]|/(?!>))*>(.*?)</TOPIC>", head_slice, re.IGNORECASE | re.DOTALL)
             subj = _tag_text(m_topic.group(1), "SUBJECT") if m_topic else _tag_text(head_slice, "SUBJECT")
             if si_num and subj:
                 title = f"{si_num} — {subj}"
@@ -353,14 +396,16 @@ def _extract_doc_meta(xml_text: str) -> dict[str, str]:
 
 
 def _strip_xml_readable(xml_text: str) -> str:
-    # Remove <style> / <script> blocks (especially inline CSS in SVG wiring diagrams) before stripping tags
+    # Strip comments first so commented-out <style>/<script> or CDATA never affect downstream parsing
+    s = re.sub(r"<!--.*?-->", " ", xml_text, flags=re.DOTALL)
+    # Remove <style> / <script> blocks (especially inline CSS in SVG wiring diagrams) before unwrapping CDATA/tags
     s = re.sub(
-        r"<(?:[A-Za-z0-9_-]+:)?(style|script)\b[^>]*>.*?(?:</(?:[A-Za-z0-9_-]+:)?\1>|$)",
+        r"<(?:[A-Za-z0-9_-]+:)?(style|script)\b(?:[^>/]|/(?!>))*>.*?(?:</(?:[A-Za-z0-9_-]+:)?\1>|$)",
         " ",
-        xml_text,
+        s,
         flags=re.IGNORECASE | re.DOTALL,
     )
-    s = re.sub(r"<!--.*?-->", " ", s, flags=re.DOTALL)
+    s = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", s, flags=re.DOTALL)
     s = re.sub(
         r"</(?:[A-Za-z0-9_-]+:)?(p|P|tr|TR|li|LI|STEP|HEADING|TITLE|DOCUMENTTITLE|PROCESSTITLE|ROW|ENTRY|DIV|PARAGRAPH|text|tspan)>",
         "\n",
@@ -492,6 +537,23 @@ def _check_variant_clauses_match(
     return True
 
 
+def _classify_engine_exclusions(req_engines: list[str], excl_engines: set[str]) -> tuple[bool, bool]:
+    """Returns (hard_excluded, subvariant_excluded).
+
+    Hard exclusion: requested engine equals or is more specific than excluded engine (e.g. req B48A20M0 vs excl B48).
+    Subvariant exclusion: excluded engine is a narrower subvariant of requested engine (e.g. req B48 vs excl B48A20M0).
+    """
+    hard = False
+    subvar = False
+    for re_eng in req_engines:
+        for ex_e in excl_engines:
+            if re_eng == ex_e or re_eng.startswith(ex_e):
+                hard = True
+            elif ex_e.startswith(re_eng):
+                subvar = True
+    return hard, subvar
+
+
 def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str) -> str:
     """Classifies whether a spec/torque row matches `model_filter`: 'match' | 'mismatch' | 'unverified' (#257, #258, #259, #595-#597)."""
     mf = (model_filter or "").strip().upper()
@@ -518,6 +580,13 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
         return "mismatch"
     if req_pre_lci and val_has_pos_lci and not val_has_pre_lci:
         return "mismatch"
+    title_has_pre_lci = bool(_PRE_LCI_RE.search(title_clean))
+    title_has_pos_lci = bool(_POS_LCI_RE.search(title_clean))
+    if not val_has_pre_lci and not val_has_pos_lci:
+        if req_lci and title_has_pre_lci and not title_has_pos_lci:
+            return "mismatch"
+        if req_pre_lci and title_has_pos_lci and not title_has_pre_lci:
+            return "mismatch"
     has_date_restriction = bool(
         re.search(
             r"\b(?:only\s+)?(?:before|after|until|from|up\s+to|bis|ab|vor|nach)\s+\d{1,2}[./-]\d{2,4}\b",
@@ -532,8 +601,12 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
         fam_prefix = req_fam_only[:-1]  # e.g. 'F4' or 'RR0'
         if req_fam_only in ex_f_val or req_fam_only in ex_f_t:
             return "mismatch"
-        if req_engines and any(_engine_matches(re_eng, e) for re_eng in req_engines for e in (ex_e_val | ex_e_t)):
-            return "mismatch"
+        eng_subvariant_excluded = False
+        if req_engines:
+            hard_ex, sub_ex = _classify_engine_exclusions(req_engines, ex_e_val | ex_e_t)
+            if hard_ex:
+                return "mismatch"
+            eng_subvariant_excluded = sub_ex
         if req_engines and val_engines and not any(_engine_matches(re_eng, e) for re_eng in req_engines for e in val_engines):
             return "mismatch"
         if (
@@ -546,6 +619,8 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
         fam_member_excluded = any(c.startswith(fam_prefix) for c in (ex_c_val | ex_c_t))
         val_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(val_clean)}
         val_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(val_clean)}
+        title_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(title_clean)}
+        title_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(title_clean)}
         if val_codes or val_fams:
             fam_hit = (req_fam_only in val_fams) or any(c.startswith(fam_prefix) for c in val_codes)
             if not fam_hit:
@@ -560,11 +635,19 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
                 req_pre_lci=req_pre_lci,
             ):
                 return "mismatch"
-            if fam_member_excluded:
+            if (title_codes or title_fams) and not _check_variant_clauses_match(
+                title_clean,
+                req_code="",
+                req_fam=req_fam_only,
+                fam_prefix=fam_prefix,
+                req_engines=[] if val_engines else req_engines,
+                req_lci=False if (val_has_pre_lci or val_has_pos_lci) else req_lci,
+                req_pre_lci=False if (val_has_pre_lci or val_has_pos_lci) else req_pre_lci,
+            ):
+                return "mismatch"
+            if fam_member_excluded or eng_subvariant_excluded:
                 return "unverified"
             return "unverified" if (req_lci and has_date_restriction and not val_has_pos_lci) else "match"
-        title_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(title_clean)}
-        title_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(title_clean)}
         if title_codes or title_fams:
             fam_hit = (req_fam_only in title_fams) or any(c.startswith(fam_prefix) for c in title_codes)
             if not fam_hit:
@@ -579,26 +662,40 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
                 req_pre_lci=req_pre_lci,
             ):
                 return "mismatch"
-            if fam_member_excluded:
+            if fam_member_excluded or eng_subvariant_excluded:
                 return "unverified"
             return "unverified" if (req_lci and has_date_restriction and not val_has_pos_lci) else "match"
         return "unverified"
 
     if m_req is None:
-        # Non-chassis filter (e.g. engine code B48/B58/N55/B47): honor exclusions (#257) and row-level restrictions (#258)!
+        # Non-chassis filter (e.g. engine code B48/B58/N55/B47 or generic qualifier like X1/LCI):
+        # only run engine matching/exclusion checks when req_engines is non-empty!
         pat = re.compile(rf"\b{re.escape(mf)}\b", re.IGNORECASE)
-        eng_targets = req_engines or [mf]
-        if any(_engine_matches(et, e) for et in eng_targets for e in ex_e_val):
-            return "mismatch"
-        if val_engines:
-            return "match" if any(_engine_matches(et, e) for et in eng_targets for e in val_engines) else "mismatch"
+        eng_subvariant_excluded = False
+        if req_engines:
+            hard_ex, sub_ex = _classify_engine_exclusions(req_engines, ex_e_val | ex_e_t)
+            if hard_ex:
+                return "mismatch"
+            eng_subvariant_excluded = sub_ex
+            if val_engines:
+                if not any(_engine_matches(et, e) for et in req_engines for e in val_engines):
+                    return "mismatch"
+                if eng_subvariant_excluded or (req_lci and has_date_restriction and not val_has_pos_lci):
+                    return "unverified"
+                return "match"
         if pat.search(val_clean):
+            if eng_subvariant_excluded or (req_lci and has_date_restriction and not val_has_pos_lci):
+                return "unverified"
             return "match"
-        if any(_engine_matches(et, e) for et in eng_targets for e in ex_e_t):
-            return "mismatch"
-        if title_engines and req_engines:
-            return "match" if any(_engine_matches(et, e) for et in eng_targets for e in title_engines) else "mismatch"
+        if req_engines and title_engines:
+            if not any(_engine_matches(et, e) for et in req_engines for e in title_engines):
+                return "mismatch"
+            if eng_subvariant_excluded or (req_lci and has_date_restriction and not val_has_pos_lci):
+                return "unverified"
+            return "match"
         if pat.search(title_clean):
+            if eng_subvariant_excluded or (req_lci and has_date_restriction and not val_has_pos_lci):
+                return "unverified"
             return "match"
         return "unverified"
 
@@ -609,8 +706,13 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     # 1. Row/validity exclusion & positive restriction check — enforce BOTH chassis AND engine constraints (#257, #595, #596)
     if req_code in ex_c_val or req_fam in ex_f_val:
         return "mismatch"
-    if req_engines and any(_engine_matches(re_eng, e) for re_eng in req_engines for e in ex_e_val):
-        return "mismatch"
+    eng_subvariant_excluded = False
+    if req_engines:
+        hard_ex_val, sub_ex_val = _classify_engine_exclusions(req_engines, ex_e_val)
+        if hard_ex_val:
+            return "mismatch"
+        if sub_ex_val:
+            eng_subvariant_excluded = True
     if req_engines and val_engines and not any(_engine_matches(re_eng, e) for re_eng in req_engines for e in val_engines):
         return "mismatch"
 
@@ -635,21 +737,37 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     # 2. Document title check — also enforce chassis & engine exclusions/restrictions from doc_title (#595, #596)
     if req_code in ex_c_t or req_fam in ex_f_t:
         return "mismatch"
-    if req_engines and any(_engine_matches(re_eng, e) for re_eng in req_engines for e in ex_e_t):
-        return "mismatch"
+    if req_engines:
+        hard_ex_t, sub_ex_t = _classify_engine_exclusions(req_engines, ex_e_t)
+        if hard_ex_t:
+            return "mismatch"
+        if sub_ex_t:
+            eng_subvariant_excluded = True
     if req_engines and not val_engines and title_engines:
         if not any(_engine_matches(re_eng, e) for re_eng in req_engines for e in title_engines):
             return "mismatch"
 
+    title_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(title_clean)}
+    title_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(title_clean)}
     if val_chassis_matched:
+        if (title_codes or title_fams) and not _check_variant_clauses_match(
+            title_clean,
+            req_code=req_code,
+            req_fam=req_fam,
+            fam_prefix=req_fam_prefix,
+            req_engines=[] if val_engines else req_engines,
+            req_lci=False if (val_has_pre_lci or val_has_pos_lci) else req_lci,
+            req_pre_lci=False if (val_has_pre_lci or val_has_pos_lci) else req_pre_lci,
+        ):
+            return "mismatch"
+        if eng_subvariant_excluded:
+            return "unverified"
         # When filter requests LCI but row has a date-based cutoff without explicit LCI confirmation, return 'unverified' (#600)
         if req_lci and has_date_restriction and not val_has_pos_lci:
             return "unverified"
         return "match"
     row_excluded_others_only = bool(ex_c_val or ex_f_val or (req_engines and ex_e_val))
 
-    title_codes = {_norm_chassis_code(c) for c in _CHASSIS_CODE_RE.findall(title_clean)}
-    title_fams = {c.upper() for c in _CHASSIS_FAMILY_RE.findall(title_clean)}
     if title_codes or title_fams:
         if not (req_code in title_codes or req_fam in title_fams):
             return "mismatch"
@@ -663,7 +781,9 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
             req_pre_lci=req_pre_lci,
         ):
             return "mismatch"
+        if eng_subvariant_excluded:
+            return "unverified"
         return "unverified" if (req_lci and has_date_restriction and not val_has_pos_lci) else "match"
     if row_excluded_others_only:
-        return "match"
+        return "unverified" if eng_subvariant_excluded else "match"
     return "unverified"

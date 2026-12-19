@@ -1248,9 +1248,18 @@ final class PsdzNcdPatcher {
             FdlFunctionRef matchedRef = null;
             int matchCount = 0;
 
+            String wantBare = (wantGroupRaw != null) ? wantGroupRaw.replaceFirst("(?i)^0x", "") : null;
             for (FdlFunctionRef ref : allFunctions) {
                 if (wantGroupRaw != null) {
-                    boolean grpMatch = (ref.groupKey != null && (ref.groupKey.equalsIgnoreCase(normDid) || ref.groupKey.equalsIgnoreCase(wantGroupRaw)))
+                    String refNormDid = (ref.groupKey != null) ? PsdzPathXmlUtils.normalizeDidHex(ref.groupKey) : null;
+                    String refBare = (ref.groupKey != null) ? ref.groupKey.replaceFirst("(?i)^0x", "") : null;
+                    boolean grpMatch = (ref.groupKey != null && (
+                            ref.groupKey.equalsIgnoreCase(normDid)
+                            || ref.groupKey.equalsIgnoreCase(wantGroupRaw)
+                            || (wantBare != null && ref.groupKey.equalsIgnoreCase(wantBare))
+                            || (refBare != null && wantBare != null && refBare.equalsIgnoreCase(wantBare))
+                            || (refNormDid != null && normDid != null && refNormDid.equalsIgnoreCase(normDid))
+                        ))
                         || (ref.groupName != null && ref.groupName.equalsIgnoreCase(wantGroupRaw));
                     if (!grpMatch) continue;
                 }

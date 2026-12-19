@@ -163,14 +163,25 @@ class ExecutionOrchestrator:
         if hit is None:
             return None
         existing = self.arbiter.get_unresolved_operation()
-        if existing and existing.get("active"):
+        prev_unres = res.get("unresolved_operation")
+        existing_nonce = str((existing or {}).get("latch_nonce") or "")
+        res_nonce = str(prev_unres.get("latch_nonce") or "") if isinstance(prev_unres, dict) else ""
+        already_latched = bool(
+            existing
+            and existing.get("active")
+            and (
+                res.get("bus_latched_unresolved") is True
+                or hit.get("bus_latched_unresolved") is True
+                or (bool(existing_nonce) and res_nonce == existing_nonce)
+            )
+        )
+        if already_latched and existing is not None:
             if stage_dir_path:
                 self.arbiter.attach_unresolved_stage_dir(stage_dir_path)
                 refreshed = self.arbiter.get_unresolved_operation()
                 if refreshed and refreshed.get("active"):
                     existing = refreshed
             existing_out = dict(existing)
-            prev_unres = res.get("unresolved_operation")
             if isinstance(prev_unres, dict) and isinstance(prev_unres.get("persisted"), bool):
                 persisted_ok = prev_unres["persisted"]
                 if not persisted_ok and prev_unres.get("persist_error") and "persist_error" not in existing_out:
@@ -636,8 +647,24 @@ class ExecutionOrchestrator:
             if unresolved_dry:
                 hit_dict = unresolved_dry if isinstance(unresolved_dry, dict) else {}
                 existing_latch = self.arbiter.status().get("unresolved_operation")
-                if isinstance(existing_latch, dict) and existing_latch.get("active"):
-                    latch_dry = existing_latch
+                res_unres = res.get("unresolved_operation")
+                existing_nonce = str(existing_latch.get("latch_nonce") or "") if isinstance(existing_latch, dict) else ""
+                res_nonce = str(res_unres.get("latch_nonce") or "") if isinstance(res_unres, dict) else ""
+                already_latched = bool(
+                    isinstance(existing_latch, dict)
+                    and existing_latch.get("active")
+                    and (
+                        res.get("bus_latched_unresolved") is True
+                        or hit_dict.get("bus_latched_unresolved") is True
+                        or (bool(existing_nonce) and res_nonce == existing_nonce)
+                    )
+                )
+                if already_latched and isinstance(existing_latch, dict):
+                    latch_dry = dict(existing_latch)
+                    if isinstance(res_unres, dict) and isinstance(res_unres.get("persisted"), bool):
+                        latch_dry["persisted"] = res_unres["persisted"]
+                        if not res_unres["persisted"] and res_unres.get("persist_error") and "persist_error" not in latch_dry:
+                            latch_dry["persist_error"] = res_unres["persist_error"]
                 else:
                     pid_raw = hit_dict.get("pid") if hit_dict.get("pid") is not None else res.get("pid")
                     pid_int = (

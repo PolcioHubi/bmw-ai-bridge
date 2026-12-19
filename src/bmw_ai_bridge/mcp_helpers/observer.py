@@ -82,7 +82,7 @@ def wrap_tool_errors(fn: Callable[..., str] | None = None, *, observer: Any = No
                 remediation="Verify ECU and fault state before clearing the unresolved bus latch via vehicle_safety_preflight(action='clear_unresolved_bus_state', operator_verified_ecu_state=True).",
                 extra={
                     "execution_state": "UNKNOWN",
-                    "bus_latched_unresolved": True,
+                    "bus_latched_unresolved": bool(e.latch.get("persisted", True)) if isinstance(e.latch, dict) else True,
                     "unresolved_operation": e.latch,
                     **({"failed_call": e.result} if e.result else {}),
                 },

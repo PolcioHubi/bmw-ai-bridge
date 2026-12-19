@@ -251,6 +251,10 @@ class BackupVerifier:
             if norm_clean.startswith("\\\\"):
                 hash_errors.append(f"Unsafe UNC/device path syntax for '{key}': {raw_p}")
                 continue
+            # Reject drive-rooted paths without a drive letter (e.g. `\Windows\win.ini` or `/foo/FA.xml`)
+            if norm_clean.startswith("\\"):
+                hash_errors.append(f"Unsafe drive-rooted path syntax for '{key}': {raw_p}")
+                continue
             # Reject NTFS Alternate Data Streams and bare/drive-relative paths (`C:`, `C:foo`)
             colon_idx = norm_clean.find(":")
             if colon_idx >= 0 and not (

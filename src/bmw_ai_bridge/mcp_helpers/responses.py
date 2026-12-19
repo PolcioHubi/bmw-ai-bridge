@@ -139,14 +139,12 @@ def extract_first_value(
     *,
     include_metadata: bool = False,
 ) -> Any:
-    """Safely extracts first non-metadata string/scalar value (exact key matches before substring matches, prefers _WERT; #479)."""
+    """Safely extracts first non-metadata string/scalar value honoring match tier, key_hints order, and _WERT preference (#479)."""
     if not job_res.get("ok"):
         return None
     hints_u = tuple(h.upper() for h in key_hints)
-    exact_wert: Any = None
-    exact_plain: Any = None
-    sub_wert: Any = None
-    sub_plain: Any = None
+    best_rank: tuple[int, int, int] | None = None
+    best_val: Any = None
     for row in job_res.get("sets") or []:
         if not isinstance(row, dict):
             continue
@@ -158,20 +156,26 @@ def extract_first_value(
                 continue
             is_wert = ku.endswith("_WERT")
             base_k = ku[:-5] if is_wert else ku
-            if ku in hints_u or base_k in hints_u:
-                if is_wert and exact_wert is None:
-                    exact_wert = v
-                elif not is_wert and exact_plain is None:
-                    exact_plain = v
-            elif any(h in ku for h in hints_u):
-                if is_wert and sub_wert is None:
-                    sub_wert = v
-                elif not is_wert and sub_plain is None:
-                    sub_plain = v
-    for cand in (exact_wert, exact_plain, sub_wert, sub_plain):
-        if cand is not None:
-            return cand
-    return None
+            match_tier: int | None = None
+            hint_idx = -1
+            for idx, h in enumerate(hints_u):
+                if ku == h or base_k == h:
+                    match_tier = 0
+                    hint_idx = idx
+                    break
+            if match_tier is None:
+                for idx, h in enumerate(hints_u):
+                    if h in ku:
+                        match_tier = 1
+                        hint_idx = idx
+                        break
+            if match_tier is None:
+                continue
+            rank = (match_tier, hint_idx, 0 if is_wert else 1)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_val = v
+    return best_val
 
 
 def parse_finite_float(val: Any) -> float | None:

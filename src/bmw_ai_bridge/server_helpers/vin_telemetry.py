@@ -156,7 +156,7 @@ _VOLTAGE_EXCLUDE_TOKEN_RE = re.compile(
 _VOLTAGE_SECONDARY_KL30_RE = re.compile(r"(?:^|_)(?:KL30[BF]|KLEMME_30[BF])(?:_|$)")
 
 
-_VOLTAGE_META_SUFFIXES = ("_EINH", "_UNIT", "_TEXT", "_INFO", "_NAME", "_BEZ", "_ID", "_VERSION")
+_VOLTAGE_META_SUFFIXES = ("_EINH", "_UNIT", "_TEXT", "_INFO", "_NAME", "_BEZ", "_ID", "_VERSION", "_STATUS")
 
 
 def _scale_voltage_candidate(ku: str, val: float, upper_row: dict[str, Any]) -> float | None:
@@ -240,11 +240,11 @@ def _extract_voltage_v(job_res: dict[str, Any]) -> float | None:
                 if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", s):
                     continue
                 num = float(s)
-            if not math.isfinite(num):
+            if not math.isfinite(num) or num < 0.0:
                 continue
 
             scaled = _scale_voltage_candidate(ku, num, upper_row)
-            if scaled is None:
+            if scaled is None or scaled < 0.0:
                 continue
             # Within the same KL30/UBATT tier, prefer explicit *_WERT and positive (>0V) channels over unused 0V lines
             rank = (tier, sub_tier, 0 if scaled > 0.0 else 1, 0 if ku.endswith("_WERT") else 1)

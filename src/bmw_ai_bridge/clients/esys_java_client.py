@@ -169,11 +169,12 @@ class EsysJavaWorkerClient(BusGuardMixin):
                         reader.join(timeout=1.0)
                     except Exception:
                         pass
-                try:
-                    if proc.stdout is not None:
-                        proc.stdout.close()
-                except Exception:
-                    pass
+                if reader is None or not reader.is_alive():
+                    try:
+                        if proc.stdout is not None:
+                            proc.stdout.close()
+                    except Exception:
+                        pass
 
         if stderr_f is not None:
             try:
@@ -364,32 +365,32 @@ class EsysJavaWorkerClient(BusGuardMixin):
 
                 wt: threading.Thread | None = None
                 try:
-                    try:
-                        # Bound stdin write so >4KB payloads cannot deadlock on Windows 4KB pipe buffer if initPsdz() stalls
-                        wt = threading.Thread(target=_write_stdin, daemon=True, name="esys-java-stdin-write")
-                        wt.start()
-                        wt.join(timeout=max(0.5, total_deadline - time.monotonic()))
-                        if wt.is_alive():
-                            err_tail = _read_log_tail(self._stderr_log_path, 2048)
-                            # Keep stdin unclosed when detaching a live mutating worker while wt holds BufferedWriter lock
-                            try:
-                                self._cleanup_handles(kill_if_alive=not mutating, close_stdin=not mutating)
-                            except TypeError:
-                                self._cleanup_handles(kill_if_alive=not mutating)
-                            if mutating or (is_live_cmd and proc.poll() is None):
-                                return make_unknown_state_result(
-                                    (
-                                        f"EsysPsdzWorker stdin write timed out after {timeout_s:.1f}s for '{cmd}' (req_id={req_id}). "
-                                        f"stderr={err_tail[-500:]}"
-                                    ),
-                                    process_name="java.exe",
-                                    pid=worker_pid,
-                                    timed_out=True,
-                                    process_left_running=(proc.poll() is None),
-                                )
-                            raise TimeoutError(
-                                f"EsysPsdzWorker timed out writing request '{cmd}' to stdin after {timeout_s:.1f}s. stderr={err_tail[-800:]}"
+                    # Bound stdin write so >4KB payloads cannot deadlock on Windows 4KB pipe buffer if initPsdz() stalls
+                    wt = threading.Thread(target=_write_stdin, daemon=True, name="esys-java-stdin-write")
+                    wt.start()
+                    wt.join(timeout=max(0.5, total_deadline - time.monotonic()))
+                    if wt.is_alive():
+                        err_tail = _read_log_tail(self._stderr_log_path, 2048)
+                        # Keep stdin unclosed when detaching a live mutating worker while wt holds BufferedWriter lock
+                        try:
+                            self._cleanup_handles(kill_if_alive=not mutating, close_stdin=not mutating)
+                        except TypeError:
+                            self._cleanup_handles(kill_if_alive=not mutating)
+                        if mutating or (is_live_cmd and proc.poll() is None):
+                            return make_unknown_state_result(
+                                (
+                                    f"EsysPsdzWorker stdin write timed out after {timeout_s:.1f}s for '{cmd}' (req_id={req_id}). "
+                                    f"stderr={err_tail[-500:]}"
+                                ),
+                                process_name="java.exe",
+                                pid=worker_pid,
+                                timed_out=True,
+                                process_left_running=(proc.poll() is None),
                             )
+                        raise TimeoutError(
+                            f"EsysPsdzWorker timed out writing request '{cmd}' to stdin after {timeout_s:.1f}s. stderr={err_tail[-800:]}"
+                        )
+                    try:
                         if write_err:
                             raise write_err[0]
                     except (BrokenPipeError, OSError) as e:

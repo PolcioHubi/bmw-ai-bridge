@@ -39,12 +39,17 @@ def _kill_process_tree(pid: int) -> bool:
         return False
 
 
+_ORIG_KILL_PROCESS_TREE = _kill_process_tree
+
+
 def _resolve_kill_process_tree() -> Callable[[int], bool]:
     """Resolves `_kill_process_tree` dynamically through the `esys_client` facade for monkeypatch compatibility."""
+    if _kill_process_tree is not _ORIG_KILL_PROCESS_TREE:
+        return _kill_process_tree
     facade = sys.modules.get("bmw_ai_bridge.clients.esys_client")
     if facade is not None:
         fn = getattr(facade, "_kill_process_tree", None)
-        if callable(fn):
+        if callable(fn) and fn is not _ORIG_KILL_PROCESS_TREE:
             return fn
     return _kill_process_tree
 
@@ -403,6 +408,13 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 process_left_running = True
             except BaseException as exc:
                 if self._on_unresolved_hook is not None:
+                    mut_srv_pid: int | None = None
+                    if use_server:
+                        with self._managed_server_lock:
+                            if self._managed_server_proc is not None and self._managed_server_proc.poll() is None:
+                                mut_srv_pid = self._managed_server_proc.pid
+                    eff_pid = mut_srv_pid if (use_server and mut_srv_pid) else getattr(proc, "pid", None)
+                    eff_proc_name = "java.exe" if (use_server and mut_srv_pid) else "E-Sys.bat"
                     self._on_unresolved_hook(
                         str(args[0]).strip().lower() if args else "esys_batch",
                         {"args": list(args), "use_server": use_server, "mutating": True},
@@ -410,8 +422,8 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                             "ok": False,
                             "execution_state": "UNKNOWN",
                             "process_left_running": True,
-                            "pid": getattr(proc, "pid", None),
-                            "process_name": "E-Sys.bat",
+                            "pid": eff_pid,
+                            "process_name": eff_proc_name,
                             "error": f"Interrupted while waiting for mutating E-Sys batch ({type(exc).__name__}: {exc})",
                         },
                     )

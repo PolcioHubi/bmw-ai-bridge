@@ -410,14 +410,22 @@ final class PsdzNcdDiffService {
                 }
             }
             Map<String, Object> out = new LinkedHashMap<>();
-            out.put("ok", true);
+            boolean hasDidFilter = (didFilter != null && !didFilter.isBlank());
+            out.put("ok", !hasDidFilter);
             out.put("caf", sgbmId.toString());
             out.put("coding_mode", "advanced");
             out.put("coding_generation", diffGen);
             out.put("len_a", advA.length);
             out.put("len_b", advB.length);
             out.put("diff_count", diffCount);
-            out.put("matches_target", exactMatch);
+            if (hasDidFilter) {
+                out.put("did_filter", didFilter);
+                out.put("filter_matched", false);
+                out.put("matches_target", false);
+                out.put("error", "did_filter '" + didFilter + "' could not be applied because advanced coding FDL decoding failed.");
+            } else {
+                out.put("matches_target", exactMatch);
+            }
             out.put("diffs", byteDiffs);
             return out;
         }
@@ -612,7 +620,7 @@ final class PsdzNcdDiffService {
      * Matches PSdZ {@code CodingFunctionEvaluatorFdl} &amp; {@code caf_V020300/caf_V030400.xsd}:
      * Coding 2/3 {@code <mask>} is 1 byte (applied per byte WITHOUT bit-shifting; only {@code boolean} maps 01 -> FF).
      */
-    private static void validateCoding23ValueAgainstStorage(Element fnEl, String cleanHex) {
+    private static void validateCoding23ValueAgainstStorage(Element fnEl, String cleanHex, boolean hasDefValLength) {
         byte[] vb = PsdzPathXmlUtils.hexToBytes(cleanHex);
         String dt = fnEl.getAttribute("ncdDataType");
         String dtClean = dt != null ? dt.trim().toLowerCase(Locale.ROOT) : "";
@@ -631,9 +639,10 @@ final class PsdzNcdDiffService {
         }
         Element si = PsdzPathXmlUtils.firstChildElement(fnEl, "storageInfo");
         if (si == null) {
-            if (elemNeed != null && vb.length != elemNeed) {
+            if (elemNeed != null && (hasDefValLength ? (vb.length % elemNeed != 0) : (vb.length != elemNeed))) {
                 throw new IllegalArgumentException(
-                    "Coding 2/3 value for ncdDataType=" + dt + " requires exactly " + elemNeed + " byte(s), got " + vb.length + " (hex=" + cleanHex + ")"
+                    "Coding 2/3 value for ncdDataType=" + dt + " requires "
+                        + (hasDefValLength ? "a multiple of " : "exactly ") + elemNeed + " byte(s), got " + vb.length + " (hex=" + cleanHex + ")"
                 );
             }
             return;
@@ -641,9 +650,10 @@ final class PsdzNcdDiffService {
         int start = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "start"), -1);
         int end = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "end"), start);
         if (start < 0 || end < start) {
-            if (elemNeed != null && vb.length != elemNeed) {
+            if (elemNeed != null && (hasDefValLength ? (vb.length % elemNeed != 0) : (vb.length != elemNeed))) {
                 throw new IllegalArgumentException(
-                    "Coding 2/3 value for ncdDataType=" + dt + " requires exactly " + elemNeed + " byte(s), got " + vb.length + " (hex=" + cleanHex + ")"
+                    "Coding 2/3 value for ncdDataType=" + dt + " requires "
+                        + (hasDefValLength ? "a multiple of " : "exactly ") + elemNeed + " byte(s), got " + vb.length + " (hex=" + cleanHex + ")"
                 );
             }
             return;
@@ -716,12 +726,13 @@ final class PsdzNcdDiffService {
             // Coding 2/3 <value> is xsd:hexBinary; validate length against <defVal> or <condParam> if present
             Element defEl = PsdzPathXmlUtils.firstChildElement(fnEl, "defVal");
             String defHex = PsdzCafdInspector.extractCondOrInterpHex(defEl, true);
-            if (defHex != null && !defHex.isBlank() && defHex.length() != cleanHex.length()) {
+            boolean hasDefValLength = defHex != null && !defHex.isBlank();
+            if (hasDefValLength && defHex.length() != cleanHex.length()) {
                 throw new IllegalArgumentException(
                     "Coding 2/3 value length mismatch: expected " + (defHex.length() / 2) + " bytes, got " + (cleanHex.length() / 2) + " bytes (hex=" + cleanHex + ")"
                 );
             }
-            validateCoding23ValueAgainstStorage(fnEl, cleanHex);
+            validateCoding23ValueAgainstStorage(fnEl, cleanHex, hasDefValLength);
             return cleanHex;
         }
 

@@ -83,8 +83,8 @@ def patches_from_diff_ncd(
         if not raw_mb and raw_mh and not raw_mh.lower().startswith("0x"):
             raw_mh = f"0x{raw_mh}"
         mask_bin, _ = parse_bitmask(raw_mb or raw_mh)
-        fn_name = str(d.get("function_name") or "").strip()
-        if fn_name == ".":
+        fn_name = "" if d.get("name_verified") is False else str(d.get("function_name") or "").strip()
+        if fn_name and set(fn_name) == {"."}:
             fn_name = ""
 
         if direction == "b_is_target":

@@ -153,7 +153,6 @@ class VehicleBusArbiter:
         if acl_done:
             self._acl_applied = True
         if ok:
-            self._state_corrupt_error = ""
             self._persist_failure_error = ""
             return True
         self._persist_failure_error = err_msg
@@ -383,7 +382,10 @@ class VehicleBusArbiter:
                 prior_nonces: list[str] = []
                 preserved_stage_dirs: list[str] = []
                 prior_workers: list[dict[str, Any]] = []
+                prior_state_corrupt = bool(self._state_corrupt_error or self._persist_failure_error)
                 if isinstance(self._unresolved_operation, dict):
+                    if self._unresolved_operation.get("prior_state_corrupt"):
+                        prior_state_corrupt = True
                     pn = str(self._unresolved_operation.get("latch_nonce") or "")
                     if pn:
                         prior_nonces.append(pn)
@@ -424,6 +426,7 @@ class VehicleBusArbiter:
                     "recorded_at": time.time(),
                     **({"stage_dirs": preserved_stage_dirs[-16:]} if preserved_stage_dirs else {}),
                     **({"prior_workers": prior_workers[-16:]} if prior_workers else {}),
+                    **({"prior_state_corrupt": True} if prior_state_corrupt else {}),
                 }
                 self._unresolved_operation = rec
                 if clean_pid is not None and clean_pid != os.getpid():
@@ -711,7 +714,8 @@ class VehicleBusArbiter:
                     ),
                     "unresolved_operation": cur,
                 }
-        if corrupt_err or (os_ev_signaled and not (cur and cur.get("active"))):
+        prior_corrupt = bool(cur and cur.get("prior_state_corrupt"))
+        if corrupt_err or prior_corrupt or (os_ev_signaled and not (cur and cur.get("active"))):
             # Before clearing a corrupt/tampered state (even if stale `cur` also exists) or kernel unresolved latch,
             # ensure NO detached/external/orphaned/peer workers hold the bus.
             det_alive, det_pid, det_proc = self._check_known_detached_workers()
@@ -841,6 +845,15 @@ class VehicleBusArbiter:
                             ),
                         }
                     return {"ok": True, "cleared": False, "note": "Already cleared by another process."}
+                if not os_ev_signaled and self._os_mutex.is_unresolved_signaled():
+                    return {
+                        "ok": False,
+                        "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
+                        "error": (
+                            "OS kernel unresolved event became signaled while verifying previous latch "
+                            "(possible new unpersisted unresolved operation); verify all workers have exited and retry clear_unresolved_operation."
+                        ),
+                    }
                 prev_unres = dict(self._unresolved_operation) if isinstance(self._unresolved_operation, dict) else None
                 prev_corrupt = self._state_corrupt_error
                 prev_persist = self._persist_failure_error
@@ -890,7 +903,7 @@ class VehicleBusArbiter:
         finally:
             self._os_mutex.release(os_token_commit)
         cleanup_deferred_stage_dirs(stage_dirs_to_clean)
-        return {"ok": True, "cleared": True, "previous_unresolved_operation": cur, "cleared_corrupt_state": bool(corrupt_err or os_ev_signaled)}
+        return {"ok": True, "cleared": True, "previous_unresolved_operation": cur, "cleared_corrupt_state": bool(corrupt_err or prior_corrupt or os_ev_signaled)}
 
     @property
     def state_file(self) -> Path:

@@ -665,6 +665,11 @@ final class PsdzLiveVehicleService {
             if (out.get("bat_haf_switch1") instanceof Map) {
                 hasBatHafData = ((Map<?, ?>) out.get("bat_haf_switch1")).get("status") != null;
             }
+            boolean hasSwtData = false;
+            if (out.get("swt_status") instanceof Map) {
+                Object swtEntriesObj = ((Map<?, ?>) out.get("swt_status")).get("entries");
+                hasSwtData = swtEntriesObj instanceof List && !((List<?>) swtEntriesObj).isEmpty();
+            }
             boolean hasBackupVin = vcmBackup.get("vin") instanceof String
                 && PsdzSessionManager.isUsableRealVin((String) vcmBackup.get("vin"));
             boolean anyData = hasEcuContext
@@ -676,7 +681,7 @@ final class PsdzLiveVehicleService {
                 || out.containsKey("msm_status")
                 || hasSecocData
                 || hasBatHafData
-                || out.containsKey("swt_status");
+                || hasSwtData;
             boolean svtOk = svtObj != null && !ecuIds.isEmpty();
             boolean healthOk = svtOk && anyData;
             out.put("svt_ok", svtOk);

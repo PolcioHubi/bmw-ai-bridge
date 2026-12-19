@@ -14,11 +14,12 @@
     if (!data.ok) return;
     state.esysLoaded = true;
     state.esysData = data;
+    state.csLast = null;
     renderSvtTree(data.latest_svt);
     renderCheatSheets(data.cheatsheets);
     renderOcm(data.opencafdmap);
     renderFilesList(data.backups || [], data.exports || []);
-    renderDictionaries(data.dictionaries || {}, "");
+    renderDictionaries(data.dictionaries || {}, state.dictFilter);
   }
 
   function renderSvtTree(svt) {

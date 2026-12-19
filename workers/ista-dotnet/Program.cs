@@ -186,6 +186,8 @@ namespace BmwIstaBridge
 
             // Isolate NDJSON protocol stdout from both managed Console.WriteLine AND native DLL writes to STD_OUTPUT_HANDLE
             TextWriter protoOut = CreateIsolatedProtoOut();
+            // Always read NDJSON stdin as UTF-8 from the raw OS stream so DETACHED_PROCESS (no console) never falls back to OEM codepage
+            var protoIn = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
             bool allowDirectWrites = false;
             bool isDcanWorker = false;
@@ -293,7 +295,7 @@ namespace BmwIstaBridge
                 }
 
                 string line;
-                while ((line = Console.In.ReadLine()) != null)
+                while ((line = protoIn.ReadLine()) != null)
                 {
                     if (string.IsNullOrWhiteSpace(line)) continue;
                     string reqId = "";

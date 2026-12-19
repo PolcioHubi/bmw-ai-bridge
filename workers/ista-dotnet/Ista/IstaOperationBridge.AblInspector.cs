@@ -113,19 +113,26 @@ namespace BmwIstaBridge
                     catch { }
                 }
                 var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int fileCount = 0;
                 if (Directory.Exists(_ecuDir))
                 {
                     try
                     {
                         _sgbdCacheStampUtc = Directory.GetLastWriteTimeUtc(_ecuDir);
                         foreach (var f in Directory.EnumerateFiles(_ecuDir, "*.prg", SearchOption.TopDirectoryOnly))
+                        {
+                            fileCount++;
                             set.Add(Path.GetFileNameWithoutExtension(f));
+                        }
                         foreach (var f in Directory.EnumerateFiles(_ecuDir, "*.grp", SearchOption.TopDirectoryOnly))
+                        {
+                            fileCount++;
                             set.Add(Path.GetFileNameWithoutExtension(f));
+                        }
                     }
                     catch { }
                 }
-                _sgbdCacheCount = set.Count;
+                _sgbdCacheCount = fileCount;
                 _knownSgbdNames = set;
                 return _knownSgbdNames;
             }

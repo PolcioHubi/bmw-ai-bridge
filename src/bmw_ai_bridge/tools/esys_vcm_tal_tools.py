@@ -440,7 +440,17 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
             return _json(res)
 
         if vt == "DISCOVER":
-            return _json(esys_java.call("live_discover_vehicles", timeout_s=30.0))
+            return _json(
+                orch.execute_readonly(
+                    owner="esys",
+                    operation="esys_vcm_discover",
+                    interface=interface,
+                    target_ip=eff_ip,
+                    vin=eff_vin,
+                    use_esys_server=False,
+                    fn=lambda: esys_java.call("live_discover_vehicles", timeout_s=30.0),
+                )
+            )
 
         res = orch.execute_readonly(
             owner="esys",
@@ -748,6 +758,11 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
 
         if not fa_xml_path or not svt_ist_xml_path:
             return err_response("ERR_INVALID_INPUT", "fa_xml_path and svt_ist_xml_path are required unless idr_mode is set.")
+        if include_ecus_hex is not None and not [x for x in include_ecus_hex if str(x or "").strip()]:
+            return err_response(
+                "ERR_INVALID_INPUT",
+                "include_ecus_hex cannot be empty or blank; omit include_ecus_hex (None) to target all ECUs or specify at least one valid ECU hex address.",
+            )
         if use_batch_talcalc:
             if kis_exclude_ecus_hex:
                 return err_response(
@@ -767,7 +782,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
             out_tal = cfg.paths.exports_dir / f"TAL_{safe_filename_slug(tal_type)}_{unique_tag()}.xml"
             filt = (
                 esys_cli.build_tal_filter_xml(exclude_ecus_hex=exclude_ecus_hex, include_ecus_hex=include_ecus_hex, coding_only=coding_only)
-                if (exclude_ecus_hex or include_ecus_hex or coding_only)
+                if (exclude_ecus_hex or include_ecus_hex is not None or coding_only)
                 else None
             )
             eff_proj, eff_vinfo = _resolve_esys_target(arbiter, project=target_selector, vehicle_info=vehicle_info, fa_xml_path=fa_xml_path, vin=eff_vin, psdzdata_dir=cfg.paths.psdzdata_dir, backups_dir=cfg.paths.backups_dir, safety=safety)
@@ -854,7 +869,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
             params["vin"] = vin
         if eff_exclude_ecus:
             params["exclude_ecus_hex"] = eff_exclude_ecus
-        if include_ecus_hex:
+        if include_ecus_hex is not None:
             params["include_ecus_hex"] = include_ecus_hex
 
         try:

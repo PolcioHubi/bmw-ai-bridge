@@ -9,6 +9,7 @@ from ...file_io import atomic_write_bytes, atomic_write_text
 from .db import IstaDbBase
 from .parsers import (
     _CHASSIS_ENGINE_FAMILIES,
+    _CHASSIS_OR_ENGINE_RE,
     _ECU_ACRONYM_TO_COMPONENT,
     INFO_TYPE_FTS_CLAUSE,
     _expand_model_filter_fts,
@@ -83,10 +84,21 @@ class IstaKnowledgeBase(IstaDbBase):
                 hits = self._search_db(self.xml_engb_path, f"{full_q} AND {tag}", limit=3, source_label=self.xml_engb_label)
             except sqlite3.DatabaseError:
                 continue
+            starred: list[str] = []
+            plain_cids: list[str] = []
             for h in hits:
-                m_cid = re.search(r"\b([A-Z]\d+(?:\*[0-9A-Za-z]+)?)\b", h.get("title") or "")
-                if m_cid and m_cid.group(1) not in found:
-                    found.append(m_cid.group(1))
+                title_s = str(h.get("title") or "")
+                for m_cid in re.finditer(r"\b([A-Z]\d+(?:\*[0-9A-Za-z]+)?)\b", title_s):
+                    cand = m_cid.group(1)
+                    if "*" in cand:
+                        if cand not in starred:
+                            starred.append(cand)
+                    elif not _CHASSIS_OR_ENGINE_RE.fullmatch(cand):
+                        if cand not in plain_cids:
+                            plain_cids.append(cand)
+            for cid in starred + plain_cids:
+                if cid not in found:
+                    found.append(cid)
             if found:
                 break
         return found[:5]
@@ -343,7 +355,10 @@ class IstaKnowledgeBase(IstaDbBase):
 
             # 2. Inline embedded <svg>...</svg> technical illustrations inside non-SVG XML documents
             if (not media_budget_exceeded) and len(exported_media) < media_cap and (not is_svg_doc) and "<svg" in xml_text.lower():
-                for idx, m_svg in enumerate(re.finditer(r"<svg\b[^>]*>.*?</svg>", xml_text, re.IGNORECASE | re.DOTALL), start=1):
+                for idx, m_svg in enumerate(
+                    re.finditer(r"<svg\b(?:[^>/]|/(?!>))*>.*?</svg>", xml_text, re.IGNORECASE | re.DOTALL),
+                    start=1,
+                ):
                     if len(exported_media) >= media_cap:
                         break
                     svg_body = m_svg.group(0)
@@ -1034,11 +1049,16 @@ class IstaKnowledgeBase(IstaDbBase):
                     )
                     if row_m_status == "mismatch" or doc_m_status == "mismatch":
                         m_status = "mismatch"
-                    elif row_m_status == "match" or doc_m_status == "match":
+                    elif row_m_status == "match":
                         m_status = "match"
+                    elif not row_val:
+                        m_status = (
+                            "match"
+                            if doc_m_status == "match"
+                            else _assess_model_validity(full_doc_val, str(t.get("doc_title") or ""), model_filter)
+                        )
                     else:
-                        comb_val = "; ".join(v for v in (full_doc_val, row_val) if v)
-                        m_status = _assess_model_validity(comb_val, str(t.get("doc_title") or ""), model_filter)
+                        m_status = "unverified"
                     t["model_match"] = m_status
                     if m_status == "mismatch":
                         excluded_other_models.append({k: v for k, v in t.items() if not k.startswith("_")})
@@ -1243,11 +1263,16 @@ class IstaKnowledgeBase(IstaDbBase):
                     )
                     if row_m_status == "mismatch" or doc_m_status == "mismatch":
                         m_status = "mismatch"
-                    elif row_m_status == "match" or doc_m_status == "match":
+                    elif row_m_status == "match":
                         m_status = "match"
+                    elif not row_val:
+                        m_status = (
+                            "match"
+                            if doc_m_status == "match"
+                            else _assess_model_validity(full_doc_val, str(sp.get("doc_title") or ""), model_filter)
+                        )
                     else:
-                        comb_val = "; ".join(v for v in (full_doc_val, row_val) if v)
-                        m_status = _assess_model_validity(comb_val, str(sp.get("doc_title") or ""), model_filter)
+                        m_status = "unverified"
                     sp["model_match"] = m_status
                     if m_status == "mismatch":
                         excluded_other_models.append({k: v for k, v in sp.items() if not k.startswith("_")})

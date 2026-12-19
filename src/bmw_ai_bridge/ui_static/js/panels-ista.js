@@ -236,7 +236,7 @@
       listEl.innerHTML = `<button class="list-row selected" type="button"><span class="list-row-title mono">${esc(q.toUpperCase())}</span><span class="list-row-sub">${esc(`${tci.chassis || ""} ${tci.model || data.manufacturer || ""}`.trim())}</span></button>`;
       $("#ista-doc-title").textContent = L(`Dekoder VIN ${q.toUpperCase()}`, `VIN decoder ${q.toUpperCase()}`);
       const flat = { ...data, ...tci };
-      const rows = Object.entries(flat).filter(([k, v]) => k !== "ok" && v !== null && v !== "" && typeof v !== "object");
+      const rows = Object.entries(flat).filter(([k, v]) => k !== "ok" && k !== "_http_status" && v !== null && v !== "" && typeof v !== "object");
       viewerEl.innerHTML = renderKvTable(rows);
       return;
     }

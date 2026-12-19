@@ -12,7 +12,10 @@ from datetime import (
 from pathlib import Path
 from typing import Any
 
-from ..arbiter import UnresolvedExecutionError
+from ..arbiter import (
+    BusConflictError,
+    UnresolvedExecutionError,
+)
 from ..bmw_dictionaries import enrich_fsc_output
 from ..mcp_helpers import (
     RO_LIVE_ANN,
@@ -745,7 +748,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                             dtc_backup_failed_err = "DTC snapshot read 0 responding ECUs; refusing to record empty DTC_snapshot.json as valid."
                             manifest["dtc_backup"] = {"ok": False, "ecus_read": 0, "error": dtc_backup_failed_err}
                             manifest.setdefault("backup_warnings", []).append(dtc_backup_failed_err)
-                except UnresolvedExecutionError:
+                except (UnresolvedExecutionError, BusConflictError):
                     raise
                 except Exception as exc:
                     dtc_backup_failed_err = f"DTC snapshot failed: {exc}"

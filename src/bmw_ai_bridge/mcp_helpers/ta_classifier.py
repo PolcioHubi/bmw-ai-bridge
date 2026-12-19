@@ -62,6 +62,7 @@ _TA_FORBIDDEN_CONFIG_TOKENS = (
     "remotehost",
     "ipaddress",
 )
+_TA_ENET_HOST_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _TA_ACTION_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _TA_DOTNET_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)?$")
 
@@ -113,6 +114,55 @@ def _is_ipv6_literal(val: str) -> bool:
         return isinstance(ipaddress.ip_address(val), ipaddress.IPv6Address)
     except ValueError:
         return False
+
+
+def _is_ip_literal(val: str) -> bool:
+    try:
+        ipaddress.ip_address(val)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_drive_rooted_path(path: str) -> bool:
+    p = (path or "").strip()
+    return len(p) >= 3 and p[0].isalpha() and p[1] == ":" and p[2] in ("\\", "/")
+
+
+def _is_reserved_windows_device_stem(seg: str) -> bool:
+    if not seg:
+        return False
+    clean_seg = seg.rstrip(" .").upper()
+    if not clean_seg:
+        return False
+    stem = clean_seg.split(".", 1)[0]
+    if stem in ("CON", "PRN", "AUX", "NUL"):
+        return True
+    return len(stem) == 4 and stem[:3] in ("COM", "LPT") and "1" <= stem[3] <= "9"
+
+
+def _has_unsafe_dir_path_syntax(path: str) -> bool:
+    """Port of C# IstaOperationBridge.HasUnsafePathSyntax for directory-path validation."""
+    if not isinstance(path, str) or not path.strip():
+        return True
+    if any(ord(ch) < 32 or ch in '"<>|?*' for ch in path):
+        return True
+    norm = path.strip().replace("/", "\\")
+    if norm.startswith("\\\\"):
+        return True
+    if len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":":
+        if len(norm) < 3 or norm[2] != "\\":
+            return True
+        search_start = 2
+    else:
+        search_start = 0
+    if ":" in norm[search_start:]:
+        return True
+    tail = norm[search_start:]
+    for seg in (s for s in tail.split("\\") if s):
+        if seg == ".." or _is_reserved_windows_device_stem(seg):
+            return True
+    return False
 
 
 def _has_unsafe_ro_parameter_value(val: Any, current_key: str = "", depth: int = 0) -> bool:
@@ -237,6 +287,20 @@ def _is_safe_ro_config_change_action(obj: dict[str, Any]) -> bool:
             return False
         if not any(kl.startswith(pref) for pref in _TA_ALLOWED_RO_CONFIG_PREFIXES):
             return False
+        if (
+            kl in ("defaultdirectoryforsavingfiles", "vehiclesavepath", "destinationdirectory")
+            or kl.endswith((".defaultdirectoryforsavingfiles", ".vehiclesavepath", ".destinationdirectory"))
+        ):
+            if not isinstance(cv, str) or not cv.strip():
+                return False
+            if _has_unsafe_dir_path_syntax(cv) or not _is_drive_rooted_path(cv):
+                return False
+        elif kl.endswith(("enetip", "icomip")):
+            if not isinstance(cv, str) or not cv.strip():
+                return False
+            clean_ip = cv.strip()
+            if not (_is_ip_literal(clean_ip) or _TA_ENET_HOST_RE.fullmatch(clean_ip)):
+                return False
     return True
 
 
@@ -427,8 +491,8 @@ def validate_test_automation_target_binding(
                     f"Config key '{ks}' specifies invalid/ambiguous VIN '{vu}' (expected exact 17-char or 7-char suffix of '{exp_vin}')."
                 )
         elif (
-            kl in ("testautomationresult", "destinationdirectory", "defaultdirectoryforsavingfiles")
-            or kl.endswith((".testautomationresult", ".destinationdirectory", ".defaultdirectoryforsavingfiles"))
+            kl in ("testautomationresult", "destinationdirectory", "defaultdirectoryforsavingfiles", "vehiclesavepath")
+            or kl.endswith((".testautomationresult", ".destinationdirectory", ".defaultdirectoryforsavingfiles", ".vehiclesavepath"))
         ):
             norm_res = vs.replace("/", "\\")
             has_drive_root = len(norm_res) >= 3 and norm_res[0].isalpha() and norm_res[1] == ":" and norm_res[2] == "\\"

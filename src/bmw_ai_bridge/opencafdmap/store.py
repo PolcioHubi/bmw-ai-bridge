@@ -355,7 +355,8 @@ class OpenCafdMapStore:
                         bucket_kind = "community_tsv"
                         default_verified = True
                     try:
-                        for line in tsv_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                        tsv_text = tsv_path.read_text(encoding="utf-8", errors="replace")
+                        for line in re.split(r"\r\n|\n|\r", tsv_text):
                             if not line or line.startswith("#"):
                                 continue
                             cols = line.split("\t")
@@ -735,7 +736,7 @@ class OpenCafdMapStore:
                 raise last_err
             return []
         rows: list[dict[str, Any]] = []
-        for line in raw_text.splitlines():
+        for line in re.split(r"\r\n|\n|\r", raw_text):
             if not line or line.startswith("#"):
                 continue
             cols = line.split("\t")

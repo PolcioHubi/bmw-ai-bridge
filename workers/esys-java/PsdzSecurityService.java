@@ -698,7 +698,9 @@ final class PsdzSecurityService {
                     }
                     KdsFailureResponseCto fail = refRes.getKdsFailureResponse();
                     if (fail != null) {
-                        out.put("refurbish_failure", PsdzSessionManager.localizeMessage(localizer, fail.getCause()));
+                        String failMsg = PsdzSessionManager.localizeMessage(localizer, fail.getCause());
+                        out.put("refurbish_failure", failMsg);
+                        errors.put("refurbish_failure", (failMsg != null && !failMsg.isBlank()) ? failMsg : "KDS refurbish failure");
                     } else {
                         refurbishSucceeded = true;
                     }
@@ -726,7 +728,9 @@ final class PsdzSecurityService {
                         qm.put("action_status", PsdzPathXmlUtils.enumName(qr.getKdsActionStatus()));
                         qm.put("action_error_code", qr.getActionErrorCode());
                         if (qr.getKdsFailureResponse() != null) {
-                            qm.put("failure", PsdzSessionManager.localizeMessage(localizer, qr.getKdsFailureResponse().getCause()));
+                            String qFailMsg = PsdzSessionManager.localizeMessage(localizer, qr.getKdsFailureResponse().getCause());
+                            qm.put("failure", qFailMsg);
+                            errors.put("quick_check_" + kid.getAsHexString(), (qFailMsg != null && !qFailMsg.isBlank()) ? qFailMsg : "KDS quick check failure");
                         }
                         List<Map<String, Object>> sub = new ArrayList<>();
                         if (qr.getKdsQuickCheckResults() != null) {
@@ -750,14 +754,20 @@ final class PsdzSecurityService {
             boolean anyQuickSucceeded = false;
             boolean explicitQuickSucceeded = false;
             for (Map<String, Object> qm : quickResults) {
+                String qErrKey = "quick_check_" + String.valueOf(qm.get("kds_id_hex"));
                 if (qm.containsKey("failure")) {
+                    Object failObj = qm.get("failure");
+                    String failStr = failObj != null ? failObj.toString().trim() : "";
+                    errors.putIfAbsent(qErrKey, !failStr.isEmpty() ? failStr : "KDS quick check failure");
                     continue;
                 }
                 Object errCodeObj = qm.get("action_error_code");
                 if (errCodeObj instanceof Number && ((Number) errCodeObj).longValue() != 0L) {
+                    errors.putIfAbsent(qErrKey, "action_error_code=" + errCodeObj);
                     continue;
                 }
                 if (errCodeObj instanceof String && !((String) errCodeObj).isBlank() && !"0".equals(((String) errCodeObj).trim())) {
+                    errors.putIfAbsent(qErrKey, "action_error_code=" + ((String) errCodeObj).trim());
                     continue;
                 }
                 Object statusObj = qm.get("action_status");
@@ -765,6 +775,7 @@ final class PsdzSecurityService {
                 if (stUpper.contains("FAIL") || stUpper.contains("ERROR") || stUpper.contains("ABORT")
                     || stUpper.contains("TIMEOUT") || stUpper.contains("CANCEL") || stUpper.contains("NOK")
                     || stUpper.contains("INVALID")) {
+                    errors.putIfAbsent(qErrKey, "action_status=" + statusObj);
                     continue;
                 }
                 Object qcrObj = qm.get("quick_check_results");

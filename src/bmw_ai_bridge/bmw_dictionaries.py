@@ -817,12 +817,42 @@ def edit_svt_xml(
                     if isinstance(av, str) and ":" in av:
                         xsi_prefixes.add(av.split(":", 1)[0].strip())
     et_emitted_prefixes: set[str] = set(et_uri_to_prefix.values())
+    used_prefixes: set[str] = set(et_emitted_prefixes) | set(xsi_prefixes) | set(ns_map.keys())
+    allocated_uri_to_prefix: dict[str, str] = {}
+    prefix_remap: dict[str, str] = {}
     for xp in sorted(xsi_prefixes):
         if xp and xp in ns_map and f"xmlns:{xp}" not in root.attrib:
             uri = ns_map[xp]
-            if et_uri_to_prefix.get(uri) == xp or xp in et_emitted_prefixes:
+            mapped_pfx = et_uri_to_prefix.get(uri)
+            if mapped_pfx == xp:
+                continue
+            if xp in et_emitted_prefixes:
+                reused_pfx = mapped_pfx or allocated_uri_to_prefix.get(uri)
+                if reused_pfx:
+                    prefix_remap[xp] = reused_pfx
+                else:
+                    new_pfx = f"xsi_{xp}"
+                    suffix = 1
+                    while new_pfx in used_prefixes or f"xmlns:{new_pfx}" in root.attrib:
+                        new_pfx = f"xsi_{xp}_{suffix}"
+                        suffix += 1
+                    root.set(f"xmlns:{new_pfx}", uri)
+                    used_prefixes.add(new_pfx)
+                    allocated_uri_to_prefix[uri] = new_pfx
+                    prefix_remap[xp] = new_pfx
                 continue
             root.set(f"xmlns:{xp}", uri)
+            used_prefixes.add(xp)
+
+    if prefix_remap:
+        for el_ns in root.iter():
+            for ak, av in list(el_ns.items()):
+                if isinstance(ak, str) and (ak.endswith("}type") or ak.lower() == "xsi:type"):
+                    if isinstance(av, str) and ":" in av:
+                        raw_pfx, local_t = av.split(":", 1)
+                        remapped_pfx = prefix_remap.get(raw_pfx.strip())
+                        if remapped_pfx:
+                            el_ns.set(ak, f"{remapped_pfx}:{local_t}")
 
     atomic_write_xml(dst, tree, verify_parse=True)
 

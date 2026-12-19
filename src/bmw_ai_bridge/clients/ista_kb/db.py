@@ -567,11 +567,7 @@ class IstaDbBase:
         ext = ".bin"
         head = raw[:512]
         head_low = head.lower()
-        if b"<svg" in head_low:
-            ext = ".svg"
-        elif b"<?xml" in head_low:
-            ext = ".xml"
-        elif head.startswith(b"\x89PNG"):
+        if head.startswith(b"\x89PNG"):
             ext = ".png"
         elif head.startswith(b"\xff\xd8\xff"):
             ext = ".jpg"
@@ -585,6 +581,10 @@ class IstaDbBase:
             ext = ".pdf"
         elif head.startswith(b"PK\x03\x04"):
             ext = ".zip"
+        elif b"<svg" in head_low:
+            ext = ".svg"
+        elif b"<?xml" in head_low:
+            ext = ".xml"
         elif b"begmf" in head_low:
             ext = ".cgm"
 

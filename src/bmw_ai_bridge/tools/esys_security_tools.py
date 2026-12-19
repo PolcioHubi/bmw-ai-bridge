@@ -1265,6 +1265,11 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
         no_conn_lower = {c.lower() for c in NO_CONNECTION_FLAG_COMMANDS}
 
         if act == "batch_read":
+            if diag_addrs:
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    "diag_addrs is only used by PSdZ live 'status' and 'unlock_gateway' operations, not 'batch_read'; pass ECU targeting via extra_args.",
+                )
             cmd = ro_map.get(op_key)
             if not cmd:
                 return err_response("ERR_INVALID_INPUT", f"Unknown batch_read operation '{operation}'. Valid: {sorted(ro_map)}")
@@ -1365,6 +1370,12 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     prefix="seclife_unlock_gw",
                 )
 
+            if diag_addrs:
+                return err_response(
+                    "ERR_SAFETY_BLOCKED",
+                    "diag_addrs is only used by PSdZ live 'status' and 'unlock_gateway' operations; passing diag_addrs to E-Sys batch lifecycle operations is blocked because it would be ignored and silently run vehicle-wide. Pass explicit ECU targeting via extra_args.",
+                    extra={"blocked_by_safety": True},
+                )
             if "-connection" in extra_flags_lower:
                 return err_response(
                     "ERR_SAFETY_BLOCKED",

@@ -327,17 +327,30 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
     # Strip XML comments so commented-out example pinouts never leak as real pins (#744)
     xml_text = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
 
-    def _extract_conn_id(chunk_xml: str) -> str:
-        heading = _tag_text(chunk_xml, "HEADING")
-        if not heading:
-            return ""
-        m_conn = re.search(r"\b([A-Z]\d+\*[0-9A-Za-z]+)\b", heading, re.IGNORECASE)
-        if m_conn:
-            return m_conn.group(1).upper()
-        for m_c in re.finditer(r"\b([A-Z]\d+[A-Za-z]?)\b", heading, re.IGNORECASE):
-            cand = m_c.group(1).upper()
-            if not _CHASSIS_OR_ENGINE_RE.fullmatch(cand):
-                return cand
+    def _extract_conn_id(chunk_xml: str, *, use_last: bool = False) -> str:
+        if use_last:
+            headings = [
+                _clean_xml_inline(m_h.group(1))
+                for m_h in re.finditer(
+                    r"<(?:[A-Za-z0-9_-]+:)?HEADING(?:\s+(?:[^>/]|/(?!>))*)?>(.*?)</(?:[A-Za-z0-9_-]+:)?HEADING>",
+                    chunk_xml,
+                    re.IGNORECASE | re.DOTALL,
+                )
+            ]
+            candidates = list(reversed(headings))
+        else:
+            first_h = _tag_text(chunk_xml, "HEADING")
+            candidates = [first_h] if first_h else []
+        for heading in candidates:
+            if not heading:
+                continue
+            m_conn = re.search(r"\b([A-Z]\d+\*[0-9A-Za-z]+)\b", heading, re.IGNORECASE)
+            if m_conn:
+                return m_conn.group(1).upper()
+            for m_c in re.finditer(r"\b([A-Z]\d+[A-Za-z]?)\b", heading, re.IGNORECASE):
+                cand = m_c.group(1).upper()
+                if not _CHASSIS_OR_ENGINE_RE.fullmatch(cand):
+                    return cand
         return ""
 
     # 1. Extract connector metadata from <*:PLUGTABLE> for fallback or enrichment (#745: support XML namespace prefix)
@@ -389,9 +402,16 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
             if not sec_conn_id and len(plug_entries) == 1:
                 sec_conn_id = plug_entries[0]["connector"]
             if sub_tables:
+                prev_end = 0
                 for m_st in sub_tables:
                     tbl_body = m_st.group(2)
-                    tbl_conn_id = _extract_conn_id(tbl_body) or sec_conn_id
+                    between_xml = sec_xml[prev_end : m_st.start()]
+                    tbl_conn_id = (
+                        _extract_conn_id(tbl_body)
+                        or _extract_conn_id(between_xml, use_last=True)
+                        or sec_conn_id
+                    )
+                    prev_end = m_st.end()
                     tbl_own_val = _extract_validity_attr(m_st.group(1))
                     parent_vals = tuple(v for v in (sec_val, tbl_own_val) if v)
                     blocks.append((tbl_conn_id, tbl_body, parent_vals))
@@ -509,15 +529,18 @@ def _extract_torques_from_xml(
                 re.IGNORECASE | re.DOTALL,
             )
         )
-        if not inc_matches:
-            inc_matches = list(
-                re.finditer(
-                    r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING>",
-                    xml_text,
-                    re.IGNORECASE | re.DOTALL,
-                )
+        inc_spans = [(m.start(), m.end()) for m in inc_matches]
+        standalone_tigh = [
+            m
+            for m in re.finditer(
+                r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING>",
+                xml_text,
+                re.IGNORECASE | re.DOTALL,
             )
-        for m_inc in inc_matches:
+            if not any(s <= m.start() and m.end() <= e for s, e in inc_spans)
+        ]
+        all_containers = sorted(inc_matches + standalone_tigh, key=lambda m: m.start())
+        for m_inc in all_containers:
             attrs = m_inc.group(1)
             inc_body = m_inc.group(2)
             m_lid = re.search(r'LINKID\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', attrs, re.IGNORECASE)
@@ -628,9 +651,13 @@ def _extract_torques_from_xml(
         tt_xml = m_tt.group(1)
         current_entry: dict[str, Any] | None = None
         current_full_validity = ""
-        for m_row in re.finditer(r"<ROW\b(?:[^>/]|/(?!>))*>(.*?)</ROW>", tt_xml, re.IGNORECASE | re.DOTALL):
+        for m_row in re.finditer(
+            r"<(?:[A-Za-z0-9_-]+:)?ROW\b(?:[^>/]|/(?!>))*>(.*?)</(?:[A-Za-z0-9_-]+:)?ROW>",
+            tt_xml,
+            re.IGNORECASE | re.DOTALL,
+        ):
             row_xml = m_row.group(1)
-            if "<TYPEHEADER" in row_xml.upper() or "<TORQUEHEADER" in row_xml.upper():
+            if re.search(r"<(?:[A-Za-z0-9_-]+:)?(?:TYPEHEADER|TORQUEHEADER)\b", row_xml, re.IGNORECASE):
                 continue
             rel = _tag_text(row_xml, "RELATION")
             addr = _tag_text(row_xml, "ADDRESS")
@@ -733,6 +760,7 @@ def _extract_fluid_specs_from_xml(
 
     # 1. Modern <*:TD_GENERAL> blocks with any namespace prefix (#263, #271)
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?TD_GENERAL\b", xml_text, re.IGNORECASE):
+        td_gen_rows: list[dict[str, Any]] = []
         for m_td in re.finditer(
             r"<(?:[A-Za-z0-9_-]+:)?TD_GENERAL\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TD_GENERAL>",
             xml_text,
@@ -768,9 +796,9 @@ def _extract_fluid_specs_from_xml(
             }
             if defn:
                 spec_rec["definition"] = defn[:240]
-            specs.append(spec_rec)
-            if len(specs) >= 25:
-                break
+            td_gen_rows.append(spec_rec)
+        td_gen_rows.sort(key=lambda r: r["_score"], reverse=True)
+        specs.extend(td_gen_rows)
 
     # 2. Classic <TECHNICALDATA> table rows anywhere in document (#268, #269, #270)
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?TECHNICALDATA\b", xml_text, re.IGNORECASE):
@@ -781,7 +809,11 @@ def _extract_fluid_specs_from_xml(
             or _extract_validity_attr(doc_hdr, collapse_ws=True)
         )
         td_rows: list[dict[str, Any]] = []
-        for m_row in re.finditer(r"<ROW\b((?:[^>/]|/(?!>))*)>(.*?)</ROW>", xml_text, re.IGNORECASE | re.DOTALL):
+        for m_row in re.finditer(
+            r"<(?:[A-Za-z0-9_-]+:)?ROW\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?ROW>",
+            xml_text,
+            re.IGNORECASE | re.DOTALL,
+        ):
             rattrs = m_row.group(1)
             rxml = m_row.group(2)
             rel = _tag_text(rxml, "RELATION")

@@ -603,12 +603,18 @@ final class PsdzPathXmlUtils {
     }
 
     static byte[] hexToBytes(String hex) {
+        if (hex == null) throw new IllegalArgumentException("Hex string is null");
         String s = hex.replaceAll("\\s+", "");
         if (s.startsWith("0x") || s.startsWith("0X")) s = s.substring(2);
         if ((s.length() & 1) != 0) throw new IllegalArgumentException("Odd hex length");
         byte[] out = new byte[s.length() / 2];
         for (int i = 0; i < out.length; i++) {
-            out[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
+            int hi = Character.digit(s.charAt(i * 2), 16);
+            int lo = Character.digit(s.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) {
+                throw new IllegalArgumentException("Invalid hex character at offset " + (i * 2));
+            }
+            out[i] = (byte) ((hi << 4) | lo);
         }
         return out;
     }

@@ -88,11 +88,11 @@ class IstaDotNetClient(BusGuardMixin):
         }
 
     def _should_use_dcan_worker(self, cmd: str, params: dict[str, Any] | None) -> bool:
-        if cmd not in ("ediabas_init", "ediabas_job"):
+        if cmd not in ("ediabas_init", "ediabas_job", "ediabas_end"):
             return False
         iface = str((params or {}).get("interface") or "").strip().upper()
         if not iface:
-            # Preserve active D-CAN routing when interface is omitted on subsequent ediabas_job calls
+            # Preserve active D-CAN routing when interface is omitted on subsequent ediabas_job/ediabas_end calls
             return self._last_ediabas_dcan and self._has_ediabas_lib_64()
         if iface not in _DCAN_INTERFACES:
             return False
@@ -224,11 +224,12 @@ class IstaDotNetClient(BusGuardMixin):
                         reader_t.join(timeout=1.5)
                     except Exception:
                         pass
-                try:
-                    if proc.stdout is not None:
-                        proc.stdout.close()
-                except Exception:
-                    pass
+                if reader_t is None or not reader_t.is_alive():
+                    try:
+                        if proc.stdout is not None:
+                            proc.stdout.close()
+                    except Exception:
+                        pass
 
         if stderr_f is not None and (kill_if_alive or proc is None or proc.poll() is not None):
             try:
@@ -603,40 +604,40 @@ class IstaDotNetClient(BusGuardMixin):
                         write_err.append(we)
 
                 try:
-                    try:
-                        # Bound stdin write so >4KB payloads cannot deadlock on Windows 4KB pipe buffer if worker stalls
-                        wt = threading.Thread(
-                            target=_write_stdin,
-                            daemon=True,
-                            name="ista-dotnet-dcan-stdin-write" if dcan else "ista-dotnet-stdin-write",
-                        )
-                        wt.start()
-                        wt.join(timeout=max(0.1, total_deadline - time.monotonic()))
-                        if wt.is_alive():
-                            err_tail = _read_log_tail(log_path, 2048)
-                            # Keep stdin unclosed when detaching a live mutating worker while wt holds BufferedWriter lock
-                            try:
-                                self._cleanup_handles(
-                                    kill_if_alive=not authorize_write,
-                                    dcan=dcan,
-                                    close_stdin=not authorize_write,
-                                )
-                            except TypeError:
-                                self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
-                            if authorize_write or (is_live_cmd and proc.poll() is None):
-                                return make_unknown_state_result(
-                                    (
-                                        f"BmwIstaBridge stdin write timed out after {eff_timeout_s:.1f}s for '{cmd}' (id={req_id}). "
-                                        f"stderr={err_tail[-500:]}"
-                                    ),
-                                    process_name="BmwIstaBridge.exe",
-                                    pid=worker_pid,
-                                    timed_out=True,
-                                    process_left_running=(proc.poll() is None),
-                                )
-                            raise TimeoutError(
-                                f"BmwIstaBridge timed out writing request '{cmd}' to stdin after {eff_timeout_s:.1f}s (id={req_id}). stderr={err_tail[-800:]}"
+                    # Bound stdin write so >4KB payloads cannot deadlock on Windows 4KB pipe buffer if worker stalls
+                    wt = threading.Thread(
+                        target=_write_stdin,
+                        daemon=True,
+                        name="ista-dotnet-dcan-stdin-write" if dcan else "ista-dotnet-stdin-write",
+                    )
+                    wt.start()
+                    wt.join(timeout=max(0.1, total_deadline - time.monotonic()))
+                    if wt.is_alive():
+                        err_tail = _read_log_tail(log_path, 2048)
+                        # Keep stdin unclosed when detaching a live mutating worker while wt holds BufferedWriter lock
+                        try:
+                            self._cleanup_handles(
+                                kill_if_alive=not authorize_write,
+                                dcan=dcan,
+                                close_stdin=not authorize_write,
                             )
+                        except TypeError:
+                            self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
+                        if authorize_write or (is_live_cmd and proc.poll() is None):
+                            return make_unknown_state_result(
+                                (
+                                    f"BmwIstaBridge stdin write timed out after {eff_timeout_s:.1f}s for '{cmd}' (id={req_id}). "
+                                    f"stderr={err_tail[-500:]}"
+                                ),
+                                process_name="BmwIstaBridge.exe",
+                                pid=worker_pid,
+                                timed_out=True,
+                                process_left_running=(proc.poll() is None),
+                            )
+                        raise TimeoutError(
+                            f"BmwIstaBridge timed out writing request '{cmd}' to stdin after {eff_timeout_s:.1f}s (id={req_id}). stderr={err_tail[-800:]}"
+                        )
+                    try:
                         if write_err:
                             raise write_err[0]
                     except (BrokenPipeError, OSError) as e:

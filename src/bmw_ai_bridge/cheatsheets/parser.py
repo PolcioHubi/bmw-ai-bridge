@@ -305,7 +305,6 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
         is_c23_non_hex = False
         if (
             is_c23_patch
-            and not has_start
             and _is_coding23_group_id(did_raw)
             and not did_raw.lower().startswith("0x")
         ):
@@ -322,7 +321,7 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
         start_int: int | None = None
         end_int: int | None = None
         if has_start:
-            if is_c23_non_hex:
+            if is_c23_non_hex and not is_c23_patch:
                 raise ValueError(
                     f"Patch #{idx}: non-hex group id '{did_raw}' is only valid for Coding 2/3 symbolic patches (without byte start/end offsets)."
                 )

@@ -75,6 +75,23 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
     _is_confirmed_non_hybrid_single_dme_ice = ctx._is_confirmed_non_hybrid_single_dme_ice
     _resolve_transport_target = ctx._resolve_transport_target
 
+    def _clear_stale_arbiter_vin_if_changed(live_vin: str, *, iface: str, target: str) -> None:
+        if not is_valid_vin(live_vin):
+            return
+        cached = arbiter.get_fresh_context(vin="")
+        cached_vin = str(cached.get("vin") or "").strip().upper()
+        if not cached_vin or cached_vin == live_vin.strip().upper():
+            return
+        c_fam = _interface_family_3way(str(cached.get("interface") or ""))
+        t_fam = _interface_family_3way(iface)
+        if c_fam and t_fam and c_fam != t_fam:
+            return
+        c_ip = str(cached.get("target_ip") or "").strip().upper()
+        t_ip = (target or "").strip().upper()
+        if c_ip and t_ip and c_ip != t_ip:
+            return
+        arbiter.clear_vehicle_context()
+
     @mcp.tool(annotations=RO_LIVE_ANN)
     @wrap_tool_errors
     def vehicle_health_report(
@@ -558,6 +575,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             if hr_ecu_vins:
                 report["ecu_vins"] = hr_ecu_vins
             if hr_vin_mismatch:
+                arbiter.clear_vehicle_context()
                 report["ok"] = False
                 report["vin"] = ""
                 report["vin_verified"] = False
@@ -575,12 +593,14 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                         for uv in hr_unique_vins
                     )
                     if not hint_matches_any:
+                        arbiter.clear_vehicle_context()
                         return err_response(
                             "ERR_VIN_MISMATCH",
                             f"Health report cross-ECU VINs {sorted(hr_unique_vins)} do NOT match requested vin_hint '{req_hr_vin_hint}'.",
                             extra={"requested_vin_hint": req_hr_vin_hint, "conflicting_vins": hr_unique_vins, "enet_ip": eff_ip},
                         )
             if is_valid_vin(disc_hr_vin) and is_valid_vin(verified_hr_vin) and not hr_vin_mismatch and disc_hr_vin != verified_hr_vin:
+                arbiter.clear_vehicle_context()
                 return err_response(
                     "ERR_VIN_MISMATCH",
                     f"Health report ENET discovery VIN '{disc_hr_vin}' does NOT match ECU-verified VIN '{verified_hr_vin}'.",
@@ -593,6 +613,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     or (len(req_hr_vin_hint) not in (7, 17) and verified_hr_vin == req_hr_vin_hint)
                 )
                 if not hr_vin_ok:
+                    arbiter.clear_vehicle_context()
                     return err_response(
                         "ERR_VIN_MISMATCH",
                         f"Health report target VIN '{verified_hr_vin}' does NOT match requested vin_hint '{req_hr_vin_hint}'.",
@@ -604,6 +625,8 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 report["warnings"].append(
                     f"Vehicle VIN was NOT verified by any responding ECU; caller-supplied vin_hint '{req_hr_vin_hint}' is UNVERIFIED and not attributed as vehicle VIN."
                 )
+            if not hr_vin_mismatch:
+                _clear_stale_arbiter_vin_if_changed(verified_hr_vin, iface=interface, target=eff_ip)
             if report["ok"] and not hr_vin_mismatch:
                 if not model_filter.strip():
                     # Recompute eff_model_filter from the verified live VIN (or clear if VIN missing/changed from prior car)
@@ -1353,24 +1376,30 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             disc_ecu_vin_mismatch = bool(
                 is_valid_vin(disc_hr_vin) and is_valid_vin(verified_audit_vin) and disc_hr_vin != verified_audit_vin
             )
+            aud_vin_mismatch = len(unique_vin17) > 1 or len(unique_vin7) > 1
             if disc_ecu_vin_mismatch:
                 vb.fail(
                     "cross_ecu_vin_consistency",
                     f"ENET DISCOVERY vs ECU VIN MISMATCH: discovery={disc_hr_vin} vs ECU={verified_audit_vin}",
                 )
-            if req_hr_vin_hint and verified_audit_vin and not (len(unique_vin17) > 1 or len(unique_vin7) > 1):
+            if disc_ecu_vin_mismatch or aud_vin_mismatch:
+                arbiter.clear_vehicle_context()
+            if req_hr_vin_hint and verified_audit_vin and not aud_vin_mismatch:
                 aud_vin_ok = (
                     (len(req_hr_vin_hint) == 17 and verified_audit_vin == req_hr_vin_hint)
                     or (len(req_hr_vin_hint) == 7 and verified_audit_vin.endswith(req_hr_vin_hint))
                     or (len(req_hr_vin_hint) not in (7, 17) and verified_audit_vin == req_hr_vin_hint)
                 )
                 if not aud_vin_ok:
+                    arbiter.clear_vehicle_context()
                     return err_response(
                         "ERR_VIN_MISMATCH",
                         f"Pre-purchase audit vehicle VIN '{verified_audit_vin}' does NOT match requested vin_hint '{req_hr_vin_hint}'.",
                         extra={"requested_vin_hint": req_hr_vin_hint, "actual_vehicle_vin": verified_audit_vin, "enet_ip": eff_ip},
                     )
-            if audit["ok"] and not disc_ecu_vin_mismatch and not (len(unique_vin17) > 1 or len(unique_vin7) > 1):
+            if not disc_ecu_vin_mismatch and not aud_vin_mismatch:
+                _clear_stale_arbiter_vin_if_changed(verified_audit_vin, iface=interface, target=eff_ip)
+            if audit["ok"] and not disc_ecu_vin_mismatch and not aud_vin_mismatch:
                 arbiter.record_vehicle_context(
                     vin=verified_audit_vin,
                     interface=interface,

@@ -448,6 +448,7 @@ if (-not $SkipBuild) {
                 [System.IO.File]::WriteAllLines($javacArgFile, $argLines, (New-Object System.Text.UTF8Encoding($false)))
                 & $javac "-J-Dfile.encoding=UTF-8" "@$javacArgFile"
                 $javacRc = $LASTEXITCODE
+                $ErrorActionPreference = $prevEap
                 if ($javacRc -ne 0) {
                     Write-Warn "Java 11 worker build failed (exit $javacRc) — keeping existing compiled classes and continuing setup to write config/bridge.toml..."
                     $buildErrors += "Java 11 worker build failed (exit $javacRc)"
@@ -457,11 +458,16 @@ if (-not $SkipBuild) {
                         Write-Warn "Java 11 worker build produced no .class files — keeping existing compiled classes..."
                         $buildErrors += "Java 11 worker build produced no .class files"
                     } else {
-                        Get-ChildItem -LiteralPath $javaBuildDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force
-                        $stagedClasses | Copy-Item -Destination $javaBuildDir -Force
-                        Get-ChildItem -LiteralPath $javaSrcDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force
-                        $stagedClasses | Copy-Item -Destination $javaSrcDir -Force
-                        Write-Ok "Built Java 11 PSdZ worker classes ($($javaSrcFiles.Count) source files, Java 11 bytecode)"
+                        try {
+                            Get-ChildItem -LiteralPath $javaBuildDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction Stop
+                            $stagedClasses | Copy-Item -Destination $javaBuildDir -Force -ErrorAction Stop
+                            Get-ChildItem -LiteralPath $javaSrcDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction Stop
+                            $stagedClasses | Copy-Item -Destination $javaSrcDir -Force -ErrorAction Stop
+                            Write-Ok "Built Java 11 PSdZ worker classes ($($javaSrcFiles.Count) source files, Java 11 bytecode)"
+                        } catch {
+                            Write-Warn "Failed to deploy compiled Java 11 .class files: $($_.Exception.Message)"
+                            $buildErrors += "Failed to deploy compiled Java 11 .class files: $($_.Exception.Message)"
+                        }
                     }
                 }
             } finally {

@@ -12,6 +12,7 @@ from typing import Any
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
 from ..arbiter import BusConflictError, VehicleBusArbiter
 from ..clients.ista_client import IstaDotNetClient
@@ -97,8 +98,16 @@ def build_live_routes(ctx: LiveRouteContext) -> list[Route]:
                 )
             _sse_clients_count += 1
 
+        released = False
+
+        def _release_sse_slot() -> None:
+            nonlocal _sse_clients_count, released
+            with _sse_clients_lock:
+                if not released:
+                    released = True
+                    _sse_clients_count = max(0, _sse_clients_count - 1)
+
         async def _gen() -> AsyncIterator[str]:
-            nonlocal _sse_clients_count
             try:
                 last_sig = ""
                 heartbeat_at = -10.0
@@ -127,10 +136,16 @@ def build_live_routes(ctx: LiveRouteContext) -> list[Route]:
                     else:
                         await asyncio.sleep(0.45)
             finally:
-                with _sse_clients_lock:
-                    _sse_clients_count = max(0, _sse_clients_count - 1)
+                _release_sse_slot()
 
-        return StreamingResponse(
+        class _TrackedStreamingResponse(StreamingResponse):
+            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    _release_sse_slot()
+
+        return _TrackedStreamingResponse(
             _gen(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
@@ -253,9 +268,12 @@ def build_live_routes(ctx: LiveRouteContext) -> list[Route]:
                 {"ok": False, "error_code": "ERR_SAFETY_BLOCKED", "error": target_err},
                 status_code=403,
             )
-        vin_hint = str(vctx.get("vin") or "").strip().upper()
-        if vin_hint and not is_valid_vin(vin_hint):
-            vin_hint = ""
+        vctx_target = str(vctx.get("target_ip") or "").strip()
+        same_target = bool(same_iface_family) and bool(enet_ip) and bool(vctx_target) and (enet_ip.lower() == vctx_target.lower())
+        disambig_vin = str(vctx.get("vin") or "").strip().upper() if same_iface_family else ""
+        if disambig_vin and not is_valid_vin(disambig_vin):
+            disambig_vin = ""
+        vin_hint = disambig_vin if same_target else ""
 
         def _poll_once() -> tuple[int, dict[str, Any]]:
             # Serialize concurrent UI live polls so two tabs cannot tear down each other's shared worker session or race _ui_enet_cache
@@ -285,8 +303,7 @@ def build_live_routes(ctx: LiveRouteContext) -> list[Route]:
                     with _ui_enet_cache_lock:
                         if _ui_enet_cache["ip"] and (now_m - float(_ui_enet_cache["ts"])) < 30.0:
                             eff_enet_ip = str(_ui_enet_cache["ip"])
-                            if not eff_vin_hint and _ui_enet_cache["vin"]:
-                                eff_vin_hint = str(_ui_enet_cache["vin"])
+                            eff_vin_hint = str(_ui_enet_cache["vin"])
                     if not eff_enet_ip:
                         disc = client.call("enet_discover", {"timeout_ms": 1200}, timeout_s=5.0)
                         if is_unresolved_response(disc):
@@ -334,7 +351,7 @@ def build_live_routes(ctx: LiveRouteContext) -> list[Route]:
                         if len(valid_vs) > 1:
                             matched = [
                                 v for v in valid_vs
-                                if eff_vin_hint and str(v.get("vin") or "").strip().upper() == eff_vin_hint
+                                if disambig_vin and str(v.get("vin") or "").strip().upper() == disambig_vin
                             ]
                             if len(matched) != 1:
                                 return 409, {
@@ -353,8 +370,7 @@ def build_live_routes(ctx: LiveRouteContext) -> list[Route]:
                         if cand_vin and not is_valid_vin(cand_vin):
                             cand_vin = ""
                         eff_enet_ip = cand_ip
-                        if not eff_vin_hint and cand_vin:
-                            eff_vin_hint = cand_vin
+                        eff_vin_hint = cand_vin
                         with _ui_enet_cache_lock:
                             _ui_enet_cache["ip"] = cand_ip
                             _ui_enet_cache["vin"] = cand_vin
