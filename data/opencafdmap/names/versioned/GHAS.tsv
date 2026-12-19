@@ -1,0 +1,8 @@
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+000007C3	3000					DataSetSelector	BimmerOSS: E-Sys FDL tree	019_000_000
+000007C3	3000	0	0	11111111b		DSS TASC	BimmerOSS: E-Sys FDL tree; field coordinates agree with Open CAFD Map's raw reference	019_000_000
+000007C3	3000	0	0	11111111b	05	F082	BimmerOSS: E-Sys FDL tree	019_000_000
+000007C3	3000	0	0	11111111b	0C	F082GTS	BimmerOSS: E-Sys FDL tree; CAF selection rules also use this value for CS profiles	019_000_000
+000007C3	3000	1	1	11111111b		DSS IPM	BimmerOSS: E-Sys FDL tree; field coordinates agree with Open CAFD Map's raw reference	019_000_000
+000007C3	3000	1	1	11111111b	05	F082	BimmerOSS: E-Sys FDL tree	019_000_000
+000007C3	3000	1	1	11111111b	0C	F082GTS	BimmerOSS: E-Sys FDL tree; CAF selection rules also use this value for CS profiles	019_000_000

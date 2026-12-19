@@ -1,0 +1,3 @@
+DTC fault texts (built by ocm/dtc_tables.py)
+ISTA database 4.57.12
+plus 17 fault codes and 0 module titles kept from the previous tables (other ISTA versions)

@@ -1,0 +1,2 @@
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+00001A2F	3011	4	4	11111111b	04	F82GTS	BimmerOSS: E-Sys FDL tree; CAF selection rules also use this value for CS profiles	000_002_016

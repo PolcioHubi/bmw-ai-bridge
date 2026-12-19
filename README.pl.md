@@ -42,7 +42,7 @@ Jeśli uruchomisz `bmw-ai-bridge` na innej serii BMW lub innej wersji ISTA+/E-Sy
 | **Odczyt VCM i SVT** | Odczyt na żywo VIN, I-Step, FA i `SVT_ist` po ENET / ICOM + auto-wykrywanie | `esys_read_vcm`, `vehicle_discover_enet` |
 | **Edycja FA / VO** | Dodawanie/usuwanie kodów SALAPA (`6CP`, `S06CPA` itd.), HO-Wort, Zeitkriterium, dekodowanie FP offline | `esys_fa_edit` |
 | **Obliczanie SVT_soll i TAL** | Topologia docelowa, filtrowane generowanie TAL i inspekcja XML | `esys_svt_tal_calculate` |
-| **Wyszukiwanie i odczyt CAFD** | 587 społecznościowych tabel **OpenCAFDMap** + **23 pliki Cheat Sheets XML** | `esys_cafd_inspect_search` |
+| **Wyszukiwanie i odczyt CAFD** | 588 społecznościowych tabel **OpenCAFDMap** (+ wersjonowane mapy ECU) + **23 pliki Cheat Sheets XML** | `esys_cafd_inspect_search` |
 | **Patchowanie FDL (Coding 1 / 2 / 3)** | Patchowanie `.ncd` (maski bitowe i nazwy symboliczne), CPS, fail-closed podpisywanie BTLD, `SubCVN` | `esys_fdl_patch_ncd` |
 | **Diff i kodowanie z `dry_run`** | Porównania NCD / FA / SVT przed zapisem, kryptograficzny `plan_hash` i bramkowany zapis | `esys_coding_plan_diff`, `esys_diff_compare`, `esys_coding_execute` |
 | **Flashowanie TAL** | Filtrowane wykonywanie TAL z blokadą DME `0x12`/`0x13` i progiem `>= 13.2 V` | `esys_tal_execute` |
@@ -231,7 +231,7 @@ Starsza 32-bitowa ISTA (`< 4.32`) lub starszy E-Sys (`3.27–3.40` / `22.x` bez 
 ## Źródła danych społecznościowych
 
 Repozytorium zawiera wyłącznie otwarte metadane społecznościowe:
-- **OpenCAFDMap** (`data/opencafdmap/`) — tabele mapowania CAFD oraz metadane FA/SA z [OpenCAFDMap](https://github.com/d00m2k/OpenCAFDMap) (licencja w `data/opencafdmap/LICENSE`).
+- **OpenCAFDMap** (`data/opencafdmap/`) — tabele mapowania CAFD oraz metadane FA/SA z [OpenCAFDMap](https://github.com/shamair28/OpenCAFDMap) (licencja w `data/opencafdmap/LICENSE`).
 - **BMW E-Sys XML Cheat Sheets** (`data/cheatsheets/`) — społecznościowe pliki XML FDL (Almaretto i społeczność E-Sys Launcher / BimmerUtility / Bimmerpost; oryginalne nagłówki autorów zachowane).
 
 ---

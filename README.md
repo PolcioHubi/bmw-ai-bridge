@@ -42,7 +42,7 @@ If you run `bmw-ai-bridge` on another BMW series or software version and hit an 
 | **VCM & SVT Read** | Live read of VIN, I-Step, FA, and `SVT_ist` over ENET / ICOM + auto-discovery | `esys_read_vcm`, `vehicle_discover_enet` |
 | **FA / VO Editing** | Add/remove SALAPA options (`6CP`, `S06CPA`, etc.), HO-Wort, Zeitkriterium, offline FP decode | `esys_fa_edit` |
 | **SVT_soll & TAL Calculation** | Target topology & filtered TAL generation + XML inspection | `esys_svt_tal_calculate` |
-| **CAFD Search & Un-Trimming** | 587 community **OpenCAFDMap** tables + **23 XML Cheat Sheets** | `esys_cafd_inspect_search` |
+| **CAFD Search & Un-Trimming** | 588 community **OpenCAFDMap** tables (+ versioned ECU maps) + **23 XML Cheat Sheets** | `esys_cafd_inspect_search` |
 | **FDL Patching (Coding 1 / 2 / 3)** | Bitmask and symbolic `.ncd` patching, CPS updates, fail-closed BTLD signing, `SubCVN` | `esys_fdl_patch_ncd` |
 | **Diff & Dry-Run Coding** | Pre-write NCD / FA / SVT diffs, cryptographic `plan_hash`, and gated live execution | `esys_coding_plan_diff`, `esys_diff_compare`, `esys_coding_execute` |
 | **TAL Flashing** | Filtered TAL execution with DME `0x12`/`0x13` protection and `>= 13.2 V` gate | `esys_tal_execute` |
@@ -231,7 +231,7 @@ Older 32-bit ISTA (`< 4.32`) or legacy E-Sys (`3.27–3.40` / `22.x` without new
 ## Community Data Attribution
 
 Only open community metadata is bundled in this repository:
-- **OpenCAFDMap** (`data/opencafdmap/`) — untrimmed CAFD mapping tables and FA/SA metadata from [OpenCAFDMap](https://github.com/d00m2k/OpenCAFDMap) (see `data/opencafdmap/LICENSE`).
+- **OpenCAFDMap** (`data/opencafdmap/`) — untrimmed CAFD mapping tables and FA/SA metadata from [OpenCAFDMap](https://github.com/shamair28/OpenCAFDMap) (see `data/opencafdmap/LICENSE`).
 - **BMW E-Sys XML Cheat Sheets** (`data/cheatsheets/`) — community FDL XML cheat sheets (Almaretto and E-Sys Launcher / BimmerUtility / Bimmerpost contributors; original author headers preserved).
 
 ---

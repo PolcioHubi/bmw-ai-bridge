@@ -431,6 +431,27 @@ class OpenCafdMapStore:
                         continue
             self._xml_indexed = True
 
+    def _untrimmed_pack_path(self, bucket: str, cid: str) -> Path:
+        """Resolves an untrimmed `.tsv.gz` pack, supporting both `untrimmed/<bucket>/` and upstream `definitions/untrimmed/<bucket>/`."""
+        direct = self.root_dir / "untrimmed" / bucket / f"{cid}.tsv.gz"
+        if direct.is_file():
+            return direct
+        nested = self.root_dir / "definitions" / "untrimmed" / bucket / f"{cid}.tsv.gz"
+        if nested.is_file():
+            return nested
+        return direct
+
+    def _count_untrimmed_packs(self, bucket: str) -> int:
+        stems: set[str] = set()
+        for d in (
+            self.root_dir / "untrimmed" / bucket,
+            self.root_dir / "definitions" / "untrimmed" / bucket,
+        ):
+            if d.is_dir():
+                for p in d.glob("*.tsv.gz"):
+                    stems.add(p.name.upper())
+        return len(stems)
+
     def _load_tsv_gz_pack(
         self,
         gz_path: Path,
@@ -650,7 +671,7 @@ class OpenCafdMapStore:
                 )
 
         # 2. BMW official untrimmed TSV.GZ
-        bmw_gz = self.root_dir / "untrimmed" / "bmw" / f"{cid}.tsv.gz"
+        bmw_gz = self._untrimmed_pack_path("bmw", cid)
         unamb_fns, unamb_vals = self._load_tsv_gz_pack(
             bmw_gz, tbl.bmw_groups, tbl.bmw_funcs, tbl.bmw_vals, collect_field_index=True
         )
@@ -692,7 +713,7 @@ class OpenCafdMapStore:
                 continue
 
         # 4. Transferred (realigned E-Sys Plus) TSV.GZ — strictly exact layout_hash, NEVER field-match!
-        tr_gz = self.root_dir / "untrimmed" / "transferred" / f"{cid}.tsv.gz"
+        tr_gz = self._untrimmed_pack_path("transferred", cid)
         self._load_tsv_gz_pack(tr_gz, tbl.tr_groups, tbl.tr_funcs, tbl.tr_vals, collect_field_index=False)
 
         # 5. Live E-Sys XML cheat-sheet fallback (`data/cheatsheets/*.xml`, verified=False)
@@ -1191,12 +1212,10 @@ class OpenCafdMapStore:
         if not self.available:
             return {"available": False, "root_dir": str(self.root_dir)}
         self._ensure_meta()
-        bmw_dir = self.root_dir / "untrimmed" / "bmw"
-        tr_dir = self.root_dir / "untrimmed" / "transferred"
         names_dir = self.root_dir / "names"
         ver_dir = names_dir / "versioned"
-        bmw_cnt = len(list(bmw_dir.glob("*.tsv.gz"))) if bmw_dir.is_dir() else 0
-        tr_cnt = len(list(tr_dir.glob("*.tsv.gz"))) if tr_dir.is_dir() else 0
+        bmw_cnt = self._count_untrimmed_packs("bmw")
+        tr_cnt = self._count_untrimmed_packs("transferred")
         names_cnt = len(list(names_dir.rglob("*.tsv"))) if names_dir.is_dir() else 0
         ver_cnt = len(list(ver_dir.glob("*.tsv"))) if ver_dir.is_dir() else 0
         custom_cnt = len(self._read_my_names_rows())

@@ -1,0 +1,116 @@
+# Open CAFD Map community names — HU_NBT_EVO (NBT EVO head unit, CAFD 00001EF6).
+# Decoded from the NBT EVO firmware on-device syset descriptor table (sysetshellevo, extracted from
+# PSdZData SWFL 0000271A, sw 007.093.002, CAFD version 006.064.002): each coordinate token and each
+# value numeric code are read directly from the firmware and verified against the CAFD definition DB.
+# Tokens are BMW firmware tokens. Tab separated, UTF-8.
+# Each row holds for the CAFD versions in its last column: those where its datagroup has the same
+# layout as 006.064.002 and the function the same value codes (scoped when merged into v3-testing).
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+00001EF6	3001	14	14	00001000b		HVAC_ZBF_DUFT	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	14	14	00010000b		KEY_CONF_TAILGATE_UNLOCKGUARD	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	14	14	11100000b		RDC_BELADUNG_DESIGN	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	20	20	01100000b		PARK_PRIO	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	64	64	00000010b		ACTIVE_PDC_FLANKENBREMSUNG	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	64	64	00000100b		ACTIVE_PDC_DEFAULT_ON	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	66	66	10000000b		HVAC_ZBF_SYNC	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	67	67	00000001b		HVAC_ZBF_AUC	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	67	67	00000110b		HVAC_ZBF_ACTIVATION_FRT	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	67	67	00001000b		HVAC_ZBF_ACTIVATION_2TIR	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	67	67	00010000b		HVAC_ZBF_3TIR	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	67	67	00100000b		HVAC_ZBF_DEFAULT_2TIR	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	67	67	01000000b		BACKDOOR_SMO_INSTALLED	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	68	68	00000011b		BACKDOOR_SETTING_LIDS	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	68	68	00011100b		BACKDOOR_OPENINGANGLE_STEPS	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3002	7	7	10000000b		PARTITION_WALL	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	3005	69	69	10000000b		CID_HMI_ACTIVATION_VIA_TOUCH	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3009	2	2	10000000b		HIST_PRESENT_VARIANT_DXE	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	3000	23	23	00000100b		SERVICE_HISTORY_WHO	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_062_002-006_064_014
+00001EF6	3001	2	2	01110000b		CTA_FREQUENZ	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	4	4	11111111b		CAM_ECU	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	5	5	11111111b		NVC	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	6	6	11111111b		MMC	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	7	7	11111111b		TV	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	8	8	11111111b		KAFAS	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	9	9	11111111b		HU_INTERNAL_VIDEO_PLAYBACK	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	10	10	11111111b		RSE_INTERNAL_VIDEO_PLAYBACK	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	11	11	11111111b		AUX2_IN_RSE	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	12	12	11111111b		AUX3_IN_RSE	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	15	15	11111111b		TVC_WIDTH	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	29	29	11111111b		AUX1_IN_HU	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	63	63	11111111b		DMB	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3002	4	4	11111111b		RSE_MAX_VOLUME_ON	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	3002	25	25	00110000b		MICROPHONE_POSITION	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	3002	25	25	11000000b		MICROPHONE_PARAMETER	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	3002	26	26	00000110b		AUDIO_PROFILE	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	3002	27	27	00000011b		REFERENCE_CHANNEL_TEL_MODE	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	3002	54	54	01110000b		DMB_MAX_FRAMERATE	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	3002	55	55	00110000b		MICROPHONE_NUMBER	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	3003	0	0	11111111b		HEAD_BOOT_UP_TIMEOUT	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3003	9	9	11111111b		BT_PHONE_INSTANCE_ID	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3003	28	28	11111111b		NAVI_INFO_INSTANCE_ID	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3003	30	30	11111111b		SWUP_CYCLIC_RESET_THRESHOLD	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3003	33	33	11111111b		ECALL_INSTANCE_ID	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3004	32	32	00000011b		CP_NMEA_VARIANT	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3005	14	14	11111111b		DIM_TOLERANCE_ALPHA	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	15	15	11111111b		DIM_TOLERANCE_ABS	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	16	16	11111111b		DIM_DIFF_GAIN	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	17	17	11111111b		DIM_DIFF_THRESHOLD	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	18	18	11111111b		DIM_DIFF_BIAS	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	19	19	11111111b		DIM_DIFF_MAX	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	20	20	11111111b		DIM_DIFF_MIN	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	21	21	11111111b		DIM_UP_MIN	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	22	22	11111111b		DIM_DOWN_MIN	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	23	23	11111111b		DIM_MAX_OFFSET_BRIG	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	24	24	11111111b		DIM_FADE_TIME_T0	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	25	25	11111111b		DIM_FADE_TIME_T1	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	26	26	11111111b		DIM_FADE_TIME_T2	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	27	27	11111111b		DIM_FADE_EXPO_T1	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	28	28	11111111b		DIM_FADE_EXPO_T2	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	29	29	11111111b		DIM_MIN_OFFSET_BRIG	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_052_005-006_064_014
+00001EF6	3005	52	52	11111111b		ZIN_DIM_MAX_OFFSET_BRIG	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	53	53	11111111b		ZIN_DIM_MIN_OFFSET_BRIG	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	54	54	11111111b		ZIN_DIM_DOWN_MIN	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	55	55	11111111b		ZIN_DIM_UP_MIN	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	56	56	11111111b		ZIN_DIM_FADE_IN_T1	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	57	57	11111111b		ZIN_DIM_FADE_IN_T2	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	58	58	11111111b		ZIN_DIM_FADE_IN_T3	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	59	59	11111111b		ZIN_DIM_TIME_OUT_T1	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	60	60	11111111b		ZIN_DIM_TIME_OUT_T2	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	61	61	11111111b		ZIN_DIM_TIME_OUT_T3	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_008_006-006_064_014
+00001EF6	3005	67	67	11111000b		CID_DISP_AR	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_018_007-006_064_014
+00001EF6	3006	0	0	00011000b		NAVI_CONSUMPTION_DIFF	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_013_014-006_064_014
+00001EF6	3006	5	5	00010000b		ADAS_OUTPUT_LANE_POS	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_020_004-006_064_014
+00001EF6	3006	6	6	00000001b		POI_BRAND_DEALERS	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_030_008-006_064_014
+00001EF6	3009	10	10	01110000b		EFF_DYN_FORECAST_HYB	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	300A	6	6	11111111b		SARAH_PARAMETER	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_052_005-006_064_014
+00001EF6	300C	2	2	10000000b		JUNCTION_VIEW_HUD_DAY	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_030_008-006_064_014
+00001EF6	300D	5	5	00000111b		KI_DISP_RB_PRESELECT	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified)	006_015_017-006_064_014
+# value labels (descriptor value-entries; codes verified against the CAFD DB):
+00001EF6	3004	32	32	00000011b	00	WSG_84	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3004	32	32	00000011b	01	WSG_84_DR	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3004	32	32	00000011b	02	GCJ_02_SHIFTED	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3004	32	32	00000011b	03	GCJ_02_SHIFTED_DR	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_023_004-006_064_014
+00001EF6	3006	0	0	00011000b	00	NONE	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_013_014-006_064_014
+00001EF6	3006	0	0	00011000b	01	PERCENT	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_013_014-006_064_014
+00001EF6	3006	0	0	00011000b	02	VALUE	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_013_014-006_064_014
+00001EF6	3005	67	67	11111000b	0F	RATIO_1_00	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_018_007-006_064_014
+00001EF6	3005	67	67	11111000b	16	RATIO_1_07	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_018_007-006_064_014
+00001EF6	3001	14	14	11100000b	00	5_SITZE	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	14	14	11100000b	01	4_SITZE	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	14	14	11100000b	02	2_SITZE	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	14	14	11100000b	03	7_SITZE	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3004	4	4	11111111b	34	RR21	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_039_004-006_064_014
+00001EF6	3004	4	4	11111111b	35	RR22	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_039_004-006_064_014
+00001EF6	3004	4	4	11111111b	47	F40	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_039_004-006_064_014
+00001EF6	3004	4	4	11111111b	48	F39	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_039_004-006_064_014
+00001EF6	3001	62	62	01111000b	0A	VARIANT_10	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	62	62	01111000b	0B	VARIANT_11	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	62	62	01111000b	0C	VARIANT_12	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	62	62	01111000b	0D	VARIANT_13	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	62	62	01111000b	0E	VARIANT_14	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3001	62	62	01111000b	0F	VARIANT_15	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_037_003-006_064_014
+00001EF6	3009	2	2	10000000b	01	DXE_OLD	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_055_009-006_064_014
+00001EF6	3002	26	26	00111000b	04	J29	sysetshellevo descriptor; firmware value code, v006.064.002 (DB-verified)	006_055_009-006_064_014
+# internal/fixed bytes (real CAFD positions, single allowed value; named for documentation):
+00001EF6	3005	30	30	11111111b		ENDIANESS_ADAPTED	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified); byte fixed to 00, not user-codeable	006_008_006-006_064_014
+00001EF6	3005	31	31	11111111b		PADDING3	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified); padding, fixed to FF, not user-codeable	006_008_006-006_064_014

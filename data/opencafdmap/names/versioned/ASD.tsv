@@ -1,0 +1,17 @@
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+00000F9B	3000	0	0	11111111b		Model Range	BimmerOSS: E-Sys FDL tree checked against the matching NCD decode	001_046_001
+00000F9B	3000	0	0	11111111b	0D	F020 / F021	BimmerOSS: E-Sys FDL tree	001_046_001
+00000F9B	3000	1	1	11111111b		Engine	BimmerOSS: E-Sys FDL tree checked against the matching NCD decode	001_046_001
+00000F9B	3000	1	1	11111111b	0A	S55B30	BimmerOSS: E-Sys FDL tree	001_046_001
+00000F9B	3000	2	2	11111111b		Audio Level	BimmerOSS: E-Sys FDL tree checked against the matching NCD decode	001_046_001
+00000F9B	3000	2	2	11111111b	01	Hifi	BimmerOSS: E-Sys FDL tree	001_046_001
+00000F9B	3000	3	3	11111111b		Power Class	BimmerOSS: E-Sys FDL tree checked against the matching NCD decode	001_046_001
+00000F9B	3000	3	3	11111111b	02	ML	BimmerOSS: E-Sys FDL tree	001_046_001
+00000F9B	3000	4	4	11111111b		Competition Paket	BimmerOSS: E-Sys FDL tree checked against the matching NCD decode	001_046_001
+00000F9B	3000	4	4	11111111b	00	No	BimmerOSS: E-Sys FDL tree	001_046_001
+00000F9B	3000	5	5	11111111b		Country Variant	BimmerOSS: E-Sys FDL tree checked against the matching NCD decode	001_046_001
+00000F9B	3000	5	5	11111111b	00	ECE	BimmerOSS: E-Sys FDL tree	001_046_001
+00000F9B	3000	6	6	11111111b		Construction Stage	BimmerOSS: E-Sys FDL tree checked against the matching NCD decode	001_046_001
+00000F9B	3000	6	6	11111111b	03	later or equal 07/14	BimmerOSS: E-Sys FDL tree	001_046_001
+00000F9B	3000	7	7	11111111b		Gear Shifting Sound	BimmerOSS: E-Sys FDL tree checked against the matching NCD decode	001_046_001
+00000F9B	3000	7	7	11111111b	00	No	BimmerOSS: E-Sys FDL tree	001_046_001

@@ -1,0 +1,573 @@
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+# 000017BE (BDC) group 3070: BMW added 5 functions at bytes 0-4, removed old bytes 49-53 and split byte 102 in
+# v083, so E-Sys Plus's 137-name lists don't fit from v083 on (discussion #1). E-Sys Ultra's list for v083 does.
+000017BE	3070					LciMaster	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	0	0	11111111b		Entwickler_CP_AMBIENTE_HELLIGKEIT_LAYER1	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	1	1	11111111b		Entwickler_CP_AMBIENTE_HELLIGKEIT_LAYER2	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	2	2	11111111b		Entwickler_CP_AMBIENTE_HELLIGKEIT_LAYER3	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	3	3	11111111b		Entwickler_CP_AMBIENTE_HELLIGKEIT_LAYER4	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	4	4	11111111b		Entwickler_CP_AMBIENTE_HELLIGKEIT_LAYER5	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	5	5	11111111b		AMBIENTE_ZEITKONSTANTE_VORSCHAU_MODUS	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	6	6	11111111b		AMBIENTE_FARBE_FES_BASIS_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	7	7	11111111b		AMBIENTE_FARBE_FES_BASIS_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	8	8	11111111b		AMBIENTE_FARBE_FES_BASIS_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	9	9	11111111b		GROUP_0_FARBE_FES_BASIS_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	10	10	11111111b		GROUP_0_FARBE_FES_BASIS_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	11	11	11111111b		GROUP_0_FARBE_FES_BASIS_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	12	12	11111111b		AMBIENTE_FARBE_FES_TRAKTION_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	13	13	11111111b		AMBIENTE_FARBE_FES_TRAKTION_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	14	14	11111111b		AMBIENTE_FARBE_FES_TRAKTION_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	15	15	11111111b		GROUP_0_FARBE_FES_TRAKTION_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	16	16	11111111b		GROUP_0_FARBE_FES_TRAKTION_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	17	17	11111111b		GROUP_0_FARBE_FES_TRAKTION_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	18	18	11111111b		AMBIENTE_FARBE_FES_KOMFORT_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	19	19	11111111b		AMBIENTE_FARBE_FES_KOMFORT_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	20	20	11111111b		AMBIENTE_FARBE_FES_KOMFORT_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	21	21	11111111b		GROUP_0_FARBE_FES_KOMFORT_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	22	22	11111111b		GROUP_0_FARBE_FES_KOMFORT_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	23	23	11111111b		GROUP_0_FARBE_FES_KOMFORT_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	24	24	11111111b		AMBIENTE_FARBE_FES_SPORT_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	25	25	11111111b		AMBIENTE_FARBE_FES_SPORT_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	26	26	11111111b		AMBIENTE_FARBE_FES_SPORT_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	27	27	11111111b		GROUP_0_FARBE_FES_SPORT_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	28	28	11111111b		GROUP_0_FARBE_FES_SPORT_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	29	29	11111111b		GROUP_0_FARBE_FES_SPORT_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	30	30	11111111b		AMBIENTE_FARBE_FES_SPORT_PLUS_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	31	31	11111111b		AMBIENTE_FARBE_FES_SPORT_PLUS_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	32	32	11111111b		AMBIENTE_FARBE_FES_SPORT_PLUS_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	33	33	11111111b		GROUP_0_FARBE_FES_SPORT_PLUS_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	34	34	11111111b		GROUP_0_FARBE_FES_SPORT_PLUS_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	35	35	11111111b		GROUP_0_FARBE_FES_SPORT_PLUS_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	36	36	11111111b		AMBIENTE_FARBE_FES_ECO_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	37	37	11111111b		AMBIENTE_FARBE_FES_ECO_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	38	38	11111111b		AMBIENTE_FARBE_FES_ECO_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	39	39	11111111b		GROUP_0_FARBE_FES_ECO_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	40	40	11111111b		GROUP_0_FARBE_FES_ECO_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	41	41	11111111b		GROUP_0_FARBE_FES_ECO_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	42	42	11111111b		AMBIENTE_FARBE_FES_ECO_PLUS_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	43	43	11111111b		AMBIENTE_FARBE_FES_ECO_PLUS_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	44	44	11111111b		AMBIENTE_FARBE_FES_ECO_PLUS_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	45	45	11111111b		GROUP_0_FARBE_FES_ECO_PLUS_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	46	46	11111111b		GROUP_0_FARBE_FES_ECO_PLUS_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	47	47	11111111b		GROUP_0_FARBE_FES_ECO_PLUS_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	48	48	11111111b		AMBIENTE_FARBE_FES_RACE_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	49	49	11111111b		AMBIENTE_FARBE_FES_RACE_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	50	50	11111111b		AMBIENTE_FARBE_FES_RACE_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	51	51	11111111b		GROUP_0_FARBE_FES_RACE_R	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	52	52	11111111b		GROUP_0_FARBE_FES_RACE_G	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	53	53	11111111b		GROUP_0_FARBE_FES_RACE_B	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	54	95	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_3	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	96	96	11111111b		AMBIENTE_GELB_ANTEIL_ROT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	97	97	11111111b		AMBIENTE_RGB_ZWISCHENWERTE	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	98	98	11111111b		AMBIENTE_RGB_LAUFLICHT_DAUER	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	99	99	11111111b		AMBIENTE_ZEITKONSTANTE_LAYER_SOFT_ON	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	100	100	11111111b		AMBIENTE_LAYERABSTAND	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	101	101	11111111b		AMBIENTE_ZEITKONSTANTE_LAYER_SOFT_OFF	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	102	102	00000001b		MEHRERE_FARBWELTEN_AKTIV	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	102	102	00001110b		ANZAHL_FARBEN_FARBWELT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083
+000017BE	3070	102	102	00011110b		ANZAHL_FARBEN_FARBWELT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index (v085: same index, mask changed)	085
+000017BE	3070	102	102	11110000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083
+000017BE	3070	102	102	11100000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index (v085: same index, mask changed)	085
+000017BE	3070	103	103	11111111b		AMBIENTE_ZEITKONSTANTE_FARBWECHSEL__MANUELL_UKL	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	104	104	11111111b		AMBIENTE_ZEITKONSTANTE_FARBWECHSEL_KONTINUIERLICH_UKL	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	105	105	11111111b		AMBIENTE_ZEITKONSTANTE_HALTEN	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	106	106	00000001b		INNENLICHT_BEI_HECKKLAPPE	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	106	106	11111110b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	107	107	11111111b		AMBIENTE_MODUS	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	108	122	11111111b		AMBIENTE_FARBE_FES_BASIS	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	123	123	11111111b		EINSCHALTDAUER_CSM	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	124	124	01111111b		AMBIENTE_FES_ZEITKONSTANTE_AKTIV	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	124	124	10000000b		AMBIENTE_RGB_LAUFLICHT_BEI_TUEROEFFNEN	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	125	125	11111111b		AMBIENTE_FES_LAYER	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	126	126	11111111b		AMBIENTE_DAUER_UEBERSCHWINGER	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	127	127	11111111b		MIN_HELLIGKEIT_FARBKREIS	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	128	128	00000001b		OVT_BEI_RUECKFAHRLICHT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	128	128	00011110b		OVT_WIEDERHOLSPERRE	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	128	128	11100000b		KLEMMEN_MODUS	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	129	129	00000001b		OVT_ABHAENGIG_VOM_RLS	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	129	129	11111110b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	130	130	11111111b		OVT_DAUER	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	131	131	00000001b		IB_SOFT_ON_OFF	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	131	131	00000010b		TASTER_SOFT_ON_OFF	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	131	131	11111100b		ZEITKONSTANTE_SOFT_ON	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	132	132	00111111b		ZEITKONSTANTE_SOFT_OFF	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	132	132	01000000b		WELCOME	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	132	132	10000000b		WELCOME_AMBIENTE	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	133	133	00000001b		OVT_AKTIV	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	133	133	00000010b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	133	133	11111100b		ZEITKONSTANTE_TASTER_SOFT_ON	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	134	134	00111111b		ZEITKONSTANTE_TASTER_SOFT_OFF	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	134	134	01000000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	134	134	10000000b		TUER_H_VERBAUT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	135	135	00011111b		TUER_AUF_TIMEOUT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	135	135	00100000b		HECKKLAPPE	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	135	135	01000000b		IB_OVT_MIN_TIME	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	135	135	10000000b		AMBIENTE_NACHFUEHRUNG	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	136	136	11111111b		AMBIENTE_HELLIGKEIT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	137	137	11111111b		MIN_AMBIENTE_HELLIGKEIT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	138	138	11111111b		MAX_OFFSET_HELLIGKEIT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	139	139	11111111b		HELLIGKEIT_KOMMUNIKATIONSLICHT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	140	140	00011111b		EINSCHALTDAUER	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	140	140	11100000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	141	141	00011111b		EINSCHALTDAUER_SUCHFUNKTION	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	141	141	11100000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	142	142	00001111b		IB_FAHRT_MIT_LICHT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	142	142	11110000b		AMBIENTE_ANZAHL_LIN_LAYER	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	143	143	11111111b		VA_NACHLAUFZEIT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	144	144	00000001b		WL	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	144	144	01111110b		WL_ZEITKONSTANTE_SOFT_ON_OFF	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	144	144	10000000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	145	145	11111111b		WL_HELLIGKEIT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	146	146	11111111b		WL_MIN_HELLIGKEIT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	147	147	11111111b		WL_HELLIGKEIT_INNENLEUCHTE	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	148	148	00000001b		CORONA_ENABLE	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	148	148	00111110b		CORONA_RAMP_ON_HALF_POWER_TIME	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	148	148	11000000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	149	149	00011111b		CORONA_RAMP_OFF_HALF_POWER_TIME	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	149	149	11100000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	150	150	00011111b		CORONA_RAMP_ON_FULL_POWER_TIME	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	150	150	11100000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	151	151	00011111b		CORONA_RAMP_OFF_FULL_POWER_TIME	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	151	151	11100000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	152	152	11111111b		CORONA_LUMINOSITY_HALF_POWER_MAX	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	153	153	11111111b		CORONA_LUMINOSITY_HP_MAX_DIMMED	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	154	154	11111111b		CORONA_LUMINOSITY_HALF_POWER_MIN	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	155	155	11111111b		CORONA_LUMINOSITY_HP_MIN_DIMMED	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	156	156	11111111b		CORONA_LUMINOSITY_FULL_POWER_MAX	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	157	157	11111111b		CORONA_LUMINOSITY_FP_MAX_DIMMED	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	158	158	11111111b		CORONA_LUMINOSITY_FULL_POWER_MIN	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	159	159	11111111b		CORONA_LUMINOSITY_FP_MIN_DIMMED	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	160	160	00001111b		CORONA_BREAK_TIME	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	160	160	11110000b		MASTER_LAYER_GROUP_0	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	161	161	00000001b		CORONA_2_ENABLE	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	161	161	00111110b		CORONA_2_RAMP_ON_TIME	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	161	161	11000000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	162	162	00011111b		CORONA_2_RAMP_OFF_TIME	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	162	162	11100000b		UNBELEGT	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	163	163	11111111b		CORONA_2_LUMINOSITY	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+000017BE	3070	164	164	11111111b		CORONA_2_LUMINOSITY_MAX_DIMMED	E-Sys Ultra function list of v083 group 3070, shared by Inspelning (discussion #1); by function index	083,085
+# 000017BE group 3072: E-Sys Plus's 26 names fit v062; v071 appended two fields at byte 188 (left unnamed).
+000017BE	3072					LaMaster0	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	0	0	00000001b		C_FLC_AX_DYN_ENA	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	0	0	00000010b		C_FLC_HSS_SUBST_ENA	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	0	0	00000100b		C_FLC_REAR_HSS_TRAILER_ENA	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	0	0	00001000b		C_FLC_REAR_HSS_DYN_DEC_DIS	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	0	0	00010000b		C_FLC_FASTA_ENA	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	0	0	11100000b		UNBELEGT	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	1	1	11111111b		C_FLC_MOVING_AV_FOR_HEIGHT_FILTER	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	2	2	11111111b		C_FLC_T_FILTER_AX_HI	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	3	3	11111111b		C_FLC_T_FILTER_V_FOR_AX	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	4	4	11111111b		C_FLC_PRED_AX_SIG	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	5	5	11111111b		C_FLC_PRED_AX_SIG_MEAS	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	6	6	11111111b		C_FLC_REAR_HSS_THRES_LO	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	7	7	11111111b		C_FLC_REAR_HSS_THRES_UP	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	8	8	11111111b		C_FLC_REAR_HSS_DYN_AC_THRES	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	9	9	11111111b		C_FLC_REAR_HSS_DYN_AC_THRES_HYST_LO	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	10	10	11111111b		C_FLC_REAR_HSS_DYN_BR_THRES	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	11	11	11111111b		C_FLC_REAR_HSS_DYN_BR_THRES_HYST_LO	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	12	12	11111111b		C_FLC_REAR_HSS_TRAI_ERR_OFFSET	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	13	13	11111111b		C_FLC_REAR_HSS_DYN_DEC_THRES	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	14	14	11111111b		C_FLC_REAR_HSS_DYN_DEC_THRES_HYST_LO	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	15	15	11111111b		C_FLC_REAR_HSS_FAIL	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	16	47	11111111b		LUT_FLC_REAR_HSS_NO_LOAD	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	48	79	11111111b		LUT_FLC_REAR_HSS_LOAD	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	80	111	11111111b		LUT_FLC_THRES_REAR_HSS	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	112	149	11111111b		LUT_FLC_THETA_X	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+000017BE	3072	150	187	11111111b		LUT_FLC_THETA_Y	E-Sys Plus reference 076_102_000 by function index: fits v062 directly; fields 0-25 unchanged from v071 (Inspelning, discussion #1)	062-085
+# 000017BE group 3076: E-Sys Plus's 225 names fit v062-v082; v083 has 252 functions (not named here yet).
+000017BE	3076					LciMasterColor	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	0	0	11111111b		GROUP_0_FARBE_ENSEMBLE_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	0	0	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	1	1	11111111b		GROUP_0_FARBE_ENSEMBLE_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	1	1	11111111b	FE	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	2	2	11111111b		GROUP_0_FARBE_ENSEMBLE_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	3	3	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	3	3	11111111b	93	orang_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	3	3	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	3	3	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	4	4	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	5	5	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	5	5	11111111b	01	orang_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	5	5	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	5	5	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	5	5	11111111b	FE	eff_dyn_blau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	6	6	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	6	6	11111111b	93	orange_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	6	6	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	6	6	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	7	7	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	8	8	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	8	8	11111111b	01	orange_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	8	8	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	8	8	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	8	8	11111111b	FE	eff_dyn_blau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	9	9	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	9	9	11111111b	93	orange_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	9	9	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	9	9	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	10	10	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	11	11	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	11	11	11111111b	01	orange_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	11	11	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	11	11	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	11	11	11111111b	FE	eff_dyn_blau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	12	12	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	13	13	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	14	14	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	15	15	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	16	16	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	17	17	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	18	18	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	19	19	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	20	20	11111111b		AMBIENTE_FARBE_ENSEMBLE_1_LAYER_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	21	21	11111111b		GROUP_0_FARBE_ENSEMBLE_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	21	21	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	22	22	11111111b		GROUP_0_FARBE_ENSEMBLE_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	22	22	11111111b	FE	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	23	23	11111111b		GROUP_0_FARBE_ENSEMBLE_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	24	24	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	24	24	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	24	24	11111111b	D7	bronze_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	24	24	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	25	25	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	26	26	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	26	26	11111111b	14	Bronze_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	26	26	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	26	26	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	27	27	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	27	27	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	27	27	11111111b	D7	bronze_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	27	27	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	28	28	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	29	29	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	29	29	11111111b	14	Bronze_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	29	29	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	29	29	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	30	30	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	30	30	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	30	30	11111111b	D7	bronze_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	30	30	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	31	31	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	32	32	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	32	32	11111111b	14	Bronze_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	32	32	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	32	32	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	33	33	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	34	34	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	35	35	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	36	36	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	37	37	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	38	38	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	39	39	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	40	40	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	41	41	11111111b		AMBIENTE_FARBE_ENSEMBLE_2_LAYER_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	42	42	11111111b		GROUP_0_FARBE_ENSEMBLE_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	42	42	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	43	43	11111111b		GROUP_0_FARBE_ENSEMBLE_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	43	43	11111111b	FE	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	44	44	11111111b		GROUP_0_FARBE_ENSEMBLE_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	45	45	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	45	45	11111111b	8C	weiss_I12_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	45	45	11111111b	90	weiss_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	45	45	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	45	45	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	46	46	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	47	47	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	47	47	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	47	47	11111111b	64	weiss_I12_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	47	47	11111111b	90	weiss_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	47	47	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	47	47	11111111b	FE	eff_dyn_blau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	48	48	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	48	48	11111111b	8C	weiss_I12_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	48	48	11111111b	90	weiss_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	48	48	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	48	48	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	49	49	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	50	50	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	50	50	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	50	50	11111111b	64	weiss_I12_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	50	50	11111111b	90	weiss_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	50	50	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	50	50	11111111b	FE	eff_dyn_blau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	51	51	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	51	51	11111111b	8C	weiss_I12_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	51	51	11111111b	90	weiss_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	51	51	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	51	51	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	52	52	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	53	53	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	53	53	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	53	53	11111111b	64	weiss_I12_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	53	53	11111111b	90	weiss_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	53	53	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	53	53	11111111b	FE	eff_dyn_blau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	54	54	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	55	55	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	56	56	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	57	57	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	58	58	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	59	59	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	60	60	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	61	61	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	62	62	11111111b		AMBIENTE_FARBE_ENSEMBLE_3_LAYER_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	63	63	11111111b		GROUP_0_FARBE_ENSEMBLE_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	63	63	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	64	64	11111111b		GROUP_0_FARBE_ENSEMBLE_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	64	64	11111111b	FE	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	65	65	11111111b		GROUP_0_FARBE_ENSEMBLE_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	66	66	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	66	66	11111111b	10	gruen_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	66	66	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	66	66	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	67	67	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	67	67	11111111b	00	inaktiv	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	67	67	11111111b	29	orange_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	67	67	11111111b	42	blau_F15_PHEV_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	67	67	11111111b	91	eff_dyn_blau_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	67	67	11111111b	DC	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	68	68	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	68	68	11111111b	32	gruen_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	68	68	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	68	68	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	69	69	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	69	69	11111111b	10	gruen_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	69	69	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	69	69	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	70	70	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	70	70	11111111b	00	inaktiv	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	70	70	11111111b	29	orange_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	70	70	11111111b	91	eff_dyn_blau_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	70	70	11111111b	DC	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	71	71	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	71	71	11111111b	32	gruen_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	71	71	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	71	71	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	71	71	11111111b	FE	eff_dyn_blau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	72	72	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	72	72	11111111b	10	gruen_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	72	72	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	72	72	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	73	73	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	73	73	11111111b	00	inaktiv	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	73	73	11111111b	29	orange_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	73	73	11111111b	91	eff_dyn_blau_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	73	73	11111111b	DC	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	74	74	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	74	74	11111111b	32	gruen_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	74	74	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	74	74	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	74	74	11111111b	FE	eff_dyn_blau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	75	75	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	76	76	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	77	77	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	78	78	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	79	79	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	80	80	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	81	81	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	82	82	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	83	83	11111111b		AMBIENTE_FARBE_ENSEMBLE_4_LAYER_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	84	84	11111111b		GROUP_0_FARBE_ENSEMBLE_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	84	84	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	85	85	11111111b		GROUP_0_FARBE_ENSEMBLE_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	85	85	11111111b	FE	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	86	86	11111111b		GROUP_0_FARBE_ENSEMBLE_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	87	87	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	87	87	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	87	87	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	88	88	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	89	89	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	89	89	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	89	89	11111111b	FE	blau_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	90	90	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	90	90	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	90	90	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	91	91	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	92	92	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	92	92	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	92	92	11111111b	FE	blau_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	93	93	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	93	93	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	93	93	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	94	94	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	95	95	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	95	95	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	95	95	11111111b	FE	blau_35up_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	96	96	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	97	97	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	98	98	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	99	99	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	100	100	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	101	101	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	102	102	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	103	103	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	104	104	11111111b		AMBIENTE_FARBE_ENSEMBLE_5_LAYER_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	105	105	11111111b		GROUP_0_FARBE_ENSEMBLE_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	105	105	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	106	106	11111111b		GROUP_0_FARBE_ENSEMBLE_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	106	106	11111111b	FE	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	107	107	11111111b		GROUP_0_FARBE_ENSEMBLE_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	108	108	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	108	108	11111111b	78	Flieder_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	108	108	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	109	109	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	110	110	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	110	110	11111111b	00	inaktiv	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	110	110	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	110	110	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	111	111	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	111	111	11111111b	78	Flieder_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	111	111	11111111b	8C	weiss_I12_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	111	111	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	112	112	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	113	113	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	113	113	11111111b	00	inaktiv	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	113	113	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	113	113	11111111b	64	weiss_I12_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	113	113	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	114	114	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	114	114	11111111b	78	Flieder_35up_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	114	114	11111111b	8C	weiss_I12_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	114	114	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	115	115	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	116	116	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	116	116	11111111b	00	inaktiv	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	116	116	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	116	116	11111111b	64	weiss_I12_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	116	116	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	117	117	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	118	118	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	119	119	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	120	120	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	121	121	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	122	122	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	123	123	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	124	124	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	125	125	11111111b		AMBIENTE_FARBE_ENSEMBLE_6_LAYER_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	126	126	11111111b		GROUP_0_FARBE_ENSEMBLE_7_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	126	126	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	127	127	11111111b		GROUP_0_FARBE_ENSEMBLE_7_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	127	127	11111111b	FE	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	128	128	11111111b		GROUP_0_FARBE_ENSEMBLE_7_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	129	129	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	129	129	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	130	130	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	131	131	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	132	132	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	133	133	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	134	134	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	134	134	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	135	135	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	135	135	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	135	135	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	136	136	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	137	137	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	137	137	11111111b	48	weiss_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	137	137	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	137	137	11111111b	FE	blau_F15_PHEV_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	138	138	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	139	139	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	140	140	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	141	141	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	142	142	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	143	143	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	144	144	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	145	145	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	146	146	11111111b		AMBIENTE_FARBE_ENSEMBLE_7_LAYER_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	147	147	11111111b		GROUP_0_FARBE_ENSEMBLE_8_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	147	147	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	148	148	11111111b		GROUP_0_FARBE_ENSEMBLE_8_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	148	148	11111111b	FE	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	149	149	11111111b		GROUP_0_FARBE_ENSEMBLE_8_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	150	150	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	150	150	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	151	151	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	152	152	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	153	153	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	153	153	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	154	154	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	155	155	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	156	156	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	157	157	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	158	158	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	159	159	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	160	160	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	161	161	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	162	162	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	163	163	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	164	164	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	165	165	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	166	166	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	167	167	11111111b		AMBIENTE_FARBE_ENSEMBLE_8_LAYER_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	168	168	11111111b		GROUP_0_FARBE_ENSEMBLE_9_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	168	168	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	169	169	11111111b		GROUP_0_FARBE_ENSEMBLE_9_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	169	169	11111111b	FE	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	170	170	11111111b		GROUP_0_FARBE_ENSEMBLE_9_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	171	171	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	171	171	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	172	172	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	173	173	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	173	173	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	173	173	11111111b	FE	blau_F15_PHEV_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	174	174	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	174	174	11111111b	9D	weiss_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	175	175	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	176	176	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	177	177	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	177	177	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	178	178	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	179	179	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	179	179	11111111b	EB	eisblau_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	179	179	11111111b	FE	blau_F15_PHEV_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	180	180	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	181	181	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	182	182	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	183	183	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	184	184	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	185	185	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	186	186	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	187	187	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	188	188	11111111b		AMBIENTE_FARBE_ENSEMBLE_9_LAYER_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	189	189	11111111b		GROUP_0_FARBE_ENSEMBLE_10_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	189	189	11111111b	FE	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	190	190	11111111b		GROUP_0_FARBE_ENSEMBLE_10_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	190	190	11111111b	FE	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	191	191	11111111b		GROUP_0_FARBE_ENSEMBLE_10_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	192	192	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_1_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	193	193	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_1_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	194	194	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_1_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	195	195	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_2_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	196	196	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_2_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	197	197	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_2_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	198	198	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_3_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	199	199	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_3_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	200	200	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_3_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	201	201	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_4_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	202	202	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_4_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	203	203	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_4_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	204	204	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_5_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	205	205	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_5_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	206	206	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_5_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	207	207	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_6_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	208	208	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_6_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	209	209	11111111b		AMBIENTE_FARBE_ENSEMBLE_10_LAYER_6_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	210	212	11111111b		UNBELEGT	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	213	213	11111111b		GROUP_0_FARBE_MODERN_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	213	213	11111111b	FF	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	214	214	11111111b		GROUP_0_FARBE_MODERN_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	214	214	11111111b	FF	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	215	215	11111111b		GROUP_0_FARBE_MODERN_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	216	218	11111111b		UNBELEGT	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	219	219	11111111b		GROUP_0_FARBE_CLASSIC_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	219	219	11111111b	FF	orange_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	220	220	11111111b		GROUP_0_FARBE_CLASSIC_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	220	220	11111111b	FF	weiss_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	221	221	11111111b		GROUP_0_FARBE_CLASSIC_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	222	222	11111111b		AMBIENTE_FARBE_FARBWECHSEL_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	223	223	11111111b		AMBIENTE_FARBE_FARBWECHSEL_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	224	224	11111111b		AMBIENTE_FARBE_FARBWECHSEL_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	225	225	11111111b		GROUP_0_FARBE_FARBWECHSEL_R	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	226	226	11111111b		GROUP_0_FARBE_FARBWECHSEL_G	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	227	227	11111111b		GROUP_0_FARBE_FARBWECHSEL_B	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
+000017BE	3076	228	251	11111111b		UNBELEGT	E-Sys Plus reference 076_102_000 by function index: fits v062-v082 directly, 225 functions (Inspelning, discussion #1)	062-082
