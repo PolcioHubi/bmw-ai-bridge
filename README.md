@@ -1,162 +1,141 @@
-<div align="center">
-
 <p align="right"><strong>English</strong> | <a href="README.pl.md">Polski</a></p>
 
-# BMW AI Bridge (`bmw-ai-bridge`)
+# bmw-ai-bridge
 
-### Native AI MCP Server for BMW E-Sys, PSdZData, ISTA+ & EDIABAS (Tool32)
+**Local MCP server for BMW E-Sys, PSdZData, ISTA+, and EDIABAS (Tool32) on Windows x64.**
 
-Connect **Claude Desktop, Cursor, Codex, Antigravity**, or any **Model Context Protocol (MCP)** client directly to your local BMW diagnostic, coding, and programming stack on Windows x64 — backed by **multi-layer fail-closed safety guards** and a **Zero-Write Web UI Cockpit**.
+`bmw-ai-bridge` connects MCP-compatible AI clients (**Claude Desktop, Cursor, Codex, Antigravity**, etc.) directly to your local BMW diagnostic and coding stack. Instead of manually copying fault codes, `.ncd` dumps, torque specs, or wiring diagrams between windows, the assistant can query your offline ISTA+ databases, inspect ECU topology and CAFD files, read live telemetry, build verified backups, and prepare dry-run coding or service plans under local safety interlocks.
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square&logo=windows)](#requirements)
-[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#requirements)
-[![Java](https://img.shields.io/badge/PSdZ%20Worker-Java%2011-ED8B00?style=flat-square&logo=openjdk&logoColor=white)](#architecture)
-[![.NET](https://img.shields.io/badge/ISTA%20Worker-.NET%204.8%20x64-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#architecture)
-[![MCP Tools](https://img.shields.io/badge/MCP-40%20Tools%20%7C%2010%20Resources%20%7C%206%20Prompts-10B981?style=flat-square)](#feature-matrix)
-[![Tests](https://img.shields.io/badge/Automated%20Tests-171%2F171%20Passing-22C55E?style=flat-square)](#quick-setup-one-command)
-[![Live HIL](https://img.shields.io/badge/Live%20Vehicle%20Tested-BMW%20F48%20(ENET)-0EA5E9?style=flat-square)](#feature-matrix)
-[![UI Cockpit](https://img.shields.io/badge/Web%20UI-Zero--Write%20(PL%20%2F%20EN)-6366F1?style=flat-square)](#zero-write-web-ui-cockpit)
-[![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-F59E0B?style=flat-square)](LICENSE)
+It also ships with a local **Zero-Write Web UI Cockpit** (`http://127.0.0.1:8765`, PL / EN) for monitoring AI tool calls, browsing offline ISTA+/E-Sys data, and viewing live read-only telemetry.
 
-[Feature Matrix](#-feature-matrix) • [Architecture](#-architecture) • [Safety Model](#-how-safety-works) • [Quick Setup](#-quick-setup-one-command) • [Supported Vehicles](#-supported-vehicles--presets) • [Roadmap](#-roadmap--known-limitations)
-
-</div>
+- **Stack:** Python 3.11+ · Java 11 PSdZ worker · C# .NET 4.8 x64 worker · Windows x64
+- **Surface:** 40 MCP tools · 10 MCP resources · 6 MCP prompts · 208 automated tests passing
+- **License:** [PolyForm Noncommercial 1.0.0](LICENSE) *(free written permission granted to independent BMW workshops on request — see [License](#license))*
 
 ---
 
-> [!IMPORTANT]
-> **Independent BMW Workshops & Commercial Use:**
-> `bmw-ai-bridge` is licensed under **PolyForm Noncommercial 1.0.0** (free for personal & educational use). **Are you an independent repair workshop?** Just [open a GitHub Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new) with your workshop name — I gladly grant **free written permission** for internal workshop diagnostics & coding on customer vehicles (reselling/sublicensing the software itself or offering it as a paid SaaS remains prohibited).
+## Real-World Testing Status (Read First)
 
-> [!TIP]
-> **Live Vehicle Verification (BMW F48 X1 xDrive28i — ENET / BN2020):**
-> Tested live on a real BMW F48 across **read-only diagnostics, live telemetry, E-Sys/PSdZ VCM/SVT/NCD backup, ISTA KB test plans, FDL patching/signing, and SafetyGate interlocks** (`77/77` automated tests passing):
-> - **Verified live on vehicle:** `bridge_doctor`, `vehicle_discover_enet`, `vehicle_connect`, `ista_vin_decode`, `vehicle_health_report` (`19/19` ECUs `complete`), `ediabas_live_telemetry` (all 5 presets — `54/54` reads OK), `vehicle_pre_purchase_audit`, `esys_read_vcm` (Java 11 PSdZ — VIN, I-Step, FA, `20/20` ECUs SVT), `vehicle_snapshot_backup` (`full_backup=True`, SHA-256 verified **22× `.ncd`** + FA/SVT/FP/FSC/I-Step/DTC), `esys_cafd_inspect_search` (`inspect` + `ncd_to_fdl`), `esys_fdl_patch_ncd` (CPS + BTLD signing), `esys_coding_plan_diff`, `esys_svt_tal_calculate`, `esys_coding_execute` (`dry_run=True` + live SafetyGate `< 12.2 V` protection), `ista_calculate_test_plan`, and Zero-Write Web UI Cockpit.
-> - **Next step:** Live ECU write (`esys_coding_execute(dry_run=False)`) with an external battery power supply / maintainer connected. If you hit any edge cases on other chassis/ECUs, please [open a GitHub Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues) with logs!
+This project is actively developed and tested on real hardware, **but only on the author's own car so far**:
 
-> [!NOTE]
-> **Code Structure Note:**
-> Two main files (`src/bmw_ai_bridge/server.py` and `workers/esys-java/EsysPsdzWorker.java`) are currently large/monolithic. This is temporary — once live vehicle testing confirms everything works reliably, they will be refactored into clean, modular folders.
+- **Verified live on vehicle (`BMW X1 F48 xDrive28i` — ENET / BN2020):**
+  - Environment & discovery: `bridge_doctor`, `vehicle_discover_enet`, `vehicle_connect`, `ista_vin_decode`
+  - Diagnostics & telemetry: `vehicle_health_report` (`19/19` ECUs complete), `ediabas_live_telemetry` (road-tested `88/88` reads across presets), `vehicle_pre_purchase_audit`
+  - E-Sys / PSdZ live reads & backups: `esys_read_vcm` (`20/20` ECUs SVT, VIN, I-Step, FA), `vehicle_snapshot_backup` (`22× .ncd` + FA/SVT/FP/FSC/I-Step/DTC with SHA-256 manifest)
+  - Offline & dry-run workflows: `esys_cafd_inspect_search`, `esys_fdl_patch_ncd` (CPS + BTLD signing), `esys_coding_plan_diff`, `esys_svt_tal_calculate`, `esys_coding_execute` (`dry_run=True` + live `< 12.2 V` SafetyGate block), `ista_calculate_test_plan`, and the Zero-Write Web UI Cockpit.
+- **Not yet field-tested everywhere:**
+  - Live ECU writing (`dry_run=False`) is the next hardware milestone (planned with an external stabilized power supply).
+  - Chassis coverage includes **258 BMW / MINI / Rolls-Royce / Motorrad codes** (23 PSdZ `mainseries`) and **32 universal EDIABAS `.grp` procedures**, but **only F48 has been tested on a real car**. Many vehicle-specific quirks simply cannot be found or confirmed without physical access to other models.
+  - Older or newer ISTA+ / E-Sys versions beyond the local reference stack (`E-Sys 25.10`, `PSdZData 4.62.12`, `ISTA+ 4.62.11`, `EDIABAS 7.7.3`) have not all been verified yet.
+- **Automated test suite:** `208/208` pytest tests passing, `ruff = 0`, `mypy = 0`, Java 11 bytecode (`v55`), C# `.NET 4.8` (`Release` + `x64\Release`, `0` warnings / `0` errors), and `go vet` clean on Windows and Linux.
 
----
-
-## Feature Matrix
-
-### E-Sys 25.10 & PSdZData 4.62.12 (BMW Coding, VO/FA, TAL & Programming MCP)
-
-| Status | Capability | Details / MCP Tools |
-| :---: |---|---|
-| ✅ | **VCM Read (FA, SVT_ist, I-Step, VIN)** | Live read over ENET / ICOM + auto-discovery (`esys_read_vcm`, `vehicle_discover_enet`) |
-| ✅ | **FA / VO Editing (Retrofits)** | Add/remove SALAPA options, HO-Wort, Zeitkriterium, offline FP decode (`esys_fa_edit`) |
-| ✅ | **SVT_soll & TAL Calculation** | Full target topology & TAL calculation + XML inspection (`esys_svt_tal_calculate`) |
-| ✅ | **CAFD Search & Un-Trimming** | 587 community **OpenCAFDMap** tables + **23 XML Cheat Sheets** (`esys_cafd_inspect_search`) |
-| ✅ | **FDL Patching (Coding 1 / 2 / 3)** | Bitmask/symbolic `.ncd` patching, **CPS update**, **RT-3 fail-closed BTLD signing**, `SubCVN` (`esys_fdl_patch_ncd`) |
-| ✅ | **Coding Plan, Diff & Live Coding** | Pre-write NCD/FA/SVT diff + dry-run plan hash + live execution (`esys_coding_plan_diff`, `esys_diff_compare`, `esys_coding_execute`) |
-| ✅ | **TAL Execution (Flashing / Deployment)** | Filtered TAL execution with DME `0x12`/`0x13` guard & `>= 13.2 V` gate (`esys_tal_execute`) |
-| ✅ | **Golden Backup & Restore Verification** | Full FA + SVT + live NCDs with SHA-256 manifest (`vehicle_snapshot_backup`, `vehicle_backups_manage`) |
-| ✅ | **KIS / ODX Offline Explorer** | I-Step horizons, SWE dependency lookup, ODX inspection (`esys_kis_explorer`) |
-| ✅ | **FSC / SWT & Secure Diagnostics** | SWT status, Service 29 auth, KDS check, Programming Token requests, SFA dictionary (`esys_fsc_swt`, `esys_secure_diagnostics`, `esys_ecu_advanced`) |
-| ✅ | **Live Vehicle Verification (Read / Backup / Dry-Run)** | Verified live on BMW F48 (ENET): 20/20 ECUs SVT, 22× NCD Golden Backup, 54/54 telemetry reads, SafetyGate; live write next |
-| ☐ | **Secure Coding 2.0 (NCD 2.0) Online Backend** | Requires official BMW backend token/signing service (not available offline) |
+If you run `bmw-ai-bridge` on another BMW series or software version and hit an edge case, please [open an issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues) with logs — real-world reports from other cars are the main way compatibility gets verified.
 
 ---
 
-### ISTA+ 4.62.11 & EDIABAS 7.7.3 (BMW Diagnostics, Repair Manuals, Wiring & Tool32 MCP)
+## What It Can Do
 
-| Status | Capability | Details / MCP Tools |
-| :---: |---|---|
-| ✅ | **Offline ISTA+ SQLite Knowledge Base** | Instant 2-phase BM25 FTS5 search across `xmlvalueprimitive` & `streamdataprimitive` (`ista_search_documents`, `ista_get_document`) |
-| ✅ | **DTC Fault Lookup & VIN Decoder** | Hex/decimal fault lookup + offline ISO 3779 BMW Group VIN decoding (`ista_fault_lookup`, `ista_vin_decode`) |
-| ✅ | **Interactive SVG Wiring Diagrams (SSP)** | Search, extract, highlight components/pins, pan & zoom (`ista_wiring_diagram`, `ista_component_lookup`) |
-| ✅ | **Tightening Torques & Fluid Specs** | Structured Nm / angle / bolt-replacement flags & Longlife oil/fluid specs (`ista_torques_and_specs`) |
-| ✅ | **Vehicle Test, Test Plan & Measures Plan** | Automated ISTA+ `TestAutomation.exe` workflows + XML/JSON/HTML report parsing (`ista_vehicle_test`, `ista_calculate_test_plan`, `ista_measures_plan`, `ista_test_automation_workflow`) |
-| ✅ | **ABL Service Functions (23,437 Modules)** | Search, inspect, and run ISTA+ ABL procedures (`ista_service_functions_list`, `ista_abl_session`) |
-| ✅ | **Native EDIABAS 64-bit (`api64.dll`)** | Direct job execution over ENET, ICOM, and dedicated **D-CAN (`EdiabasLib`)** worker (`ediabas_run_job`, `ediabas_clear_faults`) |
-| ✅ | **Tool32 BEST/2 Offline Inspector** | Inspect 1,433 `.prg` & 433 `.grp` files (jobs, arguments, results, tables) without a car (`ediabas_sgbd_catalog`, `ediabas_sgbd_inspect_deep`) |
-| ✅ | **Live Telemetry & Health / Pre-Purchase Audit** | Multi-ECU live telemetry, full Vehicle Health Report, and Pre-Purchase Forensic Audit (`ediabas_live_telemetry`, `vehicle_health_report`, `vehicle_pre_purchase_audit`) |
-| ✅ | **Zero-Write Web UI Cockpit (PL / EN)** | Local `127.0.0.1:8765` live dashboard, ECU matrix, SVG viewer & gauges (`bmw_ai_bridge.cli ui`) |
-| ✅ | **Live Vehicle Verification (ENET — Read / Telemetry / Backup)** | Verified live on BMW F48 (19/19 ECUs, 88/88 road telemetry reads, 22× NCD backup); automated tests 171/171 passing |
-| ☐ | **Modular Folder Refactor** | Splitting monolithic `server.py` & `EsysPsdzWorker.java` right after live testing |
+### E-Sys & PSdZData (Coding, VO/FA, TAL, Backups)
+
+| Capability | Details | Main MCP Tools |
+|---|---|---|
+| **VCM & SVT Read** | Live read of VIN, I-Step, FA, and `SVT_ist` over ENET / ICOM + auto-discovery | `esys_read_vcm`, `vehicle_discover_enet` |
+| **FA / VO Editing** | Add/remove SALAPA options (`6CP`, `S06CPA`, etc.), HO-Wort, Zeitkriterium, offline FP decode | `esys_fa_edit` |
+| **SVT_soll & TAL Calculation** | Target topology & filtered TAL generation + XML inspection | `esys_svt_tal_calculate` |
+| **CAFD Search & Un-Trimming** | 587 community **OpenCAFDMap** tables + **23 XML Cheat Sheets** | `esys_cafd_inspect_search` |
+| **FDL Patching (Coding 1 / 2 / 3)** | Bitmask and symbolic `.ncd` patching, CPS updates, fail-closed BTLD signing, `SubCVN` | `esys_fdl_patch_ncd` |
+| **Diff & Dry-Run Coding** | Pre-write NCD / FA / SVT diffs, cryptographic `plan_hash`, and gated live execution | `esys_coding_plan_diff`, `esys_diff_compare`, `esys_coding_execute` |
+| **TAL Flashing** | Filtered TAL execution with DME `0x12`/`0x13` protection and `>= 13.2 V` gate | `esys_tal_execute` |
+| **Golden Backups** | Full FA + SVT + live `.ncd` snapshots verified with SHA-256 + HMAC manifests | `vehicle_snapshot_backup`, `vehicle_backups_manage` |
+| **KIS / ODX Offline Explorer** | Offline I-Step horizons, SWE dependency lookup, ODX inspection | `esys_kis_explorer` |
+| **FSC / SWT & Secure Diagnostics** | SWT status, Service 29 auth, KDS checks, Programming Tokens, SFA dictionary | `esys_fsc_swt`, `esys_secure_diagnostics`, `esys_ecu_advanced` |
+
+*Note: Secure Coding 2.0 (NCD 2.0) requires BMW's online backend signing service and is not available offline.*
+
+### ISTA+ & EDIABAS (Diagnostics, Knowledge Base, Wiring, Tool32)
+
+| Capability | Details | Main MCP Tools |
+|---|---|---|
+| **Offline ISTA+ SQLite KB** | Fast two-phase BM25 FTS5 search across `xmlvalueprimitive` & `streamdataprimitive` | `ista_search_documents`, `ista_get_document` |
+| **DTC Lookup & VIN Decoder** | Hex/decimal fault lookup + offline ISO 3779 BMW Group VIN decoding | `ista_fault_lookup`, `ista_vin_decode` |
+| **SVG Wiring Diagrams (SSP)** | Search, extract, highlight components/pins, and export interactive SVGs | `ista_wiring_diagram`, `ista_component_lookup` |
+| **Torques & Fluid Specs** | Structured Nm / angle / replace-bolt specs and oil/fluid requirements | `ista_torques_and_specs` |
+| **ISTA+ TestAutomation** | Vehicle test, test plan, and measures plan workflows + XML/JSON/HTML report parsing | `ista_vehicle_test`, `ista_calculate_test_plan`, `ista_measures_plan`, `ista_test_automation_workflow` |
+| **ABL Service Functions** | Search, inspect, and run from 23,437 ISTA+ ABL modules | `ista_service_functions_list`, `ista_abl_session` |
+| **Native EDIABAS (`api64.dll`)** | Direct job execution over ENET, ICOM, and a dedicated D-CAN (`EdiabasLib`) worker | `ediabas_run_job`, `ediabas_clear_faults` |
+| **Tool32 BEST/2 Offline Inspector** | Inspect `.prg` and `.grp` files (jobs, parameters, results, tables) without a vehicle | `ediabas_sgbd_catalog`, `ediabas_sgbd_inspect_deep` |
+| **Telemetry, Health & Pre-Purchase Audit** | Multi-ECU live telemetry, full Vehicle Health Report, and forensic pre-purchase checks (mileage, flash counters, ACSM EDR, battery) | `ediabas_live_telemetry`, `vehicle_health_report`, `vehicle_pre_purchase_audit` |
 
 ---
 
-## Architecture
+## How It Works (Architecture)
 
 ```mermaid
 flowchart LR
-    AI["AI Client<br/>Claude / Cursor / Codex / Antigravity"] <-->|MCP stdio| MCP["bmw-ai-bridge MCP Server<br/>Python 3.11+ (40 Tools)"]
+    AI["AI Client<br/>Claude / Cursor / Codex / Antigravity"] <-->|MCP stdio| MCP["Python MCP Server<br/>40 Tools · 10 Resources · 6 Prompts"]
     UI["Zero-Write Web UI Cockpit<br/>127.0.0.1:8765 (PL / EN)"] -.->|SSE Read-Only| MCP
 
-    subgraph Safety["Fail-Closed Safety Layer"]
-        SG["SafetyGate<br/>Voltage / RPM=0 / DME Lock<br/>Golden Backup / plan_hash"]
-        ARB["VehicleBusArbiter<br/>OS Mutex / External App Guard<br/>UNKNOWN Latch"]
+    subgraph Guard["Local Safety & Bus Coordination"]
+        SG["SafetyGate<br/>Voltage · RPM=0 · 0 km/h<br/>DME Lock · Golden Backup · plan_hash"]
+        ARB["VehicleBusArbiter<br/>OS Mutex · External App Guard<br/>Fail-Closed UNKNOWN Latch"]
     end
 
-    MCP --> Safety
-    Safety --> JAVA["Java 11 PSdZ Worker<br/>E-Sys 25.10 + PSdZData 4.62"]
-    Safety --> DOTNET["C# .NET 4.8 x64 Worker<br/>ISTA+ 4.62 + EDIABAS 7.7.3<br/>WorkerSafetyGuard (HMAC-SHA256)"]
-    MCP --> KB["Offline SQLite KB<br/>ISTA+ FTS5 + OpenCAFDMap<br/>+ 23 XML Cheat Sheets"]
+    MCP --> Guard
+    Guard --> JAVA["Java 11 PSdZ Worker<br/>10 Services (E-Sys + PSdZData)"]
+    Guard --> DOTNET["C# .NET 4.8 x64 Worker<br/>15 Modules (ISTA+ · EDIABAS · ConWoy)<br/>HMAC-SHA256 WorkerSafetyGuard"]
+    MCP --> KB["Offline Knowledge Base<br/>ISTA+ SQLite FTS5 · OpenCAFDMap<br/>23 XML Cheat Sheets"]
 
-    JAVA <-->|ENET / ICOM| CAR["BMW / MINI / RR Vehicle"]
+    JAVA <-->|ENET / ICOM| CAR["BMW / MINI / RR"]
     DOTNET <-->|ENET / ICOM / D-CAN| CAR
+```
+
+### Modular SRP Codebase (v0.3.0)
+
+In `v0.3.0`, the original monolithic files (`server.py` at 13k+ lines and `EsysPsdzWorker.java` at 10k+ lines) were completely broken down under a strict **Single Responsibility Principle (SRP)** structure — **133 production source files, zero files over 1,800 lines**:
+
+```text
+src/bmw_ai_bridge/
+├── server.py               # Thin MCP entry facade (222 lines)
+├── tools/                  # 11 focused MCP tool modules (setup, safety, health, ediabas, esys_*, ista_*)
+├── server_helpers/         # Shared server context, telemetry extraction, validation helpers
+├── safety/                 # SafetyGate, BackupVerifier (SHA-256 + HMAC), validators
+├── arbiter/                # VehicleBusArbiter, cross-process OS mutex, external app detection
+├── orchestrator/           # Two-step dry-run/confirm execution engine & file snapshots
+├── mcp_helpers/            # Tool observer, TestAutomation & EDIABAS classifiers, responses
+├── clients/
+│   ├── esys/               # E-Sys batch client, TAL filter, XSD validation
+│   ├── esys_java_client.py # Persistent Java 11 NDJSON worker client
+│   ├── ista/               # Persistent C# .NET 4.8 NDJSON worker client (ENET + D-CAN)
+│   └── ista_kb/            # Offline ISTA+ SQLite FTS5, XML/SVG parsers, VIN decoder
+├── opencafdmap/            # Community CAFD un-trimming & versioned TSV store
+├── cheatsheets/            # XML Cheat Sheet catalog, parser, and validator
+├── diagnostics/            # Deterministic health & pre-purchase verdict engine
+└── ui/ + ui_static/        # Zero-Write Cockpit backend (9 modules) + CSP-safe JS/CSS modules
+
+workers/
+├── esys-java/              # 10 Java 11 PSdZ service classes (compiled locally against your E-Sys)
+└── ista-dotnet/            # 15 C# .NET 4.8 files (Safety/, Ediabas/, Ista/, Db/, Program.cs)
 ```
 
 ---
 
-## How Safety Works
+## Safety Model
 
-Every vehicle-mutating operation passes through multiple independent **fail-closed** guards designed so nothing gets bricked:
+Every mutating operation goes through independent **fail-closed** checks before anything touches the vehicle bus:
 
-| Layer | Protection Mechanism |
-|---|---|
-| **1. `SafetyGate` (Python)** | Enforces live battery voltage (`>= 12.2 V` coding/service, `>= 13.2 V` flash/security lifecycle), **engine off (`RPM == 0`)**, and **vehicle stationary (`0 km/h`)** from fresh measured telemetry. |
-| **2. DME / DDE Lock (`0x12`/`0x13`)** | Engine ECUs are locked **by default for safety** across coding, flashing, FSC, EDIABAS, and ABL — can be unlocked anytime in `config/bridge.toml` (`[safety] protect_dme = false`) or per call (`allow_dme_flash=True`). |
-| **3. Golden Backup SHA-256** | Requires a recent, verified Golden Backup matching the exact 17-character VIN before mutating operations. |
-| **4. Two-Step `confirm_plan_hash`** | Every write tool defaults to `dry_run=True` and issues a single-use cryptographic `plan_hash` bound to the target VIN and artifact SHA-256 hashes (eliminates TOCTOU tampering). |
-| **5. `VehicleBusArbiter`** | Cross-process OS mutex prevents E-Sys, ISTA+, EDIABAS, and UI from colliding on the bus; detects external BMW apps (`E-Sys.exe`, `ISTAGUI.exe`, `Tool32`); **never force-kills (`taskkill`) a live ECU write** — latches bus `UNKNOWN` instead. |
-| **6. Native Worker Guards** | C# `WorkerSafetyGuard` verifies per-process **HMAC-SHA256** tokens + strict read-only allowlists; Java 11 enforces symmetric 17-char live VIN verification, XXE-safe XML, atomic writes, and **RT-3 fail-closed BTLD signing**. |
-| **7. Zero-Write Web UI** | Local `127.0.0.1` dashboard has **zero write endpoints** and automatically yields the bus whenever AI starts an operation. |
+1. **`SafetyGate` (Python):** Checks fresh measured telemetry — battery voltage (`>= 12.2 V` for coding/service, `>= 13.2 V` for flashing/security lifecycle), engine off (`RPM == 0`), vehicle stationary (`0 km/h`), and explicit stationary confirmation.
+2. **DME / DDE Lock (`0x12` / `0x13`):** Engine controllers are locked by default across coding, flashing, FSC, EDIABAS, and ABL. You can unlock them explicitly in `config/bridge.toml` (`[safety] protect_dme = false`) or per call (`allow_dme_flash=True`).
+3. **Verified Golden Backup:** Requires a recent, intact backup matching the exact 17-character VIN (SHA-256 file hashes + manifest HMAC).
+4. **Two-Step `dry_run=True` -> `confirm_plan_hash`:** Write tools default to `dry_run=True` and emit a single-use `plan_hash` bound to the target VIN, parameters, and immutable artifact snapshots (preventing TOCTOU changes between preview and execution).
+5. **`VehicleBusArbiter`:** Cross-process Windows mutex prevents E-Sys, ISTA+, EDIABAS, and the Web UI from colliding on the bus, blocks execution if external BMW apps (`E-Sys.exe`, `ISTAGUI.exe`, `Tool32`) are open, and **never force-kills (`taskkill`) an active ECU write** — if a live write times out or is interrupted, the bus latches `UNKNOWN` until the operator verifies ECU state.
+6. **Native Worker Guards:** The C# worker verifies per-process **HMAC-SHA256** tokens, strict read-only job/action allowlists, and reparse/UNC path rules before touching the filesystem or `api64.dll`; the Java worker enforces symmetric 17-char VIN checks, XXE hardening, atomic writes, and fail-closed BTLD signing.
+7. **Zero-Write Web UI:** `http://127.0.0.1:8765` exposes zero mutating routes and automatically yields bus polling whenever the AI starts a live tool call.
 
----
-
-## Supported Vehicles & Presets
-
-- **Universal Multi-Series Support:** Covers **258 BMW, MINI, Rolls-Royce, and BMW Motorrad chassis codes** across all **23 PSdZ `mainseries` (E / F / G / U / I / NA / MINI / RR / Motorrad)**.
-- **Universal Presets (All Series):** Includes **32 universal EDIABAS service procedures** (battery registration, IBS status, CBS, diesel DPF/SCR, ACSM EDR, etc.) and **9 universal telemetry presets** using official `.grp` auto-routing (`g_motor`, `d_motor`, `g_kombi`, `g_cas`, `g_dsc`, `g_egs`) so they automatically select the right ECU `.prg` for your car.
-- **Model-Specific Example Presets:** Also includes an extended preset pack for **BMW X1 F48 / UKL2** (43 service procedures, 5 telemetry presets, 12 FDL coding presets) as a reference template.
+> **Be realistic about safety:** These interlocks catch bugs, race conditions, and accidental writes, **not human error or a dying battery**. Always review the dry-run diff/plan yourself and connect a stabilized charger before writing to an ECU.
 
 ---
 
-## Requirements
-
-| Component | Recommended / Tested Version |
-|---|---|
-| OS | Windows 10 / 11 (64-bit) |
-| Python | 3.11+ (64-bit) |
-| JDK (to compile Java worker) | JDK 11+ or 21 (e.g. Eclipse Temurin) |
-| .NET SDK (to compile C# worker) | .NET SDK 8/9 + **.NET Framework 4.8 Developer Pack** |
-| BMW E-Sys | **25.10** (local installation required) |
-| BMW PSdZData | **4.62.12** (Lite for coding / Full for flashing) |
-| BMW ISTA+ | **4.62.11** (with `SQLiteDBs` & `Testmodule`) |
-| EDIABAS | **7.7.3** (included with ISTA+ or standalone) |
-
-> **No proprietary BMW files are included in this repository.** You must have your own local installations of E-Sys, PSdZData, ISTA+, and EDIABAS.
-
-### Other ISTA+ / E-Sys Versions (Want Support for Yours?)
-
-Because `setup.ps1` compiles both workers locally against your installed libraries:
-- **Verified locally:** **E-Sys 25.10** + **PSdZData 4.62.12** + **ISTA+ 4.62.11** (64-bit).
-- **Likely to work out of the box:** 64-bit **ISTA+ 4.35–4.6x+** (with `Ediabas\BIN\api64.dll`) and 64-bit **E-Sys 23.x–26.x+** (Java 11+).
-- **Planned version verification matrix (coming next):**
-  - **E-Sys:** `26.10.01`, `24.04.00`, `23.10` *(in addition to verified `25.10`)*
-  - **ISTA+ Standalone:** `4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`, `4.39.20` *(in addition to verified `4.62.11`)*
-- **Older versions** (e.g. 32-bit ISTA < 4.32, or legacy E-Sys 3.27–3.40 / 22.x missing newer PSdZ API classes like `SecureDiagnostics` / `SecureCoding` / `SFA`) may fail during `javac` compilation or `TestAutomation.exe` runs.
-
-Running another version and hit an error? **[Open a Version Support Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new?template=version_support.md)** with your `.\setup.ps1` / `doctor` error log and the plain-text metadata dump from the template (`compat_report.txt` — class names & method signatures only). **Please do not upload any proprietary BMW `.jar`, `.dll`, `.exe`, or `.sqlite` files** — plain-text logs and `javap` signatures are all that's needed to add compatibility.
-
----
-
-## Quick Setup (One Command)
+## Quick Setup
 
 ```powershell
 git clone https://github.com/PolcioHubi/bmw-ai-bridge.git
@@ -164,21 +143,21 @@ cd bmw-ai-bridge
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-`setup.ps1` automatically detects your BMW installations, creates `.venv`, compiles both native workers (`BmwIstaBridge.exe` + `EsysPsdzWorker.class`), generates `config/bridge.toml`, runs `bridge doctor`, and prints a ready-to-paste MCP JSON snippet for **Claude Desktop, Cursor, Antigravity, or Codex**.
+`setup.ps1` detects your local BMW installations, creates `.venv`, compiles both native workers (`BmwIstaBridge.exe` and `workers/esys-java/build/*.class`) against your installed libraries, writes `config/bridge.toml`, runs `doctor`, and prints a ready-to-paste MCP config snippet for Claude Desktop, Cursor, Antigravity, or Codex.
 
-### Useful CLI Commands
+### Useful Commands
 
 ```powershell
-# Environment diagnostics
+# Verify environment, paths, workers, and local databases
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli doctor
 
-# Run MCP server (stdio)
+# Run MCP server over stdio
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli serve
 
-# Launch Zero-Write Web UI Cockpit (http://127.0.0.1:8765)
+# Start Zero-Write Web UI Cockpit (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Install optional dev/test dependencies & run full automated test suite (77 tests)
+# Install dev dependencies and run the full test suite (208 tests)
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
@@ -187,60 +166,88 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
 ## Zero-Write Web UI Cockpit
 
-Launch `bmw_ai_bridge.cli ui` and open `http://127.0.0.1:8765` for a 100% offline, **Zero-Write** companion workbench with a **PL / EN language switcher** in the top bar:
+Run `bmw_ai_bridge.cli ui` and open `http://127.0.0.1:8765` (instant **PL / EN** toggle in the top bar):
 
 ![BMW AI Bridge — Overview Cockpit](docs/screenshots/cockpit-overview.png)
 
 <details>
-<summary><strong>More Screenshots (Live Telemetry &amp; E-Sys XML Cheat Sheets)</strong></summary>
+<summary><strong>More Screenshots (Live Telemetry &amp; E-Sys Cheat Sheets)</strong></summary>
 
 <br/>
 
-**Live Telemetry Gauges &amp; Real-Time Charts (Desk Simulation / Read-Only EDIABAS)**
+**Live Telemetry Gauges & Real-Time Charts (Desk Simulation / Read-Only EDIABAS)**
 ![BMW AI Bridge — Live Telemetry](docs/screenshots/cockpit-telemetry.png)
 
-**E-Sys Offline — 23 Searchable XML Cheat Sheets &amp; OpenCAFDMap**
+**E-Sys Offline — 23 Searchable XML Cheat Sheets & OpenCAFDMap**
 ![BMW AI Bridge — E-Sys Offline Cheat Sheets](docs/screenshots/cockpit-esys-cheatsheets.png)
 
 </details>
 
-- **Overview:** Live AI activity stream, ECU topology matrix, and automatic AI context spotlight.
-- **ISTA+ KB:** Instant offline DTC lookup, repair manuals with zoomable photos, and interactive SVG wiring diagrams.
-- **Telemetry:** Live read-only gauges, dual real-time charts, 0–100 km/h timer, desk simulation mode, and CSV export.
-- **E-Sys Offline:** SVT tree viewer, 23 searchable XML Cheat Sheets, OpenCAFDMap browser, Golden Backup viewer, and FSC/SFA dictionaries.
-- **Safety:** Live `VehicleBusArbiter` lock monitor, `SafetyGate` limits, and security audit log.
+- **Overview:** Live AI call stream, ECU topology grid, and automatic context spotlight.
+- **ISTA+ KB:** Offline DTC lookup, repair manuals with zoomable images, and interactive SVG wiring diagrams.
+- **Telemetry:** Live read-only gauges, dual charts, 0–100 km/h timer, desk simulation mode, and CSV export.
+- **E-Sys Offline:** SVT viewer, 23 searchable XML Cheat Sheets, OpenCAFDMap browser, Golden Backup inspector, and FSC/SFA dictionaries.
+- **Safety:** Live `VehicleBusArbiter` status, `SafetyGate` thresholds, and audit log.
 
 ---
 
-## Roadmap & Known Limitations
+## Requirements & Version Compatibility
 
-- [ ] Complete live vehicle validation across ENET and D-CAN (diagnostics, Golden Backup, FDL coding, service functions).
-- [ ] Verify and confirm official compatibility across additional **E-Sys** (`26.10.01`, `24.04.00`, `23.10`) and **ISTA+ Standalone** (`4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`, `4.39.20`) releases.
-- [ ] Refactor monolithic `server.py` and `EsysPsdzWorker.java` into clean modular subpackages once live testing is complete.
-- [ ] Expand model-specific preset packs beyond universal `.grp` + F48.
+| Component | Tested Reference Version |
+|---|---|
+| OS | Windows 10 / 11 (64-bit) |
+| Python | 3.11+ (64-bit) |
+| JDK (for Java worker compilation) | JDK 11+ or 21 (e.g. Eclipse Temurin) |
+| .NET SDK (for C# worker compilation) | .NET SDK 8/9 + **.NET Framework 4.8 Developer Pack** |
+| BMW E-Sys | **25.10** (local installation required) |
+| BMW PSdZData | **4.62.12** (Lite for coding / Full for flashing) |
+| BMW ISTA+ | **4.62.11** (with `SQLiteDBs` and `Testmodule`) |
+| EDIABAS | **7.7.3** (bundled with ISTA+ or standalone) |
+
+*No proprietary BMW files are included in this repository — you must use your own local installations.*
+
+### Other E-Sys & ISTA+ Versions
+
+Because `setup.ps1` compiles both workers locally against your installed libraries, 64-bit **ISTA+ 4.35–4.6x+** (with `api64.dll`) and 64-bit **E-Sys 23.x–26.x+** (Java 11+) have a good chance of working out of the box. Planned versions to formally verify next:
+
+- **E-Sys:** `26.10.01`, `24.04.00`, `23.10` *(in addition to verified `25.10`)*
+- **ISTA+ Standalone:** `4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`, `4.39.20` *(in addition to verified `4.62.11`)*
+
+Older 32-bit ISTA (`< 4.32`) or legacy E-Sys (`3.27–3.40` / `22.x` without newer PSdZ classes) may fail during `javac` compilation. If your version fails, open a **[Version Support Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new?template=version_support.md)** with the plain-text error log and `compat_report.txt` from the template (**never upload proprietary BMW `.jar`, `.dll`, `.exe`, or `.sqlite` files**).
 
 ---
 
-## Community Data Credits & Attribution
+## Roadmap
 
-This repository includes only open community coding metadata (no proprietary BMW binaries):
-- **OpenCAFDMap** (`data/opencafdmap/`) — untrimmed CAFD mapping tables and FA/SA metadata from the open-source [OpenCAFDMap](https://github.com/d00m2k/OpenCAFDMap) project (see `data/opencafdmap/LICENSE`).
-- **BMW E-Sys XML Cheat Sheets** (`data/cheatsheets/`) — community FDL cheat sheet XMLs authored by Almaretto and the BMW coding community (E-Sys Launcher / BimmerUtility / Bimmerpost contributors; individual author credits are preserved inside each XML file).
+- [x] Full modular SRP refactor across Python, Java 11, C# .NET 4.8, Cockpit UI, and tests (`v0.3.0`, 0 files > 1,800 lines).
+- [x] Multi-wave adversarial audits and fixes across safety, IPC, parsers, ISTA+ KB, and native workers (`208/208` tests passing).
+- [ ] Live ECU coding write verification (`dry_run=False`) on BMW F48 with external battery maintainer.
+- [ ] Field verification on additional BMW chassis (E/F/G/U/I) and D-CAN hardware via community testing.
+- [ ] Confirm compatibility across the planned E-Sys (`23.10`–`26.10`) and ISTA+ (`4.39`–`4.61`) matrix.
+- [ ] Expand model-specific preset packs beyond universal `.grp` presets and F48.
+
+---
+
+## Community Data Attribution
+
+Only open community metadata is bundled in this repository:
+- **OpenCAFDMap** (`data/opencafdmap/`) — untrimmed CAFD mapping tables and FA/SA metadata from [OpenCAFDMap](https://github.com/d00m2k/OpenCAFDMap) (see `data/opencafdmap/LICENSE`).
+- **BMW E-Sys XML Cheat Sheets** (`data/cheatsheets/`) — community FDL XML cheat sheets (Almaretto and E-Sys Launcher / BimmerUtility / Bimmerpost contributors; original author headers preserved).
 
 ---
 
 ## License
 
-This project is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`).
-- You are free to use, study, fork, and modify this software for **personal, educational, and non-commercial purposes**.
-- **Commercial use is not permitted** without explicit written permission from the author (e.g., commercial workshops, paid coding services, or selling derivative products).
-- **Independent BMW workshops:** Open a [GitHub Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new) with your workshop name — I gladly grant **free written permission** for internal workshop diagnostics/coding use (while still prohibiting selling/sublicensing `bmw-ai-bridge` or modified forks as a standalone software product or hosted/SaaS service).
-- Bundled third-party community data under `data/opencafdmap/` remains subject to its own upstream license in `data/opencafdmap/LICENSE`.
+Licensed under **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`):
+- Free for **personal, educational, and non-commercial** use.
+- Commercial use requires written permission.
+- **Independent BMW workshops:** Open a [GitHub Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new) with your workshop name — I gladly grant **free written permission** for internal workshop diagnostics and coding on customer vehicles (reselling/sublicensing the software or offering it as a paid SaaS remains prohibited).
+- Bundled third-party data in `data/opencafdmap/` remains under its upstream license.
 
 ---
 
 ## Disclaimer
 
-This software is provided **"AS IS"**, without warranty of any kind. Vehicle diagnostics, FDL/VO coding, and ECU flashing carry inherent risk. Always use a stabilized battery power supply when coding or flashing, verify every dry-run plan before confirming, and use this tool strictly at your own risk.
+Provided **"AS IS"**, without warranty of any kind. Vehicle diagnostics, coding, and ECU flashing carry real risk. Always use a stabilized battery power supply when writing to a vehicle, verify every dry-run plan before confirming, and use this software strictly at your own risk.
 
 <!-- Keywords: BMW MCP, ISTA MCP, ISTA+ MCP, E-Sys MCP, ESys MCP, EDIABAS MCP, Tool32 MCP, PSdZData MCP, BMW coding AI, BMW programming MCP, BMW diagnostics Model Context Protocol, FDL coding, VO coding, OpenCAFDMap -->

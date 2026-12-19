@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bmw-ai-bridge"
-version = "0.2.9"
+version = "0.3.0"
 description = "Native AI MCP Bridge for BMW E-Sys 25.10 + PSdZData 4.62 + ISTA+ 4.62 + EDIABAS"
 requires-python = ">=3.11"
 dependencies = [
@@ -28,7 +28,7 @@ bmw-bridge = "bmw_ai_bridge.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-bmw_ai_bridge = ["ui_static/*", "ui_static/fonts/*", "default_bridge.toml"]
+bmw_ai_bridge = ["ui_static/*", "ui_static/js/*", "ui_static/css/*", "ui_static/fonts/*", "default_bridge.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
