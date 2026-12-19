@@ -1,0 +1,779 @@
+"""EDIABAS SGBD catalog, deep inspection, job execution, live telemetry, and fault clearing tools."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from ..diagnostics import extract_unparsed_fault_fields
+from ..mcp_helpers import (
+    MUTATING_VEHICLE_ANN,
+    RO_LIVE_ANN,
+    RO_OFFLINE_ANN,
+    err_response,
+    is_ediabas_job_mutating,
+    json_bounded,
+    json_dumps as _json,
+    parse_dtc_hex,
+    safe_filename_slug,
+    unique_tag,
+)
+from ..orchestrator import (
+    GuardedPlanSpec,
+    LiveExecutionGrant,
+    ResolvedExecutionContext,
+    _detect_unresolved_execution,
+)
+from ..presets import ALL_TELEMETRY_PRESETS
+from ..safety import (
+    _extract_sgbd_stem,
+    is_dme_sgbd,
+    is_valid_sgbd_name,
+)
+from ..server_helpers import (
+    _ENGINE_GROUP_KEYS,
+    _fresh_vehicle_ctx,
+    _is_hard_ediabas_init_error,
+    _resolve_live_ctx,
+)
+from .context import ServerContext
+
+
+def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
+    cfg = ctx.cfg
+    orch = ctx.orch
+    arbiter = ctx.arbiter
+    safety = ctx.safety
+    ista_net = ctx.ista_net
+    _ediabas_bus_lease = ctx._ediabas_bus_lease
+    wrap_tool_errors = ctx.wrap_tool_errors
+    _bounded = ctx._bounded
+    _latch_if_unresolved = ctx._latch_if_unresolved
+    _resolve_transport_target = ctx._resolve_transport_target
+
+    @mcp.tool(annotations=RO_OFFLINE_ANN)
+    @wrap_tool_errors
+    def ediabas_sgbd_catalog(
+        query: str = "",
+        inspect_sgbd: str = "",
+        job_query: str = "",
+        job_limit: int = 100,
+        limit: int = 50,
+    ) -> str:
+        """Search all 1,433 `.prg` + 433 `.grp` BMW SGBDs in ISTA\\Ecu (cached sub-ms) and list BEST/2 job names with optional `job_query` filter."""
+        res = ista_net.call("sgbd_catalog", {"query": query, "inspect_sgbd": inspect_sgbd, "job_query": job_query, "job_limit": job_limit, "limit": limit})
+        if isinstance(res, dict) and inspect_sgbd.strip() and not query.strip():
+            res.pop("matches", None)
+        return _bounded(res, prefix="sgbd_catalog")
+
+    @mcp.tool(annotations=RO_OFFLINE_ANN)
+    @wrap_tool_errors
+    def ediabas_sgbd_inspect_deep(
+        sgbd: str,
+        mode: str = "jobs",
+        job_filter: str = "",
+        table_name: str = "",
+        query: str = "",
+        limit: int = 50,
+    ) -> str:
+        """Offline Tool32-grade BEST/2 `.prg` inspector: `mode='jobs'` parses header `0x90` Job Info (`JOBCOMMENT`, `ARG`/`ARGTYPE`/`ARGCOMMENT`, `RESULT`/`RESULTTYPE`/`RESULTCOMMENT`); `mode='table'` parses header `0x84` Table Directory & decodes any table (`SG_FUNKTIONEN`, `CBSKENNUNG`, `TAB_EMF_VERFAHREN`, `FARTTEXTE`)!"""
+        m = mode.strip().lower()
+        if m == "jobs":
+            return _bounded(
+                ista_net.call("sgbd_inspect_job", {"sgbd": sgbd, "job_filter": job_filter, "limit": max(1, min(int(limit), 200))}),
+                prefix=f"sgbd_jobs_{sgbd}",
+            )
+        if m in ("table", "tables"):
+            return _bounded(
+                ista_net.call("sgbd_inspect_table", {"sgbd": sgbd, "table_name": table_name, "query": query, "limit": max(1, min(int(limit), 500))}),
+                prefix=f"sgbd_table_{sgbd}",
+            )
+        return err_response("ERR_INVALID_INPUT", f"Unknown mode '{mode}'. Use 'jobs' or 'table'.")
+
+    @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
+    @wrap_tool_errors
+    def ediabas_run_job(
+        sgbd: str,
+        job: str,
+        args: str = "",
+        result_filter: str = "",
+        interface: str = "ENET",
+        enet_ip: str = "",
+        com_port: str = "",
+        vin: str = "",
+        voltage_v: float | None = None,
+        rpm: float | None = None,
+        allow_dme_flash: bool = False,
+        allow_engine_running: bool = False,
+        confirm_vehicle_stationary_pn_brake: bool = False,
+        confirm_plan_hash: str = "",
+        timeout_ms: int = 30000,
+        dry_run: bool | None = None,
+    ) -> str:
+        """Execute any genuine EDIABAS SGBD job via `api64.dll` (checking UDS `JOB_STATUS`). Fail-closed mutating classifier: non-read jobs default to `dry_run=True` and enforce SafetyGate (trusted live voltage/RPM, DME guard, and mandatory `confirm_plan_hash`)."""
+        try:
+            eff_target, _, _ = _resolve_transport_target(interface, enet_ip=enet_ip, com_port=com_port)
+        except ValueError as ve:
+            return err_response("ERR_INVALID_INPUT", str(ve))
+        job_u = job.strip().upper()
+        is_mutating = is_ediabas_job_mutating(job_u)
+        effective_dry = is_mutating if dry_run is None else dry_run
+        t_ms = max(1000, min(int(timeout_ms), 300000))
+
+        if is_mutating:
+            if allow_engine_running:
+                return err_response(
+                    "ERR_SAFETY_BLOCKED",
+                    "allow_engine_running is not accepted for arbitrary EDIABAS jobs. Engine-running routines are only "
+                    "available as approved procedures with an enforced RPM window via ista_abl_session(action='run_service_procedure').",
+                    extra={"blocked_by_safety": True, "risk": "service_actuation"},
+                )
+
+            def _ed_dry(_ctx: ResolvedExecutionContext, _pf: Any) -> dict[str, Any]:
+                return {
+                    "ok": True,
+                    "mutating": True,
+                    "sgbd": sgbd,
+                    "job": job_u,
+                    "args": args,
+                    "note": "Dry-run preview. Pass dry_run=False with confirm_plan_hash (and fresh live voltage/RPM via vehicle_connect) to execute.",
+                }
+
+            def _ed_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+                return ista_net.call(
+                    "ediabas_job",
+                    {
+                        "sgbd": sgbd,
+                        "job": job_u,
+                        "args": args,
+                        "result_filter": result_filter,
+                        "interface": ctx.interface,
+                        "remote_host": ctx.enet_ip,
+                        "timeout_ms": t_ms,
+                    },
+                    timeout_s=max(45.0, t_ms / 1000.0 + 15.0),
+                    authorize_write=True,
+                    allow_dme_write=grant.allow_dme_write,
+                    plan_hash=grant.plan_hash,
+                )
+
+            # Escalate risk tier for flashing/coding/security/FSC EDIABAS jobs so Golden Backup & flash voltage floor are enforced (RT-1)
+            eff_ed_risk: Any = "service_actuation"
+            if any(tok in job_u for tok in ("FLASH", "PROGRAMMIER", "BOOT", "BTLD", "SWFL", "AIF_SCHREIBEN", "PROG_START", "PROG_ENDE", "C_PROG_")):
+                eff_ed_risk = "flash"
+            elif any(tok in job_u for tok in (
+                "EWS", "ISN", "SK_SCHREIBEN", "SFA", "C_FG_SCHREIBEN", "FG_NR_SCHREIBEN", "FG_SCHREIBEN",
+                "FAHRGESTELLNUMMER", "VIN_SCHREIBEN", "SECOC", "IPSEC", "MACSEC", "CERT", "ZERTIFIKAT",
+                "TOKEN", "LCS", "ACL", "KEY_SCHREIBEN", "SCHLUESSEL",
+            )):
+                eff_ed_risk = "security_lifecycle"
+            elif any(tok in job_u for tok in ("FSC", "SWT")):
+                eff_ed_risk = "fsc"
+            elif any(tok in job_u for tok in ("CODIER", "CAFD", "FA_SCHREIBEN")):
+                eff_ed_risk = "coding"
+
+            spec = GuardedPlanSpec(
+                audit_event="ediabas_run_job",
+                op="ediabas_job",
+                risk=eff_ed_risk,
+                bus_owner="ediabas",
+                bus_operation=f"ediabas_{sgbd}_{job_u}",
+                vin=vin,
+                interface=interface,
+                enet_ip=eff_target,
+                target_sgbd=sgbd,
+                target_job=job_u,
+                allow_dme_flash=allow_dme_flash,
+                allow_engine_running=False,
+                confirm_vehicle_stationary_pn_brake=bool(confirm_vehicle_stationary_pn_brake),
+                require_rpm=True,
+                extra_plan_fields={"args": args, "result_filter": result_filter},
+                blocked_message=f"SafetyGate blocked mutating EDIABAS job '{sgbd}.{job_u}' (risk={eff_ed_risk}).",
+            )
+            return _bounded(
+                orch.execute_guarded(
+                    spec,
+                    dry_run=effective_dry,
+                    confirm_plan_hash=confirm_plan_hash,
+                    voltage_v=voltage_v,
+                    rpm=rpm,
+                    dry_run_fn=_ed_dry,
+                    live_fn=_ed_live,
+                ),
+                prefix=f"ediabas_{sgbd}",
+            )
+
+        if effective_dry:
+            return _json({
+                "ok": True,
+                "dry_run": True,
+                "mutating": False,
+                "sgbd": sgbd,
+                "job": job_u,
+                "args": args,
+                "note": "Read-only EDIABAS job dry-run preview.",
+            })
+
+        eff_vin, _, _, eff_ip = _resolve_live_ctx(arbiter, vin=vin, enet_ip=eff_target, interface=interface)
+        res = orch.execute_readonly(
+            owner="ediabas",
+            operation=f"ediabas_{sgbd}_{job_u}",
+            interface=interface,
+            target_ip=eff_ip,
+            vin=eff_vin,
+            fn=lambda: ista_net.call(
+                "ediabas_job",
+                {
+                    "sgbd": sgbd,
+                    "job": job_u,
+                    "args": args,
+                    "result_filter": result_filter,
+                    "interface": interface,
+                    "remote_host": eff_ip,
+                    "timeout_ms": t_ms,
+                },
+                timeout_s=max(45.0, t_ms / 1000.0 + 15.0),
+            ),
+        )
+        safety.write_audit("ediabas_run_job", {"sgbd": sgbd, "job": job_u, "mutating": False, "ok": res.get("ok"), "job_status": res.get("job_status")})
+        return _bounded(res, prefix=f"ediabas_{sgbd}")
+
+    @mcp.tool(annotations=RO_LIVE_ANN)
+    @wrap_tool_errors
+    def ediabas_live_telemetry(
+        sgbd: str = "",
+        jobs: list[str] | None = None,
+        items: list[dict[str, str]] | None = None,
+        preset: str = "",
+        list_presets: bool = False,
+        samples: int = 1,
+        interval_ms: int = 500,
+        inline_limit: int = 20,
+        interface: str = "ENET",
+        enet_ip: str = "",
+        com_port: str = "",
+        save_export: bool = True,
+    ) -> str:
+        """Sample strictly read-only live telemetry via EDIABAS. Supports modern `STATUS_LESEN` with `args` via `items: [{sgbd, job, args, label?}]`, legacy `sgbd`+`jobs`, OR verified multi-ECU `preset` (`b48_health`, `b48_boost_fuel`, `aisin_trans`, `battery_charging`, `chassis_dsc_haldex`)! Blocks any mutating job pre-bus."""
+        if list_presets:
+            return _json({"ok": True, "count": len(ALL_TELEMETRY_PRESETS), "presets": ALL_TELEMETRY_PRESETS})
+
+        plan_items: list[dict[str, str]] = []
+        if preset:
+            pr = ALL_TELEMETRY_PRESETS.get(preset.strip().lower())
+            if not pr:
+                return err_response("ERR_INVALID_INPUT", f"Unknown telemetry preset '{preset}'. Available: {sorted(ALL_TELEMETRY_PRESETS)}")
+            plan_items.extend(pr["items"])
+        if items:
+            for idx, it in enumerate(items):
+                if not isinstance(it, dict) or not it.get("job"):
+                    return err_response("ERR_INVALID_INPUT", f"Invalid telemetry item at index {idx}: must contain 'job'")
+                eff_sgbd = str(it.get("sgbd") or sgbd).strip()
+                if not eff_sgbd:
+                    return err_response("ERR_INVALID_INPUT", f"Invalid telemetry item at index {idx}: missing 'sgbd' (and top-level sgbd is empty)")
+                plan_items.append({
+                    "label": str(it.get("label") or f"{eff_sgbd}_{it['job']}_{idx}"),
+                    "sgbd": eff_sgbd,
+                    "job": str(it["job"]),
+                    "args": str(it.get("args") or ""),
+                })
+        elif jobs:
+            if not sgbd:
+                return err_response("ERR_INVALID_INPUT", "sgbd is required when passing `jobs` list")
+            for j in jobs:
+                plan_items.append({"label": j, "sgbd": sgbd, "job": j, "args": ""})
+
+        if not plan_items:
+            return err_response("ERR_INVALID_INPUT", "Provide `preset`, `items`, or `sgbd`+`jobs` (or pass list_presets=True).")
+        if len(plan_items) > 32:
+            return err_response(
+                "ERR_INVALID_INPUT",
+                f"Too many telemetry items ({len(plan_items)}); maximum is 32 items per call to prevent bus lock starvation.",
+            )
+
+        # Disambiguate duplicate labels tracking ALL allocated labels so e.g. ['foo', 'foo', 'foo_2'] never collide (#51)
+        allocated_labels: set[str] = set()
+        dedup_plan_items: list[dict[str, str]] = []
+        for it in plan_items:
+            base_lbl = str(it.get("label") or f"{it['sgbd']}_{it['job']}")
+            eff_lbl = base_lbl
+            suffix = 2
+            while eff_lbl in allocated_labels:
+                eff_lbl = f"{base_lbl}_{suffix}"
+                suffix += 1
+            allocated_labels.add(eff_lbl)
+            dedup_plan_items.append({**it, "label": eff_lbl})
+        plan_items = dedup_plan_items
+
+        blocked = [f"{it['sgbd']}.{it['job']}" for it in plan_items if is_ediabas_job_mutating(it["job"])]
+        if blocked:
+            return err_response(
+                "ERR_SAFETY_BLOCKED",
+                f"ediabas_live_telemetry only allows read-only jobs; rejected mutating job(s): {blocked}. Use ediabas_run_job instead.",
+                extra={"blocked_by_safety": True},
+            )
+
+        try:
+            eff_target, _, _ = _resolve_transport_target(interface, enet_ip=enet_ip, com_port=com_port)
+        except ValueError as ve:
+            return err_response("ERR_INVALID_INPUT", str(ve))
+        _, _, _, eff_ip = _resolve_live_ctx(arbiter, enet_ip=eff_target, interface=interface)
+        n_samples = max(1, min(int(samples), 120))
+        eff_interval = max(0, min(int(interval_ms), 10000))
+        total_planned_reads = n_samples * len(plan_items)
+        if total_planned_reads > 256:
+            return err_response(
+                "ERR_INVALID_INPUT",
+                f"Requested telemetry call count ({total_planned_reads} = {n_samples} samples x {len(plan_items)} items) exceeds maximum 256 EDIABAS reads per bus lease.",
+            )
+        total_wait_s = ((n_samples - 1) * eff_interval) / 1000.0
+        if total_wait_s > 60.0:
+            return err_response(
+                "ERR_INVALID_INPUT",
+                f"Requested telemetry sampling window ({total_wait_s:.1f}s for samples={n_samples}, interval_ms={eff_interval}) exceeds the 60.0s maximum vehicle bus lease budget.",
+            )
+        rows = []
+        aborted_unresolved = False
+        tel_latch: dict[str, Any] | None = None
+        budget_exceeded = False
+        hard_init_error = ""
+        lease_start = time.monotonic()
+        lease_budget_s = 60.0
+        lease_deadline = lease_start + lease_budget_s
+        with _ediabas_bus_lease("ediabas", f"telemetry_{preset or sgbd or 'multi'}", interface=interface, target_ip=eff_ip):
+            for idx in range(n_samples):
+                if idx > 0 and time.monotonic() >= lease_deadline:
+                    budget_exceeded = True
+                    break
+                snap: dict[str, Any] = {"sample": idx + 1, "ts": time.time(), "readings": {}}
+                for it in plan_items:
+                    rem_call_s = lease_deadline - time.monotonic()
+                    if rem_call_s <= 0.5:
+                        budget_exceeded = True
+                        break
+                    per_call_s = min(30.0, rem_call_s)
+                    try:
+                        rd = ista_net.call(
+                            "ediabas_job",
+                            {
+                                "sgbd": it["sgbd"],
+                                "job": it["job"],
+                                "args": it.get("args", ""),
+                                "interface": interface,
+                                "remote_host": eff_ip,
+                                "timeout_ms": max(1000, int(per_call_s * 1000)),
+                            },
+                            timeout_s=max(2.0, per_call_s + 2.0),
+                        )
+                    except (TimeoutError, RuntimeError) as tel_exc:
+                        rd = {"ok": False, "error": f"{type(tel_exc).__name__}: {tel_exc}"}
+                        snap["readings"][it["label"]] = rd
+                        if isinstance(tel_exc, TimeoutError):
+                            budget_exceeded = True
+                            break
+                        continue
+                    snap["readings"][it["label"]] = rd
+                    lt_tel = _latch_if_unresolved(
+                        rd,
+                        owner="ediabas",
+                        operation=f"telemetry_{it['sgbd']}_{it['job']}",
+                        default_proc="BmwIstaBridge.exe",
+                    )
+                    if lt_tel is not None:
+                        tel_latch = lt_tel
+                        aborted_unresolved = True
+                        break
+                    if _is_hard_ediabas_init_error(rd):
+                        # Fail fast on hard transport/interface init failure instead of repeating samples * items calls
+                        hard_init_error = str(rd.get("error_text") or rd.get("error") or "EDIABAS interface/transport init error")
+                        budget_exceeded = False
+                        aborted_unresolved = False
+                        rows.append(snap)
+                        snap = {"sample": idx + 1, "ts": time.time(), "readings": {}}
+                        n_samples = 0
+                        break
+                    if time.monotonic() > lease_deadline:
+                        budget_exceeded = True
+                        break
+                if snap["readings"]:
+                    rows.append(snap)
+                if aborted_unresolved or budget_exceeded or n_samples == 0:
+                    break
+                if idx + 1 < n_samples and eff_interval > 0:
+                    rem_s = lease_deadline - time.monotonic()
+                    if rem_s <= 0:
+                        budget_exceeded = True
+                        break
+                    time.sleep(min(eff_interval / 1000.0, rem_s))
+        elapsed_lease_s = time.monotonic() - lease_start
+        if elapsed_lease_s > lease_budget_s:
+            budget_exceeded = True
+
+        export_path = ""
+        export_error = ""
+        if save_export:
+            from ..file_io import atomic_write_text
+
+            try:
+                cfg.paths.exports_dir.mkdir(parents=True, exist_ok=True)
+                slug = safe_filename_slug(preset or sgbd or "multi")
+                p = cfg.paths.exports_dir / f"telemetry_{slug}_{unique_tag()}.json"
+                atomic_write_text(p, _json(rows))
+                export_path = str(p)
+            except OSError as exc:
+                export_error = f"{type(exc).__name__}: {exc}"
+
+        cap = max(1, min(int(inline_limit), 50))
+        ok_reads = sum(
+            1 for snap in rows for r in (snap.get("readings") or {}).values() if isinstance(r, dict) and r.get("ok")
+        )
+        total_reads = sum(len(snap.get("readings") or {}) for snap in rows)
+        failed_reads = total_reads - ok_reads
+        inline_rows = list(rows[:cap])
+        tel_payload: dict[str, Any] = {
+            "ok": (not aborted_unresolved) and (not budget_exceeded) and total_reads > 0 and ok_reads == total_reads,
+            "partial_ok": (not aborted_unresolved) and ((0 < ok_reads < total_reads) or (budget_exceeded and ok_reads > 0)),
+            "budget_exceeded": budget_exceeded,
+            "elapsed_s": round(elapsed_lease_s, 2),
+            "lease_budget_s": lease_budget_s,
+            "failed_reads": failed_reads,
+            "ok_reads": ok_reads,
+            "total_reads": total_reads,
+            "preset": preset or None,
+            "sgbd": sgbd or None,
+            "samples": len(rows),
+            "returned_samples": len(inline_rows),
+            "omitted_samples": max(0, len(rows) - len(inline_rows)),
+            "truncated": len(rows) > len(inline_rows),
+            "export_path": export_path,
+            **({"export_error": export_error} if export_error else {}),
+            "latest_sample": rows[-1] if rows else None,
+            "data": inline_rows,
+        }
+        if hard_init_error:
+            tel_payload["error_code"] = "ERR_EDIABAS_INIT"
+            tel_payload["error"] = f"Telemetry aborted on hard EDIABAS interface/transport init error: {hard_init_error}"
+        if budget_exceeded:
+            tel_payload["error_code"] = "ERR_LEASE_BUDGET_EXCEEDED"
+            tel_payload["error"] = f"Telemetry sampling exceeded the {lease_budget_s:.0f}s vehicle bus lease budget ({elapsed_lease_s:.1f}s)."
+        if aborted_unresolved:
+            tel_payload["bus_latched_unresolved"] = bool((tel_latch or {}).get("persisted"))
+            if tel_latch is not None:
+                tel_payload["unresolved_operation"] = tel_latch
+            tel_payload["execution_state"] = "UNKNOWN"
+            tel_payload["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+        # Trim inline_rows to fit UTF-8 MCP budget BEFORE json_bounded so returned_samples/omitted_samples stay accurate (#582)
+        tel_budget = 60_000
+        trimmed_for_bytes = False
+        while inline_rows and len(_json(tel_payload).encode("utf-8")) > tel_budget:
+            trimmed_for_bytes = True
+            inline_rows.pop()
+            tel_payload["data"] = inline_rows
+            tel_payload["returned_samples"] = len(inline_rows)
+            tel_payload["omitted_samples"] = max(0, len(rows) - len(inline_rows))
+            tel_payload["truncated"] = len(rows) > len(inline_rows)
+        if not inline_rows and len(_json(tel_payload).encode("utf-8")) > tel_budget:
+            trimmed_for_bytes = True
+            tel_payload["latest_sample"] = None
+            tel_payload["returned_samples"] = 0
+            tel_payload["omitted_samples"] = len(rows)
+            tel_payload["truncated"] = len(rows) > 0
+        if tel_payload["omitted_samples"] > 0 and not save_export:
+            if trimmed_for_bytes or cap >= 50:
+                tel_payload["truncation_note"] = (
+                    f"{tel_payload['omitted_samples']} additional sample(s) omitted due to the {tel_budget}-byte MCP response size limit with save_export=False; "
+                    "set save_export=True to persist all samples to disk."
+                )
+            else:
+                tel_payload["truncation_note"] = (
+                    f"{tel_payload['omitted_samples']} additional sample(s) omitted due to inline_limit={cap} with save_export=False; "
+                    "set save_export=True or raise inline_limit (up to 50) to retain more samples."
+                )
+        # Reuse existing export_path instead of writing a duplicate telemetry_*.json overflow file (#583)
+        return json_bounded(
+            tel_payload,
+            exports_dir=cfg.paths.exports_dir if (save_export and not export_path) else None,
+            spill_prefix="telemetry",
+            write_overflow_file=bool(save_export and not export_path),
+            existing_export_path=export_path,
+        )
+
+    @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
+    @wrap_tool_errors
+    def ediabas_clear_faults(
+        sgbd_list: list[str],
+        include_info_memory: bool = False,
+        interface: str = "ENET",
+        enet_ip: str = "",
+        com_port: str = "",
+        vin: str = "",
+        voltage_v: float | None = None,
+        rpm: float | None = None,
+        confirm_vehicle_stationary_pn_brake: bool = False,
+        confirm_plan_hash: str = "",
+        dry_run: bool = True,
+    ) -> str:
+        """2-pass DTC clear across specified SGBDs (read before -> `FS_LOESCHEN` -> optional `IS_LOESCHEN` -> read after) via unified ExecutionOrchestrator with mandatory two-phase `confirm_plan_hash`. Engine/DME SGBDs enforce engine OFF (RPM==0) & safe battery voltage."""
+        try:
+            eff_target, _, _ = _resolve_transport_target(interface, enet_ip=enet_ip, com_port=com_port)
+        except ValueError as ve:
+            return err_response("ERR_INVALID_INPUT", str(ve))
+        targets = [s.strip() for s in (sgbd_list or []) if str(s).strip()]
+        if not targets:
+            return err_response("ERR_INVALID_INPUT", "sgbd_list must contain at least one non-empty SGBD/group name.")
+        invalid_sgbds = [t for t in targets if not is_valid_sgbd_name(t)]
+        if invalid_sgbds:
+            return err_response("ERR_INVALID_INPUT", f"Invalid SGBD name(s) in sgbd_list: {invalid_sgbds}")
+        ctx_clr = _fresh_vehicle_ctx(arbiter, vin)
+        raw_disc_ecus = ctx_clr.get("discovered_ecus")
+        disc_ecus: dict[str, Any] = raw_disc_ecus if isinstance(raw_disc_ecus, dict) else {}
+        dyn_engine_prgs = {
+            _extract_sgbd_stem(str(disc_ecus.get(k) or ""))
+            for k in _ENGINE_GROUP_KEYS
+            if str(disc_ecus.get(k) or "").strip()
+        }
+        dme_targets: list[str] = []
+        for t in targets:
+            t_low = t.strip().lower()
+            t_stem = _extract_sgbd_stem(t)
+            mapped_prg = str(disc_ecus.get(t_low) or "").strip().lower()
+            if is_dme_sgbd(t) or (mapped_prg and is_dme_sgbd(mapped_prg)) or (t_stem and t_stem in dyn_engine_prgs):
+                dme_targets.append(t)
+
+        def _clr_dry(_ctx: ResolvedExecutionContext, pf: Any) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "sgbd_list": targets,
+                "include_info_memory": include_info_memory,
+                "note": f"Pass dry_run=False with confirm_plan_hash='{pf.plan_hash}' (and valid VIN) to clear fault memories.",
+            }
+
+        def _clr_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+            report: list[dict[str, Any]] = []
+            pre_clear_snaps: dict[str, Any] = {}
+            pre_clear_snap_path = cfg.paths.exports_dir / f"pre_clear_dtc_{safe_filename_slug(ctx.vin or 'vehicle')}_{unique_tag()}.json"
+
+            def _persist_pre_clear_snapshot() -> str:
+                if not pre_clear_snaps:
+                    return ""
+                try:
+                    pre_clear_snap_path.parent.mkdir(parents=True, exist_ok=True)
+                    pre_clear_snap_path.write_text(
+                        _json({"vin": ctx.vin, "ts": time.time(), "ecus": pre_clear_snaps}),
+                        encoding="utf-8",
+                    )
+                    return str(pre_clear_snap_path)
+                except OSError:
+                    return ""
+
+            for sgbd in targets:
+                try:
+                    before = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "FS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip})
+                except (TimeoutError, RuntimeError) as before_exc:
+                    before = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(before_exc).__name__}: {before_exc}"}
+                    report.append({"sgbd": sgbd, "before": before, "clear_fs": None, "clear_is": None, "after": None, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
+                    return {
+                        "ok": False,
+                        "execution_state": "UNKNOWN",
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "error": f"Pre-clear FS_LESEN on '{sgbd}' failed ({before_exc}) — aborted remaining targets before any FS_LOESCHEN.",
+                        "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                    }
+                unres_before = _detect_unresolved_execution(before)
+                if unres_before is not None or (isinstance(before, dict) and before.get("timed_out")):
+                    report.append({"sgbd": sgbd, "before": before, "clear_fs": None, "clear_is": None, "after": None, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
+                    return {
+                        "ok": False,
+                        "execution_state": "UNKNOWN",
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "process_left_running": bool((before.get("process_left_running") if isinstance(before, dict) else False) or (unres_before and unres_before.get("process_left_running"))),
+                        "pid": (before.get("pid") if isinstance(before, dict) else None) or (unres_before.get("pid") if unres_before else None),
+                        "process_name": (before.get("process_name") if isinstance(before, dict) else None) or "BmwIstaBridge.exe",
+                        "error": f"Pre-clear FS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets before any FS_LOESCHEN.",
+                        "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                    }
+                before_partial_loss = isinstance(before, dict) and bool(
+                    before.get("partial_ecu_errors")
+                    or before.get("binary_truncated")
+                    or int(before.get("unread_sets_count") or 0) > 0
+                    or int(before.get("unread_fields_count") or 0) > 0
+                )
+                if not isinstance(before, dict) or not before.get("ok") or before_partial_loss:
+                    report.append({
+                        "sgbd": sgbd,
+                        "before": before,
+                        "clear_fs": None,
+                        "clear_is": None,
+                        "after": None,
+                        "verified": False,
+                        "skipped_reason": (
+                            "Pre-clear FS_LESEN suffered partial worker read loss; refusing to run FS_LOESCHEN without complete prior fault state."
+                            if before_partial_loss
+                            else "Pre-clear FS_LESEN failed; refusing to run FS_LOESCHEN without recording prior fault state."
+                        ),
+                    })
+                    continue
+                # Persist pre-clear DTC snapshot to disk BEFORE erasing fault memory on the ECU
+                pre_clear_snaps[sgbd] = before
+                _persist_pre_clear_snapshot()
+                clr_fs = ista_net.call(
+                    "ediabas_job",
+                    {"sgbd": sgbd, "job": "FS_LOESCHEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
+                    authorize_write=True,
+                    allow_dme_write=True,  # Clearing DTCs (FS_LOESCHEN) is explicitly permitted on engine SGBD
+                    plan_hash=grant.plan_hash,
+                )
+                unres_fs = _detect_unresolved_execution(clr_fs)
+                if unres_fs is not None or (isinstance(clr_fs, dict) and clr_fs.get("timed_out")):
+                    report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": None, "after": None, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
+                    return {
+                        "ok": False,
+                        "execution_state": "UNKNOWN",
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "process_left_running": bool((clr_fs.get("process_left_running") if isinstance(clr_fs, dict) else False) or (unres_fs and unres_fs.get("process_left_running"))),
+                        "pid": (clr_fs.get("pid") if isinstance(clr_fs, dict) else None) or (unres_fs.get("pid") if unres_fs else None),
+                        "process_name": (clr_fs.get("process_name") if isinstance(clr_fs, dict) else None) or "BmwIstaBridge.exe",
+                        "error": f"FS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
+                        "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                    }
+                clr_is = (
+                    ista_net.call(
+                        "ediabas_job",
+                        {"sgbd": sgbd, "job": "IS_LOESCHEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
+                        authorize_write=True,
+                        allow_dme_write=True,
+                        plan_hash=grant.plan_hash,
+                    )
+                    if include_info_memory
+                    else None
+                )
+                unres_is = _detect_unresolved_execution(clr_is) if isinstance(clr_is, dict) else None
+                if isinstance(clr_is, dict) and (unres_is is not None or clr_is.get("timed_out")):
+                    report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": clr_is, "after": None, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
+                    return {
+                        "ok": False,
+                        "execution_state": "UNKNOWN",
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "process_left_running": bool(clr_is.get("process_left_running") or (unres_is and unres_is.get("process_left_running"))),
+                        "pid": clr_is.get("pid") or (unres_is.get("pid") if unres_is else None),
+                        "process_name": clr_is.get("process_name") or "BmwIstaBridge.exe",
+                        "error": f"IS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
+                        "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                    }
+                try:
+                    after = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "FS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip})
+                except (TimeoutError, RuntimeError) as after_exc:
+                    after = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(after_exc).__name__}: {after_exc}"}
+                    report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": clr_is, "after": after, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
+                    return {
+                        "ok": False,
+                        "execution_state": "UNKNOWN",
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "error": f"Post-clear FS_LESEN on '{sgbd}' failed ({after_exc}) — pre-clear snapshot preserved.",
+                        "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                    }
+                unres_after = _detect_unresolved_execution(after)
+                if unres_after is not None or (isinstance(after, dict) and after.get("timed_out")):
+                    report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": clr_is, "after": after, "verified": False})
+                    snap_saved = _persist_pre_clear_snapshot()
+                    return {
+                        "ok": False,
+                        "execution_state": "UNKNOWN",
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "process_left_running": bool((after.get("process_left_running") if isinstance(after, dict) else False) or (unres_after and unres_after.get("process_left_running"))),
+                        "pid": (after.get("pid") if isinstance(after, dict) else None) or (unres_after.get("pid") if unres_after else None),
+                        "process_name": (after.get("process_name") if isinstance(after, dict) else None) or "BmwIstaBridge.exe",
+                        "error": f"Post-clear FS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
+                        "results": report,
+                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                    }
+                after_partial_loss = isinstance(after, dict) and bool(
+                    after.get("partial_ecu_errors")
+                    or after.get("binary_truncated")
+                    or int(after.get("unread_sets_count") or 0) > 0
+                    or int(after.get("unread_fields_count") or 0) > 0
+                )
+                after_ok = isinstance(after, dict) and bool(after.get("ok")) and not after_partial_loss
+                remaining_dtcs: list[str] = []
+                remaining_unparsed_rows = 0
+
+                if after_ok:
+                    for r in (after.get("sets") or [])[1:]:
+                        if not isinstance(r, dict):
+                            continue
+                        code = parse_dtc_hex(r)
+                        if code:
+                            remaining_dtcs.append(code)
+                        elif extract_unparsed_fault_fields(r):
+                            remaining_unparsed_rows += 1
+                total_remaining_faults = len(remaining_dtcs) + remaining_unparsed_rows
+                item_verified = (
+                    isinstance(before, dict) and bool(before.get("ok"))
+                    and isinstance(clr_fs, dict) and bool(clr_fs.get("ok"))
+                    and ((not include_info_memory) or (isinstance(clr_is, dict) and bool(clr_is.get("ok"))))
+                    and after_ok
+                    and total_remaining_faults == 0
+                )
+                report.append({
+                    "sgbd": sgbd,
+                    "before": before,
+                    "clear_fs": clr_fs,
+                    "clear_is": clr_is,
+                    "after": after,
+                    "remaining_dtcs": remaining_dtcs,
+                    "remaining_unparsed_fault_count": remaining_unparsed_rows,
+                    "remaining_dtc_count": total_remaining_faults,
+                    "verified": item_verified,
+                })
+            cleared_ok = sum(1 for item in report if item.get("verified") is True)
+            all_ok = cleared_ok == len(targets)
+            snap_saved = _persist_pre_clear_snapshot()
+            return {
+                "ok": all_ok,
+                "partial_ok": 0 < cleared_ok < len(targets),
+                "cleared_ok": cleared_ok,
+                "total": len(targets),
+                "results": report,
+                **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+            }
+
+        spec = GuardedPlanSpec(
+            audit_event="ediabas_clear_faults",
+            op="clear_faults",
+            risk="clear_faults",
+            bus_owner="ediabas",
+            bus_operation="ediabas_clear_faults",
+            vin=vin,
+            interface=interface,
+            enet_ip=eff_target,
+            target_sgbd=dme_targets[0] if dme_targets else "",
+            target_sgbds=list(targets),
+            allow_dme_write_override=True,
+            confirm_vehicle_stationary_pn_brake=bool(confirm_vehicle_stationary_pn_brake),
+            require_rpm=True,
+            require_measured_telemetry=True,
+            extra_plan_fields={"sgbd_list": [t.lower() for t in targets], "include_info_memory": include_info_memory},
+            blocked_message="SafetyGate blocked fault memory clear.",
+        )
+        return _bounded(
+            orch.execute_guarded(
+                spec,
+                dry_run=dry_run,
+                confirm_plan_hash=confirm_plan_hash,
+                voltage_v=voltage_v,
+                rpm=rpm,
+                dry_run_fn=_clr_dry,
+                live_fn=_clr_live,
+            ),
+            prefix="clear_faults",
+        )

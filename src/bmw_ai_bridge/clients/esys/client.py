@@ -1,0 +1,580 @@
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from ...config import BridgeConfig
+from .._worker_ipc import BusGuardMixin, terminate_and_reap_process as _terminate_and_reap
+from .constants import (
+    ESYS_EXIT_CODES,
+    HIGH_RISK_BATCH_COMMANDS,
+    OFFLINE_LOCAL_BATCH_COMMANDS,
+    READ_ONLY_BATCH_COMMANDS,
+    SAFE_AUX_PARAM_FLAGS,
+    _unique_tag,
+    _validate_batch_args,
+)
+from .properties import EsysPropertiesMixin, _prop_path
+from .tal_filter import build_tal_filter_xml as _build_tal_filter_xml
+
+_ESYS_SERVER_START_LOCK = threading.Lock()
+
+
+def _kill_process_tree(pid: int) -> bool:
+    try:
+        res = subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(pid)],
+            capture_output=True,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _resolve_kill_process_tree() -> Callable[[int], bool]:
+    """Resolves `_kill_process_tree` dynamically through the `esys_client` facade for monkeypatch compatibility."""
+    facade = sys.modules.get("bmw_ai_bridge.clients.esys_client")
+    if facade is not None:
+        fn = getattr(facade, "_kill_process_tree", None)
+        if callable(fn):
+            return fn
+    return _kill_process_tree
+
+
+class EsysClient(EsysPropertiesMixin, BusGuardMixin):
+    """100% Spec-Compliant wrapper for E-Sys 25.10 Batch CLI (`E-Sys.bat`) & Server-Client Mode.
+
+    Every command, config `.properties` file, and `talfilter.xml` adheres strictly to
+    `C:\\EC-APPS\\E-Sys2510\\doc\\batch_instructions.html` and `doc\\xsd\\psdz\\talfilter.xsd` (v25.10.00).
+    """
+
+    def __init__(self, cfg: BridgeConfig) -> None:
+        self.cfg = cfg
+        self._pre_live_guard: Callable[[str, dict[str, Any]], None] | None = None
+        self._on_unresolved_hook: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
+        self._managed_server_lock = threading.Lock()
+        self._managed_server_proc: subprocess.Popen[Any] | None = None
+        self._managed_server_procs: list[subprocess.Popen[Any]] = []
+        self._managed_server_pids: set[int] = set()
+
+    def _prune_managed_servers_locked(self) -> None:
+        alive_procs: list[subprocess.Popen[Any]] = []
+        for p in self._managed_server_procs:
+            if p.poll() is None:
+                alive_procs.append(p)
+            elif isinstance(p.pid, int):
+                self._managed_server_pids.discard(p.pid)
+        self._managed_server_procs = alive_procs
+        if self._managed_server_proc is not None and self._managed_server_proc.poll() is not None:
+            if isinstance(self._managed_server_proc.pid, int):
+                self._managed_server_pids.discard(self._managed_server_proc.pid)
+            self._managed_server_proc = alive_procs[-1] if alive_procs else None
+
+    def get_managed_server_pids(self) -> set[int]:
+        """Returns the live PID set of our own managed E-Sys Batch Server (if started by this client)."""
+        with self._managed_server_lock:
+            self._prune_managed_servers_locked()
+            return set(self._managed_server_pids)
+
+    def build_tal_filter_xml(
+        self,
+        *,
+        exclude_ecus_hex: list[str] | None = None,
+        include_ecus_hex: list[str] | None = None,
+        coding_only: bool = False,
+        allow_bl_update: bool = True,
+        allow_sw_deploy: bool = True,
+        allow_cd_deploy: bool = True,
+        allow_iba_deploy: bool = True,
+        allow_fsc_deploy: bool = False,
+        allow_id_restore: bool = False,
+        allow_id_backup: bool = True,
+        allow_fsc_backup: bool = True,
+        allow_ecu_activate: bool = True,
+        allow_ecu_poll: bool = True,
+        allow_hw_deinstall: bool = False,
+        allow_hw_install: bool = False,
+        allow_hdd_update: bool = False,
+        allow_gateway_table_deploy: bool = False,
+        allow_ecu_mirror_deploy: bool = False,
+        allow_smac_transfer_start: bool = False,
+        allow_smac_transfer_status: bool = False,
+        allow_sfa_deploy: bool = False,
+        out_path: Path | None = None,
+    ) -> Path:
+        """Generates a 100% XSD-valid E-Sys 25.10 `talfilter.xml` per `doc/xsd/psdz/talfilter.xsd`."""
+        return _build_tal_filter_xml(
+            exclude_ecus_hex=exclude_ecus_hex,
+            include_ecus_hex=include_ecus_hex,
+            coding_only=coding_only,
+            allow_bl_update=allow_bl_update,
+            allow_sw_deploy=allow_sw_deploy,
+            allow_cd_deploy=allow_cd_deploy,
+            allow_iba_deploy=allow_iba_deploy,
+            allow_fsc_deploy=allow_fsc_deploy,
+            allow_id_restore=allow_id_restore,
+            allow_id_backup=allow_id_backup,
+            allow_fsc_backup=allow_fsc_backup,
+            allow_ecu_activate=allow_ecu_activate,
+            allow_ecu_poll=allow_ecu_poll,
+            allow_hw_deinstall=allow_hw_deinstall,
+            allow_hw_install=allow_hw_install,
+            allow_hdd_update=allow_hdd_update,
+            allow_gateway_table_deploy=allow_gateway_table_deploy,
+            allow_ecu_mirror_deploy=allow_ecu_mirror_deploy,
+            allow_smac_transfer_start=allow_smac_transfer_start,
+            allow_smac_transfer_status=allow_smac_transfer_status,
+            allow_sfa_deploy=allow_sfa_deploy,
+            out_path=out_path,
+            exports_dir=self.cfg.paths.exports_dir,
+        )
+
+    def start_batch_server(
+        self,
+        *,
+        prop_file: str = "",
+        proxy_file: str = "",
+        dry_run: bool = True,
+        wait_ready_s: float = 15.0,
+    ) -> dict[str, Any]:
+        extra_cli = ["-startserver"]
+        prop_clean = str(prop_file or "").strip()
+        if prop_clean:
+            if prop_clean.startswith("-"):
+                raise ValueError(f"Invalid prop_file (leading '-' flag injection rejected): {prop_file!r}")
+            _prop_path(prop_clean)
+            extra_cli += ["-prop", str(Path(prop_clean).resolve())]
+        proxy_clean = str(proxy_file or "").strip()
+        if proxy_clean:
+            if proxy_clean.startswith("-"):
+                raise ValueError(f"Invalid proxy_file (leading '-' flag injection rejected): {proxy_file!r}")
+            _prop_path(proxy_clean)
+            extra_cli += ["-setProxy", str(Path(proxy_clean).resolve())]
+        _validate_batch_args(extra_cli)
+        bat = self.cfg.paths.esys_bat
+        if not bat.exists():
+            return {"ok": False, "error": f"E-Sys.bat not found at {bat}"}
+        cmd = [str(bat)] + extra_cli
+        if dry_run:
+            return {"ok": True, "dry_run": True, "command": cmd}
+        # Serialize concurrent start_batch_server calls so two callers cannot race -check and spawn two E-Sys JVMs
+        with _ESYS_SERVER_START_LOCK:
+            pre_chk = self.run_batch(["-check"], use_server=True, dry_run=False, timeout_s=8, log_prefix="esys_prestart_check", mutating=False)
+            if pre_chk.get("ok"):
+                return {"ok": True, "ready": True, "already_running": True, "dry_run": False, "command": cmd, "check": pre_chk}
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(self.cfg.paths.esys_home),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            # Poll -check until Batch Server responds instead of blindly returning ok=True after Popen
+            deadline = time.monotonic() + max(0.0, float(wait_ready_s))
+            last_check: dict[str, Any] | None = None
+            try:
+                while True:
+                    rem_s = deadline - time.monotonic()
+                    chk_timeout = max(1, min(10, int(rem_s) if rem_s >= 1.0 else 1))
+                    chk = self.run_batch(["-check"], use_server=True, dry_run=False, timeout_s=chk_timeout, log_prefix="esys_start_check", mutating=False)
+                    last_check = chk
+                    if chk.get("ok"):
+                        with self._managed_server_lock:
+                            self._prune_managed_servers_locked()
+                            self._managed_server_proc = proc
+                            self._managed_server_procs.append(proc)
+                            if isinstance(proc.pid, int) and proc.pid > 0:
+                                self._managed_server_pids.add(proc.pid)
+                        return {"ok": True, "ready": True, "dry_run": False, "pid": proc.pid, "command": cmd, "check": chk}
+                    rc = proc.poll()
+                    if rc is not None:
+                        return {
+                            "ok": False,
+                            "ready": False,
+                            "error_code": "ERR_ESYS_START_FAILED",
+                            "error": f"E-Sys Batch Server process exited early (rc={rc}) before responding to -check.",
+                            "dry_run": False,
+                            "pid": proc.pid,
+                            "command": cmd,
+                            "check": chk,
+                        }
+                    if time.monotonic() >= deadline:
+                        if proc.poll() is None:
+                            _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
+                        return {
+                            "ok": False,
+                            "ready": False,
+                            "error_code": "ERR_ESYS_START_TIMEOUT",
+                            "error": f"E-Sys Batch Server did not become ready within {wait_ready_s:.1f}s (terminated PID {proc.pid}).",
+                            "dry_run": False,
+                            "pid": proc.pid,
+                            "command": cmd,
+                            "check": last_check,
+                        }
+                    time.sleep(0.5)
+            except BaseException:
+                if proc.poll() is None:
+                    _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
+                raise
+
+    def run_batch(
+        self,
+        args: list[str],
+        *,
+        use_server: bool = False,
+        dry_run: bool = True,
+        timeout_s: int = 1800,
+        log_prefix: str = "esys_batch",
+        mutating: bool | None = None,
+    ) -> dict[str, Any]:
+        # Always validate batch arguments FIRST (even if E-Sys.bat is absent on this machine)
+        _validate_batch_args(args)
+        primary_cmd = str(args[0]).strip().lower()
+        cmd_flags = [str(a).strip().lower() for a in args if str(a).strip().startswith("-")]
+        non_live_flags = (
+            OFFLINE_LOCAL_BATCH_COMMANDS
+            | {
+                "-version", "-projects", "-getbrv", "-help", "-?", "-properties",
+                "-readvpcfromfa", "-cvncalculation", "-printpublickey",
+                "-printclientcertificateexpirationdate", "-printhttpbandwidthlimit",
+                "-readstatusproxy", "-hashusername", "-check", "-stop",
+                "-closeconnection", "-aborttalexecution", "-startserver",
+            }
+        )
+        non_ecu_lower = (
+            {c.lower() for c in READ_ONLY_BATCH_COMMANDS}
+            | OFFLINE_LOCAL_BATCH_COMMANDS
+            | {"-check", "-version", "-help", "-properties", "-openconnection", "-closeconnection", "-stop", "-aborttalexecution"}
+        )
+        always_mutating_flags = (
+            ({c.lower() for c in HIGH_RISK_BATCH_COMMANDS} - OFFLINE_LOCAL_BATCH_COMMANDS)
+            | {"-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
+        )
+        has_mandatory_mut_flag = any(f in always_mutating_flags for f in cmd_flags)
+        if mutating is None:
+            eff_mutating = (
+                has_mandatory_mut_flag
+                or (not cmd_flags)
+                or (primary_cmd not in non_ecu_lower)
+                or any(f not in (non_ecu_lower | SAFE_AUX_PARAM_FLAGS) for f in cmd_flags[1:])
+            )
+        else:
+            eff_mutating = bool(mutating) or has_mandatory_mut_flag
+        is_emergency_abort = cmd_flags == ["-aborttalexecution"]
+        talcalc_is_live = False
+        if primary_cmd == "-talcalculation":
+            if use_server:
+                talcalc_is_live = True
+            elif len(args) >= 2:
+                try:
+                    t_txt = Path(str(args[1])).read_text(encoding="utf-8", errors="replace")
+                    if re.search(r"(?im)^\s*CONNECTION\s*=", t_txt) or re.search(r"(?im)^\s*TAL_TYPE\s*=\s*idr(?:backup|restore)\b", t_txt):
+                        talcalc_is_live = True
+                except OSError:
+                    talcalc_is_live = True  # fail-closed if properties file unreadable
+        is_live_batch = (not dry_run) and (not is_emergency_abort) and (
+            eff_mutating
+            or talcalc_is_live
+            or not cmd_flags
+            or (primary_cmd not in non_live_flags)
+            or any(fl not in (non_live_flags | SAFE_AUX_PARAM_FLAGS) for fl in cmd_flags[1:])
+        )
+        guard_meta = {"args": list(args), "use_server": use_server, "mutating": eff_mutating}
+        if is_live_batch and self._pre_live_guard is not None:
+            self._pre_live_guard(primary_cmd, guard_meta)
+        res = self._run_batch_inner(
+            args,
+            use_server=use_server,
+            dry_run=dry_run,
+            timeout_s=timeout_s,
+            log_prefix=log_prefix,
+            mutating=eff_mutating,
+            is_live_batch=is_live_batch,
+        )
+        if is_live_batch and isinstance(res, dict) and self._is_unresolved_result(res):
+            if self._on_unresolved_hook is not None:
+                self._on_unresolved_hook(primary_cmd, guard_meta, res)
+        return res
+
+    def _run_batch_inner(
+        self,
+        args: list[str],
+        *,
+        use_server: bool = False,
+        dry_run: bool = True,
+        timeout_s: int = 1800,
+        log_prefix: str = "esys_batch",
+        mutating: bool | None = None,
+        is_live_batch: bool | None = None,
+    ) -> dict[str, Any]:
+        # Always validate batch arguments FIRST (even if E-Sys.bat is absent on this machine)
+        _validate_batch_args(args)
+        bat = self.cfg.paths.esys_bat
+        if not bat.exists():
+            return {"ok": False, "error_code": "ERR_FILE_NOT_FOUND", "error": f"E-Sys.bat not found at {bat}"}
+        non_ecu_lower = (
+            {c.lower() for c in READ_ONLY_BATCH_COMMANDS}
+            | OFFLINE_LOCAL_BATCH_COMMANDS
+            | {"-check", "-version", "-help", "-properties", "-openconnection", "-closeconnection", "-stop", "-aborttalexecution"}
+        )
+        always_mutating_flags = (
+            ({c.lower() for c in HIGH_RISK_BATCH_COMMANDS} - OFFLINE_LOCAL_BATCH_COMMANDS)
+            | {"-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
+        )
+        primary_cmd = str(args[0]).strip().lower() if args else ""
+        cmd_flags = [str(a).strip().lower() for a in args if str(a).strip().startswith("-")]
+        has_mandatory_mut_flag = any(f in always_mutating_flags for f in cmd_flags)
+        if mutating is None:
+            # Fail-closed: primary command must be explicitly read-only/offline AND any secondary flags must be safe aux params
+            is_mut = (
+                has_mandatory_mut_flag
+                or (not cmd_flags)
+                or (primary_cmd not in non_ecu_lower)
+                or any(f not in (non_ecu_lower | SAFE_AUX_PARAM_FLAGS) for f in cmd_flags[1:])
+            )
+        else:
+            is_mut = bool(mutating) or has_mandatory_mut_flag
+        eff_is_live = bool(is_live_batch) if is_live_batch is not None else is_mut
+        prefix = ["-server"] if use_server else []
+        full_args = [str(bat)] + prefix + args
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "use_server": use_server,
+                "command": full_args,
+                "note": "Dry-run mode active. Pass dry_run=False (with preflight checks passing) to execute.",
+            }
+
+        t0 = time.monotonic()
+        self.cfg.paths.audit_dir.mkdir(parents=True, exist_ok=True)
+        tag = _unique_tag()
+        log_file = self.cfg.paths.audit_dir / f"{log_prefix}_{tag}.log"
+        timed_out = False
+        process_left_running = False
+        stdout = ""
+        stderr = ""
+
+        stdout_path: Path | None = None
+        stderr_path: Path | None = None
+        if is_mut:
+            # For mutating E-Sys commands, detach process & redirect stdio to real files (NEVER PIPE!) so if a timeout
+            # occurs or the MCP server shuts down, no broken-pipe signal can interrupt an active ECU flash/coding!
+            stdout_path = self.cfg.paths.audit_dir / f"{log_prefix}_{tag}.stdout.log"
+            stderr_path = self.cfg.paths.audit_dir / f"{log_prefix}_{tag}.stderr.log"
+            creation_flags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+            out_f = None
+            err_f = None
+            try:
+                out_f = stdout_path.open("w", encoding="cp850", errors="replace")
+                err_f = stderr_path.open("w", encoding="cp850", errors="replace")
+                proc: subprocess.Popen[Any] = subprocess.Popen(
+                    full_args,
+                    stdout=out_f,
+                    stderr=err_f,
+                    stdin=subprocess.DEVNULL,
+                    cwd=str(self.cfg.paths.esys_home),
+                    env=os.environ.copy(),
+                    creationflags=creation_flags,
+                )
+            finally:
+                # Close parent's file descriptors immediately; child retains its inherited OS file handles cleanly
+                if out_f is not None:
+                    out_f.close()
+                if err_f is not None:
+                    err_f.close()
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                process_left_running = True
+            except BaseException as exc:
+                if self._on_unresolved_hook is not None:
+                    self._on_unresolved_hook(
+                        str(args[0]).strip().lower() if args else "esys_batch",
+                        {"args": list(args), "use_server": use_server, "mutating": True},
+                        {
+                            "ok": False,
+                            "execution_state": "UNKNOWN",
+                            "process_left_running": True,
+                            "pid": getattr(proc, "pid", None),
+                            "process_name": "E-Sys.bat",
+                            "error": f"Interrupted while waiting for mutating E-Sys batch ({type(exc).__name__}: {exc})",
+                        },
+                    )
+                raise
+            if not timed_out:
+                try:
+                    stdout = stdout_path.read_text(encoding="cp850", errors="replace")
+                except OSError:
+                    stdout = ""
+                try:
+                    stderr = stderr_path.read_text(encoding="cp850", errors="replace")
+                except OSError:
+                    stderr = ""
+        else:
+            proc = subprocess.Popen(
+                full_args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="cp850",
+                errors="replace",
+                cwd=str(self.cfg.paths.esys_home),
+                env=os.environ.copy(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_and_reap(proc)
+                try:
+                    stdout, stderr = proc.communicate(timeout=2)
+                except Exception:
+                    stdout, stderr = "", ""
+                if proc.poll() is not None:
+                    for fh in (proc.stdout, proc.stderr):
+                        if fh is not None:
+                            try:
+                                fh.close()
+                            except Exception:
+                                pass
+                if proc.poll() is None:
+                    process_left_running = True
+            except BaseException as exc:
+                _terminate_and_reap(proc)
+                for fh in (proc.stdout, proc.stderr):
+                    if fh is not None:
+                        try:
+                            fh.close()
+                        except Exception:
+                            pass
+                if eff_is_live and proc.poll() is None and self._on_unresolved_hook is not None:
+                    self._on_unresolved_hook(
+                        str(args[0]).strip().lower() if args else "esys_batch",
+                        {"args": list(args), "use_server": use_server, "mutating": False},
+                        {
+                            "ok": False,
+                            "execution_state": "UNKNOWN",
+                            "process_left_running": True,
+                            "pid": getattr(proc, "pid", None),
+                            "process_name": "E-Sys.bat",
+                            "error": f"Interrupted during E-Sys batch and process survived termination ({type(exc).__name__}: {exc})",
+                        },
+                    )
+                raise
+
+        elapsed = round(time.monotonic() - t0, 2)
+        log_write_error = ""
+        try:
+            log_file.write_text(
+                f"COMMAND: {full_args}\nTIMED_OUT: {timed_out}\nPROCESS_LEFT_RUNNING: {process_left_running}\n"
+                f"EXIT_CODE: {proc.returncode}\n\n"
+                f"=== STDOUT ===\n{stdout}\n\n=== STDERR ===\n{stderr}\n",
+                encoding="utf-8",
+                errors="replace",
+            )
+        except OSError as log_err:
+            log_write_error = f"{type(log_err).__name__}: {log_err}"
+
+        if timed_out:
+            # With use_server=True, E-Sys.bat -server is a thin forwarder; killing the thin client leaves the
+            # persistent Batch Server JVM still executing on the live vehicle bus -> must latch UNKNOWN!
+            server_still_running = bool(eff_is_live and use_server)
+            if is_mut or process_left_running or server_still_running:
+                managed_srv_pid: int | None = None
+                if server_still_running:
+                    with self._managed_server_lock:
+                        if self._managed_server_proc is not None and self._managed_server_proc.poll() is None:
+                            managed_srv_pid = self._managed_server_proc.pid
+                eff_pid = managed_srv_pid if server_still_running and managed_srv_pid else proc.pid
+                res_unk: dict[str, Any] = {
+                    "ok": False,
+                    "timed_out": True,
+                    "execution_state": "UNKNOWN",
+                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                    "process_left_running": True,
+                    "pid": eff_pid,
+                    "process_name": "java.exe" if (server_still_running and managed_srv_pid) else "E-Sys.bat",
+                    "error": (
+                        f"Mutating E-Sys command timed out after {timeout_s}s. Process (PID {proc.pid}) was NOT "
+                        "terminated to avoid interrupting an active ECU write/flash. Execution state is UNKNOWN: "
+                        "wait for E-Sys to finish and verify ECU state (SVT_ist / FS_LESEN) before any retry."
+                        if is_mut
+                        else (
+                            f"Live E-Sys -server batch command timed out after {timeout_s}s; killing the thin CLI forwarder "
+                            "does not stop the persistent E-Sys Batch Server JVM on the vehicle bus (execution_state=UNKNOWN)."
+                            if server_still_running
+                            else f"Read-only E-Sys batch command timed out after {timeout_s}s and process (PID {proc.pid}) could NOT be confirmed terminated."
+                        )
+                    ),
+                    "dry_run": False,
+                    "use_server": use_server,
+                    "elapsed_s": elapsed,
+                    "command": full_args,
+                    "log_file": str(log_file),
+                    "stdout_path": str(stdout_path) if stdout_path else "",
+                    "stderr_path": str(stderr_path) if stderr_path else "",
+                }
+                if log_write_error:
+                    res_unk["log_write_error"] = log_write_error
+                return res_unk
+            res_to: dict[str, Any] = {
+                "ok": False,
+                "timed_out": True,
+                "error_code": "ERR_WORKER_TIMEOUT",
+                "error": f"Read-only E-Sys batch command timed out after {timeout_s}s and process tree was terminated.",
+                "dry_run": False,
+                "use_server": use_server,
+                "elapsed_s": elapsed,
+                "command": full_args,
+                "log_file": str(log_file),
+                "stdout_tail": "\n".join(stdout.splitlines()[-40:]),
+                "stderr_tail": "\n".join(stderr.splitlines()[-30:]),
+            }
+            if log_write_error:
+                res_to["log_write_error"] = log_write_error
+            return res_to
+
+        out_res: dict[str, Any] = {
+            "ok": proc.returncode in (0, 4),
+            "warning": proc.returncode == 4,
+            "dry_run": False,
+            "use_server": use_server,
+            "exit_code": proc.returncode,
+            "exit_meaning": ESYS_EXIT_CODES.get(proc.returncode, "Unknown exit code"),
+            **({"log_write_error": log_write_error} if log_write_error else {}),
+            "elapsed_s": elapsed,
+            "command": full_args,
+            "log_file": str(log_file),
+            "stdout_tail": "\n".join(stdout.splitlines()[-60:]),
+            "stderr_tail": "\n".join(stderr.splitlines()[-40:]),
+        }
+        # For mutating E-Sys operations, any exit code other than clean success (0, 4) or guaranteed
+        # pre-execution refusal (3=server unavailable, 5=action not processed) leaves ECU state indeterminate -> UNKNOWN!
+        if is_mut and proc.returncode not in (0, 3, 4, 5):
+            out_res["execution_state"] = "UNKNOWN"
+            out_res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+            out_res["partial_execution"] = proc.returncode == 2
+            out_res["requires_ecu_state_verification"] = True
+            out_res["error"] = (
+                f"Mutating E-Sys command finished with exit_code={proc.returncode} "
+                f"({ESYS_EXIT_CODES.get(proc.returncode, 'Unknown')}). ECU state may be partially updated "
+                "(execution_state=UNKNOWN): inspect SVT_ist / FS_LESEN before any further vehicle operation."
+            )
+        return out_res

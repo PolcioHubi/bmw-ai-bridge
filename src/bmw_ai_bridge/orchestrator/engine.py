@@ -1,336 +1,33 @@
+"""Unified ExecutionOrchestrator implementation for guarded writes and read-only bus operations."""
+
 from __future__ import annotations
 
-import hashlib
-import os
-import re
-import shutil
-import tempfile
 import time
-import xml.etree.ElementTree as ET
-from collections.abc import Mapping
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .arbiter import _DEFAULT_MUTEX_NAME, BusOwner, UnresolvedExecutionError, VehicleBusArbiter
-from .clients.esys_client import EsysClient, resolve_installed_esys_project
-from .clients.esys_java_client import EsysJavaWorkerClient
-from .clients.ista_client import IstaDotNetClient
-from .clients.ista_kb import IstaKnowledgeBase
-from .config import BridgeConfig
-from .diagnostics import EdiabasScanner, is_unresolved_response
-from .presets import resolve_bmw_platform
-from .safety import OperationRisk, PreflightResult, SafetyGate, _extract_sgbd_stem, normalize_ecu_hex, sha256_file
-
-_SERIAL_INTERFACES = frozenset({"DCAN", "KDCAN", "K+DCAN", "KCAN", "STD:OBD", "OBD", "SERIAL", "OMITEC"})
-
-
-def _is_serial_interface(iface: str) -> bool:
-    return (iface or "").strip().upper() in _SERIAL_INTERFACES
-
-
-def _interface_family(iface: str) -> str:
-    up = (iface or "").strip().upper()
-    if not up:
-        return ""
-    if up in _SERIAL_INTERFACES:
-        return "dcan"
-    if "ICOM" in up:
-        return "icom"
-    if up in ("ENET", "ETHERNET", "DOIP"):
-        return "enet"
-    return up.lower()
-
-
-_WIN_RESERVED_DEV_RE = re.compile(
-    r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3])$",
-    re.IGNORECASE,
+from ..arbiter import _DEFAULT_MUTEX_NAME, BusOwner, UnresolvedExecutionError, VehicleBusArbiter
+from ..clients.esys_client import EsysClient, resolve_installed_esys_project
+from ..clients.esys_java_client import EsysJavaWorkerClient
+from ..clients.ista_client import IstaDotNetClient
+from ..clients.ista_kb import IstaKnowledgeBase
+from ..config import BridgeConfig
+from ..diagnostics import EdiabasScanner
+from ..presets import resolve_bmw_platform
+from ..safety import OperationRisk, PreflightResult, SafetyGate, _extract_sgbd_stem, normalize_ecu_hex
+from .models import (
+    GuardedPlanSpec,
+    LiveExecutionGrant,
+    ResolvedExecutionContext,
+    _collect_nested_step_failures,
+    _detect_unresolved_execution,
+    _interface_family,
+    _is_compatible_cached_target,
+    _is_serial_interface,
+    _valid_pid,
+    extract_series_from_fa,
 )
-
-
-def _is_benign_cloud_reparse_tag(tag: int) -> bool:
-    """Returns True ONLY for non-redirecting Windows Cloud Files / OneDrive placeholder reparse tags."""
-    if not tag:
-        return False
-    # IO_REPARSE_TAG_CLOUD (0x9000001A..0x9000F01A) and IO_REPARSE_TAG_ONEDRIVE (0x80000021)
-    return (tag & 0xFFFF0FFF) == 0x9000001A or tag == 0x80000021
-
-
-def _is_reparse_point_path(p: Path) -> bool:
-    if p.is_symlink() or getattr(p, "is_junction", lambda: False)():
-        return True
-    try:
-        st = os.lstat(p)
-        attrs = getattr(st, "st_file_attributes", 0)
-        if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
-            tag = int(getattr(st, "st_reparse_tag", 0) or 0)
-            if _is_benign_cloud_reparse_tag(tag):
-                return False
-            return True
-    except OSError:
-        pass
-    return False
-
-
-def _raise_oserror(exc: OSError) -> None:
-    raise exc
-
-
-def _valid_pid(primary: Any, fallback: Any = None) -> int | None:
-    for cand in (primary, fallback):
-        if isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
-            return int(cand)
-    return None
-
-
-def _assert_no_symlink_or_junction(p: Path, label: str = "artifact path") -> None:
-    """Rejects unsafe path syntax (UNC/ADS/device/reserved), symlinks, junctions, and reparse points on leaf AND all ancestors."""
-    raw = str(p)
-    if not raw or "\0" in raw or "\r" in raw or "\n" in raw:
-        raise OSError(f"Refusing invalid {label}: {p!r}")
-    norm_raw = raw.replace("/", "\\")
-    if norm_raw.startswith("\\\\"):
-        raise OSError(f"Refusing UNC/Windows device/extended path {label}: {p}")
-    # Reject NTFS Alternate Data Streams (colons anywhere outside a valid leading drive prefix 'X:\\')
-    colon_check = norm_raw[2:] if (len(norm_raw) >= 2 and norm_raw[0].isalpha() and norm_raw[1] == ":") else norm_raw
-    if ":" in colon_check:
-        raise OSError(f"Refusing NTFS ADS/colon path {label}: {p}")
-    for part in norm_raw.split("\\"):
-        stem = part.split(".", 1)[0].strip()
-        if stem and _WIN_RESERVED_DEV_RE.fullmatch(stem):
-            raise OSError(f"Refusing Windows reserved device name '{part}' in {label}: {p}")
-    # Anchor relative paths via abspath (preserves symlinks/junctions while including CWD ancestors!)
-    abs_p = Path(os.path.abspath(raw))
-    if _is_reparse_point_path(abs_p):
-        raise OSError(f"Refusing symlink/junction/reparse-point {label}: {p}")
-    for anc in abs_p.parents:
-        if _is_reparse_point_path(anc):
-            raise OSError(f"Refusing {label} under symlink/junction/reparse-point ancestor '{anc}': {p}")
-
-
-def _is_compatible_cached_target(requested_iface: str, cached_iface: str, cached_target: str) -> bool:
-    if not cached_target:
-        return False
-    req_if = (requested_iface or "").strip().upper()
-    if not req_if:
-        return True
-    req_fam = _interface_family(req_if)
-    if cached_iface:
-        if req_fam != _interface_family(cached_iface):
-            return False
-    is_com_val = cached_target.strip().upper().startswith("COM")
-    if (req_fam == "dcan") != is_com_val:
-        return False
-    return True
-
-
-def safe_file_sha(path_str: str) -> str:
-    """Computes deterministic SHA-256 of a file OR recursive directory tree (fail-closed: raises OSError on unreadable files or symlinks/junctions)."""
-    if not path_str:
-        return ""
-    p = Path(path_str)
-    _assert_no_symlink_or_junction(p, "artifact path")
-    if not p.exists():
-        return ""
-    if p.is_file():
-        return sha256_file(p)
-    if p.is_dir():
-        h = hashlib.sha256()
-        h.update(b"DIR_V1\n")
-        file_entries: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(p, followlinks=False, onerror=_raise_oserror):
-            dp = Path(dirpath)
-            dirnames.sort(key=str.lower)
-            for dn in dirnames:
-                sub = dp / dn
-                if _is_reparse_point_path(sub):
-                    raise OSError(f"Refusing symlink/junction/reparse-point inside artifact directory: {sub}")
-            for fn in sorted(filenames, key=str.lower):
-                fp = dp / fn
-                if _is_reparse_point_path(fp):
-                    raise OSError(f"Refusing symlink/reparse-point file inside artifact directory: {fp}")
-                file_entries.append(fp)
-        file_entries.sort(key=lambda c: c.relative_to(p).as_posix().lower())
-        for child in file_entries:
-            rel = child.relative_to(p).as_posix()
-            h.update(rel.encode("utf-8"))
-            h.update(b"=")
-            h.update(sha256_file(child).encode("ascii"))
-            h.update(b"\n")
-        return f"dir:{h.hexdigest()}"
-    raise OSError(f"Unsupported artifact path type: {path_str}")
-
-
-def extract_series_from_fa(fa_xml_path: str) -> str:
-    if not fa_xml_path:
-        return ""
-    p = Path(fa_xml_path)
-    if not p.exists() or not p.is_file():
-        return ""
-    try:
-        root = ET.parse(p).getroot()
-        std_fa = next((e for e in root.iter() if e.tag.split("}")[-1] == "standardFA"), None)
-        if std_fa is not None:
-            return str(std_fa.get("series") or "").strip().upper()
-    except Exception:
-        pass
-    return ""
-
-
-@dataclass(frozen=True)
-class ResolvedExecutionContext:
-    vin: str
-    voltage_v: float | None
-    rpm: float | None
-    enet_ip: str
-    interface: str
-    project: str
-    vehicle_info: str
-    drivetrain: str
-    telemetry_verified: bool | None
-    telemetry_source: str
-
-
-@dataclass(frozen=True)
-class LiveExecutionGrant:
-    """Verified, one-shot execution grant passed to worker callables after SafetyGate + plan_hash pass."""
-
-    plan_hash: str
-    risk: OperationRisk
-    vin: str
-    allow_dme_write: bool
-    allow_mutating_ta: bool
-    artifact_hashes: dict[str, Any] = field(default_factory=dict)
-    verified_snapshots: dict[str, str] = field(default_factory=dict)
-    verified_snapshot_lists: dict[str, list[str]] = field(default_factory=dict)
-    verified_path_map: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass(kw_only=True)
-class GuardedPlanSpec:
-    """Canonical specification for ANY mutating vehicle operation routed through ExecutionOrchestrator.
-
-    Uses kw_only=True and requires `confirm_vehicle_stationary_pn_brake` explicitly (no silent False default!)
-    so both Python runtime and mypy refuse any mutating tool that forgets standstill confirmation wiring.
-    """
-
-    audit_event: str
-    op: str
-    risk: OperationRisk
-    bus_owner: BusOwner
-    bus_operation: str
-    confirm_vehicle_stationary_pn_brake: bool
-    vin: str = ""
-    interface: str = "ENET"
-    enet_ip: str = ""
-    project: str = ""
-    vehicle_info: str = ""
-    fa_xml_for_target: str = ""
-    use_server: bool = False
-    target_ecus_hex: list[str] = field(default_factory=list)
-    target_cafd_ids: list[str] = field(default_factory=list)
-    target_sgbd: str = ""
-    fallback_sgbd: str = ""
-    target_sgbds: list[str] = field(default_factory=list)
-    target_job: str = ""
-    target_jobs: list[str] = field(default_factory=list)
-    allow_dme_flash: bool = False
-    safe_dme_maintenance: bool = False
-    allow_dme_write_override: bool | None = None
-    allow_mutating_ta: bool = False
-    allow_engine_running: bool = False
-    engine_running_rpm_window: tuple[float, float] | None = None
-    vehicle_speed_kmh: float | None = None
-    gear_position: str = ""
-    emergency_abort: bool = False
-    require_rpm: bool = True
-    require_measured_telemetry: bool = True
-    artifact_paths: Mapping[str, str | list[str]] = field(default_factory=dict)
-    extra_plan_fields: dict[str, Any] = field(default_factory=dict)
-    blocked_message: str = ""
-    ttl_s: float = 900.0
-
-
-_NON_STEP_KEYS = frozenset({"preflight", "abl_inspection", "previous_unresolved_operation"})
-
-
-def _collect_nested_step_failures(res: dict[str, Any], *, max_depth: int = 12) -> list[str]:
-    """Recursively detects ANY nested sub-step dict (or list element) with ok is False, with depth & cycle guards."""
-    failed: list[str] = []
-    seen: set[int] = set()
-
-    def _walk(obj: Any, path: str, depth: int) -> None:
-        if obj is None:
-            return
-        if depth > max_depth:
-            # Fail-closed: never silently ignore deeply nested structures beyond inspection limit!
-            failed.append(f"{path}.<max_depth_exceeded>")
-            return
-        oid = id(obj)
-        if oid in seen:
-            return
-        if isinstance(obj, dict):
-            seen.add(oid)
-            if path == "root":
-                if obj.get("ok") is not True:
-                    failed.append("root")
-            elif obj.get("ok") is False:
-                failed.append(path)
-            for k, v in obj.items():
-                ks = str(k)
-                if ks in _NON_STEP_KEYS:
-                    continue
-                if isinstance(v, (dict, list)):
-                    child_path = ks if path == "root" else f"{path}.{ks}"
-                    _walk(v, child_path, depth + 1)
-        elif isinstance(obj, list):
-            seen.add(oid)
-            for idx, item in enumerate(obj):
-                if isinstance(item, (dict, list)):
-                    _walk(item, f"{path}[{idx}]", depth + 1)
-
-    _walk(res, "root", 0)
-    return failed
-
-
-def _detect_unresolved_execution(res: dict[str, Any], *, max_depth: int = 12) -> dict[str, Any] | None:
-    """Recursively detects UNKNOWN / process_left_running / timeout outcomes at any nesting depth."""
-    seen: set[int] = set()
-
-    def _walk(obj: Any, depth: int) -> dict[str, Any] | None:
-        if obj is None:
-            return None
-        if depth > max_depth:
-            # Fail-closed: excessive nesting cannot be verified clean -> treat as UNKNOWN execution state!
-            return {
-                "execution_state": "UNKNOWN",
-                "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                "error": f"Execution response exceeded max inspection depth ({max_depth}); failing closed to UNKNOWN.",
-            }
-        oid = id(obj)
-        if oid in seen:
-            return None
-        if isinstance(obj, dict):
-            seen.add(oid)
-            if is_unresolved_response(obj):
-                return obj
-            for k, v in obj.items():
-                if str(k) in _NON_STEP_KEYS:
-                    continue
-                if isinstance(v, (dict, list)):
-                    hit = _walk(v, depth + 1)
-                    if hit is not None:
-                        return hit
-        elif isinstance(obj, list):
-            seen.add(oid)
-            for item in obj:
-                if isinstance(item, (dict, list)):
-                    hit = _walk(item, depth + 1)
-                    if hit is not None:
-                        return hit
-        return None
-
-    return _walk(res, 0)
+from .snapshots import capture_artifact_snapshots, cleanup_snapshot_dir, safe_file_sha
 
 
 class ExecutionOrchestrator:
@@ -685,6 +382,371 @@ class ExecutionOrchestrator:
             "params": spec.extra_plan_fields,
         }
 
+    def _safe_block_audit(self, event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            self.safety.write_audit(event_name, payload)
+            return {}
+        except OSError as audit_err:
+            return {"audit_write_error": str(audit_err)}
+
+    def _resolve_and_preflight_spec(
+        self,
+        spec: GuardedPlanSpec,
+        *,
+        dry_run: bool,
+        voltage_v: float | None,
+        rpm: float | None,
+        snapshot_paths: dict[str, str] | None = None,
+        snapshot_lists: dict[str, list[str]] | None = None,
+    ) -> tuple[ResolvedExecutionContext, dict[str, Any], PreflightResult]:
+        req_iface = (spec.interface or "ENET").strip().upper()
+        eff_vin, eff_v, eff_rpm, eff_ip, tel_ok, tel_src = self.resolve_trusted_live_ctx(
+            vin=spec.vin,
+            voltage_v=voltage_v,
+            rpm=rpm,
+            enet_ip=spec.enet_ip,
+            interface=req_iface,
+            for_live_write=not dry_run,
+            # Engine-running procedures still REQUIRE a fresh measured RPM (checked against the procedure window)
+            require_rpm=spec.require_rpm or spec.allow_engine_running,
+            require_measured=spec.require_measured_telemetry,
+            risk=spec.risk,
+        )
+        eff_proj, eff_vinfo = self.resolve_esys_target(
+            project=spec.project,
+            vehicle_info=spec.vehicle_info,
+            fa_xml_path=spec.fa_xml_for_target,
+            vin=eff_vin,
+        )
+        base_max_age = self._effective_telemetry_max_age(spec.risk)
+        max_age = base_max_age if not dry_run else max(60.0, base_max_age)
+        fresh_ctx = self.fresh_vehicle_ctx(eff_vin, voltage_max_age_s=max_age, rpm_max_age_s=max_age)
+        drivetrain = str(fresh_ctx.get("drivetrain") or "")
+        # On live writes with measured telemetry enforced, ensure target IP & transport family match where this VIN was verified!
+        if (
+            not dry_run
+            and spec.require_measured_telemetry
+            and self.cfg.safety.require_measured_telemetry_for_live_writes
+            and not spec.emergency_abort
+        ):
+            if tel_ok is True:
+                if (
+                    not fresh_ctx
+                    or fresh_ctx.get("voltage_source") != "live_ediabas"
+                    or fresh_ctx.get("voltage_v") is None
+                    or ((spec.require_rpm or spec.allow_engine_running) and (fresh_ctx.get("rpm_source") != "live_ediabas" or fresh_ctx.get("rpm") is None))
+                ):
+                    tel_ok = False
+                    tel_src = "context_expired_during_check"
+                    eff_v = None
+                    eff_rpm = None
+                else:
+                    # Synchronize voltage/RPM with the freshly checked snapshot so mid-preflight drops/starts are never masked
+                    eff_v = fresh_ctx.get("voltage_v")
+                    if spec.require_rpm or spec.allow_engine_running:
+                        eff_rpm = fresh_ctx.get("rpm")
+            verified_ip = str(fresh_ctx.get("target_ip") or "").strip()
+            verified_iface = str(fresh_ctx.get("interface") or "").strip().upper()
+            req_ip = (eff_ip or "").strip()
+            if verified_iface and _interface_family(verified_iface) != _interface_family(req_iface):
+                tel_ok = False
+                tel_src = f"interface_mismatch(verified={verified_iface},requested={req_iface})"
+                eff_v = None
+                eff_rpm = None
+            elif verified_ip and (not req_ip or verified_ip.lower() != req_ip.lower()):
+                tel_ok = False
+                tel_src = f"ip_mismatch(verified={verified_ip},requested={req_ip or 'AUTODETECT'})"
+                eff_v = None
+                eff_rpm = None
+        # Cross-check target_sgbd & fallback_sgbd against dynamically discovered engine PRGs (normalized stems!)
+        disc_ecus = fresh_ctx.get("discovered_ecus") or {}
+        dyn_engine_prgs = {
+            _extract_sgbd_stem(str(disc_ecus.get(k) or ""))
+            for k in ("g_motor", "g_motor2", "d_motor", "d_motor2", "g_mrmot", "d_mrmot", "g_re_dme", "d_0012", "d_0013")
+            if disc_ecus.get(k)
+        }
+        dyn_engine_prgs.discard("")
+        raw_has_egs = fresh_ctx.get("has_egs")
+        eff_dt_egs = str(fresh_ctx.get("drivetrain") or "").strip().lower()
+        if isinstance(raw_has_egs, bool):
+            has_egs: bool | None = raw_has_egs
+        elif isinstance(disc_ecus, dict) and any(k in disc_ecus for k in ("g_egs", "d_egs")):
+            has_egs = True
+        elif str(fresh_ctx.get("architecture") or "").strip().upper() == "MOTORRAD" or eff_dt_egs == "bev":
+            has_egs = False
+        else:
+            has_egs = None
+        cand_stems = {
+            _extract_sgbd_stem(sg)
+            for sg in (spec.target_sgbd, spec.fallback_sgbd, *(spec.target_sgbds or []))
+            if (sg or "").strip()
+        }
+        cand_stems.discard("")
+        is_discovered_dme_sgbd = bool(cand_stems & dyn_engine_prgs)
+        ctx_obj = ResolvedExecutionContext(
+            vin=eff_vin,
+            voltage_v=eff_v,
+            rpm=eff_rpm,
+            enet_ip=eff_ip,
+            interface=req_iface,
+            project=eff_proj,
+            vehicle_info=eff_vinfo,
+            drivetrain=drivetrain,
+            telemetry_verified=tel_ok,
+            telemetry_source=tel_src,
+        )
+        p_payload = self.build_canonical_plan_payload(
+            spec,
+            ctx_obj,
+            snapshot_paths=snapshot_paths,
+            snapshot_lists=snapshot_lists,
+        )
+        trust_only_live = (not dry_run) and bool(self.cfg.safety.require_measured_telemetry_for_live_writes)
+        eff_speed = (
+            fresh_ctx.get("vehicle_speed_kmh")
+            if fresh_ctx.get("speed_source") == "live_ediabas"
+            else (None if trust_only_live else spec.vehicle_speed_kmh)
+        )
+        eff_gear = (
+            str(fresh_ctx.get("gear_position") or "")
+            if fresh_ctx.get("gear_source") == "live_ediabas"
+            else ("" if trust_only_live else spec.gear_position)
+        )
+        pf = self.safety.evaluate_preflight(
+            risk=spec.risk,
+            vin=ctx_obj.vin,
+            voltage_v=ctx_obj.voltage_v,
+            rpm=ctx_obj.rpm,
+            target_ecus_hex=list(spec.target_ecus_hex or []),
+            target_cafd_ids=list(spec.target_cafd_ids or []),
+            target_sgbd=spec.target_sgbd,
+            fallback_sgbd=spec.fallback_sgbd,
+            target_sgbds=list(spec.target_sgbds or []),
+            target_job=spec.target_job,
+            target_jobs=list(spec.target_jobs or []),
+            allow_dme_flash=spec.allow_dme_flash,
+            safe_dme_maintenance=spec.safe_dme_maintenance,
+            discovered_dme_sgbd=is_discovered_dme_sgbd,
+            allow_engine_running=spec.allow_engine_running,
+            engine_running_rpm_window=spec.engine_running_rpm_window,
+            vehicle_speed_kmh=eff_speed,
+            gear_position=eff_gear,
+            has_egs=has_egs,
+            confirm_vehicle_stationary_pn_brake=spec.confirm_vehicle_stationary_pn_brake,
+            emergency_abort=spec.emergency_abort,
+            drivetrain=ctx_obj.drivetrain,
+            telemetry_verified=ctx_obj.telemetry_verified,
+            telemetry_source=ctx_obj.telemetry_source,
+            plan_payload=p_payload,
+            register_plan=False,
+        )
+        return ctx_obj, p_payload, pf
+
+    def _execute_dry_run_phase(
+        self,
+        spec: GuardedPlanSpec,
+        *,
+        voltage_v: float | None,
+        rpm: float | None,
+        dry_run_fn: Callable[[ResolvedExecutionContext, PreflightResult], dict[str, Any]],
+    ) -> dict[str, Any]:
+        try:
+            ctx, plan_payload, preflight = self._resolve_and_preflight_spec(
+                spec,
+                dry_run=True,
+                voltage_v=voltage_v,
+                rpm=rpm,
+            )
+        except OSError as art_err:
+            return {
+                "ok": False,
+                "dry_run": True,
+                "risk": spec.risk,
+                "error_code": "ERR_ARTIFACT_UNREADABLE",
+                "error": f"Failed to hash required artifact file/directory (fail-closed): {art_err}",
+                "blocked_by_safety": True,
+                "plan_registered": False,
+            }
+        computed_hash = self.safety.compute_plan_hash(plan_payload)
+        preflight.plan_hash = computed_hash
+        res = dict(dry_run_fn(ctx, preflight))
+        explicit_ok = res.get("ok") is True
+        unresolved_dry = _detect_unresolved_execution(res)
+        timed_out_dry = bool(res.get("timed_out"))
+        failed_steps = _collect_nested_step_failures(res)
+        # Fail-closed (#162): NEVER register an executable plan unless dry_run_fn explicitly returned ok=True,
+        # no nested step failed, no timeout/unresolved execution occurred, SafetyGate preflight passed,
+        # AND artifact hashes did not drift during dry_run_fn!
+        artifact_drift_err = ""
+        if explicit_ok and not failed_steps and not unresolved_dry and not timed_out_dry and preflight.passed and spec.artifact_paths:
+            try:
+                post_payload = self.build_canonical_plan_payload(spec, ctx)
+                if self.safety.compute_plan_hash(post_payload) != computed_hash:
+                    artifact_drift_err = (
+                        f"Artifact file/directory contents changed during dry-run for '{spec.op}'; "
+                        "refusing to register plan_hash (re-run dry_run=True)."
+                    )
+            except OSError as post_art_err:
+                artifact_drift_err = (
+                    f"Failed to re-verify artifact file/directory after dry-run for '{spec.op}': {post_art_err}"
+                )
+        registered_hash = ""
+        if explicit_ok and not failed_steps and not unresolved_dry and not timed_out_dry and preflight.passed and not artifact_drift_err:
+            plan_hash = self.safety.register_plan(plan_payload, risk=spec.risk, vin=ctx.vin, ttl_s=spec.ttl_s)
+            registered_hash = plan_hash
+            preflight.plan_hash = plan_hash
+            res["plan_hash"] = plan_hash
+            res["plan_registered"] = True
+            res["plan_ttl_seconds"] = int(spec.ttl_s)
+            for msg_key in ("next_step", "note"):
+                if isinstance(res.get(msg_key), str) and computed_hash and computed_hash in res[msg_key]:
+                    res[msg_key] = res[msg_key].replace(computed_hash, plan_hash)
+        else:
+            res["ok"] = False
+            res["plan_registered"] = False
+            res.pop("plan_hash", None)
+            preflight.plan_hash = ""
+            if artifact_drift_err:
+                res["blocked_by_safety"] = True
+                res["error_code"] = "ERR_ARTIFACT_CHANGED_DURING_DRY_RUN"
+                res["error"] = artifact_drift_err
+            if not preflight.passed:
+                res["blocked_by_safety"] = True
+                res.setdefault("error_code", "ERR_SAFETY_BLOCKED")
+                res.setdefault(
+                    "error",
+                    spec.blocked_message or f"SafetyGate preflight failed during dry-run for '{spec.op}'; no executable plan_hash was registered.",
+                )
+            if unresolved_dry:
+                hit_dict = unresolved_dry if isinstance(unresolved_dry, dict) else {}
+                existing_latch = self.arbiter.status().get("unresolved_operation")
+                if isinstance(existing_latch, dict) and existing_latch.get("active"):
+                    latch_dry = existing_latch
+                else:
+                    pid_raw = hit_dict.get("pid") if hit_dict.get("pid") is not None else res.get("pid")
+                    pid_int = (
+                        int(pid_raw)
+                        if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) and pid_raw > 0
+                        else None
+                    )
+                    proc_nm = str(hit_dict.get("process_name") or res.get("process_name") or "")
+                    latch_dry = self.arbiter.mark_unresolved_operation(
+                        owner=spec.bus_owner,
+                        operation=f"{spec.op}:dry_run",
+                        reason=f"Dry-run for '{spec.op}' ended in unresolved/timed-out state ({unresolved_dry or 'timed_out'}).",
+                        vin=ctx.vin,
+                        pid=pid_int,
+                        process_name=proc_nm,
+                    )
+                res["bus_latched_unresolved"] = bool(latch_dry.get("persisted", True))
+                if latch_dry.get("persisted") is False:
+                    res["bus_latch_persist_failed"] = True
+                res["unresolved_operation"] = latch_dry
+                res["execution_state"] = "UNKNOWN"
+                res.setdefault("error_code", "ERR_DRY_RUN_UNRESOLVED")
+                res.setdefault(
+                    "error",
+                    f"Dry-run for '{spec.op}' timed out or ended in an unresolved state ({unresolved_dry or 'timed_out'}); no executable plan_hash was registered and bus is latched.",
+                )
+            nested_only = [s for s in failed_steps if s != "root"]
+            if nested_only:
+                res["dry_run_failed_steps"] = nested_only
+                res.setdefault("error_code", "ERR_DRY_RUN_FAILED")
+                res.setdefault("error", f"Dry-run failed in step(s) {nested_only}; no executable plan_hash was registered.")
+            elif not explicit_ok:
+                res.setdefault("error_code", "ERR_DRY_RUN_FAILED")
+                res.setdefault(
+                    "error",
+                    f"Dry-run for '{spec.op}' did not explicitly return ok=True; no executable plan_hash was registered.",
+                )
+        res["dry_run"] = True
+        res["risk"] = spec.risk
+        res["preflight"] = preflight.to_dict()
+        try:
+            self.safety.write_audit(
+                spec.audit_event,
+                {
+                    "phase": "dry_run",
+                    "op": spec.op,
+                    "risk": spec.risk,
+                    "vin": ctx.vin,
+                    "plan_hash": res.get("plan_hash", ""),
+                    "plan_registered": bool(res.get("plan_registered")),
+                    "ok": bool(res.get("ok")),
+                    "preflight_passed": preflight.passed,
+                },
+            )
+        except OSError as audit_err:
+            if registered_hash:
+                self.safety.revoke_plan(registered_hash)
+            res["ok"] = False
+            res["plan_registered"] = False
+            res.pop("plan_hash", None)
+            preflight.plan_hash = ""
+            res["preflight"] = preflight.to_dict()
+            res["error_code"] = "ERR_AUDIT_WRITE_FAILED"
+            res["error"] = f"Audit log write failed during dry-run; registered plan was revoked (fail-closed): {audit_err}"
+        return res
+
+    def _check_external_bus_holders(self, spec: GuardedPlanSpec, vin: str) -> dict[str, Any] | None:
+        """Blocks live writes when external BMW GUI processes (ISTAGUI/IstaOperation/E-Sys) hold or may hold the bus."""
+        if not (getattr(self.cfg.safety, "block_writes_on_external_bus_holders", True) and not spec.emergency_abort):
+            return None
+        use_managed_esys_srv = (
+            spec.bus_owner == "esys"
+            and spec.use_server
+            and bool(self.arbiter.status().get("esys_server_connection_open"))
+        )
+        managed_esys_pids: set[int] = set()
+        if use_managed_esys_srv:
+            esys_obj = getattr(self, "esys_cli", None)
+            getter = getattr(esys_obj, "get_managed_server_pids", None) if esys_obj is not None else None
+            if callable(getter):
+                managed_esys_pids = set(getter() or set())
+        pid_filtered_supported = False
+        if use_managed_esys_srv:
+            try:
+                ext = self.arbiter.external_bus_state(exclude_esys_pids=managed_esys_pids or None)
+                pid_filtered_supported = True
+            except TypeError:
+                ext = self.arbiter.external_bus_state()
+        else:
+            ext = self.arbiter.external_bus_state()
+        ext_state = str(ext.get("state") or "unknown")
+        ext_procs = list(ext.get("processes") or [])
+        if use_managed_esys_srv and ext_state == "present" and not pid_filtered_supported:
+            # Legacy 0-arg test mock compatibility only; real external_bus_state already
+            # excludes managed_esys_pids by exact PID/PPID so any remaining E-Sys(java.exe)
+            # is a genuine parallel external E-Sys JVM and MUST block!
+            other_procs = [p for p in ext_procs if p != "E-Sys(java.exe)"]
+            if not other_procs:
+                ext_state = "clear"
+                ext_procs = []
+            else:
+                ext_procs = other_procs
+        if ext_state == "present" or (
+            ext_state != "clear" and not getattr(self.cfg.safety, "allow_unknown_external_bus_state", False)
+        ):
+            aud_ex = self._safe_block_audit(
+                spec.audit_event,
+                {"phase": "blocked_external_bus", "op": spec.op, "risk": spec.risk, "vin": vin, "external": ext},
+            )
+            return {
+                "ok": False,
+                "error_code": "ERR_BUS_CONFLICT_EXTERNAL",
+                "error": (
+                    f"External BMW tool(s) {ext_procs} may hold the vehicle bus "
+                    f"(state={ext_state}). Close ISTA/E-Sys GUI before any live write."
+                    if ext_state == "present"
+                    else f"External bus-holder detection failed (state=unknown: {ext.get('error')}); refusing live write."
+                ),
+                "blocked_by_safety": True,
+                "risk": spec.risk,
+                "external_bus": ext,
+                **aud_ex,
+            }
+        return None
+
     def execute_guarded(
         self,
         spec: GuardedPlanSpec,
@@ -698,379 +760,25 @@ class ExecutionOrchestrator:
         extra_block_details: Callable[[ResolvedExecutionContext], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Unified two-phase guarded execution pipeline for ALL mutating vehicle operations."""
-        def _snapshot_dir_recursive(src: Path, dst_dir: Path) -> None:
-            dst_dir.mkdir(parents=True, exist_ok=True)
-            total_bytes = 0
-            max_dir_bytes = 256 * 1024 * 1024
-            for dirpath, dirnames, filenames in os.walk(src, followlinks=False, onerror=_raise_oserror):
-                dp = Path(dirpath)
-                dirnames.sort(key=str.lower)
-                rel_dir = dp.relative_to(src)
-                for dn in dirnames:
-                    sub = dp / dn
-                    if _is_reparse_point_path(sub):
-                        raise OSError(f"Refusing symlink/junction/reparse-point inside artifact directory: {sub}")
-                    (dst_dir / rel_dir / dn).mkdir(parents=True, exist_ok=True)
-                for fn in sorted(filenames, key=str.lower):
-                    fp = dp / fn
-                    if _is_reparse_point_path(fp):
-                        raise OSError(f"Refusing symlink/reparse-point file inside artifact directory: {fp}")
-                    total_bytes += fp.stat().st_size
-                    if total_bytes > max_dir_bytes:
-                        raise OSError(f"Artifact directory '{src}' exceeds 256 MiB snapshot limit.")
-                    target_f = dst_dir / rel_dir / fn
-                    target_f.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(fp, target_f, follow_symlinks=False)
-
-        def _snapshot_file_artifacts(stage_dir: Path) -> tuple[dict[str, str], dict[str, list[str]], dict[str, str]]:
-            snaps: dict[str, str] = {}
-            snap_lists: dict[str, list[str]] = {}
-            path_map: dict[str, str] = {}
-            for key_idx, key in enumerate(sorted(spec.artifact_paths)):
-                val = spec.artifact_paths[key]
-                if not val:
-                    continue
-                safe_key = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in key) or "art"
-                if isinstance(val, list):
-                    cleaned = [str(x) for x in val if str(x)]
-                    out_list: list[str] = []
-                    for idx_f, raw_item in enumerate(cleaned):
-                        src = Path(raw_item)
-                        _assert_no_symlink_or_junction(src, "artifact path")
-                        if not src.exists():
-                            out_list.append(raw_item)
-                            continue
-                        slot_dir = stage_dir / f"{key_idx}_{safe_key}_{idx_f}"
-                        if src.is_file():
-                            slot_dir.mkdir(parents=True, exist_ok=True)
-                            dst = slot_dir / src.name
-                            shutil.copyfile(src, dst, follow_symlinks=False)
-                            out_list.append(str(dst))
-                            path_map[raw_item] = str(dst)
-                        elif src.is_dir():
-                            dst_dir = slot_dir / src.name
-                            _snapshot_dir_recursive(src, dst_dir)
-                            out_list.append(str(dst_dir))
-                            path_map[raw_item] = str(dst_dir)
-                        else:
-                            out_list.append(raw_item)
-                    if out_list:
-                        snap_lists[key] = out_list
-                    continue
-                raw_s = str(val)
-                src = Path(raw_s)
-                _assert_no_symlink_or_junction(src, "artifact path")
-                if not src.exists():
-                    continue
-                slot_dir = stage_dir / f"{key_idx}_{safe_key}"
-                if src.is_file():
-                    slot_dir.mkdir(parents=True, exist_ok=True)
-                    dst = slot_dir / src.name
-                    shutil.copyfile(src, dst, follow_symlinks=False)
-                    snaps[key] = str(dst)
-                    path_map[raw_s] = str(dst)
-                elif src.is_dir():
-                    dst_dir = slot_dir / src.name
-                    _snapshot_dir_recursive(src, dst_dir)
-                    snaps[key] = str(dst_dir)
-                    path_map[raw_s] = str(dst_dir)
-            return snaps, snap_lists, path_map
-
-        def _resolve_and_preflight(
-            *,
-            snapshot_paths: dict[str, str] | None = None,
-            snapshot_lists: dict[str, list[str]] | None = None,
-        ) -> tuple[ResolvedExecutionContext, dict[str, Any], PreflightResult]:
-            req_iface = (spec.interface or "ENET").strip().upper()
-            eff_vin, eff_v, eff_rpm, eff_ip, tel_ok, tel_src = self.resolve_trusted_live_ctx(
-                vin=spec.vin,
+        if dry_run:
+            return self._execute_dry_run_phase(
+                spec,
                 voltage_v=voltage_v,
                 rpm=rpm,
-                enet_ip=spec.enet_ip,
-                interface=req_iface,
-                for_live_write=not dry_run,
-                # Engine-running procedures still REQUIRE a fresh measured RPM (checked against the procedure window)
-                require_rpm=spec.require_rpm or spec.allow_engine_running,
-                require_measured=spec.require_measured_telemetry,
-                risk=spec.risk,
+                dry_run_fn=dry_run_fn,
             )
-            eff_proj, eff_vinfo = self.resolve_esys_target(
-                project=spec.project,
-                vehicle_info=spec.vehicle_info,
-                fa_xml_path=spec.fa_xml_for_target,
-                vin=eff_vin,
-            )
-            base_max_age = self._effective_telemetry_max_age(spec.risk)
-            max_age = base_max_age if not dry_run else max(60.0, base_max_age)
-            fresh_ctx = self.fresh_vehicle_ctx(eff_vin, voltage_max_age_s=max_age, rpm_max_age_s=max_age)
-            drivetrain = str(fresh_ctx.get("drivetrain") or "")
-            # On live writes with measured telemetry enforced, ensure target IP & transport family match where this VIN was verified!
-            if (
-                not dry_run
-                and spec.require_measured_telemetry
-                and self.cfg.safety.require_measured_telemetry_for_live_writes
-                and not spec.emergency_abort
-            ):
-                if tel_ok is True:
-                    if (
-                        not fresh_ctx
-                        or fresh_ctx.get("voltage_source") != "live_ediabas"
-                        or fresh_ctx.get("voltage_v") is None
-                        or ((spec.require_rpm or spec.allow_engine_running) and (fresh_ctx.get("rpm_source") != "live_ediabas" or fresh_ctx.get("rpm") is None))
-                    ):
-                        tel_ok = False
-                        tel_src = "context_expired_during_check"
-                        eff_v = None
-                        eff_rpm = None
-                    else:
-                        # Synchronize voltage/RPM with the freshly checked snapshot so mid-preflight drops/starts are never masked
-                        eff_v = fresh_ctx.get("voltage_v")
-                        if spec.require_rpm or spec.allow_engine_running:
-                            eff_rpm = fresh_ctx.get("rpm")
-                verified_ip = str(fresh_ctx.get("target_ip") or "").strip()
-                verified_iface = str(fresh_ctx.get("interface") or "").strip().upper()
-                req_ip = (eff_ip or "").strip()
-                if verified_iface and _interface_family(verified_iface) != _interface_family(req_iface):
-                    tel_ok = False
-                    tel_src = f"interface_mismatch(verified={verified_iface},requested={req_iface})"
-                    eff_v = None
-                    eff_rpm = None
-                elif verified_ip and (not req_ip or verified_ip.lower() != req_ip.lower()):
-                    tel_ok = False
-                    tel_src = f"ip_mismatch(verified={verified_ip},requested={req_ip or 'AUTODETECT'})"
-                    eff_v = None
-                    eff_rpm = None
-            # Cross-check target_sgbd & fallback_sgbd against dynamically discovered engine PRGs (normalized stems!)
-            disc_ecus = fresh_ctx.get("discovered_ecus") or {}
-            dyn_engine_prgs = {
-                _extract_sgbd_stem(str(disc_ecus.get(k) or ""))
-                for k in ("g_motor", "g_motor2", "d_motor", "d_motor2", "g_mrmot", "d_mrmot", "g_re_dme", "d_0012", "d_0013")
-                if disc_ecus.get(k)
-            }
-            dyn_engine_prgs.discard("")
-            raw_has_egs = fresh_ctx.get("has_egs")
-            eff_dt_egs = str(fresh_ctx.get("drivetrain") or "").strip().lower()
-            if isinstance(raw_has_egs, bool):
-                has_egs: bool | None = raw_has_egs
-            elif isinstance(disc_ecus, dict) and any(k in disc_ecus for k in ("g_egs", "d_egs")):
-                has_egs = True
-            elif str(fresh_ctx.get("architecture") or "").strip().upper() == "MOTORRAD" or eff_dt_egs == "bev":
-                has_egs = False
-            else:
-                has_egs = None
-            cand_stems = {
-                _extract_sgbd_stem(sg)
-                for sg in (spec.target_sgbd, spec.fallback_sgbd, *(spec.target_sgbds or []))
-                if (sg or "").strip()
-            }
-            cand_stems.discard("")
-            is_discovered_dme_sgbd = bool(cand_stems & dyn_engine_prgs)
-            ctx_obj = ResolvedExecutionContext(
-                vin=eff_vin,
-                voltage_v=eff_v,
-                rpm=eff_rpm,
-                enet_ip=eff_ip,
-                interface=req_iface,
-                project=eff_proj,
-                vehicle_info=eff_vinfo,
-                drivetrain=drivetrain,
-                telemetry_verified=tel_ok,
-                telemetry_source=tel_src,
-            )
-            p_payload = self.build_canonical_plan_payload(
-                spec,
-                ctx_obj,
-                snapshot_paths=snapshot_paths,
-                snapshot_lists=snapshot_lists,
-            )
-            trust_only_live = (not dry_run) and bool(self.cfg.safety.require_measured_telemetry_for_live_writes)
-            eff_speed = (
-                fresh_ctx.get("vehicle_speed_kmh")
-                if fresh_ctx.get("speed_source") == "live_ediabas"
-                else (None if trust_only_live else spec.vehicle_speed_kmh)
-            )
-            eff_gear = (
-                str(fresh_ctx.get("gear_position") or "")
-                if fresh_ctx.get("gear_source") == "live_ediabas"
-                else ("" if trust_only_live else spec.gear_position)
-            )
-            pf = self.safety.evaluate_preflight(
-                risk=spec.risk,
-                vin=ctx_obj.vin,
-                voltage_v=ctx_obj.voltage_v,
-                rpm=ctx_obj.rpm,
-                target_ecus_hex=list(spec.target_ecus_hex or []),
-                target_cafd_ids=list(spec.target_cafd_ids or []),
-                target_sgbd=spec.target_sgbd,
-                fallback_sgbd=spec.fallback_sgbd,
-                target_sgbds=list(spec.target_sgbds or []),
-                target_job=spec.target_job,
-                target_jobs=list(spec.target_jobs or []),
-                allow_dme_flash=spec.allow_dme_flash,
-                safe_dme_maintenance=spec.safe_dme_maintenance,
-                discovered_dme_sgbd=is_discovered_dme_sgbd,
-                allow_engine_running=spec.allow_engine_running,
-                engine_running_rpm_window=spec.engine_running_rpm_window,
-                vehicle_speed_kmh=eff_speed,
-                gear_position=eff_gear,
-                has_egs=has_egs,
-                confirm_vehicle_stationary_pn_brake=spec.confirm_vehicle_stationary_pn_brake,
-                emergency_abort=spec.emergency_abort,
-                drivetrain=ctx_obj.drivetrain,
-                telemetry_verified=ctx_obj.telemetry_verified,
-                telemetry_source=ctx_obj.telemetry_source,
-                plan_payload=p_payload,
-                register_plan=False,
-            )
-            return ctx_obj, p_payload, pf
-
-        if dry_run:
-            try:
-                ctx, plan_payload, preflight = _resolve_and_preflight()
-            except OSError as art_err:
-                return {
-                    "ok": False,
-                    "dry_run": True,
-                    "risk": spec.risk,
-                    "error_code": "ERR_ARTIFACT_UNREADABLE",
-                    "error": f"Failed to hash required artifact file/directory (fail-closed): {art_err}",
-                    "blocked_by_safety": True,
-                    "plan_registered": False,
-                }
-            computed_hash = self.safety.compute_plan_hash(plan_payload)
-            preflight.plan_hash = computed_hash
-            res = dict(dry_run_fn(ctx, preflight))
-            explicit_ok = res.get("ok") is True
-            unresolved_dry = _detect_unresolved_execution(res)
-            timed_out_dry = bool(res.get("timed_out"))
-            failed_steps = _collect_nested_step_failures(res)
-            # Fail-closed (#162): NEVER register an executable plan unless dry_run_fn explicitly returned ok=True,
-            # no nested step failed, no timeout/unresolved execution occurred, SafetyGate preflight passed,
-            # AND artifact hashes did not drift during dry_run_fn!
-            artifact_drift_err = ""
-            if explicit_ok and not failed_steps and not unresolved_dry and not timed_out_dry and preflight.passed and spec.artifact_paths:
-                try:
-                    post_payload = self.build_canonical_plan_payload(spec, ctx)
-                    if self.safety.compute_plan_hash(post_payload) != computed_hash:
-                        artifact_drift_err = (
-                            f"Artifact file/directory contents changed during dry-run for '{spec.op}'; "
-                            "refusing to register plan_hash (re-run dry_run=True)."
-                        )
-                except OSError as post_art_err:
-                    artifact_drift_err = (
-                        f"Failed to re-verify artifact file/directory after dry-run for '{spec.op}': {post_art_err}"
-                    )
-            registered_hash = ""
-            if explicit_ok and not failed_steps and not unresolved_dry and not timed_out_dry and preflight.passed and not artifact_drift_err:
-                plan_hash = self.safety.register_plan(plan_payload, risk=spec.risk, vin=ctx.vin, ttl_s=spec.ttl_s)
-                registered_hash = plan_hash
-                preflight.plan_hash = plan_hash
-                res["plan_hash"] = plan_hash
-                res["plan_registered"] = True
-                res["plan_ttl_seconds"] = int(spec.ttl_s)
-                for msg_key in ("next_step", "note"):
-                    if isinstance(res.get(msg_key), str) and computed_hash and computed_hash in res[msg_key]:
-                        res[msg_key] = res[msg_key].replace(computed_hash, plan_hash)
-            else:
-                res["ok"] = False
-                res["plan_registered"] = False
-                res.pop("plan_hash", None)
-                preflight.plan_hash = ""
-                if artifact_drift_err:
-                    res["blocked_by_safety"] = True
-                    res["error_code"] = "ERR_ARTIFACT_CHANGED_DURING_DRY_RUN"
-                    res["error"] = artifact_drift_err
-                if not preflight.passed:
-                    res["blocked_by_safety"] = True
-                    res.setdefault("error_code", "ERR_SAFETY_BLOCKED")
-                    res.setdefault(
-                        "error",
-                        spec.blocked_message or f"SafetyGate preflight failed during dry-run for '{spec.op}'; no executable plan_hash was registered.",
-                    )
-                if unresolved_dry:
-                    hit_dict = unresolved_dry if isinstance(unresolved_dry, dict) else {}
-                    existing_latch = self.arbiter.status().get("unresolved_operation")
-                    if isinstance(existing_latch, dict) and existing_latch.get("active"):
-                        latch_dry = existing_latch
-                    else:
-                        pid_raw = hit_dict.get("pid") if hit_dict.get("pid") is not None else res.get("pid")
-                        pid_int = (
-                            int(pid_raw)
-                            if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) and pid_raw > 0
-                            else None
-                        )
-                        proc_nm = str(hit_dict.get("process_name") or res.get("process_name") or "")
-                        latch_dry = self.arbiter.mark_unresolved_operation(
-                            owner=spec.bus_owner,
-                            operation=f"{spec.op}:dry_run",
-                            reason=f"Dry-run for '{spec.op}' ended in unresolved/timed-out state ({unresolved_dry or 'timed_out'}).",
-                            vin=ctx.vin,
-                            pid=pid_int,
-                            process_name=proc_nm,
-                        )
-                    res["bus_latched_unresolved"] = bool(latch_dry.get("persisted", True))
-                    if latch_dry.get("persisted") is False:
-                        res["bus_latch_persist_failed"] = True
-                    res["unresolved_operation"] = latch_dry
-                    res["execution_state"] = "UNKNOWN"
-                    res.setdefault("error_code", "ERR_DRY_RUN_UNRESOLVED")
-                    res.setdefault(
-                        "error",
-                        f"Dry-run for '{spec.op}' timed out or ended in an unresolved state ({unresolved_dry or 'timed_out'}); no executable plan_hash was registered and bus is latched.",
-                    )
-                nested_only = [s for s in failed_steps if s != "root"]
-                if nested_only:
-                    res["dry_run_failed_steps"] = nested_only
-                    res.setdefault("error_code", "ERR_DRY_RUN_FAILED")
-                    res.setdefault("error", f"Dry-run failed in step(s) {nested_only}; no executable plan_hash was registered.")
-                elif not explicit_ok:
-                    res.setdefault("error_code", "ERR_DRY_RUN_FAILED")
-                    res.setdefault(
-                        "error",
-                        f"Dry-run for '{spec.op}' did not explicitly return ok=True; no executable plan_hash was registered.",
-                    )
-            res["dry_run"] = True
-            res["risk"] = spec.risk
-            res["preflight"] = preflight.to_dict()
-            try:
-                self.safety.write_audit(
-                    spec.audit_event,
-                    {
-                        "phase": "dry_run",
-                        "op": spec.op,
-                        "risk": spec.risk,
-                        "vin": ctx.vin,
-                        "plan_hash": res.get("plan_hash", ""),
-                        "plan_registered": bool(res.get("plan_registered")),
-                        "ok": bool(res.get("ok")),
-                        "preflight_passed": preflight.passed,
-                    },
-                )
-            except OSError as audit_err:
-                if registered_hash:
-                    self.safety.revoke_plan(registered_hash)
-                res["ok"] = False
-                res["plan_registered"] = False
-                res.pop("plan_hash", None)
-                preflight.plan_hash = ""
-                res["preflight"] = preflight.to_dict()
-                res["error_code"] = "ERR_AUDIT_WRITE_FAILED"
-                res["error"] = f"Audit log write failed during dry-run; registered plan was revoked (fail-closed): {audit_err}"
-            return res
-
-        def _safe_block_audit(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
-            try:
-                self.safety.write_audit(event_name, payload)
-                return {}
-            except OSError as audit_err:
-                return {"audit_write_error": str(audit_err)}
 
         # Phase 2 (live): pre-check safety BEFORE touching bus (so blocked calls never disturb bus),
         # then acquire bus lease FIRST and atomically re-check preflight + consume plan INSIDE the lease!
         try:
-            ctx_pre, plan_payload_pre, pf_pre = _resolve_and_preflight()
+            ctx_pre, plan_payload_pre, pf_pre = self._resolve_and_preflight_spec(
+                spec,
+                dry_run=False,
+                voltage_v=voltage_v,
+                rpm=rpm,
+            )
         except OSError as art_err:
-            aud_ex = _safe_block_audit(
+            aud_ex = self._safe_block_audit(
                 spec.audit_event,
                 {"phase": "blocked_artifact_unreadable", "op": spec.op, "risk": spec.risk, "error": str(art_err)},
             )
@@ -1084,7 +792,7 @@ class ExecutionOrchestrator:
             }
         if not pf_pre.passed:
             extra_blk = extra_block_details(ctx_pre) if extra_block_details else {}
-            aud_ex = _safe_block_audit(
+            aud_ex = self._safe_block_audit(
                 spec.audit_event,
                 {
                     "phase": "blocked_safety",
@@ -1115,7 +823,7 @@ class ExecutionOrchestrator:
             expected_vin=ctx_pre.vin,
         )
         if not ok_pre:
-            aud_ex = _safe_block_audit(
+            aud_ex = self._safe_block_audit(
                 spec.audit_event,
                 {
                     "phase": "blocked_plan_hash",
@@ -1139,6 +847,7 @@ class ExecutionOrchestrator:
         err_msg = ""
         consumed_hash = ""
         audit_vin = ctx_pre.vin
+        res: dict[str, Any] | None = None
         try:
             with self.arbiter.acquire(
                 spec.bus_owner,
@@ -1149,70 +858,15 @@ class ExecutionOrchestrator:
                 use_esys_server=spec.use_server if spec.bus_owner == "esys" else None,
                 emergency_abort=spec.emergency_abort,
             ):
-                # External BMW GUI (ISTAGUI / IstaOperation / E-Sys) may hold the same gateway: block live writes
-                # when present, and also when detection itself fails (unknown is never treated as clear).
-                # When using our own managed E-Sys Batch Server (`use_server=True`) or `emergency_abort=True`,
-                # do NOT self-block on `E-Sys(java.exe)` (still block ISTAGUI, IstaOperation, E-Sys.exe, Tool32, etc.!).
-                if getattr(self.cfg.safety, "block_writes_on_external_bus_holders", True) and not spec.emergency_abort:
-                    use_managed_esys_srv = (
-                        spec.bus_owner == "esys"
-                        and spec.use_server
-                        and bool(self.arbiter.status().get("esys_server_connection_open"))
-                    )
-                    managed_esys_pids: set[int] = set()
-                    if use_managed_esys_srv:
-                        esys_obj = getattr(self, "esys_cli", None)
-                        getter = getattr(esys_obj, "get_managed_server_pids", None) if esys_obj is not None else None
-                        if callable(getter):
-                            managed_esys_pids = set(getter() or set())
-                    pid_filtered_supported = False
-                    if use_managed_esys_srv:
-                        try:
-                            ext = self.arbiter.external_bus_state(exclude_esys_pids=managed_esys_pids or None)
-                            pid_filtered_supported = True
-                        except TypeError:
-                            ext = self.arbiter.external_bus_state()
-                    else:
-                        ext = self.arbiter.external_bus_state()
-                    ext_state = str(ext.get("state") or "unknown")
-                    ext_procs = list(ext.get("processes") or [])
-                    if use_managed_esys_srv and ext_state == "present" and not pid_filtered_supported:
-                        # Legacy 0-arg test mock compatibility only; real external_bus_state already
-                        # excludes managed_esys_pids by exact PID/PPID so any remaining E-Sys(java.exe)
-                        # is a genuine parallel external E-Sys JVM and MUST block!
-                        other_procs = [p for p in ext_procs if p != "E-Sys(java.exe)"]
-                        if not other_procs:
-                            ext_state = "clear"
-                            ext_procs = []
-                        else:
-                            ext_procs = other_procs
-                    if ext_state == "present" or (
-                        ext_state != "clear" and not getattr(self.cfg.safety, "allow_unknown_external_bus_state", False)
-                    ):
-                        aud_ex = _safe_block_audit(
-                            spec.audit_event,
-                            {"phase": "blocked_external_bus", "op": spec.op, "risk": spec.risk, "vin": ctx_pre.vin, "external": ext},
-                        )
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_BUS_CONFLICT_EXTERNAL",
-                            "error": (
-                                f"External BMW tool(s) {ext_procs} may hold the vehicle bus "
-                                f"(state={ext_state}). Close ISTA/E-Sys GUI before any live write."
-                                if ext_state == "present"
-                                else f"External bus-holder detection failed (state=unknown: {ext.get('error')}); refusing live write."
-                            ),
-                            "blocked_by_safety": True,
-                            "risk": spec.risk,
-                            "external_bus": ext,
-                            **aud_ex,
-                        }
+                ext_block = self._check_external_bus_holders(spec, ctx_pre.vin)
+                if ext_block is not None:
+                    return ext_block
                 # Verify shared bus_state.json is writable BEFORE starting any live mutating operation so an
                 # emergency unresolved latch can NEVER silently fail to persist across processes!
                 if not spec.emergency_abort:
                     st_ok, st_err = self.arbiter.verify_state_writable()
                     if not st_ok:
-                        aud_ex = _safe_block_audit(
+                        aud_ex = self._safe_block_audit(
                             spec.audit_event,
                             {"phase": "blocked_bus_state_unwritable", "op": spec.op, "risk": spec.risk, "vin": ctx_pre.vin, "error": st_err},
                         )
@@ -1233,15 +887,19 @@ class ExecutionOrchestrator:
                 verified_path_map: dict[str, str] = {}
                 try:
                     try:
-                        if spec.artifact_paths:
-                            stage_dir_path = Path(tempfile.mkdtemp(prefix="bmw_verified_"))
-                            verified_snaps, verified_snap_lists, verified_path_map = _snapshot_file_artifacts(stage_dir_path)
-                        ctx, plan_payload, preflight = _resolve_and_preflight(
+                        stage_dir_path, verified_snaps, verified_snap_lists, verified_path_map = capture_artifact_snapshots(
+                            spec.artifact_paths
+                        )
+                        ctx, plan_payload, preflight = self._resolve_and_preflight_spec(
+                            spec,
+                            dry_run=False,
+                            voltage_v=voltage_v,
+                            rpm=rpm,
                             snapshot_paths=verified_snaps,
                             snapshot_lists=verified_snap_lists,
                         )
                     except OSError as art_err:
-                        aud_ex = _safe_block_audit(
+                        aud_ex = self._safe_block_audit(
                             spec.audit_event,
                             {"phase": "blocked_artifact_unreadable_in_lease", "op": spec.op, "risk": spec.risk, "vin": ctx_pre.vin, "error": str(art_err)},
                         )
@@ -1256,7 +914,7 @@ class ExecutionOrchestrator:
                     audit_vin = ctx.vin or ctx_pre.vin
                     if not preflight.passed:
                         extra_blk = extra_block_details(ctx) if extra_block_details else {}
-                        aud_ex = _safe_block_audit(
+                        aud_ex = self._safe_block_audit(
                             spec.audit_event,
                             {
                                 "phase": "blocked_safety_in_lease",
@@ -1285,7 +943,7 @@ class ExecutionOrchestrator:
                         expected_vin=ctx.vin,
                     )
                     if not ok_h:
-                        aud_ex = _safe_block_audit(
+                        aud_ex = self._safe_block_audit(
                             spec.audit_event,
                             {
                                 "phase": "blocked_plan_hash_in_lease",
@@ -1424,8 +1082,7 @@ class ExecutionOrchestrator:
                             res["unresolved_operation"] = latch
                         res["ok"] = False
                 finally:
-                    if stage_dir_path is not None and not keep_stage_dir:
-                        shutil.rmtree(stage_dir_path, ignore_errors=True)
+                    cleanup_snapshot_dir(stage_dir_path, keep=keep_stage_dir)
                     if (
                         spec.bus_owner in ("ediabas", "ista_operation")
                         and not self.arbiter.get_unresolved_operation()
@@ -1463,8 +1120,8 @@ class ExecutionOrchestrator:
                         },
                     )
                 except OSError as audit_err:
-                    if isinstance(locals().get("res"), dict):
-                        locals()["res"]["audit_write_error"] = str(audit_err)
+                    if isinstance(res, dict):
+                        res["audit_write_error"] = str(audit_err)
 
     def _detach_active_worker_for_latch(
         self,

@@ -1,194 +1,19 @@
 from __future__ import annotations
 
-import math
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+from typing import Any, Callable
 
-from .arbiter import UnresolvedExecutionError
-from .mcp_helpers import extract_first_value, parse_all_dtc_hex_candidates, parse_dtc_hex
-
-COMPLETE_COVERAGE_THRESHOLD: float = 0.85
-
-# Mutually-exclusive drivetrain / optional equipment groups that legitimately return clean IFH-0009
-# on healthy BMWs (e.g., 4-cyl ICE has no g_motor2/g_sme/g_eme/g_eme2; 6MT has no g_egs/d_egs).
-OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS: frozenset[str] = frozenset({
-    "g_motor2", "d_motor2", "g_sme", "g_eme", "g_eme2", "g_mrsme", "g_ccu", "g_kle",
-    "g_egs", "d_egs", "g_lmv", "g_frm", "g_pdc", "g_pma", "g_icmql", "g_sas",
-    "g_hkfm", "g_fas", "g_kafas", "g_trsvc", "g_iccam", "g_amp", "g_asd",
-    "g_tcb", "g_atm", "g_ecall", "g_lhm_l", "g_lhm_r",
-    "g_fzd", "g_smfa", "g_smbf", "g_vdp", "g_edc", "g_hkl",
-    "d_zgm", "d_mmi", "d_lmv", "d_pdc", "d_frm", "d_amp", "d_tcb", "d_fzd", "d_smfa", "d_smbf",
-    "g_mrzgw", "g_mrobc", "g_mresa", "g_mrdwa", "g_mrrdc", "g_mrtpm", "g_mrsaf", "g_mrslz", "g_mrbca", "g_mrbco",
-})
-
-_FS_LESEN_META_KEYS: frozenset[str] = frozenset({
-    "JOB_STATUS", "VARIANTE", "ECU_SGBD", "SAETZE", "SET", "F_VERSION", "_REQUEST", "_RESPONSE",
-})
-
-
-def is_zero_fault_placeholder(val: Any) -> bool:
-    """True when an FS_LESEN field value is a pure zero placeholder (0, 0x00, '00 00 00')."""
-    if isinstance(val, bool):
-        return False
-    if isinstance(val, (int, float)):
-        return float(val) == 0.0
-    sv = re.sub(r"\s+", "", str(val).strip().lower())
-    if sv.startswith("0x"):
-        sv = sv[2:]
-    return bool(sv) and set(sv) == {"0"}
-
-
-def extract_unparsed_fault_fields(row: dict[str, Any]) -> dict[str, Any]:
-    """Returns non-metadata, non-zero fault-like keys on an FS_LESEN row where parse_dtc_hex returned empty."""
-    row_u = {str(k).upper(): v for k, v in row.items()}
-    return {
-        k: v
-        for k, v in row_u.items()
-        if k not in _FS_LESEN_META_KEYS
-        and v not in (None, "")
-        and (k.startswith("F_") or "ORT" in k or "DTC" in k or "FAULT" in k or "FEHLER" in k)
-        and not is_zero_fault_placeholder(v)
-    }
-
-
-def is_ecu_transport_error(res: Any) -> bool:
-    """True when an EDIABAS response indicates a transport/timeout/bus error rather than a clean not-fitted ECU (#684, #686)."""
-    if not isinstance(res, dict) or res.get("ok"):
-        return False
-    if res.get("timed_out") is True or res.get("process_left_running") is True:
-        return True
-    err = f"{res.get('error_text') or ''} {res.get('error') or ''}".upper()
-    return any(
-        tok in err
-        for tok in ("TIMEOUT", "TIMED OUT", "IFH-0003", "IFH-0006", "IFH-0010", "IFH-0018", "SYS-", "NET-", "BIP-", "APIBUSY", "DETACHED")
-    )
-
-
-def is_ecu_not_fitted_response(res: Any) -> bool:
-    """True when EDIABAS reports a clean IFH-0009 / ECU-not-fitted response without transport/timeout failure (#686, #687)."""
-    if not isinstance(res, dict) or res.get("ok"):
-        return False
-    if is_ecu_transport_error(res):
-        return False
-    err = f"{res.get('error_text') or ''} {res.get('error') or ''}".upper()
-    return bool(re.search(r"\bIFH-0009\b", err)) or ("NO RESPONSE FROM CONTROLUNIT" in err)
-
-CheckStatus = Literal["OK", "WARN", "FAIL", "UNAVAILABLE"]
-AuditVerdict = Literal["HIGH_RISK", "REVIEW", "PASS", "INCOMPLETE"]
-
-
-def is_unresolved_response(res: Any) -> bool:
-    """Single source of truth for detecting UNKNOWN / detached / left-running live execution outcomes."""
-    if not isinstance(res, dict):
-        return False
-    ec = str(res.get("error_code") or "").strip().upper()
-    return (
-        res.get("process_left_running") is True
-        or res.get("detach_worker") is True
-        or res.get("bus_latched_unresolved") is True
-        or (res.get("timed_out") is True and res.get("process_left_running") is not False)
-        or str(res.get("execution_state") or "").strip().upper() == "UNKNOWN"
-        or ec == "ERR_EXECUTION_STATE_UNKNOWN"
-        or (ec == "ERR_WORKER_TIMEOUT" and res.get("process_left_running") is not False)
-    )
-
-
-def expand_powertrain_groups(
-    groups: list[str],
-    *,
-    is_eseries: bool = False,
-    is_motorrad: bool = False,
-) -> list[str]:
-    """Ensures dual-DME (g_motor2/d_motor2) and EV/PHEV (g_sme/g_eme/g_eme2) groups are canonically present."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for g in groups:
-        gl = str(g or "").strip().lower()
-        if gl and gl not in seen:
-            out.append(gl)
-            seen.add(gl)
-    if is_motorrad:
-        extras = ["g_mrmot", "g_mrsme"]
-    elif is_eseries:
-        extras = ["d_motor", "d_motor2"]
-    else:
-        extras = ["g_motor", "g_motor2", "g_sme", "g_eme", "g_eme2"]
-    for ex in extras:
-        if ex not in seen:
-            out.append(ex)
-            seen.add(ex)
-    return out
-
-
-def compute_scan_completeness(
-    *,
-    probed: int,
-    responding: int,
-    dtc_reads_ok: int,
-    dtc_reads_failed: int,
-    dtc_failed_ecus: list[str],
-    coverage_threshold: float = COMPLETE_COVERAGE_THRESHOLD,
-    read_dtcs: bool = True,
-) -> dict[str, Any]:
-    """Single canonical formula for scan completeness (85% threshold for 'complete', fail-closed on FS_LESEN failures)."""
-    coverage_ratio = round(responding / probed, 3) if probed > 0 else 0.0
-    min_ok_ecus = min(2, probed) if probed > 0 else 1
-    min_complete_ecus = max(2, math.ceil(probed * coverage_threshold)) if probed >= 4 else probed
-    warnings: list[str] = []
-
-    if responding >= min_ok_ecus:
-        if read_dtcs and dtc_reads_ok == 0:
-            scan_status = "dtc_read_failed"
-            ok = False
-            warnings.append(
-                f"FS_LESEN failed on ALL {responding} responding ECU(s) ({dtc_failed_ecus}); fault memory could NOT be verified."
-            )
-        elif read_dtcs and dtc_reads_failed > 0:
-            scan_status = "partial_dtc_errors"
-            ok = True
-            attempted = max(responding, dtc_reads_ok + dtc_reads_failed)
-            warnings.append(
-                f"FS_LESEN failed on {dtc_reads_failed}/{attempted} ECU(s) ({dtc_failed_ecus}); fault summary is INCOMPLETE."
-            )
-        else:
-            is_complete_cov = (probed == 0) or (responding >= min_complete_ecus)
-            scan_status = "complete" if is_complete_cov else "partial"
-            ok = True
-            if not is_complete_cov:
-                warnings.append(
-                    f"Partial vehicle health scan: {responding}/{probed} probed ECU(s) responded "
-                    f"(coverage {coverage_ratio:.0%}, <{int(round(coverage_threshold * 100))}% threshold for 'complete')."
-                )
-    elif responding > 0:
-        scan_status = "dtc_read_failed" if (read_dtcs and dtc_reads_ok == 0) else "incomplete"
-        ok = False
-        warnings.append(
-            f"Incomplete vehicle health scan: only {responding}/{probed} ECU(s) responded (minimum {min_ok_ecus} required for ok=True)."
-        )
-        if dtc_reads_failed > 0:
-            attempted_inc = max(responding, dtc_reads_ok + dtc_reads_failed)
-            warnings.append(
-                f"FS_LESEN failed on {dtc_reads_failed}/{attempted_inc} ECU(s) ({dtc_failed_ecus})."
-            )
-    else:
-        scan_status = "failed"
-        ok = False
-
-    return {
-        "ok": ok,
-        "probed_ecus": probed,
-        "responding_ecus": responding,
-        "dtc_reads_ok": dtc_reads_ok,
-        "dtc_reads_failed": dtc_reads_failed,
-        "dtc_failed_ecus": list(dtc_failed_ecus),
-        "dtc_scan_complete": bool(read_dtcs and ok and scan_status == "complete" and dtc_reads_ok > 0 and dtc_reads_failed == 0),
-        "coverage_ratio": coverage_ratio,
-        "scan_status": scan_status,
-        "partial_scan": (responding > 0) and (scan_status != "complete"),
-        "warnings": warnings,
-    }
+from ..arbiter import UnresolvedExecutionError
+from ..mcp_helpers import extract_first_value, parse_all_dtc_hex_candidates, parse_dtc_hex
+from .completeness import OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS, compute_scan_completeness
+from .dtc import (
+    extract_unparsed_fault_fields,
+    is_ecu_not_fitted_response,
+    is_ecu_transport_error,
+    is_unresolved_response,
+)
 
 
 @dataclass
@@ -377,6 +202,7 @@ class EdiabasScanner:
 
             real_prg = ""
             ident_res: dict[str, Any] | None = None
+            ecu_id_key: tuple[str, str] | None = None
             hook_extra: dict[str, Any] = {}
             if run_ident:
                 ident_res = self._call_checked(
@@ -418,7 +244,7 @@ class EdiabasScanner:
                     s_adr = str(raw_adr_obj or "").strip().lower()
                     m_adr = re.fullmatch(r"(?:0x)?([0-9a-f]{1,4})", s_adr)
                     ecu_addr_raw = f"0x{int(m_adr.group(1), 16):02x}" if m_adr else s_adr
-                ecu_id_key: tuple[str, str] | None = (real_prg, ecu_addr_raw) if (real_prg and ecu_addr_raw) else None
+                ecu_id_key = (real_prg, ecu_addr_raw) if (real_prg and ecu_addr_raw) else None
                 raw_ident_vin = ""
                 for _vk in (
                     "AIF_FG_NR_LANG",
@@ -886,134 +712,3 @@ class EdiabasScanner:
             budget_exceeded=budget_exceeded,
             elapsed_s=round(time.monotonic() - t0, 3),
         )
-
-
-@dataclass(frozen=True)
-class AuditCheck:
-    name: str
-    status: CheckStatus
-    message: str = ""
-    required_for_pass: bool = True
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "status": self.status,
-            "message": self.message,
-            "required_for_pass": self.required_for_pass,
-        }
-
-
-class AuditVerdictBuilder:
-    """Fail-closed forensic audit verdict aggregator.
-
-    Mathematical by-construction invariant:
-      `verdict == "PASS"` is IMPOSSIBLE unless:
-        1. `vehicle_responded` is True
-        2. `red_flags` is empty (no FAIL checks)
-        3. `warnings` is empty (no WARN or UNAVAILABLE checks)
-        4. At least ONE `required_for_pass=True` check was recorded
-        5. EVERY `required_for_pass=True` check AND every declared `required_checks` name
-           was explicitly recorded with `status == "OK"` (omitted branches CANNOT slip into PASS!)
-    """
-
-    def __init__(self, *, required_checks: list[str] | tuple[str, ...] | None = None) -> None:
-        self._checks: list[AuditCheck] = []
-        self._red_flags: list[str] = []
-        self._warnings: list[str] = []
-        self._expected_required: list[str] = list(dict.fromkeys(str(c).strip() for c in (required_checks or []) if str(c).strip()))
-
-    def add_required(self, *names: str) -> None:
-        """Declares additional mandatory check names that MUST be explicitly recorded as OK before PASS is allowed."""
-        for n in names:
-            ns = str(n or "").strip()
-            if ns and ns not in self._expected_required:
-                self._expected_required.append(ns)
-
-    def ok(self, name: str, message: str = "", *, required_for_pass: bool = True) -> None:
-        self._checks.append(AuditCheck(name=name, status="OK", message=message, required_for_pass=required_for_pass))
-
-    def warn(self, name: str, message: str, *, required_for_pass: bool = True) -> None:
-        eff_msg = message or f"Audit check '{name}' reported a warning."
-        self._checks.append(AuditCheck(name=name, status="WARN", message=eff_msg, required_for_pass=required_for_pass))
-        self._warnings.append(eff_msg)
-
-    def unavailable(self, name: str, message: str, *, required_for_pass: bool = True) -> None:
-        eff_msg = message or f"Audit check '{name}' was unavailable."
-        self._checks.append(AuditCheck(name=name, status="UNAVAILABLE", message=eff_msg, required_for_pass=required_for_pass))
-        self._warnings.append(eff_msg)
-
-    def fail(self, name: str, message: str, *, required_for_pass: bool = True) -> None:
-        eff_msg = message or f"Audit check '{name}' failed."
-        self._checks.append(AuditCheck(name=name, status="FAIL", message=eff_msg, required_for_pass=required_for_pass))
-        self._red_flags.append(eff_msg)
-
-    def require(
-        self,
-        name: str,
-        passed: bool,
-        *,
-        ok_message: str = "",
-        fail_message: str = "",
-        is_red_flag: bool = False,
-        unavailable_on_fail: bool = False,
-    ) -> None:
-        if passed:
-            self.ok(name, ok_message, required_for_pass=True)
-        elif is_red_flag:
-            self.fail(name, fail_message, required_for_pass=True)
-        elif unavailable_on_fail:
-            self.unavailable(name, fail_message, required_for_pass=True)
-        else:
-            self.warn(name, fail_message, required_for_pass=True)
-
-    @property
-    def red_flags(self) -> list[str]:
-        return list(self._red_flags)
-
-    @property
-    def warnings(self) -> list[str]:
-        return list(self._warnings)
-
-    def build(self, *, vehicle_responded: bool = True) -> dict[str, Any]:
-        checks = list(self._checks)
-        red_flags = list(self._red_flags)
-        warnings = list(self._warnings)
-
-        # Fail-closed enforcement: any declared mandatory check omitted by skipped `if` branches (or marked non-required) becomes UNAVAILABLE!
-        recorded_required_names = {c.name for c in checks if c.required_for_pass}
-        if vehicle_responded:
-            for req_name in self._expected_required:
-                if req_name not in recorded_required_names:
-                    msg = f"Mandatory audit check '{req_name}' was not completed; refusing to emit PASS (fail-closed)."
-                    checks.append(AuditCheck(name=req_name, status="UNAVAILABLE", message=msg, required_for_pass=True))
-                    warnings.append(msg)
-
-        req_checks = [c for c in checks if c.required_for_pass]
-        unmet_required = [c for c in req_checks if c.status != "OK"]
-
-        verdict: AuditVerdict
-        if red_flags:
-            verdict = "HIGH_RISK"
-        elif not vehicle_responded:
-            verdict = "INCOMPLETE"
-        elif warnings:
-            verdict = "REVIEW"
-        elif req_checks and not unmet_required:
-            verdict = "PASS"
-        else:
-            verdict = "INCOMPLETE"
-            if not req_checks:
-                warnings.append("No required audit checks were completed; refusing to emit PASS (fail-closed).")
-            elif unmet_required:
-                names = [c.name for c in unmet_required]
-                warnings.append(f"Required audit check(s) not OK ({names}); refusing to emit PASS (fail-closed).")
-
-        return {
-            "verdict": verdict,
-            "red_flags": red_flags,
-            "warnings": warnings,
-            "audit_checks": [c.to_dict() for c in checks],
-            "required_checks_total": len(req_checks),
-            "required_checks_ok": sum(1 for c in req_checks if c.status == "OK"),
-        }

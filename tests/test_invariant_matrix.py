@@ -640,41 +640,49 @@ def test_matrix_07_unknown_from_worker_auto_latches_every_live_ro_tool(tmp_path,
 
 def test_matrix_08_static_source_and_java11_bytecode_invariants():
     repo_root = Path(__file__).resolve().parent.parent
-    server_src = (repo_root / "src" / "bmw_ai_bridge" / "server.py").read_text(encoding="utf-8")
+    pkg_dir = repo_root / "src" / "bmw_ai_bridge"
+    tool_files = [pkg_dir / "server.py"] + sorted((pkg_dir / "tools").glob("*.py"))
 
-    # 8a. Every non-emergency_abort GuardedPlanSpec (parsed via real Python AST!) MUST forward
-    #     confirm_vehicle_stationary_pn_brake, and every file-artifact GuardedPlanSpec MUST use
+    # 8a. Every non-emergency_abort GuardedPlanSpec (parsed via real Python AST across server.py & tools/*.py!)
+    #     MUST forward confirm_vehicle_stationary_pn_brake, and every file-artifact GuardedPlanSpec MUST use
     #     verified_snapshots/verified_path_map or expected_config_sha256!
-    tree = ast.parse(server_src)
-    server_lines = server_src.splitlines()
-    spec_calls = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "GuardedPlanSpec"
-    ]
-    assert len(spec_calls) >= 15, f"Expected >=15 GuardedPlanSpec sites, found {len(spec_calls)}"
-    for call_node in spec_calls:
+    spec_sites: list[tuple[Path, list[str], ast.Call]] = []
+    for src_path in tool_files:
+        if not src_path.is_file():
+            continue
+        src_text = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(src_text)
+        src_lines = src_text.splitlines()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "GuardedPlanSpec"
+            ):
+                spec_sites.append((src_path, src_lines, node))
+    assert len(spec_sites) >= 15, f"Expected >=15 GuardedPlanSpec sites, found {len(spec_sites)}"
+    for src_path, src_lines, call_node in spec_sites:
         kw_names = {kw.arg for kw in call_node.keywords if kw.arg}
         line = call_node.lineno
+        rel_name = src_path.relative_to(pkg_dir).as_posix()
         is_emergency = any(
             kw.arg == "emergency_abort" and isinstance(kw.value, ast.Constant) and kw.value.value is True
             for kw in call_node.keywords
         )
         if not is_emergency:
             assert "confirm_vehicle_stationary_pn_brake" in kw_names, (
-                f"GuardedPlanSpec at server.py:{line} is missing confirm_vehicle_stationary_pn_brake!"
+                f"GuardedPlanSpec at {rel_name}:{line} is missing confirm_vehicle_stationary_pn_brake!"
             )
         if "artifact_paths" in kw_names:
             start_l = max(0, line - 90)
-            end_l = min(len(server_lines), line + 20)
-            window = "\n".join(server_lines[start_l:end_l])
+            end_l = min(len(src_lines), line + 20)
+            window = "\n".join(src_lines[start_l:end_l])
             assert (
                 "verified_snapshots" in window
                 or "verified_path_map" in window
                 or "expected_config_sha256" in window
                 or "_build_guarded_esys_batch_callbacks" in window
-            ), f"File-backed GuardedPlanSpec at server.py:{line} does NOT consume immutable verified snapshots or SHA-256!"
+            ), f"File-backed GuardedPlanSpec at {rel_name}:{line} does NOT consume immutable verified snapshots or SHA-256!"
 
     # 8b. Java PsdzSecurityService.java handleLiveSecureDiagnostics MUST NOT have unconditional `anyData = true;`
     java_src = (repo_root / "workers" / "esys-java" / "PsdzSecurityService.java").read_text(encoding="utf-8")

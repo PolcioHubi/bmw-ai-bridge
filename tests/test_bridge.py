@@ -954,7 +954,13 @@ def test_wave3_universal_bmw_platforms_and_security_regressions(cfg, tmp_path):
 
 def test_python_java_and_dotnet_command_contracts_100_percent():
     root = Path(__file__).resolve().parents[1]
-    server_src = (root / "src" / "bmw_ai_bridge" / "server.py").read_text(encoding="utf-8")
+    pkg_root = root / "src" / "bmw_ai_bridge"
+    server_files = [
+        pkg_root / "server.py",
+        *sorted((pkg_root / "tools").glob("*.py")),
+        *sorted((pkg_root / "server_helpers").glob("*.py")),
+    ]
+    server_src = "\n".join(p.read_text(encoding="utf-8") for p in server_files)
     java_src = (root / "workers" / "esys-java" / "EsysPsdzWorker.java").read_text(encoding="utf-8")
     cs_src = (root / "workers" / "ista-dotnet" / "Program.cs").read_text(encoding="utf-8")
 
@@ -962,10 +968,12 @@ def test_python_java_and_dotnet_command_contracts_100_percent():
         a or b for a, b in re.findall(r'"([a-z0-9_]+)"\.equals\(cmd\)|case\s+"([a-z0-9_]+)"', java_src)
     }
     py_java_cmds = set(re.findall(r'esys_java\.call\(\s*"([^"]+)"', server_src))
+    assert len(py_java_cmds) >= 20, f"Unexpectedly few Python->Java commands scanned: {len(py_java_cmds)}"
     assert not (py_java_cmds - java_cmds), f"Missing Java commands: {py_java_cmds - java_cmds}"
 
     cs_cmds = set(re.findall(r'case\s+"([a-z0-9_]+)"', cs_src))
     py_cs_cmds = set(re.findall(r'ista_net\.call\(\s*"([^"]+)"', server_src))
+    assert len(py_cs_cmds) >= 10, f"Unexpectedly few Python->C# commands scanned: {len(py_cs_cmds)}"
     assert not (py_cs_cmds - cs_cmds), f"Missing C# commands: {py_cs_cmds - cs_cmds}"
 
 
