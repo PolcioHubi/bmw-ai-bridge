@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     sub_cfg = getattr(args, "sub_config", None)
-    if args.config and sub_cfg and str(args.config) != str(sub_cfg):
+    if args.config is not None and sub_cfg is not None and str(args.config) != str(sub_cfg):
         err_stream = sys.stderr if args.command == "serve" else sys.stdout
         print(
             json.dumps(
@@ -58,7 +58,22 @@ def main(argv: list[str] | None = None) -> int:
             file=err_stream,
         )
         return 1
-    eff_config_arg = sub_cfg or args.config
+    eff_config_arg = sub_cfg if sub_cfg is not None else args.config
+    if eff_config_arg is not None and not str(eff_config_arg).strip():
+        err_stream = sys.stderr if args.command == "serve" else sys.stdout
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error_code": "ERR_CONFIG_INVALID",
+                    "error": "Explicit --config argument must not be empty or whitespace.",
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            file=err_stream,
+        )
+        return 1
     try:
         cfg = load_config(eff_config_arg, ensure_dirs=(args.command not in ("doctor", "ui")))
     except Exception as e:

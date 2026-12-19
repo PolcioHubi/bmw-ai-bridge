@@ -183,14 +183,24 @@ def main() -> int:
         except SystemExit:
             pass
 
+    stop_event = threading.Event()
+
+    def _on_signal(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    import signal
+    signal.signal(signal.SIGINT, _on_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_signal)
+
     thread = threading.Thread(target=_serve, daemon=True)
     thread.start()
     wait_for_port(args.host, args.port)
     print(f"BMW_UI_READY http://{args.host}:{args.port}/", flush=True)
 
     try:
-        while thread.is_alive():
-            thread.join(timeout=1.0)
+        while thread.is_alive() and not stop_event.is_set():
+            stop_event.wait(timeout=0.5)
     except KeyboardInterrupt:
         pass
     finally:

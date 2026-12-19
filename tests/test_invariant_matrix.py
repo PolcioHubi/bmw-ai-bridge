@@ -312,28 +312,32 @@ def _build_mutating_entrypoints(files: dict[str, Path], *, vin: str = VIN_A, ip:
 # =============================================================================
 
 def test_matrix_01_all_40_tools_classified_and_contracts_valid():
-    srv = create_server(cfg=load_config())
-    tools = srv._tool_manager._tools
-    all_registered = set(tools.keys())
-    assert len(all_registered) == 40, f"Expected exact 40 MCP tools, got {len(all_registered)}"
+    orch = ExecutionOrchestrator(cfg=load_config())
+    try:
+        srv = create_server(orchestrator=orch)
+        tools = srv._tool_manager._tools
+        all_registered = set(tools.keys())
+        assert len(all_registered) == 40, f"Expected exact 40 MCP tools, got {len(all_registered)}"
 
-    buckets = [OFFLINE_READ_ONLY_TOOLS, LOCAL_WRITE_TOOLS, LIVE_READ_ONLY_TOOLS, MUTATING_VEHICLE_TOOLS]
-    union: set[str] = set()
-    for b in buckets:
-        overlap = union & b
-        assert not overlap, f"Tools classified in multiple buckets: {overlap}"
-        union |= b
-    assert union == all_registered, f"Unclassified or missing tools: diff={union ^ all_registered}"
+        buckets = [OFFLINE_READ_ONLY_TOOLS, LOCAL_WRITE_TOOLS, LIVE_READ_ONLY_TOOLS, MUTATING_VEHICLE_TOOLS]
+        union: set[str] = set()
+        for b in buckets:
+            overlap = union & b
+            assert not overlap, f"Tools classified in multiple buckets: {overlap}"
+            union |= b
+        assert union == all_registered, f"Unclassified or missing tools: diff={union ^ all_registered}"
 
-    for name in sorted(MUTATING_VEHICLE_TOOLS):
-        sig = inspect.signature(tools[name].fn)
-        params = sig.parameters
-        assert "dry_run" in params, f"Mutating tool '{name}' missing dry_run parameter!"
-        assert params["dry_run"].default in (True, None), f"Mutating tool '{name}' dry_run default must be True or None, got {params['dry_run'].default!r}"
-        assert "confirm_plan_hash" in params, f"Mutating tool '{name}' missing confirm_plan_hash parameter!"
-        assert "confirm_vehicle_stationary_pn_brake" in params, (
-            f"Mutating tool '{name}' missing confirm_vehicle_stationary_pn_brake parameter!"
-        )
+        for name in sorted(MUTATING_VEHICLE_TOOLS):
+            sig = inspect.signature(tools[name].fn)
+            params = sig.parameters
+            assert "dry_run" in params, f"Mutating tool '{name}' missing dry_run parameter!"
+            assert params["dry_run"].default in (True, None), f"Mutating tool '{name}' dry_run default must be True or None, got {params['dry_run'].default!r}"
+            assert "confirm_plan_hash" in params, f"Mutating tool '{name}' missing confirm_plan_hash parameter!"
+            assert "confirm_vehicle_stationary_pn_brake" in params, (
+                f"Mutating tool '{name}' missing confirm_vehicle_stationary_pn_brake parameter!"
+            )
+    finally:
+        orch.close()
 
 
 # =============================================================================
@@ -679,8 +683,8 @@ def test_matrix_08_static_source_and_java11_bytecode_invariants():
     sec_body = java_src[sec_start:sec_end]
     for m in re.finditer(r"anyData\s*=\s*true;", sec_body):
         preceding = sec_body[max(0, m.start() - 160):m.start()]
-        assert "if (" in preceding and ("isEmpty()" in preceding or "!" in preceding), (
-            f"Unconditional `anyData = true;` found in handleSecureDiagnostics near: {preceding[-80:]!r}"
+        assert re.search(r"if\s*\([^{}]*(?:!|isEmpty\(\)|!=\s*null)[^{}]*\)\s*\{[^}]*$", preceding, re.S), (
+            f"Unconditional `anyData = true;` found in handleLiveSecureDiagnostics near: {preceding[-80:]!r}"
         )
 
     # 8c. Compiled EsysPsdzWorker.class MUST target Java <= 11 (classfile major version <= 55) for E-Sys 25.10 Zulu11 JRE!
@@ -2879,7 +2883,7 @@ def test_wave28_audit_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             psdzdata_dir=fake_psdz,
             backups_dir=orch.cfg.paths.backups_dir,
         )
-        assert (p_t, v_t) == ("S18A", "S18A") or p_t, (p_t, v_t)
+        assert (p_t, v_t) == ("S18A", "S18A"), (p_t, v_t)
         monkeypatch.undo()
         orch2, tools2, files2 = _make_isolated_env(tmp_path, monkeypatch)
         try:
@@ -3010,11 +3014,13 @@ def test_wave28_audit_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
                 assert r_dcan_no_port.status_code == 200 and r_dcan_no_port.json().get("enet_ip") == "", r_dcan_no_port.text
                 assert ui_calls[-1]["params"].get("remote_host") == "" and ui_calls[-1]["params"].get("timeout_ms") == 3000, ui_calls[-1]
                 ui_arb.record_vehicle_context(vin=VIN_A, interface="DCAN", target_ip="COM4", voltage_v=13.4, rpm=0.0)
+                ui_calls.clear()
                 r_enet_after_dcan = client.post(
                     "/api/live/sample",
                     json={"interface": "ENET", "items": [{"label": "rpm", "sgbd": "g_motor", "job": "STATUS_LESEN", "args": "ARG;INMOT"}]},
                 )
-                assert r_enet_after_dcan.status_code != 403 and ui_calls[-1]["params"].get("remote_host") != "COM4", (r_enet_after_dcan.text, ui_calls[-1])
+                assert r_enet_after_dcan.status_code == 200 and len(ui_calls) == 1, (r_enet_after_dcan.status_code, r_enet_after_dcan.text, ui_calls)
+                assert ui_calls[0]["params"].get("remote_host") != "COM4", ui_calls[0]
 
         finally:
             pass
@@ -3407,7 +3413,7 @@ def test_wave30_113_to_164_audit_fixes(tmp_path: Path, monkeypatch: pytest.Monke
         assert rb_empty["ok"] is False and rb_empty["error_code"] == "ERR_INVALID_INPUT"
 
         # #164: MCP call_tool propagates logical ok=False to CallToolResult.is_error=True
-        mcp_srv = create_server(orch.cfg)
+        mcp_srv = create_server(orchestrator=orch)
         wire_res = asyncio.run(mcp_srv.call_tool("ista_calculate_test_plan", {"fault_codes_hex": ["INVALID_DTC"]}))
         assert getattr(wire_res, "is_error", getattr(wire_res, "isError", False)) is True
     finally:

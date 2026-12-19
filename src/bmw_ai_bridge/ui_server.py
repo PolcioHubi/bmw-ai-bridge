@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -108,7 +108,7 @@ def _parse_host_header(host_val: str, *, default_port: int | None = None) -> tup
         rest = h[end_b + 1:]
         if not rest:
             return host_part, default_port
-        if not rest.startswith(":") or not rest[1:].isdigit():
+        if not rest.startswith(":") or not (rest[1:].isascii() and rest[1:].isdigit()):
             return None
         port_num = int(rest[1:])
         return (host_part, port_num) if 1 <= port_num <= 65535 else None
@@ -117,7 +117,7 @@ def _parse_host_header(host_val: str, *, default_port: int | None = None) -> tup
         return None
     if not sep:
         return host_part, default_port
-    if not port_s.isdigit():
+    if not (port_s.isascii() and port_s.isdigit()):
         return None
     port_num = int(port_s)
     return (host_part, port_num) if 1 <= port_num <= 65535 else None
@@ -173,7 +173,7 @@ def _validate_ui_enet_target(interface: str, target: str) -> str | None:
     host_only = t
     if ":" in t and not t.startswith("["):
         h, _, p = t.rpartition(":")
-        if p.isdigit() and 1 <= int(p) <= 65535:
+        if p.isascii() and p.isdigit() and 1 <= int(p) <= 65535:
             host_only = h
     try:
         ip = ipaddress.ip_address(host_only.strip("[]"))
@@ -244,7 +244,7 @@ def _rel_media_url(exports_dir: Path, file_path: str) -> str:
         p = Path(file_path).resolve()
         if p.is_relative_to(base) and p.suffix.lower() in _ALLOWED_MEDIA_EXTS:
             rel = p.relative_to(base).as_posix()
-            return f"/api/media/{rel}"
+            return f"/api/media/{quote(rel, safe='/')}"
     except Exception:
         pass
     return ""
@@ -259,7 +259,10 @@ def _sanitize_json_strict(obj: Any) -> Any:
             return obj.encode("utf-8", errors="replace").decode("utf-8")
         return obj
     if isinstance(obj, dict):
-        return {k: _sanitize_json_strict(v) for k, v in obj.items()}
+        return {
+            _sanitize_json_strict(str(k)): _sanitize_json_strict(v)
+            for k, v in obj.items()
+        }
     if isinstance(obj, (list, tuple)):
         return [_sanitize_json_strict(v) for v in obj]
     return obj
@@ -639,15 +642,21 @@ def create_ui_app(
     ocm_store = OpenCafdMapStore(cfg.paths.opencafdmap_dir, cheatsheets_dir=cfg.paths.cheatsheets_dir)
 
     _ista_net_lock = threading.Lock()
+    _live_poll_lock = threading.Lock()
     _ista_net_holder: dict[str, IstaDotNetClient | None] = {"client": ista_net}
     _owns_ista_net = ista_net is None
     _ui_enet_cache_lock = threading.Lock()
     _ui_enet_cache: dict[str, Any] = {"ip": "", "vin": "", "ts": 0.0}
+    _sse_clients_lock = threading.Lock()
+    _sse_clients_count = 0
+    _MAX_SSE_CLIENTS = 16
     _shutdown_flag = threading.Event()
     _shutdown_holder: dict[str, Any] = {"ev": None, "loop": None}
 
     def _get_ista_net() -> IstaDotNetClient:
         with _ista_net_lock:
+            if _shutdown_flag.is_set():
+                raise RuntimeError("UI server is shutting down")
             client = _ista_net_holder["client"]
             if client is None:
                 client = IstaDotNetClient(cfg)
@@ -697,10 +706,11 @@ def create_ui_app(
         return max(lo, min(val, hi)), None
 
     _ext_bus_cache_lock = threading.Lock()
+    _ext_bus_refresh_lock = threading.Lock()
     _ext_bus_cache: dict[str, Any] = {"ts": 0.0, "data": None}
 
     def _arbiter_status_cached_external(*, force_refresh: bool = False) -> dict[str, Any]:
-        """Always reads fresh arbiter bus/file state, but caches slow tasklist+PowerShell external process scans for 1.5s."""
+        """Always reads fresh arbiter bus/file state, but single-flight caches slow tasklist+PowerShell external scans for 1.5s."""
         st = eff_arbiter.status(check_external=False)
         now_m = time.monotonic()
         cached_ext: dict[str, Any] | None = None
@@ -709,15 +719,22 @@ def create_ui_app(
                 if _ext_bus_cache["data"] is not None and (now_m - float(_ext_bus_cache["ts"])) < 1.5:
                     cached_ext = dict(_ext_bus_cache["data"])
         if cached_ext is None:
-            full_st = eff_arbiter.status(check_external=True)
-            ext_part = {
-                "external_bmw_processes": full_st.get("external_bmw_processes") or [],
-                "external_bus_state": full_st.get("external_bus_state") or {},
-            }
-            with _ext_bus_cache_lock:
-                _ext_bus_cache["ts"] = time.monotonic()
-                _ext_bus_cache["data"] = dict(ext_part)
-            return full_st
+            with _ext_bus_refresh_lock:
+                now_m2 = time.monotonic()
+                if not force_refresh:
+                    with _ext_bus_cache_lock:
+                        if _ext_bus_cache["data"] is not None and (now_m2 - float(_ext_bus_cache["ts"])) < 1.5:
+                            cached_ext = dict(_ext_bus_cache["data"])
+                if cached_ext is None:
+                    full_st = eff_arbiter.status(check_external=True)
+                    ext_part = {
+                        "external_bmw_processes": full_st.get("external_bmw_processes") or [],
+                        "external_bus_state": full_st.get("external_bus_state") or {},
+                    }
+                    with _ext_bus_cache_lock:
+                        _ext_bus_cache["ts"] = time.monotonic()
+                        _ext_bus_cache["data"] = dict(ext_part)
+                    return full_st
         st["external_bmw_processes"] = cached_ext["external_bmw_processes"]
         st["external_bus_state"] = cached_ext["external_bus_state"]
         return st
@@ -787,45 +804,61 @@ def create_ui_app(
     async def api_state(_request: Request) -> JSONResponse:
         return JSONResponse(await asyncio.to_thread(_build_state_snapshot))
 
-    async def api_events_stream(request: Request) -> StreamingResponse:
-        async def _gen():
-            last_sig = ""
-            heartbeat_at = 0.0
-            while not _shutdown_flag.is_set():
-                ev = _shutdown_holder.get("ev")
-                if ev is not None and ev.is_set():
-                    break
-                if await request.is_disconnected():
-                    break
-                now = time.time()
-                try:
-                    sig_parts = []
-                    for p in (eff_event_bus.state_file, eff_event_bus.events_file, eff_arbiter.state_file):
-                        if p and p.exists():
-                            st = p.stat()
-                            sig_parts.append(f"{st.st_mtime_ns}:{st.st_size}")
-                        else:
-                            sig_parts.append("0")
-                    sig = "|".join(sig_parts)
-                except Exception:
-                    sig = str(now)
-
-                if sig != last_sig or (now - heartbeat_at) >= 1.5:
-                    last_sig = sig
-                    heartbeat_at = now
-                    snap = await asyncio.to_thread(_build_state_snapshot)
-                    payload = json.dumps(snap, ensure_ascii=False, allow_nan=False, default=str)
-                    yield f"event: state\ndata: {payload}\n\n"
-                if _shutdown_flag.is_set():
-                    break
-                if ev is not None:
-                    try:
-                        await asyncio.wait_for(ev.wait(), timeout=0.45)
-                        break
-                    except asyncio.TimeoutError:
-                        pass
+    def _stat_sig() -> str:
+        try:
+            sig_parts = []
+            for p in (eff_event_bus.state_file, eff_event_bus.events_file, eff_arbiter.state_file):
+                if p and p.exists():
+                    st = p.stat()
+                    sig_parts.append(f"{st.st_mtime_ns}:{st.st_size}")
                 else:
-                    await asyncio.sleep(0.45)
+                    sig_parts.append("0")
+            return "|".join(sig_parts)
+        except Exception:
+            return str(time.monotonic())
+
+    async def api_events_stream(request: Request) -> Response:
+        nonlocal _sse_clients_count
+        with _sse_clients_lock:
+            if _sse_clients_count >= _MAX_SSE_CLIENTS:
+                return JSONResponse(
+                    {"ok": False, "error_code": "ERR_TOO_MANY_STREAMS", "error": "Maximum concurrent SSE clients reached."},
+                    status_code=429,
+                )
+            _sse_clients_count += 1
+
+        async def _gen():
+            nonlocal _sse_clients_count
+            try:
+                last_sig = ""
+                heartbeat_at = -10.0
+                while not _shutdown_flag.is_set():
+                    ev = _shutdown_holder.get("ev")
+                    if ev is not None and ev.is_set():
+                        break
+                    if await request.is_disconnected():
+                        break
+                    now_m = time.monotonic()
+                    sig = await asyncio.to_thread(_stat_sig)
+                    if sig != last_sig or (now_m - heartbeat_at) >= 1.5:
+                        last_sig = sig
+                        heartbeat_at = now_m
+                        snap = await asyncio.to_thread(_build_state_snapshot)
+                        payload = json.dumps(snap, ensure_ascii=False, allow_nan=False, default=str)
+                        yield f"event: state\ndata: {payload}\n\n"
+                    if _shutdown_flag.is_set():
+                        break
+                    if ev is not None:
+                        try:
+                            await asyncio.wait_for(ev.wait(), timeout=0.45)
+                            break
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(0.45)
+            finally:
+                with _sse_clients_lock:
+                    _sse_clients_count = max(0, _sse_clients_count - 1)
 
         return StreamingResponse(
             _gen(),
@@ -995,7 +1028,7 @@ def create_ui_app(
                 },
             }
 
-        return JSONResponse(await asyncio.to_thread(_collect))
+        return JSONResponse(_sanitize_json_strict(await asyncio.to_thread(_collect)))
 
     async def api_esys_cheatsheets(request: Request) -> JSONResponse:
         q = (request.query_params.get("q") or "").strip()
@@ -1228,14 +1261,24 @@ def create_ui_app(
             vin_hint = ""
 
         def _poll_once() -> tuple[int, dict[str, Any]]:
+            # Serialize concurrent UI live polls so two tabs cannot tear down each other's shared worker session or race _ui_enet_cache
+            if not _live_poll_lock.acquire(blocking=False):
+                sh_busy = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external())
+                return 409, {
+                    "ok": False,
+                    "error_code": "ERR_AI_PRIORITY_YIELD",
+                    "error": "Inna zakładka UI już wykonuje odczyt live — pominięto nakładającą się próbkę.",
+                    "error_en": "Another UI tab is already executing a live sample — overlapping poll skipped.",
+                    "shield": sh_busy,
+                }
             # Re-verify shield right before bus acquire
-            sh2 = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external())
-            if not sh2["live_polling_allowed"]:
-                return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh2["reason_pl"], "error_en": sh2["reason_en"], "shield": sh2}
             ran_ediabas_job = False
             latched_unresolved = False
             client: IstaDotNetClient | None = None
             try:
+                sh2 = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external())
+                if not sh2["live_polling_allowed"]:
+                    return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh2["reason_pl"], "error_en": sh2["reason_en"], "shield": sh2}
                 client = _get_ista_net()
                 eff_enet_ip = enet_ip
                 eff_vin_hint = vin_hint
@@ -1388,21 +1431,32 @@ def create_ui_app(
                 all_failed = (len(readings) > 0 and ok_channels == 0) or (len(readings) == 0 and budget_exceeded)
                 partial_failed = (0 < ok_channels < len(readings)) or (budget_exceeded and ok_channels > 0)
                 if all_failed and _owns_ista_net and _ui_iface_family(interface) == "enet":
-                    # Invalidate cached ENET IP so next poll re-discovers if car IP changed
+                    # Invalidate cached ENET IP cleanly (clearing ip/vin/ts so uptime < 30s doesn't keep stale IP alive)
                     with _ui_enet_cache_lock:
-                        _ui_enet_cache["ts"] = 0.0
+                        if _ui_enet_cache["ip"] == eff_enet_ip:
+                            _ui_enet_cache.update({"ip": "", "vin": "", "ts": 0.0})
                 elif ok_channels > 0:
                     try:
+                        def _finite_float_nonbool(sc_obj: dict[str, Any] | None) -> float | None:
+                            if not sc_obj or not sc_obj.get("ok"):
+                                return None
+                            raw_v = sc_obj.get("value")
+                            if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                                return None
+                            fv = float(raw_v)
+                            return fv if math.isfinite(fv) else None
+
                         rpm_sc = scalars.get("rpm") if isinstance(scalars.get("rpm"), dict) else None
                         ibs_sc = scalars.get("ibs") if isinstance(scalars.get("ibs"), dict) else None
                         spd_sc = scalars.get("vehicle_speed") if isinstance(scalars.get("vehicle_speed"), dict) else None
+                        ibs_unit = str((ibs_sc or {}).get("unit") or "").strip().lower()
                         eff_arbiter.record_vehicle_context(
                             interface=interface,
                             target_ip=eff_enet_ip,
                             vin=eff_vin_hint,
-                            rpm=float(rpm_sc["value"]) if (rpm_sc and rpm_sc.get("ok") and isinstance(rpm_sc.get("value"), (int, float))) else None,
-                            vehicle_speed_kmh=float(spd_sc["value"]) if (spd_sc and spd_sc.get("ok") and isinstance(spd_sc.get("value"), (int, float))) else None,
-                            voltage_v=float(ibs_sc["value"]) if (ibs_sc and ibs_sc.get("ok") and isinstance(ibs_sc.get("value"), (int, float)) and str(ibs_sc.get("unit") or "").strip().lower() == "v") else None,
+                            rpm=_finite_float_nonbool(rpm_sc),
+                            vehicle_speed_kmh=_finite_float_nonbool(spd_sc),
+                            voltage_v=_finite_float_nonbool(ibs_sc) if ibs_unit in ("v", "volt", "volts") else None,
                         )
                     except Exception:
                         pass
@@ -1432,12 +1486,21 @@ def create_ui_app(
                 return 502, {"ok": False, "error_code": "ERR_LIVE_READ_FAILED", "error": f"{type(exc).__name__}: {exc}"}
             finally:
                 # Immediately warm-release HSFZ TCP 6801 / COM handle so MCP/AI never gets blocked by an idle UI worker
-                if _owns_ista_net and ran_ediabas_job and not latched_unresolved and client is not None:
-                    try:
-                        if hasattr(client, "release_ediabas_session"):
-                            client.release_ediabas_session()
-                    except Exception:
-                        pass
+                try:
+                    if _owns_ista_net and ran_ediabas_job and not latched_unresolved and client is not None:
+                        released = False
+                        try:
+                            if hasattr(client, "release_ediabas_session"):
+                                released = bool(client.release_ediabas_session())
+                        except Exception:
+                            released = False
+                        if not released and hasattr(client, "release_enet_session"):
+                            try:
+                                client.release_enet_session()
+                            except Exception:
+                                pass
+                finally:
+                    _live_poll_lock.release()
 
         status_code, payload = await asyncio.to_thread(_poll_once)
         return JSONResponse(_sanitize_json_strict(payload), status_code=status_code)

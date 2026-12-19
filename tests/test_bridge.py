@@ -32,6 +32,7 @@ from bmw_ai_bridge.mcp_helpers import (
     is_ediabas_job_mutating,
     parse_dtc_hex,
 )
+from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
 from bmw_ai_bridge.presets import (
     ALL_SERVICE_PROCEDURES,
     ALL_TELEMETRY_PRESETS,
@@ -525,8 +526,10 @@ def test_cli_mutually_exclusive_and_doctor_exit(capsys):
 # 5. Live Java PSdZ Worker Integration (patch_ncd, diff_ncd, decode_fa_fp, kis_lookup, FA edit)
 # =============================================================================
 
-def test_esys_java_worker_live_patch_ncd_diff_kis_and_fa_edit(cfg, tmp_path):
-    mcp = create_server(cfg)
+def test_esys_java_worker_live_patch_ncd_diff_kis_and_fa_edit(cfg, tmp_path, request):
+    orch = ExecutionOrchestrator(cfg)
+    request.addfinalizer(orch.close)
+    mcp = create_server(orchestrator=orch)
     tools = mcp._tool_manager._tools
 
     # 1. FA edit preserves unqualified <faList>, updates vinLong, AND validates live via PSdZ!
@@ -904,7 +907,10 @@ def test_wave3_universal_bmw_platforms_and_security_regressions(cfg, tmp_path):
         esys_cli.build_tal_filter_xml(exclude_ecus_hex=["0x1FF"], out_path=tmp_path / "f_bad.xml")
 
     # 9. Cross-vehicle context isolation in VehicleBusArbiter
-    arb = VehicleBusArbiter()
+    arb = VehicleBusArbiter(
+        mutex_name=f"Local\\BmwAiBridge_IsoCtx_{tmp_path.name}",
+        state_file=tmp_path / "iso_ctx_bus.json",
+    )
     arb.record_vehicle_context(voltage_v=13.9, rpm=0.0, target_ip="169.254.1.10")
     assert arb.get_fresh_context(vin=vin) == {}  # Never inherit anonymous voltage into a VIN!
     arb.record_vehicle_context(vin=vin, voltage_v=13.7, rpm=0.0, target_ip="169.254.1.10")
@@ -976,7 +982,7 @@ def test_doctor_runs_cleanly(cfg):
 #    Trusted Live Telemetry Interlock, C# WorkerSafetyGuard, No Hardcoded IDs
 # =============================================================================
 
-def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path):
+def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path, request):
     vin = "WBA5R1C07LFH12345"
     bdir = _create_verified_backup(cfg, vin)
 
@@ -1005,7 +1011,9 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path):
     assert 'setProperty("PlantID", "1234")' not in java_src
 
     # 2. P1: Trusted live telemetry interlock rejects spoofed caller voltage_v/rpm on live writes!
-    mcp_strict = create_server(cfg)
+    orch_strict = ExecutionOrchestrator(cfg)
+    request.addfinalizer(orch_strict.close)
+    mcp_strict = create_server(orchestrator=orch_strict)
     tools_s = mcp_strict._tool_manager._tools
     fake_tal = tmp_path / "TAL_strict.xml"
     fake_tal.write_text("<tal/>", encoding="utf-8")
@@ -1033,8 +1041,12 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path):
     # 3. P1: Mandatory confirm_plan_hash (empty string CANNOT bypass!) on coding, FSC, FA VCM write, VCM write, esys_ecu_advanced, service proc, mutating ediabas_run_job!
     cfg_plan = load_config()
     cfg_plan.paths.data_dir = cfg.paths.data_dir
+    cfg_plan.safety.bus_mutex_name = f"Local\\BmwAiBridge_Plan_{tmp_path.name}"
+    cfg_plan.safety.bus_state_file = str(tmp_path / "plan_bus_state.json")
     cfg_plan.safety.require_measured_telemetry_for_live_writes = False
-    mcp_p = create_server(cfg_plan)
+    orch_plan = ExecutionOrchestrator(cfg_plan)
+    request.addfinalizer(orch_plan.close)
+    mcp_p = create_server(orchestrator=orch_plan)
     tp = mcp_p._tool_manager._tools
 
     # 3a. esys_coding_execute empty confirm_plan_hash -> ERR_PLAN_HASH_MISMATCH
@@ -1210,10 +1222,12 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path):
 # 16. Wave 5 Final ~100% E-Sys + ISTA+ Extraction Tests
 # =============================================================================
 
-def test_wave5_final_100pct_features(cfg, tmp_path):
+def test_wave5_final_100pct_features(cfg, tmp_path, request):
     from bmw_ai_bridge.clients.ista_client import list_com_ports
 
-    mcp = create_server(cfg)
+    orch = ExecutionOrchestrator(cfg)
+    request.addfinalizer(orch.close)
+    mcp = create_server(orchestrator=orch)
     tools = mcp._tool_manager._tools
 
     # 1. Native PSdZ FDL XML patcher (Coding 1 & 2/3): factory NCD -> patch_fdl -> diff_ncd confirms exact 1-function change!
@@ -1585,7 +1599,10 @@ def test_redteam_audit_fixes_p0_p1_p2(cfg, tmp_path):
     assert pf_code_rpm.passed is False
 
     # 6. P1-4: Arbiter clear_missing_telemetry + E-Sys server session VIN binding
-    arb = VehicleBusArbiter()
+    arb = VehicleBusArbiter(
+        mutex_name=f"Local\\BmwAiBridge_W6_{tmp_path.name}",
+        state_file=tmp_path / "w6_bus_state.json",
+    )
     arb.record_vehicle_context(vin=vin, voltage_v=13.5, rpm=0.0, target_ip="169.254.1.2")
     arb.record_vehicle_context(vin=vin, voltage_v=13.4, rpm=None, target_ip="169.254.1.2", clear_missing_telemetry=True)
     ctx_after = arb.get_fresh_context(vin=vin)
@@ -2005,6 +2022,8 @@ def test_external_audit_findings_regressions(cfg, tmp_path, monkeypatch):
     # 5. External BMW GUI holding the bus (or unknown detection) blocks live writes inside the orchestrator
     cfg_x = load_config()
     cfg_x.paths.data_dir = cfg.paths.data_dir
+    cfg_x.safety.bus_mutex_name = f"Local\\BmwAiBridge_Ext_{tmp_path.name}"
+    cfg_x.safety.bus_state_file = str(tmp_path / "ext_bus_state.json")
     cfg_x.safety.require_measured_telemetry_for_live_writes = False
     orch = ExecutionOrchestrator(cfg_x)
     try:
@@ -2112,6 +2131,8 @@ def test_second_audit_critical_regressions(cfg, tmp_path, monkeypatch):
     cfg2 = load_config()
     cfg2.paths.data_dir = tmp_path / "audit2_data"
     cfg2.paths.data_dir.mkdir(parents=True, exist_ok=True)
+    cfg2.safety.bus_mutex_name = f"Local\\BmwAiBridge_Aud2_{tmp_path.name}"
+    cfg2.safety.bus_state_file = str(tmp_path / "audit2_bus_state.json")
     cfg2.safety.require_measured_telemetry_for_live_writes = False
     bdir = _create_verified_backup(cfg2, vin)
     fa_file = bdir / "FA.xml"
@@ -2398,6 +2419,8 @@ def test_kdcan_adapter_detection_com_port_and_architecture_decoupling(cfg, tmp_p
     cfg_d = load_config()
     cfg_d.paths.data_dir = tmp_path / "dcan_data"
     cfg_d.paths.data_dir.mkdir(parents=True, exist_ok=True)
+    cfg_d.safety.bus_mutex_name = f"Local\\BmwAiBridge_Dcan_{tmp_path.name}"
+    cfg_d.safety.bus_state_file = str(tmp_path / "dcan_bus_state.json")
     orch = ExecutionOrchestrator(cfg_d)
     try:
         mcp = create_server(orchestrator=orch)
@@ -2709,7 +2732,7 @@ def test_grok_and_chatgpt_combined_hardening_regressions(cfg, tmp_path, monkeypa
 
         # (d) IDR backup_live defaults to dry_run=True and runs through ExecutionOrchestrator (requires voltage/RPM/plan_hash!)
         tal_f = tmp_path / "t_idr.xml"
-        tal_f.write_text("<tal/>", encoding="utf-8")
+        tal_f.write_text('<tal><talLine diagAddress="40"/></tal>', encoding="utf-8")
         idr_bkp_dir = cfg_o.paths.backups_dir / "idr_bkp"
         idr_dry = json.loads(tools["esys_svt_tal_calculate"].fn(
             idr_mode="backup_live", tal_xml_path=str(tal_f), idr_backup_path=str(idr_bkp_dir),
@@ -2732,8 +2755,11 @@ def test_grok_and_chatgpt_combined_hardening_regressions(cfg, tmp_path, monkeypa
 
         # (f) VIN 2027+ model_year disambiguation (modern letter at pos 7 -> 2027, not 1997!)
         kb = IstaKnowledgeBase(cfg_o)
-        dec_2027 = kb.decode_vin_offline("WBXHT3C30V5E48324")
-        assert dec_2027["model_year"] == 2027 and dec_2027["model_year_candidates"] == [1997, 2027]
+        try:
+            dec_2027 = kb.decode_vin_offline("WBXHT3C30V5E48324")
+            assert dec_2027["model_year"] == 2027 and dec_2027["model_year_candidates"] == [1997, 2027]
+        finally:
+            kb.close()
     finally:
         orch.close()
 
@@ -3427,33 +3453,36 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
     assert t_rows[0]["replace_bolt"] is True
 
     kb = IstaKnowledgeBase(cfg)
-    assert kb.search_torques("!!!")["ok"] is False
-    assert kb.search_fluids_and_specs("---")["ok"] is False
+    try:
+        assert kb.search_torques("!!!")["ok"] is False
+        assert kb.search_fluids_and_specs("---")["ok"] is False
 
-    # SVG DOM highlighting skips display="none" Data_Layer, inserts <rect> inside <g transform>, classifies Z7 as control_unit
-    sample_svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
-        '<g id="Data_Layer" display="none"><text x="1" y="1">A258</text></g>'
-        '<g id="Main_Layer" transform="translate(100,50)">'
-        '<text class="cunit" x="" y="20">A258</text>'
-        '<text class="cunit" x="10" y="20">A258</text>'
-        '<text class="cunit" x="40" y="20">Z7</text>'
-        '</g></svg>'
-    )
-    monkeypatch.setattr(kb, "_fetch_raw_document", lambda doc_id, source_db="": (sample_svg, "test_db"))
-    svg_res = kb.inspect_svg_diagram("SSP_TEST", highlight_ids="A258", export_highlighted=True)
-    assert svg_res["ok"] is True and svg_res["matched_highlights"] == ["A258"]
-    assert "Z7" in svg_res["control_units"] and "Z7" not in svg_res["splices"]
-    hl_text = Path(svg_res["highlighted_svg_path"]).read_text(encoding="utf-8")
-    assert 'transform="translate(100,50)"' in hl_text and 'bmw-ai-hl-box' in hl_text
+        # SVG DOM highlighting skips display="none" Data_Layer, inserts <rect> inside <g transform>, classifies Z7 as control_unit
+        sample_svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+            '<g id="Data_Layer" display="none"><text x="1" y="1">A258</text></g>'
+            '<g id="Main_Layer" transform="translate(100,50)">'
+            '<text class="cunit" x="" y="20">A258</text>'
+            '<text class="cunit" x="10" y="20">A258</text>'
+            '<text class="cunit" x="40" y="20">Z7</text>'
+            '</g></svg>'
+        )
+        monkeypatch.setattr(kb, "_fetch_raw_document", lambda doc_id, source_db="": (sample_svg, "test_db"))
+        svg_res = kb.inspect_svg_diagram("SSP_TEST", highlight_ids="A258", export_highlighted=True)
+        assert svg_res["ok"] is True and svg_res["matched_highlights"] == ["A258"]
+        assert "Z7" in svg_res["control_units"] and "Z7" not in svg_res["splices"]
+        hl_text = Path(svg_res["highlighted_svg_path"]).read_text(encoding="utf-8")
+        assert 'transform="translate(100,50)"' in hl_text and 'bmw-ai-hl-box' in hl_text
 
-    # VIN decoder: US C->3 fallback, pre-1997 V+digit, non-BMW WMI
-    v_nonbmw = kb.decode_vin_offline("1HGCM82633A004352")
-    assert v_nonbmw["manufacturer"] == "Unknown / Non-BMW WMI"
-    v_1997 = kb.decode_vin_offline("WBABF3329VEA12345")
-    assert v_1997["model_year"] == 1997
-    v_c3 = kb.decode_vin_offline("WBXJG9C00L5E12345")
-    assert v_c3["type_code_info"] is not None and v_c3["type_code_info"]["chassis"] == "F48 LCI"
+        # VIN decoder: US C->3 fallback, pre-1997 V+digit, non-BMW WMI
+        v_nonbmw = kb.decode_vin_offline("1HGCM82633A004352")
+        assert v_nonbmw["manufacturer"] == "Unknown / Non-BMW WMI"
+        v_1997 = kb.decode_vin_offline("WBABF3329VEA12345")
+        assert v_1997["model_year"] == 1997
+        v_c3 = kb.decode_vin_offline("WBXJG9C00L5E12345")
+        assert v_c3["type_code_info"] is not None and v_c3["type_code_info"]["chassis"] == "F48 LCI"
+    finally:
+        kb.close()
 
     # 6. Server, Presets & EsysClient regressions
     svt_modern = tmp_path / "svt_modern.xml"
@@ -3524,6 +3553,8 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
     cfg_s = load_config()
     cfg_s.paths.data_dir = tmp_path / "srv_tools"
     cfg_s.paths.data_dir.mkdir(parents=True, exist_ok=True)
+    cfg_s.safety.bus_mutex_name = f"Local\\BmwAiBridge_SrvT_{tmp_path.name}"
+    cfg_s.safety.bus_state_file = str(tmp_path / "srv_tools_bus_state.json")
     cfg_s.safety.require_measured_telemetry_for_live_writes = True
     orch_s = ExecutionOrchestrator(cfg_s)
     try:
@@ -3645,10 +3676,13 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
         # 1. US 1997-2000 VIN with letter at pos 7 (WBAAM3C19XEA12345, len=17, v[6]='C', v[9]='X') stays 1999 (NOT 2029),
         #    while modern F48 VIN with 'V' (WBXHT3C30V5E48324) still promotes to 2027.
         kb_s = IstaKnowledgeBase(cfg_s)
-        dec_e46 = kb_s.decode_vin_offline("WBAAM3C19XEA12345")
-        assert dec_e46["ok"] is True and dec_e46["model_year"] == 1999 and dec_e46["model_year_candidates"] == [1999, 2029], dec_e46
-        dec_f48_v = kb_s.decode_vin_offline("WBXHT3C30V5E48324")
-        assert dec_f48_v["model_year"] == 2027 and dec_f48_v["model_year_candidates"] == [1997, 2027], dec_f48_v
+        try:
+            dec_e46 = kb_s.decode_vin_offline("WBAAM3C19XEA12345")
+            assert dec_e46["ok"] is True and dec_e46["model_year"] == 1999 and dec_e46["model_year_candidates"] == [1999, 2029], dec_e46
+            dec_f48_v = kb_s.decode_vin_offline("WBXHT3C30V5E48324")
+            assert dec_f48_v["model_year"] == 2027 and dec_f48_v["model_year_candidates"] == [1997, 2027], dec_f48_v
+        finally:
+            kb_s.close()
 
         # 2. rollback_plan MUST use SHA-256-verified manifest paths, ignoring unverified rogue FA.xml / SVT_ist.xml on disk!
         alt_bdir = tmp_path / "bkp_alt_names"
@@ -4048,7 +4082,7 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
         orch_s.close()
 
 
-def test_esys_xml_cheatsheets_parser_and_live_trimmed_cafd_patch(cfg, tmp_path):
+def test_esys_xml_cheatsheets_parser_and_live_trimmed_cafd_patch(cfg, tmp_path, request):
     """End-to-end test for standard E-Sys XML cheat sheets: parser, CAFD-mismatch interlock, and real Java PSdZ trimmed CAFD patching by (did_hex, start, end, mask)."""
     from bmw_ai_bridge.cheatsheets import (
         CheatsheetCatalog,
@@ -4069,7 +4103,9 @@ def test_esys_xml_cheatsheets_parser_and_live_trimmed_cafd_patch(cfg, tmp_path):
     assert parse_function_value("fade", byte_len=1) == ("", "fade")  # 4-char word != 1-byte hex
 
     # 2. Spin up server with real Java PSdZ worker and inspect a real writable function in trimmed cafd_000017be.caf.085_010_028
-    mcp = create_server(cfg)
+    orch_cs = ExecutionOrchestrator(cfg)
+    request.addfinalizer(orch_cs.close)
+    mcp = create_server(orchestrator=orch_cs)
     tools = mcp._tool_manager._tools
     real_caf = "cafd_000017be.caf.085_010_028"
 
@@ -7149,9 +7185,9 @@ def test_wave16_structural_invariants_across_all_tools(cfg, tmp_path, monkeypatc
         monkeypatch.setattr(orch.esys_cli, "_run_batch_inner", _trip_esys)
 
         mutating_overrides: dict[str, dict[str, object]] = {
-            "esys_read_vcm": {"vcm_type": "WRITE_MASTER_FA", "write_file_path": str(tmp_path / "missing_fa.xml")},
+            "esys_read_vcm": {"vcm_target": "WRITE_MASTER_FA", "write_file_path": str(tmp_path / "missing_fa.xml")},
             "esys_fa_edit": {"fa_xml_path": str(tmp_path / "missing_fa.xml"), "write_to_vcm": True},
-            "esys_svt_tal_calculate": {"action": "idr_restore_live", "tal_xml_path": str(tmp_path / "missing.tal")},
+            "esys_svt_tal_calculate": {"idr_mode": "restore_live", "tal_xml_path": str(tmp_path / "missing.tal")},
             "esys_fsc_swt": {"action": "update", "ecu_diag_hex": "0x63", "base_variant": "HU_NBT2", "application_number": "0x0143"},
             "esys_ecu_advanced": {"batch_command": "setSecOCCounter", "extra_args": ["-diagaddress", "0x50", "-value", "0x01"]},
             "esys_secure_diagnostics": {"action": "lifecycle", "operation": "set_secoc_counter", "extra_args": ["-diagaddress", "0x50"]},
@@ -7179,6 +7215,9 @@ def test_wave16_structural_invariants_across_all_tools(cfg, tmp_path, monkeypatc
                     raw_out = tdef.fn(**call_kw)
                     parsed = json.loads(raw_out)
                     assert parsed.get("ok") is False, f"Mutating tool {tname} returned ok=True without valid plan_hash: {parsed}"
+                    assert parsed.get("error_code") != "ERR_INTERNAL", (
+                        f"Mutating tool {tname} crashed with ERR_INTERNAL during sweep (bad kwarg?): {parsed}"
+                    )
         assert swept_mutating >= 10, f"Expected >= 10 guarded mutating tools, swept {swept_mutating}"
         assert live_writes["count"] == 0, f"Mutating tool sweep leaked {live_writes['count']} live writes!"
 
@@ -8996,36 +9035,39 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
     cfg_kb.paths.ista_sqlitedbs = kb_db_dir
     cfg_kb.vehicle.default_language = "ENGB"
     kb_720 = IstaKnowledgeBase(cfg_kb)
-    tq_720 = kb_720.search_torques("Drain plug", model_filter="F48", limit=5)
-    assert tq_720["ok"] is True and tq_720["count"] == 0 and tq_720.get("excluded_other_models_count", 0) >= 1, tq_720
+    try:
+        tq_720 = kb_720.search_torques("Drain plug", model_filter="F48", limit=5)
+        assert tq_720["ok"] is True and tq_720["count"] == 0 and tq_720.get("excluded_other_models_count", 0) >= 1, tq_720
 
-    # #741-#745: Pinout table per-table headings, section exclusion vs row match, PINROW2 variant isolation, XML comments, prefixed PLUGROW
-    from bmw_ai_bridge.clients.ista_kb import parse_pinout_table
+        # #741-#745: Pinout table per-table headings, section exclusion vs row match, PINROW2 variant isolation, XML comments, prefixed PLUGROW
+        from bmw_ai_bridge.clients.ista_kb import parse_pinout_table
 
-    pin_xml_741 = (
-        "<PIB>"
-        "<!-- <PINS><HEADING>A99*1B</HEADING><PINROW1><PINPIN>99</PINPIN><PINDESCRIPTION>Commented</PINDESCRIPTION></PINROW1></PINS> -->"
-        "<PINS>"
-        "<PINTABLE><HEADING>A258*1B</HEADING><PINROW1 VALIDITY='F48'><PINPIN>1</PINPIN><PINDESCRIPTION>KL30</PINDESCRIPTION></PINROW1>"
-        "<PINROW2 VALIDITY='F25'><PINMEASURINGHINTS>F25 ONLY HINT</PINMEASURINGHINTS></PINROW2></PINTABLE>"
-        "<PINTABLE><HEADING>A258*2B</HEADING><PINROW1><PINPIN>2</PINPIN><PINDESCRIPTION>GND</PINDESCRIPTION></PINROW1></PINTABLE>"
-        "</PINS>"
-        "<ns:PLUGTABLE><ns:PLUGROW><ns:PLUGNUMBER>X10*1B</ns:PLUGNUMBER></ns:PLUGROW></ns:PLUGTABLE>"
-        "<PINTABLE><PINROW1><PINPIN>5</PINPIN><PINDESCRIPTION>LIN</PINDESCRIPTION></PINROW1></PINTABLE>"
-        "</PIB>"
-    )
-    pins_741 = parse_pinout_table(pin_xml_741)
-    assert not any(p.get("connector") == "A99*1B" for p in pins_741), pins_741
-    p1 = next(p for p in pins_741 if p["pin"] == "1")
-    p2 = next(p for p in pins_741 if p["pin"] == "2")
-    p5 = next(p for p in pins_741 if p["pin"] == "5")
-    assert p1["connector"] == "A258*1B" and "F25 ONLY HINT" not in p1["description"], p1
-    assert p2["connector"] == "A258*2B", p2
-    assert p5["connector"] == "X10*1B", p5
+        pin_xml_741 = (
+            "<PIB>"
+            "<!-- <PINS><HEADING>A99*1B</HEADING><PINROW1><PINPIN>99</PINPIN><PINDESCRIPTION>Commented</PINDESCRIPTION></PINROW1></PINS> -->"
+            "<PINS>"
+            "<PINTABLE><HEADING>A258*1B</HEADING><PINROW1 VALIDITY='F48'><PINPIN>1</PINPIN><PINDESCRIPTION>KL30</PINDESCRIPTION></PINROW1>"
+            "<PINROW2 VALIDITY='F25'><PINMEASURINGHINTS>F25 ONLY HINT</PINMEASURINGHINTS></PINROW2></PINTABLE>"
+            "<PINTABLE><HEADING>A258*2B</HEADING><PINROW1><PINPIN>2</PINPIN><PINDESCRIPTION>GND</PINDESCRIPTION></PINROW1></PINTABLE>"
+            "</PINS>"
+            "<ns:PLUGTABLE><ns:PLUGROW><ns:PLUGNUMBER>X10*1B</ns:PLUGNUMBER></ns:PLUGROW></ns:PLUGTABLE>"
+            "<PINTABLE><PINROW1><PINPIN>5</PINPIN><PINDESCRIPTION>LIN</PINDESCRIPTION></PINROW1></PINTABLE>"
+            "</PIB>"
+        )
+        pins_741 = parse_pinout_table(pin_xml_741)
+        assert not any(p.get("connector") == "A99*1B" for p in pins_741), pins_741
+        p1 = next(p for p in pins_741 if p["pin"] == "1")
+        p2 = next(p for p in pins_741 if p["pin"] == "2")
+        p5 = next(p for p in pins_741 if p["pin"] == "5")
+        assert p1["connector"] == "A258*1B" and "F25 ONLY HINT" not in p1["description"], p1
+        assert p2["connector"] == "A258*2B", p2
+        assert p5["connector"] == "X10*1B", p5
 
-    # #742: Section exclusion overrides row-level F48 in lookup_component
-    comp_742 = kb_720.lookup_component("A258*9B", model_filter="F48")
-    assert comp_742.get("exact_connector_found") is False and comp_742.get("parsed_pinout") == [], comp_742
+        # #742: Section exclusion overrides row-level F48 in lookup_component
+        comp_742 = kb_720.lookup_component("A258*9B", model_filter="F48")
+        assert comp_742.get("exact_connector_found") is False and comp_742.get("parsed_pinout") == [], comp_742
+    finally:
+        kb_720.close()
 
     # 11. P2 file_io reserved device names & 10-byte padded short VIN normalization
     with pytest.raises(ValueError):
@@ -9357,14 +9399,19 @@ def test_wave27_6_agent_core_audit_regressions(tmp_path: Path, monkeypatch) -> N
 
     cfg = load_config()
     kb = IstaKnowledgeBase(cfg)
-    dec_us = kb.decode_vin_offline("5UXCR6C05M9E12345")
-    assert (dec_us.get("type_code_info") or {}).get("matched_type_code") == "CR63" or dec_us.get("type_code_info") is not None
-    dec_my27 = kb.decode_vin_offline("3MW5R1C05V8B12345")
-    assert dec_my27["model_year"] == 2027, dec_my27
+    try:
+        dec_us = kb.decode_vin_offline("5UXCR6C05M9E12345")
+        assert (dec_us.get("type_code_info") or {}).get("matched_type_code") == "CR63", dec_us
+        dec_my27 = kb.decode_vin_offline("3MW5R1C05V8B12345")
+        assert dec_my27["model_year"] == 2027, dec_my27
+    finally:
+        kb.close()
 
     # 10. Dry-run 60s telemetry window preserves speed & gear consistently at 25s age
     cfg_t = load_config()
     cfg_t.paths.data_dir = tmp_path / "data"
+    cfg_t.safety.bus_mutex_name = f"Local\\BmwAiBridge_W27Dry_{tmp_path.name}"
+    cfg_t.safety.bus_state_file = str(tmp_path / "w27_dry_bus_state.json")
     orch = ExecutionOrchestrator(cfg=cfg_t)
     try:
         vin = "WBXHT3C30G5E48324"
@@ -9782,7 +9829,10 @@ def test_wave29_6_agent_adversarial_audit_regressions(cfg, tmp_path, monkeypatch
     }) is False
 
     # 3. Arbiter clears stale target_ip on interface-family switch on same VIN
-    arb = VehicleBusArbiter(state_file=tmp_path / "bus_w29.json")
+    arb = VehicleBusArbiter(
+        mutex_name=f"Local\\BmwAiBridge_W29_{tmp_path.name}",
+        state_file=tmp_path / "bus_w29.json",
+    )
     vin = "WBAHT910305E12345"
     arb.record_vehicle_context(vin=vin, interface="ENET", target_ip="169.254.1.1")
     assert arb.get_fresh_context(vin=vin)["target_ip"] == "169.254.1.1"
@@ -9888,7 +9938,7 @@ def test_wave29_6_agent_adversarial_audit_regressions(cfg, tmp_path, monkeypatch
 
     # 13. ista_kb: cross-DB tombstone order, _decode_xml_bytes strict fallback, whitespace bytes fallback
     assert "°" in _decode_xml_bytes(b'<?xml version="1.0" encoding="UTF-8"?><x>25\xb0C</x>')
-    assert _decode_xml_payload(b"   \t\n", b"<ok/>") == "" or True
+    assert _decode_xml_payload(b"   \t\n", b"<ok/>") == ""
     import zlib as _zlib
     assert _decode_xml_payload(b"   ", _zlib.compress(b"<doc>compressed</doc>")) == "<doc>compressed</doc>"
 
@@ -10103,6 +10153,112 @@ def test_ui_live_road_test_enet_autodiscovery_speed_boost_and_ro_timeout(cfg, tm
     assert r3.status_code == 200 and r3.json()["ok"] is False
     assert r3.json().get("bus_latched_unresolved") is not True
     assert not (arb.status().get("unresolved_operation") or {}).get("active")
+
+
+def test_wave32_10subagent_audit_regressions(cfg, tmp_path):
+    """Regressions for the 10-subagent full-repo audit (P0 C# WorkerSafetyGuard + P1 Python/UI/OCM fixes)."""
+    from bmw_ai_bridge.cafd_norm import norm_mask_bin, normalize_did
+    from bmw_ai_bridge.diagnostics import compute_scan_completeness, is_unresolved_response
+    from bmw_ai_bridge.opencafdmap import OpenCafdMapStore
+    from bmw_ai_bridge.safety import validate_fa_svt_vin_binding
+    from bmw_ai_bridge.ui_events import McpUiEventBus, check_ai_priority_shield
+
+    vin = "WBXHT3C30G5E48324"
+
+    # 1. SafetyGate: non-ASCII confirm_plan_hash does not raise TypeError; unknown risk fails closed; int 0 ECU preserved; 17+7 VIN collapses
+    gate = SafetyGate(cfg)
+    payload = {"op": "w32_hmac", "vin": vin}
+    ph = gate.register_plan(payload)
+    ok_non_ascii_reg, _exp_r, reason_r = gate.verify_plan_hash(payload, "żółć" * 4)
+    assert ok_non_ascii_reg is False and "not previewed" in reason_r.lower(), reason_r
+    ok_non_ascii, _exp, reason = gate.verify_plan_hash(payload, "żółć" * 4, require_registered=False)
+    assert ok_non_ascii is False and "does not match" in reason.lower(), reason
+    assert gate.verify_plan_hash(payload, ph, consume=True)[0] is True
+
+    pf_bad_risk = gate.evaluate_preflight(risk="bogus_tier", vin=vin, voltage_v=13.5, rpm=0.0, register_plan=False)  # type: ignore[arg-type]
+    assert pf_bad_risk.passed is False and any("invalid risk tier" in b.lower() for b in pf_bad_risk.blockers), pf_bad_risk
+
+    import copy as _copy
+    cfg_zero = _copy.deepcopy(cfg)
+    cfg_zero.safety.protect_dme_addresses_hex = ["00"]
+    cfg_zero.safety.require_golden_backup = False
+    cfg_zero.safety.require_measured_telemetry_for_live_writes = False
+    gate_zero = SafetyGate(cfg_zero)
+    pf_zero_ecu = gate_zero.evaluate_preflight(
+        risk="coding", vin=vin, voltage_v=13.5, rpm=0.0, target_ecus_hex=[0], register_plan=False  # type: ignore[list-item]
+    )
+    assert pf_zero_ecu.passed is False and any(c.get("name") == "dme_protection" and "0x00" in (c.get("matched_ecus") or []) for c in pf_zero_ecu.checks), pf_zero_ecu
+
+    fa_v = _sample_f48_fa_xml(tmp_path / "fa_17_7.xml", vin=vin)
+    svt_v = tmp_path / "svt_17_7.xml"
+    svt_v.write_text(f"<svt><ecu><vin>{vin}</vin></ecu><ecu><vin>{vin[-7:]}</vin></ecu></svt>", encoding="utf-8")
+    resolved_vin, v_err = validate_fa_svt_vin_binding(str(fa_v), [str(svt_v)], vin)
+    assert v_err is None and resolved_vin == vin
+
+    # 2. diagnostics: clean RO timeout (process_left_running=False) is NOT unresolved; completeness denominator never > 100%
+    assert is_unresolved_response({"ok": False, "error_code": "ERR_WORKER_TIMEOUT", "process_left_running": False}) is False
+    assert is_unresolved_response({"ok": False, "error_code": "ERR_WORKER_TIMEOUT", "process_left_running": True}) is True
+    assert is_unresolved_response({"ok": False, "bus_latched_unresolved": True}) is True
+    comp = compute_scan_completeness(probed=10, responding=2, dtc_reads_ok=1, dtc_reads_failed=3, dtc_failed_ecus=["dme", "kombi", "dsc"])
+    assert any("3/4 ECU(s)" in w for w in comp["warnings"]), comp
+
+    # 3. cafd_norm: normalize_did handles int 0 and rejects bool; parse_bitmask/norm_mask_bin reject '0b' and keep hex '1B'
+    from bmw_ai_bridge.cafd_norm import parse_bitmask
+    assert normalize_did(0) == "0000" and normalize_did(0, with_prefix=True) == "0x0000"
+    assert normalize_did(True) == ""
+    assert parse_bitmask("0b") == ("", None)
+    assert parse_bitmask("1B") == ("", None)
+    assert parse_bitmask("0x1B") == ("00011011", 27)
+    assert norm_mask_bin("0b", "0x0B") == "00001011b"
+
+    # 4. OpenCAFDMap: unverified parent function propagates verified=False to child option rows
+    ocm_dir = tmp_path / "ocm_w32"
+    (ocm_dir / "names").mkdir(parents=True, exist_ok=True)
+    (ocm_dir / "names" / "000017BE.tsv").write_text(
+        "000017BE\t3000\t1\t1\t00000001\t\tFES_MDRIVE\tunverified\n"
+        "000017BE\t3000\t1\t1\t00000001\t01\tmdrive_aktiv\tverified\n",
+        encoding="utf-8",
+    )
+    ocm = OpenCafdMapStore(ocm_dir)
+    tbl = ocm.get_table("000017BE")
+    assert tbl is not None
+    opt_hit = tbl.resolve_value("3000", "", 1, 1, "00000001b", "01")
+    assert opt_hit is not None and opt_hit.name == "mdrive_aktiv" and opt_hit.verified is False, opt_hit
+
+    # 5. ui_events: read_live_state surfaces corrupt JSON via state_read_error and check_ai_priority_shield fails closed
+    ui_audit = tmp_path / "ui_w32"
+    ui_audit.mkdir(parents=True, exist_ok=True)
+    (ui_audit / "ai_live_state.json").write_text("{corrupt_json", encoding="utf-8")
+    bus = McpUiEventBus(ui_audit)
+    st_bad = bus.read_live_state()
+    assert st_bad.get("state_read_error"), st_bad
+    arb_w32 = VehicleBusArbiter(
+        mutex_name=f"Local\\BmwAiBridge_W32_{tmp_path.name}",
+        state_file=tmp_path / "bus_w32.json",
+    )
+    sh_bad = check_ai_priority_shield(cfg, arb_w32, bus, live_state=st_bad)
+    assert sh_bad["live_polling_allowed"] is False and sh_bad["shield_state"] == "UNRESOLVED_LATCH", sh_bad
+
+    # 6. C# WorkerSafetyGuard P0 fixes: ActionParameters, sibling keys, PreActions & nested ActionName all blocked in live compiled worker!
+    if cfg.workers.ista_dotnet_exe.is_file():
+        ta_p0_action_params = tmp_path / "ta_p0_action_params.json"
+        ta_p0_action_params.write_text(json.dumps({
+            "GlobalActions": [{"Name": "ConfigurationChangeAction", "ActionParameters": {"BMW.Rheingold.Programming.Enabled": "true"}}],
+            "VehiclesActions": [{"Actions": [{"Name": "VehicleIdentificationAndTestAction", "ActionParameters": {}}]}],
+        }), encoding="utf-8")
+        ta_p0_preactions = tmp_path / "ta_p0_preactions.json"
+        ta_p0_preactions.write_text(json.dumps({
+            "GlobalActions": [{"Name": "ConfigurationChangeAction", "ActionParameters": {}}],
+            "VehiclesActions": [{"PreActions": [{"Name": "ExecuteMeasurePlanAction"}], "Actions": [{"Name": "VehicleIdentificationAndTestAction"}]}],
+        }), encoding="utf-8")
+        cli = IstaDotNetClient(cfg)
+        try:
+            for p_ta in (ta_p0_action_params, ta_p0_preactions):
+                r_blk = cli.call("ista_test_automation", {"config_json_path": str(p_ta), "dry_run": False})
+                assert r_blk["ok"] is False and r_blk.get("blocked_by_worker_guard") is True, (p_ta.name, r_blk)
+        finally:
+            cli.close()
+
 
 
 

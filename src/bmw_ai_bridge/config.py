@@ -216,6 +216,9 @@ class SafetyConfig:
         self.bus_mutex_name = self.bus_mutex_name.strip()
         if not isinstance(self.bus_state_file, str):
             raise ValueError(f"safety.bus_state_file must be a string, got {self.bus_state_file!r}")
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.bus_state_file):
+            raise ValueError(f"safety.bus_state_file contains illegal control characters: {self.bus_state_file!r}")
+        self.bus_state_file = self.bus_state_file.strip()
 
         if self.protect_dme_addresses_hex is not None and not isinstance(self.protect_dme_addresses_hex, (list, tuple, set)):
             raise ValueError("safety.protect_dme_addresses_hex must be a list of hex ECU addresses")
@@ -263,18 +266,23 @@ class SafetyConfig:
                 raise ValueError(f"Invalid hex ECU address {raw!r} in {fname} (expected 0x00..0xFF)")
             return f"{int(tok, 16):02x}"
 
+        primary = _norm_dme_hex(self.protect_dme_address_hex, "safety.protect_dme_address_hex")
+        raw_list = list(self.protect_dme_addresses_hex) if self.protect_dme_addresses_hex else []
+        validated_list: list[str] = []
+        for raw in raw_list:
+            tok = _norm_dme_hex(raw, "safety.protect_dme_addresses_hex")
+            if tok and tok not in validated_list:
+                validated_list.append(tok)
+
         if not self.protect_dme:
             self.protect_dme_addresses_hex = []
             self.protect_dme_address_hex = ""
             return
 
-        primary = _norm_dme_hex(self.protect_dme_address_hex, "safety.protect_dme_address_hex")
-        raw_list = list(self.protect_dme_addresses_hex) if self.protect_dme_addresses_hex else []
-        if not raw_list:
-            raw_list = [primary, "13"] if primary else ["12", "13"]
+        if not validated_list:
+            validated_list = [primary, "13"] if primary else ["12", "13"]
         seen: list[str] = []
-        for raw in ([primary] if primary else []) + raw_list:
-            tok = _norm_dme_hex(raw, "safety.protect_dme_addresses_hex")
+        for tok in ([primary] if primary else []) + validated_list:
             if tok and tok not in seen:
                 seen.append(tok)
         self.protect_dme_addresses_hex = seen or ["12", "13"]
@@ -319,9 +327,17 @@ class BridgeConfig:
 
 
 def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> BridgeConfig:
-    explicit = path or os.environ.get("BMW_AI_BRIDGE_CONFIG")
-    if explicit:
+    if path is not None:
+        if isinstance(path, str) and not path.strip():
+            raise ValueError("Explicit config path must not be empty or whitespace.")
+        explicit: Path | str | None = str(path).strip() if isinstance(path, str) else path
+    else:
+        env_cfg = os.environ.get("BMW_AI_BRIDGE_CONFIG")
+        explicit = env_cfg.strip() if isinstance(env_cfg, str) and env_cfg.strip() else None
+    if explicit is not None:
         cfg_path = Path(explicit).resolve()
+        if cfg_path.is_dir():
+            raise ValueError(f"Config path '{cfg_path}' is a directory, not a TOML file.")
         cfg_base = cfg_path.parent
         raw = tomllib.loads(cfg_path.read_text(encoding="utf-8-sig"))
     elif DEFAULT_CONFIG_PATH.is_file():
@@ -382,7 +398,14 @@ def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> 
     def _resolve_cfg_path(raw_val: Any) -> Path:
         if not isinstance(raw_val, str) or not raw_val.strip():
             raise ValueError(f"Config path value must be a non-empty string, got {raw_val!r}")
-        cand = Path(raw_val.strip())
+        if any(ord(c) < 32 or ord(c) == 127 for c in raw_val):
+            raise ValueError(f"Config path contains illegal control characters: {raw_val!r}")
+        s_val = raw_val.strip()
+        if re.match(r"^[A-Za-z]:(?![\\/])", s_val):
+            raise ValueError(f"Drive-relative config path is not allowed: {raw_val!r}")
+        if os.name != "nt" and re.match(r"^[A-Za-z]:[\\/]", s_val):
+            return Path(s_val)
+        cand = Path(s_val)
         return cand if cand.is_absolute() else (cfg_base / cand).resolve()
 
     p = _require_table("paths", required=True)
@@ -414,8 +437,9 @@ def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> 
         raise ValueError(f"Unknown key(s) in [workers] of '{cfg_path}': {unknown_w}")
     v = _require_table("vehicle")
     s = _require_table("safety")
-    if isinstance(s.get("bus_state_file"), str) and s["bus_state_file"].strip():
-        s["bus_state_file"] = str(_resolve_cfg_path(s["bus_state_file"]))
+    if isinstance(s.get("bus_state_file"), str):
+        bsf = s["bus_state_file"].strip()
+        s["bus_state_file"] = str(_resolve_cfg_path(bsf)) if bsf else ""
     ps = _require_table("psdz")
     ui_tbl = _require_table("ui")
     env_heap = os.environ.get("BMW_AI_BRIDGE_JAVA_HEAP_MB")

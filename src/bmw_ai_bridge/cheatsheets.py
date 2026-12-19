@@ -805,12 +805,12 @@ class CheatsheetCatalog:
                             step_chars = unit_bytes_s * 2
                             for u_i in range(0, len(cleaned_hex), step_chars):
                                 uv = int(cleaned_hex[u_i : u_i + step_chars], 16)
-                                if ((uv << shift) & ~mask_int) != 0 and (uv & ~mask_int) != 0:
+                                if ((uv << shift) & ~mask_int) != 0:
                                     raise ValueError(f"Patch #{idx}: unit #{u_i // step_chars} (0x{uv:X}) in value_hex '{val_hex_raw}' sets bit(s) outside mask {mask_bin}b.")
                         else:
                             shift = (mask_int & -mask_int).bit_length() - 1
                             iv = int(cleaned_hex, 16)
-                            if ((iv << shift) & ~mask_int) != 0 and (iv & ~mask_int) != 0:
+                            if ((iv << shift) & ~mask_int) != 0:
                                 raise ValueError(f"Patch #{idx}: value_hex 0x{cleaned_hex.upper()} sets bit(s) outside mask {mask_bin}b.")
                 # Format multi-byte hex as comma-separated byte pairs ("00, 01") per E-Sys XML convention
                 byte_pairs = [cleaned_hex[i : i + 2].upper() for i in range(0, len(cleaned_hex), 2)]
@@ -832,7 +832,8 @@ class CheatsheetCatalog:
             if mask_bin:
                 fn_attrs["mask"] = f"{mask_bin}b"
             if is_word_patch:
-                fn_attrs["memory_layout"] = "ML_WORD"
+                raw_ml = str(raw_p.get("memory_layout") or "").strip().upper()
+                fn_attrs["memory_layout"] = raw_ml if _is_word_memory_layout(raw_ml) else "ML_WORD"
             if is_explicit_opt:
                 fn_attrs["value_kind"] = "option"
             norm_patches.append((group_id, is_c23_non_hex, fn_attrs, text_val))
@@ -1439,7 +1440,15 @@ def validate_and_enrich_patches_with_caf(
             p["start"] = m_start
             p["end"] = m_end
         if is_word_layout:
-            p["memory_layout"] = "ML_WORD"
+            orig_ml = next(
+                (
+                    str(cand).strip().upper()
+                    for cand in (dg.get("memory_layout"), mfn.get("memory_layout"), p.get("memory_layout"))
+                    if _is_word_memory_layout(cand)
+                ),
+                "ML_WORD",
+            )
+            p["memory_layout"] = orig_ml
         if f_mask_bin:
             p["mask"] = f"{f_mask_bin}b"
         m_name = str(mfn.get("name") or "").strip()
@@ -1469,14 +1478,18 @@ def merge_cheatsheet_entries(
         return f"opt:{p.option_name.strip().lower()}"
 
     def _patches_overlap(a: CheatsheetPatch, b: CheatsheetPatch) -> bool:
-        if (a.did_hex or "").upper() != (b.did_hex or "").upper():
+        a_did = (a.did_hex or "").upper()
+        b_did = (b.did_hex or "").upper()
+        if a_did != b_did:
+            if (not a_did or not b_did) and a.function_name and b.function_name:
+                return a.function_name.strip().lower() == b.function_name.strip().lower()
             return False
         if a.start is not None and b.start is not None:
             a_end = a.end if a.end is not None else a.start
             b_end = b.end if b.end is not None else b.start
             if a.start > b_end or b.start > a_end:
                 return False
-            # Same single byte with disjoint bitmasks -> no conflict!
+            # Same single unit with disjoint bitmasks -> no conflict!
             if a.start == a_end == b.start == b_end and a.mask_int is not None and b.mask_int is not None:
                 return (a.mask_int & b.mask_int) != 0
             return True
@@ -1488,11 +1501,11 @@ def merge_cheatsheet_entries(
         if p.mask_int is not None:
             return p.mask_int
         if p.start is not None and (p.end is None or p.end == p.start):
-            return 0xFF
+            return 0xFFFF if _is_word_memory_layout(p.memory_layout) else 0xFF
         return None
 
     def _masked_bits_agree(a: CheatsheetPatch, b: CheatsheetPatch) -> bool:
-        """Returns True if two single-byte overlapping masked patches agree on all shared mask bits."""
+        """Returns True if two single-unit overlapping masked patches agree on all shared mask bits."""
         ma = _eff_single_byte_mask(a)
         mb = _eff_single_byte_mask(b)
         if (
@@ -1518,6 +1531,8 @@ def merge_cheatsheet_entries(
             return False
         lsb_a = (ma & -ma).bit_length() - 1
         lsb_b = (mb & -mb).bit_length() - 1
+        if ((va_raw << lsb_a) & ~ma) != 0 or ((vb_raw << lsb_b) & ~mb) != 0:
+            return False
         bits_a = (va_raw << lsb_a) & ma
         bits_b = (vb_raw << lsb_b) & mb
         return (bits_a & shared) == (bits_b & shared)

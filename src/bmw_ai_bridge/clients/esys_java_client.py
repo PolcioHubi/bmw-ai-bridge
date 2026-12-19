@@ -229,18 +229,33 @@ class EsysJavaWorkerClient(BusGuardMixin):
                 cwd=str(self.cfg.paths.esys_home / "lib" / "environment"),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            self._proc = proc
+            q: queue.Queue[str | None] = queue.Queue()
+            det_ev = threading.Event()
+            t = threading.Thread(target=self._stdout_pump, args=(proc.stdout, q, det_ev), daemon=True, name="esys-java-stdout")
+            self._stdout_q = q
+            self._reader_thread = t
+            self._detach_ev = det_ev
+            t.start()
         except Exception:
             self._cleanup_handles(kill_if_alive=True)
             raise
-        q: queue.Queue[str | None] = queue.Queue()
-        det_ev = threading.Event()
-        t = threading.Thread(target=self._stdout_pump, args=(proc.stdout, q, det_ev), daemon=True, name="esys-java-stdout")
-        t.start()
-        self._proc = proc
-        self._stdout_q = q
-        self._reader_thread = t
-        self._detach_ev = det_ev
         return proc, q
+
+    @staticmethod
+    def _infer_mutating(cmd: str, params: dict[str, Any] | None, explicit_mutating: bool) -> bool:
+        if explicit_mutating:
+            return True
+        p = params or {}
+        if cmd == "live_secure_diagnostics":
+            # EsysPsdzWorker defaults perform_auth_service29 to true when omitted; only pure status without auth/unlock is RO.
+            if bool(p.get("unlock_gateway")):
+                return True
+            if p.get("perform_auth_service29") is not False:
+                return True
+        if cmd == "idr_tal" and str(p.get("mode") or "").strip().lower() == "restore_live":
+            return True
+        return False
 
     def call(
         self,
@@ -250,7 +265,8 @@ class EsysJavaWorkerClient(BusGuardMixin):
         timeout_s: float = 120.0,
         mutating: bool = False,
     ) -> dict[str, Any]:
-        is_live_cmd = mutating or cmd.startswith("live_") or (
+        eff_mutating = self._infer_mutating(cmd, params, mutating)
+        is_live_cmd = eff_mutating or cmd.startswith("live_") or (
             cmd == "idr_tal" and str((params or {}).get("mode", "")).strip().lower().endswith("_live")
         )
         with self._lock:
@@ -260,7 +276,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                 cmd,
                 params,
                 timeout_s=timeout_s,
-                mutating=mutating,
+                mutating=eff_mutating,
             )
             if is_live_cmd and isinstance(res, dict) and self._is_unresolved_result(res):
                 if self._on_unresolved_hook is not None:
@@ -276,6 +292,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
         mutating: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
+            mutating = self._infer_mutating(cmd, params, mutating)
             is_live_cmd = mutating or cmd.startswith("live_") or (
                 cmd == "idr_tal" and str((params or {}).get("mode", "")).strip().lower().endswith("_live")
             )
@@ -319,9 +336,41 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                     pass
                 # Construct with `cmd` and `_req_id` last so params cannot overwrite them
                 payload = {**norm_params, "cmd": cmd, "_req_id": req_id}
+                line_out = json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
+                write_err: list[BaseException] = []
+
+                def _write_stdin() -> None:
+                    try:
+                        assert proc.stdin is not None
+                        proc.stdin.write(line_out)
+                        proc.stdin.flush()
+                    except BaseException as we:
+                        write_err.append(we)
+
                 try:
-                    proc.stdin.write(json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n")
-                    proc.stdin.flush()
+                    # Bound stdin write so >4KB payloads cannot deadlock on Windows 4KB pipe buffer if initPsdz() stalls
+                    wt = threading.Thread(target=_write_stdin, daemon=True, name="esys-java-stdin-write")
+                    wt.start()
+                    wt.join(timeout=max(0.5, total_deadline - time.monotonic()))
+                    if wt.is_alive():
+                        err_tail = _read_log_tail(self._stderr_log_path, 2048)
+                        self._cleanup_handles(kill_if_alive=not mutating)
+                        if mutating or (is_live_cmd and proc.poll() is None):
+                            return make_unknown_state_result(
+                                (
+                                    f"EsysPsdzWorker stdin write timed out after {timeout_s:.1f}s for '{cmd}' (req_id={req_id}). "
+                                    f"stderr={err_tail[-500:]}"
+                                ),
+                                process_name="java.exe",
+                                pid=worker_pid,
+                                timed_out=True,
+                                process_left_running=(proc.poll() is None),
+                            )
+                        raise TimeoutError(
+                            f"EsysPsdzWorker timed out writing request '{cmd}' to stdin after {timeout_s:.1f}s. stderr={err_tail[-800:]}"
+                        )
+                    if write_err:
+                        raise write_err[0]
                 except (BrokenPipeError, OSError) as e:
                     last_err = e
                     alive = proc.poll() is None
@@ -367,6 +416,17 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                     pid=worker_pid,
                                     process_left_running=(proc.poll() is None),
                                 )
+                            self._cleanup_handles(kill_if_alive=True)
+                            if is_live_cmd and proc.poll() is None:
+                                return make_unknown_state_result(
+                                    (
+                                        f"EsysPsdzWorker emitted unmatched error during live '{cmd}' (req_id={req_id}) "
+                                        f"and JVM (pid={worker_pid}) survived kill; bus latched UNKNOWN."
+                                    ),
+                                    process_name="java.exe",
+                                    pid=worker_pid,
+                                    process_left_running=True,
+                                )
                             return unmatched_err
                         if remaining <= 0:
                             err_tail = _read_log_tail(self._stderr_log_path, 2048)
@@ -387,9 +447,6 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                     pid=worker_pid,
                                     timed_out=True,
                                 )
-                            if unmatched_err is not None:
-                                self._cleanup_handles(kill_if_alive=True)
-                                return unmatched_err
                             self._cleanup_handles(kill_if_alive=True)
                             if is_live_cmd and proc.poll() is None:
                                 # Live PSdZ JVM failed to terminate after timeout -> latch UNKNOWN so ENET session cannot collide
@@ -402,6 +459,8 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                     pid=worker_pid,
                                     timed_out=True,
                                 )
+                            if unmatched_err is not None:
+                                return unmatched_err
                             raise TimeoutError(
                                 f"EsysPsdzWorker timed out after {timeout_s:.1f}s waiting for '{cmd}' (req_id={req_id}). stderr={err_tail[-800:]}"
                             )
@@ -498,6 +557,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                             continue
                 except BaseException as exc:
                     if not isinstance(exc, (TimeoutError, RuntimeError)):
+                        self._cleanup_handles(kill_if_alive=not mutating)
                         if mutating and self._on_unresolved_hook is not None:
                             self._on_unresolved_hook(
                                 cmd,
@@ -509,8 +569,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                     process_left_running=True,
                                 ),
                             )
-                        self._cleanup_handles(kill_if_alive=not mutating)
-                        if (
+                        elif (
                             not mutating
                             and is_live_cmd
                             and proc.poll() is None

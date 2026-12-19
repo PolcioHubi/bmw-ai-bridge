@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,7 +63,8 @@ func clearShield() map[string]any {
 // branch fired, since the verdict depends on what else is running on the build machine.
 func routeStateWithShield(t *testing.T, b *browser, srv *uiServer, shield map[string]any) map[string]any {
 	t.Helper()
-	resp, err := http.Get(srv.baseURL + "/api/state")
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Get(srv.baseURL + "/api/state")
 	if err != nil {
 		t.Fatalf("GET /api/state: %v", err)
 	}
@@ -70,6 +72,9 @@ func routeStateWithShield(t *testing.T, b *browser, srv *uiServer, shield map[st
 	_ = resp.Body.Close()
 	if err != nil {
 		t.Fatalf("read /api/state: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/state returned HTTP %d: %s", resp.StatusCode, string(raw))
 	}
 	var state map[string]any
 	if err := json.Unmarshal(raw, &state); err != nil {
@@ -168,9 +173,9 @@ func TestYieldBannerRendersEnglishOnPreflightShield(t *testing.T) {
 	routeStateWithShield(t, b, srv, blockedShield())
 
 	// Fail loudly rather than pass quietly if the pre-flight is bypassed and a request escapes.
-	escaped := false
+	var escaped atomic.Bool
 	if err := b.page.Route("**/api/live/sample", func(route playwright.Route) {
-		escaped = true
+		escaped.Store(true)
 		_ = route.Abort()
 	}); err != nil {
 		t.Fatalf("route /api/live/sample: %v", err)
@@ -182,7 +187,7 @@ func TestYieldBannerRendersEnglishOnPreflightShield(t *testing.T) {
 	b.click(t, "#btn-gauge-start")
 
 	b.yieldBannerText(t, "#yield-banner-text (pre-flight shield)")
-	if escaped {
+	if escaped.Load() {
 		t.Error("a /api/live/sample request escaped despite a blocked shield; the pre-flight " +
 			"short-circuit did not fire, so this test exercised the server-yield writer instead")
 	}

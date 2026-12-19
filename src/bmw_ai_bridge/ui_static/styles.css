@@ -130,6 +130,12 @@ html, body {
   scroll-padding-top: calc(var(--bar-h) + 16px);
 }
 
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
 ::selection {
   background: rgba(124, 58, 237, 0.42);
   color: #ffffff;
@@ -170,6 +176,7 @@ input, select, textarea {
    ========================================================================== */
 .chrome-bar {
   height: var(--bar-h);
+  flex-shrink: 0;
   padding: 0 14px;
   background: var(--bg-chrome);
   border-bottom: 1px solid var(--border);
@@ -323,6 +330,7 @@ input, select, textarea {
 .yield-bar {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 8px;
   padding: 7px 16px;
   background: var(--warn-tint);
@@ -338,7 +346,8 @@ input, select, textarea {
 .workbench {
   display: grid;
   grid-template-columns: var(--rail-w) 1fr;
-  height: calc(100vh - var(--bar-h));
+  flex: 1;
+  min-height: 0;
 }
 
 .rail {
@@ -758,6 +767,7 @@ h3 {
 .ecu-cell.state-ok { border-color: var(--ok-border); background: var(--ok-tint); }
 .ecu-cell.state-fault { border-color: var(--warn-border); background: var(--warn-tint); }
 .ecu-cell.state-protected { border-color: var(--danger-border); background: var(--danger-tint); }
+.ecu-cell.state-protected.state-fault { border-color: var(--warn); box-shadow: inset 0 0 0 1px var(--warn-border); }
 .ecu-cell.state-active { border-color: var(--accent-hi); background: var(--accent-tint); }
 
 .ecu-row-top {
@@ -1229,7 +1239,8 @@ table.grid-table tbody tr:hover td {
 }
 
 @media (max-width: 960px) {
-  html, body { overflow: auto; }
+  html, body { overflow: auto; height: auto; }
+  body { display: block; }
   .chrome-bar {
     height: auto;
     padding: 8px 12px;

@@ -6,6 +6,7 @@ import html
 import re
 import sqlite3
 import threading
+import time
 import weakref
 import xml.etree.ElementTree as ET
 import zlib
@@ -326,7 +327,11 @@ def _decompress_capped(raw: bytes, *, wbits: int) -> bytes:
     total = 0
     remaining = raw
     is_gzip = wbits >= 16
+    members = 0
     while True:
+        members += 1
+        if members > 256:
+            raise ValueError("Compressed payload exceeds maximum concatenated gzip member count (256)")
         dec = zlib.decompressobj(wbits)
         cap_left = _MAX_DECOMPRESSED_BYTES - total
         out = dec.decompress(remaining, cap_left + 1)
@@ -334,11 +339,13 @@ def _decompress_capped(raw: bytes, *, wbits: int) -> bytes:
         if total > _MAX_DECOMPRESSED_BYTES or dec.unconsumed_tail:
             raise ValueError(f"Decompressed payload exceeds {_MAX_DECOMPRESSED_BYTES} byte safety cap")
         chunks.append(out)
-        rem = dec.flush(_MAX_DECOMPRESSED_BYTES - total + 1)
-        total += len(rem)
-        if total > _MAX_DECOMPRESSED_BYTES:
-            raise ValueError(f"Decompressed payload exceeds {_MAX_DECOMPRESSED_BYTES} byte safety cap")
-        chunks.append(rem)
+        if not dec.eof:
+            # Never pass cap_left (~64 MiB) to flush(length), which allocates `length` as initial buffer size!
+            rem = dec.flush()
+            total += len(rem)
+            if total > _MAX_DECOMPRESSED_BYTES:
+                raise ValueError(f"Decompressed payload exceeds {_MAX_DECOMPRESSED_BYTES} byte safety cap")
+            chunks.append(rem)
         if not dec.eof:
             raise ValueError("Truncated or incomplete compressed stream (missing EOF trailer)")
         if is_gzip and dec.unused_data:
@@ -357,15 +364,28 @@ def _open_ro(path: Path) -> sqlite3.Connection:
         raise FileNotFoundError(f"ISTA SQLite DB not found: {path}")
     uri = path.resolve().as_uri()
     # check_same_thread=False allows clean cross-thread shutdown close() while still caching per-thread
+    con1: sqlite3.Connection | None = None
     try:
-        con = sqlite3.connect(f"{uri}?mode=ro", uri=True, check_same_thread=False, timeout=5.0)
-        con.execute("PRAGMA query_only = ON")
-        con.execute("PRAGMA busy_timeout = 5000")
-        return con
+        con1 = sqlite3.connect(f"{uri}?mode=ro", uri=True, check_same_thread=False, timeout=5.0)
+        con1.execute("PRAGMA query_only = ON")
+        con1.execute("PRAGMA busy_timeout = 5000")
+        return con1
     except sqlite3.OperationalError:
-        con = sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True, check_same_thread=False)
-        con.execute("PRAGMA query_only = ON")
-        return con
+        if con1 is not None:
+            try:
+                con1.close()
+            except Exception:
+                pass
+        con2 = sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True, check_same_thread=False)
+        try:
+            con2.execute("PRAGMA query_only = ON")
+            return con2
+        except Exception:
+            try:
+                con2.close()
+            except Exception:
+                pass
+            raise
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -607,12 +627,13 @@ def _extract_doc_meta(xml_text: str) -> dict[str, str]:
                     title = cand
                     break
 
-    # Extract validity snippet (<VALIDITYINFO>, VALIDITYINFO="...", or <VALIDITY>)
-    validity = _tag_text(head_slice, "VALIDITYINFO")
+    # Extract document-level validity snippet strictly from header slice (never row-level <PINTABLE>/<ROW> validity!)
+    hdr_only = _doc_header_slice(xml_text)
+    validity = _tag_text(hdr_only, "VALIDITYINFO")
     if not validity:
-        validity = _extract_validity_attr(head_slice, collapse_ws=True)
+        validity = _extract_validity_attr(hdr_only, collapse_ws=True)
     if not validity:
-        validity = _tag_text(head_slice, "VALIDITY")
+        validity = _tag_text(hdr_only, "VALIDITY")
 
     # Extract AW / job number if present
     aw_number = ""
@@ -1560,7 +1581,8 @@ def _extract_fluid_specs_from_xml(
                 + (2 if capacities else 0)
                 + sum(2 for t in m_low if t in plain.lower())
             )
-            doc_val_s3 = _tag_text(xml_text[:4000], "VALIDITY") or _tag_text(xml_text[:4000], "VALIDITYINFO")
+            hdr_s3 = _doc_header_slice(xml_text)
+            doc_val_s3 = _tag_text(hdr_s3, "VALIDITY") or _tag_text(hdr_s3, "VALIDITYINFO")
             specs.append(
                 {
                     "doc_id": doc_id,
@@ -1715,8 +1737,14 @@ class IstaKnowledgeBase:
                 out["databases"][label] = {"ok": False, "optional": not required, "error": str(e)}
         return out
 
-    def _fetch_raw_document(self, doc_id: str, *, source_db: str = "") -> tuple[str, str]:
+    def _fetch_raw_document(
+        self,
+        doc_id: str,
+        source_db: str = "",
+    ) -> tuple[str, str]:
         """Fetches raw decoded XML text and source DB label by exact `doc_id`."""
+        fetch_errs: list[str] = []
+        self._local.last_fetch_errors = fetch_errs
         doc_id_clean = str(doc_id or "").replace("\x00", "").strip()
         if not doc_id_clean:
             return "", ""
@@ -1736,8 +1764,8 @@ class IstaKnowledgeBase:
         # Evaluate newest revision across ALL candidate DBs FIRST so a newer tombstone (deleted=1) in DB #2
         # can NEVER be resurrected by an older live row in DB #1!
         max_tombstone_mod: int | None = None
-        live_candidates: list[tuple[str, sqlite3.Connection, int, int]] = []
-        for db_label, db_path in db_order:
+        live_candidates: list[tuple[int, str, sqlite3.Connection, int, int]] = []
+        for idx, (db_label, db_path) in enumerate(db_order):
             if not db_path.exists():
                 continue
             try:
@@ -1752,10 +1780,13 @@ class IstaKnowledgeBase:
                     if max_tombstone_mod is None or win_mod > max_tombstone_mod:
                         max_tombstone_mod = win_mod
                     continue
-                live_candidates.append((db_label, con, win_rowid, win_mod))
-            except sqlite3.DatabaseError:
+                live_candidates.append((idx, db_label, con, win_rowid, win_mod))
+            except sqlite3.DatabaseError as exc:
+                fetch_errs.append(f"{db_label}: {exc}")
                 continue
-        for db_label, con, win_rowid, win_mod in live_candidates:
+        if not src_pref and len(live_candidates) > 1:
+            live_candidates.sort(key=lambda item: (-item[4], item[0]))
+        for _idx, db_label, con, win_rowid, win_mod in live_candidates:
             if max_tombstone_mod is not None and win_mod <= max_tombstone_mod:
                 continue
             try:
@@ -1767,7 +1798,8 @@ class IstaKnowledgeBase:
                     xml_text = _decode_xml_payload(best[0], best[1])
                     if xml_text:
                         return xml_text, db_label
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as exc:
+                fetch_errs.append(f"{db_label}: {exc}")
                 continue
         return "", ""
 
@@ -1870,127 +1902,132 @@ class IstaKnowledgeBase:
         results: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         batch_lim = fetch_lim
-        for _pass in range(3):
-            rowid_rows = con.execute(
-                "SELECT rowid FROM xmlvalueprimitive "
-                "WHERE xmlvalueprimitive MATCH ? "
-                "ORDER BY bm25(xmlvalueprimitive) "
-                "LIMIT ?",
-                (fts_q, batch_lim),
-            ).fetchall()
-            if not rowid_rows:
-                return []
-            rids = [r[0] for r in rowid_rows]
-            new_rids = [rid for rid in rids if rid not in by_rowid]
-            if new_rids:
-                placeholders = ",".join("?" for _ in new_rids)
-                raw_rows = con.execute(
-                    f"SELECT rowid, id, deleted, substr(data, 1, 8000), "
-                    f"CASE WHEN data IS NULL OR trim(data) = '' THEN compressed_data ELSE NULL END, modified "
-                    f"FROM xmlvalueprimitive WHERE rowid IN ({placeholders})",
-                    new_rids,
+        query_deadline = time.monotonic() + 15.0
+        con.set_progress_handler(lambda: 1 if time.monotonic() >= query_deadline else 0, 50000)
+        try:
+            for _pass in range(3):
+                rowid_rows = con.execute(
+                    "SELECT rowid FROM xmlvalueprimitive "
+                    "WHERE xmlvalueprimitive MATCH ? "
+                    "ORDER BY bm25(xmlvalueprimitive) "
+                    "LIMIT ?",
+                    (fts_q, batch_lim),
                 ).fetchall()
-                for r in raw_rows:
-                    by_rowid[r[0]] = r
+                if not rowid_rows:
+                    return []
+                rids = [r[0] for r in rowid_rows]
+                new_rids = [rid for rid in rids if rid not in by_rowid]
+                if new_rids:
+                    placeholders = ",".join("?" for _ in new_rids)
+                    raw_rows = con.execute(
+                        f"SELECT rowid, id, deleted, substr(data, 1, 8000), "
+                        f"CASE WHEN data IS NULL OR length(data) = 0 OR trim(substr(data, 1, 256)) = '' THEN compressed_data ELSE NULL END, modified "
+                        f"FROM xmlvalueprimitive WHERE rowid IN ({placeholders})",
+                        new_rids,
+                    ).fetchall()
+                    for r in raw_rows:
+                        by_rowid[r[0]] = r
 
-            for rid in rids:
-                if rid in processed_rids:
-                    continue
-                processed_rids.add(rid)
-                row = by_rowid.get(rid)
-                if row is None:
-                    continue
-                _, doc_id, deleted, data_head, cdata, mod_val = row
-                if str(deleted) not in ("0", "", "None"):
-                    continue
-                sid = str(doc_id)
-                if sid in seen_ids:
-                    continue
-                # Lightweight metadata check for newer revision or tombstone of this doc_id (#58)
-                latest_rev = self._find_latest_live_revision(con, sid)
-                if latest_rev is None:
-                    seen_ids.add(sid)
-                    continue
-                win_rid, win_mod = latest_rev
-                if (win_mod, win_rid) > (_safe_int(mod_val, 0), int(rid)):
-                    # Verify the newer active revision still matches the search query (#58)
-                    still_matches = con.execute(
-                        "SELECT 1 FROM xmlvalueprimitive WHERE rowid = ? AND xmlvalueprimitive MATCH ?",
-                        (win_rid, fts_q),
-                    ).fetchone()
-                    if still_matches is None:
+                for rid in rids:
+                    if rid in processed_rids:
+                        continue
+                    processed_rids.add(rid)
+                    row = by_rowid.get(rid)
+                    if row is None:
+                        continue
+                    _, doc_id, deleted, data_head, cdata, mod_val = row
+                    if str(deleted) not in ("0", "", "None"):
+                        continue
+                    sid = str(doc_id)
+                    if sid in seen_ids:
+                        continue
+                    # Lightweight metadata check for newer revision or tombstone of this doc_id (#58)
+                    latest_rev = self._find_latest_live_revision(con, sid)
+                    if latest_rev is None:
                         seen_ids.add(sid)
                         continue
-                    nr = con.execute(
-                        "SELECT substr(data, 1, 8000), "
-                        "CASE WHEN data IS NULL OR trim(data) = '' THEN compressed_data ELSE NULL END "
-                        "FROM xmlvalueprimitive WHERE rowid = ?",
-                        (win_rid,),
-                    ).fetchone()
-                    if nr is not None:
-                        data_head, cdata = nr[0], nr[1]
-                xml_text = _decode_xml_payload(data_head, cdata)
-                if not xml_text:
-                    continue
-                meta = _extract_doc_meta(xml_text)
-
-                # Enforce accurate doc_type filtering (while allowing multi-container types like AZD/SBS/TD)
-                if want_type:
-                    full_up = xml_text.upper()
-                    head_up = full_up[:1800]
-                    if want_type == "AZD":
-                        has_tigh_in_head = (
-                            meta["doc_type"] in ("AZD", "REP")
-                            or "INCLUDE_TIGHTENING" in full_up
-                            or "TIGHTENING_DATA" in full_up
-                            or "TIGHTENINGTORQUE" in full_up
-                            or "<TIGH:" in full_up
-                        )
-                        if not has_tigh_in_head and cdata is None and data_head is not None and len(data_head) >= 8000:
-                            # Long uncompressed doc (including UTF-16 BLOBs) may carry tightening markers past the 8000-byte preview
-                            full_row = con.execute(
-                                "SELECT data FROM xmlvalueprimitive WHERE rowid = ?",
-                                (win_rid,),
-                            ).fetchone()
-                            if full_row is not None and full_row[0] is not None:
-                                full_doc_up = _decode_xml_payload(full_row[0], None).upper()
-                                has_tigh_in_head = (
-                                    "<TIGH:" in full_doc_up
-                                    or "INCLUDE_TIGHTENING" in full_doc_up
-                                    or "TIGHTENING_DATA" in full_doc_up
-                                    or "TIGHTENINGTORQUE" in full_doc_up
-                                )
-                        if not has_tigh_in_head:
+                    win_rid, win_mod = latest_rev
+                    if (win_mod, win_rid) > (_safe_int(mod_val, 0), int(rid)):
+                        # Verify the newer active revision still matches the search query (#58)
+                        still_matches = con.execute(
+                            "SELECT 1 FROM xmlvalueprimitive WHERE rowid = ? AND xmlvalueprimitive MATCH ?",
+                            (win_rid, fts_q),
+                        ).fetchone()
+                        if still_matches is None:
+                            seen_ids.add(sid)
                             continue
-                    elif want_type == "TD":
-                        if meta["doc_type"] != "TD" and "TD_GENERAL" not in head_up and "TD_OVERVIEW" not in head_up and "TECHNICALDATA" not in head_up:
-                            continue
-                    elif want_type == "SBS":
-                        pass  # Operating fluids span SIT (SI-ENCLOSURE/SERVICEDOCUMENT), TD, REP, INTRO
-                    elif meta["doc_type"] != want_type:
+                        nr = con.execute(
+                            "SELECT substr(data, 1, 8000), "
+                            "CASE WHEN data IS NULL OR length(data) = 0 OR trim(substr(data, 1, 256)) = '' THEN compressed_data ELSE NULL END "
+                            "FROM xmlvalueprimitive WHERE rowid = ?",
+                            (win_rid,),
+                        ).fetchone()
+                        if nr is not None:
+                            data_head, cdata = nr[0], nr[1]
+                    xml_text = _decode_xml_payload(data_head, cdata)
+                    if not xml_text:
                         continue
+                    meta = _extract_doc_meta(xml_text)
 
-                seen_ids.add(sid)
-                snippet = _strip_xml_readable(xml_text[:4000])[:280]
-                item: dict[str, Any] = {
-                    "doc_id": sid,
-                    "source_db": label,
-                    "doc_type": meta["doc_type"],
-                    "root_tag": meta["root_tag"],
-                    "title": meta["title"],
-                    "snippet": snippet,
-                }
-                if meta["validity"]:
-                    item["validity"] = meta["validity"]
-                if meta["aw_number"]:
-                    item["aw_number"] = meta["aw_number"]
-                results.append(item)
-                if len(results) >= lim:
+                    # Enforce accurate doc_type filtering (while allowing multi-container types like AZD/SBS/TD)
+                    if want_type:
+                        full_up = xml_text.upper()
+                        head_up = full_up[:1800]
+                        if want_type == "AZD":
+                            has_tigh_in_head = (
+                                meta["doc_type"] in ("AZD", "REP")
+                                or "INCLUDE_TIGHTENING" in full_up
+                                or "TIGHTENING_DATA" in full_up
+                                or "TIGHTENINGTORQUE" in full_up
+                                or "<TIGH:" in full_up
+                            )
+                            if not has_tigh_in_head and cdata is None and data_head is not None and len(data_head) >= 8000:
+                                # Long uncompressed doc (including UTF-16 BLOBs) may carry tightening markers past the 8000-byte preview
+                                full_row = con.execute(
+                                    "SELECT data FROM xmlvalueprimitive WHERE rowid = ?",
+                                    (win_rid,),
+                                ).fetchone()
+                                if full_row is not None and full_row[0] is not None:
+                                    full_doc_up = _decode_xml_payload(full_row[0], None).upper()
+                                    has_tigh_in_head = (
+                                        "<TIGH:" in full_doc_up
+                                        or "INCLUDE_TIGHTENING" in full_doc_up
+                                        or "TIGHTENING_DATA" in full_doc_up
+                                        or "TIGHTENINGTORQUE" in full_doc_up
+                                    )
+                            if not has_tigh_in_head:
+                                continue
+                        elif want_type == "TD":
+                            if meta["doc_type"] != "TD" and "TD_GENERAL" not in head_up and "TD_OVERVIEW" not in head_up and "TECHNICALDATA" not in head_up:
+                                continue
+                        elif want_type == "SBS":
+                            pass  # Operating fluids span SIT (SI-ENCLOSURE/SERVICEDOCUMENT), TD, REP, INTRO
+                        elif meta["doc_type"] != want_type:
+                            continue
+
+                    seen_ids.add(sid)
+                    snippet = _strip_xml_readable(xml_text[:4000])[:280]
+                    item: dict[str, Any] = {
+                        "doc_id": sid,
+                        "source_db": label,
+                        "doc_type": meta["doc_type"],
+                        "root_tag": meta["root_tag"],
+                        "title": meta["title"],
+                        "snippet": snippet,
+                    }
+                    if meta["validity"]:
+                        item["validity"] = meta["validity"]
+                    if meta["aw_number"]:
+                        item["aw_number"] = meta["aw_number"]
+                    results.append(item)
+                    if len(results) >= lim:
+                        break
+
+                if len(results) >= lim or len(rowid_rows) < batch_lim:
                     break
-
-            if len(results) >= lim or len(rowid_rows) < batch_lim:
-                break
-            batch_lim = min(batch_lim * 4, 800)
+                batch_lim = min(batch_lim * 4, 800)
+        finally:
+            con.set_progress_handler(None, 0)
         return results
 
     def _resolve_component_ids_for_query(self, query: str, model_filter: str = "") -> list[str]:
@@ -2050,12 +2087,13 @@ class IstaKnowledgeBase:
         elif want_type == "SBT":
             want_type = "SIT"
         valid_info_types = set(INFO_TYPE_FTS_CLAUSE.keys()) | {
-            "", "ALL", "SSP", "PIB", "EBO", "CON", "FUB", "FEB", "FKB", "AZD", "TD", "TED", "SBS", "SIT", "SBT", "REP", "TOOL", "INTRO", "HINT", "ABL",
+            "", "ALL", "SSP", "PIB", "EBO", "CON", "FUB", "FEB", "FKB", "AZD", "TD", "TED", "SBS", "SIT", "SBT", "REP", "TOOL", "INTRO", "HINT",
         }
         if raw_type not in valid_info_types:
+            hint_abl = " For ISTA ABL testmodules, use ista_abl_session(action='catalog')." if raw_type == "ABL" else ""
             return {
                 "ok": False,
-                "error": f"Unsupported ISTA info_type '{info_type}'. Valid: {sorted(t for t in valid_info_types if t)}",
+                "error": f"Unsupported ISTA info_type '{info_type}'. Valid: {sorted(t for t in valid_info_types if t)}.{hint_abl}",
                 "query": query,
                 "count": 0,
                 "results": [],
@@ -2161,6 +2199,16 @@ class IstaKnowledgeBase:
                 if len(deduped) >= limit:
                     break
 
+        if not deduped and db_errors:
+            return {
+                "ok": False,
+                "error": f"ISTA SQLite database read failed: {'; '.join(db_errors)}",
+                "db_errors": db_errors,
+                "query": query,
+                "count": 0,
+                "results": [],
+            }
+
         out_res: dict[str, Any] = {
             "ok": True,
             "query": query,
@@ -2170,6 +2218,9 @@ class IstaKnowledgeBase:
             "count": len(deduped),
             "results": deduped,
         }
+        if db_errors:
+            out_res["partial"] = True
+            out_res["db_errors"] = db_errors
         if model_filter_relaxed:
             out_res["model_filter_relaxed"] = True
         return out_res
@@ -2188,9 +2239,16 @@ class IstaKnowledgeBase:
         doc_id_clean = str(doc_id or "").strip()
         if not doc_id_clean:
             return {"ok": False, "error": "doc_id is required"}
+        missing_err = self._missing_xml_dbs_error(doc_id=doc_id_clean)
+        if missing_err is not None:
+            return missing_err
 
+        self._local.last_fetch_errors = []
         xml_text, resolved_source_db = self._fetch_raw_document(doc_id_clean, source_db=source_db)
+        fetch_errs = list(getattr(self._local, "last_fetch_errors", None) or [])
         if not xml_text:
+            if fetch_errs:
+                return {"ok": False, "error": f"ISTA SQLite database read failed while loading '{doc_id}': {'; '.join(fetch_errs)}", "db_errors": fetch_errs}
             return {"ok": False, "error": f"Document ID '{doc_id}' not found in ISTA XML databases."}
         source_db = resolved_source_db
 
@@ -3003,6 +3061,7 @@ class IstaKnowledgeBase:
                 parsed_pinout_truncated = (parsed_pinout_total > len(parsed_pinout)) or (not found_exact and len(pinouts) > scan_limit)
             else:
                 # #747: Iterate across candidate PIB cards until one yields readable XML/pins (not just pinouts[0])
+                parsed_pinout_doc_id = ""
                 for card in pinouts[: min(len(pinouts), max(6, lim))]:
                     top_xml, _ = self._fetch_raw_document(card["doc_id"], source_db=str(card.get("source_db") or ""))
                     if not top_xml:
@@ -3016,6 +3075,7 @@ class IstaKnowledgeBase:
                         parsed_pinout_total = len(eff_pins)
                         parsed_pinout = eff_pins[:pin_cap]
                         parsed_pinout_truncated = parsed_pinout_total > len(parsed_pinout)
+                        parsed_pinout_doc_id = str(card.get("doc_id") or "")
                         break
 
         # 3. Installation locations (EBO across ENGB + OTHER)
@@ -3077,9 +3137,10 @@ class IstaKnowledgeBase:
             out_comp["suggested_connectors"] = suggested_connectors
         if parsed_pinout_truncated and "*" not in comp:
             connectors = sorted({str(p.get("connector") or "") for p in parsed_pinout if p.get("connector")})
+            hint_doc_id = locals().get("parsed_pinout_doc_id") or (pinouts[0]["doc_id"] if pinouts else "")
             out_comp["pinout_hint"] = (
                 f"Showing {len(parsed_pinout)} of {parsed_pinout_total} pins. "
-                f"Pass an exact connector ID (e.g. '{comp}*1B') or call ista_get_document(doc_id='{pinouts[0]['doc_id']}') for full details."
+                f"Pass an exact connector ID (e.g. '{comp}*1B') or call ista_get_document(doc_id='{hint_doc_id}') for full details."
             )
             if connectors:
                 out_comp["connectors_preview"] = connectors[:12]
@@ -3096,9 +3157,16 @@ class IstaKnowledgeBase:
         doc_id_clean = str(doc_id or "").strip()
         if not doc_id_clean:
             return {"ok": False, "error": "doc_id is required"}
+        missing_err = self._missing_xml_dbs_error(doc_id=doc_id_clean)
+        if missing_err is not None:
+            return missing_err
 
+        self._local.last_fetch_errors = []
         xml_text, resolved_source_db = self._fetch_raw_document(doc_id_clean, source_db=source_db)
+        fetch_errs = list(getattr(self._local, "last_fetch_errors", None) or [])
         if not xml_text:
+            if fetch_errs:
+                return {"ok": False, "error": f"ISTA SQLite database read failed while loading SVG '{doc_id_clean}': {'; '.join(fetch_errs)}", "db_errors": fetch_errs}
             return {"ok": False, "error": f"SVG document '{doc_id_clean}' not found in ISTA XML databases."}
         source_db = resolved_source_db
         try:

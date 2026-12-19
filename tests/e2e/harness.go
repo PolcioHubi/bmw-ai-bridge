@@ -17,9 +17,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -96,6 +96,9 @@ func pythonBin(t *testing.T) string {
 			return cand
 		}
 	}
+	if runtime.GOOS == "windows" {
+		return "python"
+	}
 	return "python3"
 }
 
@@ -121,8 +124,7 @@ func startUI(t *testing.T, uiLanguage string, seedEvents bool, extraArgs ...stri
 	cmd := exec.Command(pythonBin(t), args...)
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "PYTHONDONTWRITEBYTECODE=1")
-	// Own process group so a hung uvicorn is killed with its children, not orphaned.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureProcessGroup(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -137,7 +139,10 @@ func startUI(t *testing.T, uiLanguage string, seedEvents bool, extraArgs ...stri
 	}
 
 	srv := &uiServer{cmd: cmd}
+	var pipeWg sync.WaitGroup
+	pipeWg.Add(2)
 	drain := func(r io.Reader, tag string) {
+		defer pipeWg.Done()
 		sc := bufio.NewScanner(r)
 		for sc.Scan() {
 			srv.logMu.Lock()
@@ -148,6 +153,7 @@ func startUI(t *testing.T, uiLanguage string, seedEvents bool, extraArgs ...stri
 
 	ready := make(chan string, 1)
 	go func() {
+		defer pipeWg.Done()
 		sc := bufio.NewScanner(stdout)
 		for sc.Scan() {
 			line := sc.Text()
@@ -164,15 +170,23 @@ func startUI(t *testing.T, uiLanguage string, seedEvents bool, extraArgs ...stri
 	}()
 	go drain(stderr, "err")
 
+	exited := make(chan error, 1)
+	go func() {
+		pipeWg.Wait()
+		exited <- cmd.Wait()
+	}()
+
 	t.Cleanup(func() {
 		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-			done := make(chan struct{})
-			go func() { _, _ = cmd.Process.Wait(); close(done) }()
+			terminateProcessGroup(cmd)
 			select {
-			case <-done:
+			case <-exited:
 			case <-time.After(5 * time.Second):
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				killProcessGroup(cmd)
+				select {
+				case <-exited:
+				case <-time.After(5 * time.Second):
+				}
 			}
 		}
 		if t.Failed() {
@@ -186,6 +200,12 @@ func startUI(t *testing.T, uiLanguage string, seedEvents bool, extraArgs ...stri
 	case url := <-ready:
 		srv.baseURL = strings.TrimSuffix(url, "/")
 		return srv
+	case err := <-exited:
+		srv.logMu.Lock()
+		out := srv.logBuf.String()
+		srv.logMu.Unlock()
+		t.Fatalf("UI harness exited before reporting ready (%v). Output:\n%s", err, out)
+		return nil
 	case <-time.After(60 * time.Second):
 		srv.logMu.Lock()
 		out := srv.logBuf.String()
@@ -237,12 +257,16 @@ func newBrowser(t *testing.T, opts ...func(*playwright.BrowserNewContextOptions)
 	if err != nil {
 		t.Fatalf("playwright.Run (did you run `go run github.com/playwright-community/playwright-go/cmd/playwright@latest install --with-deps chromium`?): %v", err)
 	}
+	t.Cleanup(func() { _ = pw.Stop() })
+
 	br, err := pw.Chromium.Launch(playwright.BrowserTypeLaunchOptions{
 		Headless: playwright.Bool(os.Getenv("BMW_UI_E2E_HEADED") != "1"),
 	})
 	if err != nil {
 		t.Fatalf("Chromium.Launch: %v", err)
 	}
+	t.Cleanup(func() { _ = br.Close() })
+
 	ctxOpts := playwright.BrowserNewContextOptions{
 		Viewport: &playwright.Size{Width: 1600, Height: 1000},
 	}
@@ -253,6 +277,8 @@ func newBrowser(t *testing.T, opts ...func(*playwright.BrowserNewContextOptions)
 	if err != nil {
 		t.Fatalf("NewContext: %v", err)
 	}
+	t.Cleanup(func() { _ = ctx.Close() })
+
 	page, err := ctx.NewPage()
 	if err != nil {
 		t.Fatalf("NewPage: %v", err)
@@ -274,11 +300,6 @@ func newBrowser(t *testing.T, opts ...func(*playwright.BrowserNewContextOptions)
 		}
 	})
 
-	t.Cleanup(func() {
-		_ = ctx.Close()
-		_ = br.Close()
-		_ = pw.Stop()
-	})
 	return b
 }
 

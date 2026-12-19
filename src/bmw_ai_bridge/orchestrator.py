@@ -301,7 +301,7 @@ def _detect_unresolved_execution(res: dict[str, Any], *, max_depth: int = 12) ->
             return None
         if isinstance(obj, dict):
             seen.add(oid)
-            if is_unresolved_response(obj) or obj.get("timed_out") is True:
+            if is_unresolved_response(obj):
                 return obj
             for k, v in obj.items():
                 if str(k) in _NON_STEP_KEYS:
@@ -802,16 +802,22 @@ class ExecutionOrchestrator:
                 and self.cfg.safety.require_measured_telemetry_for_live_writes
                 and not spec.emergency_abort
             ):
-                if tel_ok is True and (
-                    not fresh_ctx
-                    or fresh_ctx.get("voltage_source") != "live_ediabas"
-                    or fresh_ctx.get("voltage_v") is None
-                    or ((spec.require_rpm or spec.allow_engine_running) and (fresh_ctx.get("rpm_source") != "live_ediabas" or fresh_ctx.get("rpm") is None))
-                ):
-                    tel_ok = False
-                    tel_src = "context_expired_during_check"
-                    eff_v = None
-                    eff_rpm = None
+                if tel_ok is True:
+                    if (
+                        not fresh_ctx
+                        or fresh_ctx.get("voltage_source") != "live_ediabas"
+                        or fresh_ctx.get("voltage_v") is None
+                        or ((spec.require_rpm or spec.allow_engine_running) and (fresh_ctx.get("rpm_source") != "live_ediabas" or fresh_ctx.get("rpm") is None))
+                    ):
+                        tel_ok = False
+                        tel_src = "context_expired_during_check"
+                        eff_v = None
+                        eff_rpm = None
+                    else:
+                        # Synchronize voltage/RPM with the freshly checked snapshot so mid-preflight drops/starts are never masked
+                        eff_v = fresh_ctx.get("voltage_v")
+                        if spec.require_rpm or spec.allow_engine_running:
+                            eff_rpm = fresh_ctx.get("rpm")
                 verified_ip = str(fresh_ctx.get("target_ip") or "").strip()
                 verified_iface = str(fresh_ctx.get("interface") or "").strip().upper()
                 req_ip = (eff_ip or "").strip()
@@ -954,7 +960,7 @@ class ExecutionOrchestrator:
                         "error",
                         spec.blocked_message or f"SafetyGate preflight failed during dry-run for '{spec.op}'; no executable plan_hash was registered.",
                     )
-                if unresolved_dry or timed_out_dry:
+                if unresolved_dry:
                     hit_dict = unresolved_dry if isinstance(unresolved_dry, dict) else {}
                     existing_latch = self.arbiter.status().get("unresolved_operation")
                     if isinstance(existing_latch, dict) and existing_latch.get("active"):
@@ -1393,6 +1399,15 @@ class ExecutionOrchestrator:
                 finally:
                     if stage_dir_path is not None and not keep_stage_dir:
                         shutil.rmtree(stage_dir_path, ignore_errors=True)
+                    if (
+                        spec.bus_owner in ("ediabas", "ista_operation")
+                        and not self.arbiter.get_unresolved_operation()
+                        and hasattr(self.ista_net, "release_ediabas_session")
+                    ):
+                        try:
+                            self.ista_net.release_ediabas_session()
+                        except Exception:
+                            pass
             exec_ok = bool(res.get("ok"))
             res["dry_run"] = False
             res["risk"] = spec.risk
@@ -1539,70 +1554,81 @@ class ExecutionOrchestrator:
             vin=vin,
             use_esys_server=use_esys_server,
         ):
-            if (
-                owner == "esys"
-                or (owner == "ista_operation" and "test_automation" in operation.lower())
-            ) and hasattr(self.ista_net, "release_enet_session"):
-                try:
-                    self.ista_net.release_enet_session()
-                except Exception:
-                    pass
             try:
-                res = fn()
-            except UnresolvedExecutionError:
-                raise
-            except BaseException as ro_exc:
-                # If a live read-only vehicle op is interrupted (KeyboardInterrupt/CancelledError/SystemExit),
-                # detach any active worker and latch the bus so a subsequent call cannot collide with an in-flight session.
-                if isinstance(ro_exc, (KeyboardInterrupt, SystemExit)) or type(ro_exc).__name__ == "CancelledError":
-                    ro_pid, ro_proc = self._detach_active_worker_for_latch(
-                        owner,
-                        interface=interface,
-                        default_proc_name=default_proc,
-                        close_stdin=True,
-                    )
-                    if ro_pid is not None:
-                        self.arbiter.register_detached_worker(ro_pid, process_name=ro_proc)
-                    self.arbiter.mark_unresolved_operation(
-                        operation=operation,
-                        owner=owner,
-                        process_name=ro_proc,
-                        pid=ro_pid,
-                        vin=(vin or "").strip().upper(),
-                        error_code="ERR_EXECUTION_STATE_UNKNOWN",
-                        reason=f"Live read-only operation '{operation}' interrupted by {type(ro_exc).__name__}: {ro_exc}",
-                    )
-                raise
-            if isinstance(res, dict):
-                unres_hit = _find_ro_unresolved(res)
-                if unres_hit is not None:
-                    cur_latch = self.arbiter.get_unresolved_operation()
-                    if (
-                        cur_latch
-                        and cur_latch.get("active")
-                        and (res.get("bus_latched_unresolved") is True or unres_hit.get("bus_latched_unresolved") is True)
-                    ):
-                        res["bus_latched_unresolved"] = True
-                        res.setdefault("unresolved_operation", cur_latch)
-                    else:
-                        pid_val = unres_hit.get("pid")
-                        hit_proc = str(unres_hit.get("process_name") or "").strip() or default_proc
-                        latch = self.arbiter.mark_unresolved_operation(
+                if (
+                    owner == "esys"
+                    or (owner == "ista_operation" and "test_automation" in operation.lower())
+                ) and hasattr(self.ista_net, "release_enet_session"):
+                    try:
+                        self.ista_net.release_enet_session()
+                    except Exception:
+                        pass
+                try:
+                    res = fn()
+                except UnresolvedExecutionError:
+                    raise
+                except BaseException as ro_exc:
+                    # If a live read-only vehicle op is interrupted (KeyboardInterrupt/CancelledError/SystemExit),
+                    # detach any active worker and latch the bus so a subsequent call cannot collide with an in-flight session.
+                    if isinstance(ro_exc, (KeyboardInterrupt, SystemExit)) or type(ro_exc).__name__ == "CancelledError":
+                        ro_pid, ro_proc = self._detach_active_worker_for_latch(
+                            owner,
+                            interface=interface,
+                            default_proc_name=default_proc,
+                            close_stdin=True,
+                        )
+                        if ro_pid is not None:
+                            self.arbiter.register_detached_worker(ro_pid, process_name=ro_proc)
+                        self.arbiter.mark_unresolved_operation(
                             operation=operation,
                             owner=owner,
-                            process_name=hit_proc,
-                            pid=int(pid_val) if isinstance(pid_val, int) and pid_val > 0 else None,
+                            process_name=ro_proc,
+                            pid=ro_pid,
                             vin=(vin or "").strip().upper(),
-                            error_code=str(unres_hit.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
-                            reason=str(unres_hit.get("error") or f"Read-only operation '{operation}' ended in UNKNOWN execution state."),
+                            error_code="ERR_EXECUTION_STATE_UNKNOWN",
+                            reason=f"Live read-only operation '{operation}' interrupted by {type(ro_exc).__name__}: {ro_exc}",
                         )
-                        res["bus_latched_unresolved"] = bool(latch.get("persisted"))
-                        if not latch.get("persisted"):
-                            res["bus_latch_persist_failed"] = True
-                            res["bus_latch_error"] = str(latch.get("persist_error") or "Failed to persist unresolved bus latch.")
-                        res["unresolved_operation"] = latch
-                    res["ok"] = False
-            return res
+                    raise
+                if isinstance(res, dict):
+                    unres_hit = _find_ro_unresolved(res)
+                    if unres_hit is not None:
+                        cur_latch = self.arbiter.get_unresolved_operation()
+                        if (
+                            cur_latch
+                            and cur_latch.get("active")
+                            and (res.get("bus_latched_unresolved") is True or unres_hit.get("bus_latched_unresolved") is True)
+                        ):
+                            res["bus_latched_unresolved"] = True
+                            res.setdefault("unresolved_operation", cur_latch)
+                        else:
+                            pid_val = unres_hit.get("pid")
+                            hit_proc = str(unres_hit.get("process_name") or "").strip() or default_proc
+                            latch = self.arbiter.mark_unresolved_operation(
+                                operation=operation,
+                                owner=owner,
+                                process_name=hit_proc,
+                                pid=int(pid_val) if isinstance(pid_val, int) and pid_val > 0 else None,
+                                vin=(vin or "").strip().upper(),
+                                error_code=str(unres_hit.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
+                                reason=str(unres_hit.get("error") or f"Read-only operation '{operation}' ended in UNKNOWN execution state."),
+                            )
+                            res["bus_latched_unresolved"] = bool(latch.get("persisted"))
+                            if not latch.get("persisted"):
+                                res["bus_latch_persist_failed"] = True
+                                res["bus_latch_error"] = str(latch.get("persist_error") or "Failed to persist unresolved bus latch.")
+                            res["unresolved_operation"] = latch
+                        res["ok"] = False
+                return res
+            finally:
+                if (
+                    owner in ("ediabas", "ista_operation")
+                    and not self.arbiter.get_unresolved_operation()
+                    and hasattr(self.ista_net, "release_ediabas_session")
+                ):
+                    try:
+                        self.ista_net.release_ediabas_session()
+                    except Exception:
+                        pass
 
     def list_execution_plans(self, *, include_finished: bool = False) -> dict[str, Any]:
         plans = self.safety.list_plans(include_finished=include_finished)

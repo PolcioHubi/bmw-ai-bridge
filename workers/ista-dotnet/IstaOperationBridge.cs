@@ -710,9 +710,11 @@ namespace BmwIstaBridge
                 return new Dictionary<string, object>
                 {
                     ["ok"] = false,
-                    ["error"] = "out_config_path and result_dir must reside under the bridge exports directory, %TEMP%, or ISTA protocols directory."
+                    ["error"] = "out_config_path and result_dir must be drive-rooted absolute paths under the bridge exports directory, %TEMP%, or ISTA protocols directory."
                 };
             }
+            resolvedResultDir = Path.GetFullPath(resolvedResultDir);
+            resolvedConfigPath = Path.GetFullPath(resolvedConfigPath);
 
             var globalActions = new List<Dictionary<string, object>>();
             var vehicleActions = new List<Dictionary<string, object>>();
@@ -1106,6 +1108,13 @@ namespace BmwIstaBridge
             }
         }
 
+        internal static bool IsDriveRootedPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            string p = path.Trim();
+            return p.Length >= 3 && char.IsLetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/');
+        }
+
         internal static bool HasUnsafePathSyntax(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return true;
@@ -1373,7 +1382,9 @@ namespace BmwIstaBridge
         {
             try
             {
-                string full = Path.GetFullPath(rawPath).TrimEnd('\\', '/');
+                if (!IsDriveRootedPath(rawPath) || HasUnsafePathSyntax(rawPath))
+                    return false;
+                string full = Path.GetFullPath(rawPath.Trim()).TrimEnd('\\', '/');
                 foreach (var root in GetAllowedWriteRoots())
                 {
                     if (string.IsNullOrWhiteSpace(root)) continue;

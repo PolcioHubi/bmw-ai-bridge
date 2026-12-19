@@ -222,10 +222,16 @@ def narrate_mcp_event(
         if kw.get("export_stream_id") is not None:
             sid_str = str(kw["export_stream_id"]).strip()
             if stage == "end" and res.get("ok"):
-                raw_out_p = str(res.get("output_path") or res.get("export_path") or res.get("saved_path") or "").strip()
+                raw_out_p = str(
+                    res.get("path")
+                    or res.get("output_path")
+                    or res.get("export_path")
+                    or res.get("saved_path")
+                    or ""
+                ).strip()
                 media_fname = Path(raw_out_p).name if raw_out_p else ""
                 if not media_fname:
-                    ext = str(res.get("ext") or res.get("format") or "svg").strip().lstrip(".").lower() or "svg"
+                    ext = str(res.get("extension") or res.get("ext") or res.get("format") or "svg").strip().lstrip(".").lower() or "svg"
                     media_fname = f"ista_stream_{sid_str}.{ext}"
                 auto_follow = {
                     "type": "wiring",
@@ -606,7 +612,10 @@ class McpUiEventBus:
                 return obj.encode("utf-8", errors="replace").decode("utf-8")
             return obj
         if isinstance(obj, dict):
-            return {k: McpUiEventBus._sanitize_json_strict(v) for k, v in obj.items()}
+            return {
+                (McpUiEventBus._sanitize_json_strict(k) if isinstance(k, str) else k): McpUiEventBus._sanitize_json_strict(v)
+                for k, v in obj.items()
+            }
         if isinstance(obj, (list, tuple)):
             return [McpUiEventBus._sanitize_json_strict(v) for v in obj]
         return obj
@@ -851,7 +860,13 @@ class McpUiEventBus:
                 pass
             fh.close()
 
-    def _write_state(self, state: dict[str, Any], *, increment_count: bool = False) -> None:
+    def _write_state(
+        self,
+        state: dict[str, Any],
+        *,
+        increment_count: bool = False,
+        clear_pending_plan_prefix: str = "",
+    ) -> None:
         self._ensure_dir()
         with self._state_file_lock():
             now = time.time()
@@ -889,10 +904,59 @@ class McpUiEventBus:
                 active_by_pid.pop(my_pid, None)
 
             merged = dict(state)
-            # Preserve prior persisted snapshots and monotonic tool_call_count when a new observer starts (#331)
+            # Preserve prior/newer persisted snapshots across multi-PID writers (#331)
             for keep_k in ("last_auto_follow", "last_health_snapshot", "last_health_attempt", "last_telemetry_snapshot"):
-                if merged.get(keep_k) is None and existing.get(keep_k) is not None:
-                    merged[keep_k] = existing[keep_k]
+                cur_val = merged.get(keep_k)
+                ex_val = existing.get(keep_k)
+                if cur_val is None and ex_val is not None:
+                    merged[keep_k] = ex_val
+                elif isinstance(cur_val, dict) and isinstance(ex_val, dict):
+                    try:
+                        if float(ex_val.get("ts") or 0.0) > float(cur_val.get("ts") or 0.0):
+                            merged[keep_k] = ex_val
+                    except (TypeError, ValueError):
+                        pass
+
+            # Preserve unexpired pending_plan_* across multi-PID writers unless explicitly cleared by matching hash
+            ex_plan_prefix = str(existing.get("pending_plan_hash_prefix") or "").strip()
+            try:
+                ex_plan_until = float(existing.get("pending_plan_until") or 0.0)
+            except (TypeError, ValueError):
+                ex_plan_until = 0.0
+            cur_plan_prefix = str(merged.get("pending_plan_hash_prefix") or "").strip()
+            try:
+                cur_plan_until = float(merged.get("pending_plan_until") or 0.0)
+            except (TypeError, ValueError):
+                cur_plan_until = 0.0
+            cleared_existing = bool(
+                clear_pending_plan_prefix
+                and ex_plan_prefix
+                and (
+                    clear_pending_plan_prefix.startswith(ex_plan_prefix)
+                    or ex_plan_prefix.startswith(clear_pending_plan_prefix)
+                )
+            )
+            if not cur_plan_prefix and ex_plan_prefix and ex_plan_until > now and not cleared_existing:
+                merged["pending_plan_hash_prefix"] = ex_plan_prefix
+                merged["pending_plan_until"] = ex_plan_until
+                merged["pending_plan_tool"] = str(existing.get("pending_plan_tool") or "")
+            elif cur_plan_prefix and ex_plan_prefix and ex_plan_until > cur_plan_until and not cleared_existing:
+                merged["pending_plan_hash_prefix"] = ex_plan_prefix
+                merged["pending_plan_until"] = ex_plan_until
+                merged["pending_plan_tool"] = str(existing.get("pending_plan_tool") or "")
+
+            # Preserve longer live-bus cooldown window across concurrent MCP processes
+            try:
+                ex_cooldown = float(existing.get("ai_active_until") or 0.0)
+            except (TypeError, ValueError):
+                ex_cooldown = 0.0
+            try:
+                cur_cooldown = float(merged.get("ai_active_until") or 0.0)
+            except (TypeError, ValueError):
+                cur_cooldown = 0.0
+            if ex_cooldown > cur_cooldown and ex_cooldown > now:
+                merged["ai_active_until"] = ex_cooldown
+
             prev_cnt = int(existing.get("tool_call_count") or 0)
             cur_cnt = int(merged.get("tool_call_count") or 0)
             if prev_cnt >= cur_cnt:
@@ -903,7 +967,7 @@ class McpUiEventBus:
                 merged["ai_live_bus_active"] = any(bool(v.get("ai_live_bus_active")) for v in active_by_pid.values())
                 merged["inflight_count"] = sum(int(v.get("inflight_count") or 0) for v in active_by_pid.values())
                 if my_pid not in active_by_pid:
-                    other = next(iter(active_by_pid.values()))
+                    other = max(active_by_pid.values(), key=lambda ev: float(ev.get("ts") or 0.0))
                     merged["current_tool"] = other.get("current_tool") or merged.get("current_tool") or ""
 
             safe_merged = self._sanitize_json_strict(merged)
@@ -985,6 +1049,7 @@ class McpUiEventBus:
                 is_live_bus = tool_name in LIVE_BUS_TOOLS
 
                 # Track pending plan_hash (engages Coding/Flash Shield in UI; honor full TTL & match plan_hash on clear, #48)
+                clear_plan_prefix = ""
                 if parsed.get("plan_registered") and parsed.get("plan_hash"):
                     ttl = float(parsed.get("plan_ttl_seconds") or 180.0)
                     self._pending_plan_hash_prefix = str(parsed["plan_hash"])[:12]
@@ -992,14 +1057,16 @@ class McpUiEventBus:
                     self._pending_plan_tool = tool_name
                 elif kwargs.get("dry_run") is False and kwargs.get("confirm_plan_hash"):
                     submitted_h = str(kwargs.get("confirm_plan_hash") or "").strip()
-                    matches_pending = bool(
-                        self._pending_plan_hash_prefix
-                        and submitted_h.startswith(self._pending_plan_hash_prefix)
-                    )
-                    if matches_pending and (parsed.get("ok") is True or not parsed.get("blocked_by_safety")):
-                        self._pending_plan_hash_prefix = ""
-                        self._pending_plan_until = 0.0
-                        self._pending_plan_tool = ""
+                    if parsed.get("ok") is True or not parsed.get("blocked_by_safety"):
+                        clear_plan_prefix = submitted_h[:12]
+                        matches_pending = bool(
+                            self._pending_plan_hash_prefix
+                            and submitted_h.startswith(self._pending_plan_hash_prefix)
+                        )
+                        if matches_pending:
+                            self._pending_plan_hash_prefix = ""
+                            self._pending_plan_until = 0.0
+                            self._pending_plan_tool = ""
 
                 if narr.get("auto_follow"):
                     self._last_auto_follow = {"ts": now, **narr["auto_follow"]}
@@ -1066,6 +1133,7 @@ class McpUiEventBus:
                         now=now,
                     ),
                     increment_count=True,
+                    clear_pending_plan_prefix=clear_plan_prefix,
                 )
         except Exception:
             pass
@@ -1096,50 +1164,72 @@ class McpUiEventBus:
             "last_telemetry_snapshot": None,
             "last_event_ts": 0.0,
         }
+        if not self.state_file.exists():
+            return default_state
+
+        raw_text: str | None = None
+        last_err: Exception | None = None
+        for attempt in range(5):
+            try:
+                raw_text = self.state_file.read_text(encoding="utf-8")
+                break
+            except FileNotFoundError:
+                return default_state
+            except (PermissionError, OSError) as exc:
+                last_err = exc
+                if attempt < 4:
+                    time.sleep(0.02 * (attempt + 1))
+
+        if raw_text is None:
+            return {**default_state, "state_read_error": f"Unable to read {self.state_file.name}: {last_err}"}
+
         try:
-            if self.state_file.exists():
-                data = json.loads(self.state_file.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    merged = {**default_state, **data}
-                    now = time.time()
-                    # Expire stale ai_active after 600s OR when all tracked active_by_pid processes are dead (#332)
-                    raw_abp = merged.get("active_by_pid")
-                    if isinstance(raw_abp, dict) and raw_abp:
-                        live_abp = {
-                            pk: ev for pk, ev in raw_abp.items()
-                            if isinstance(ev, dict)
-                            and (now - float(ev.get("ts") or 0.0)) <= 600.0
-                            and self._is_pid_alive(str(pk))
-                        }
-                        merged["active_by_pid"] = live_abp
-                        if not live_abp:
-                            merged["ai_active"] = False
-                            merged["ai_live_bus_active"] = False
-                            merged["inflight_count"] = 0
-                            merged["current_tool"] = ""
-                        elif len(live_abp) < len(raw_abp):
-                            # Recompute aggregate flags when a subset of tracked PIDs died
-                            merged["ai_active"] = True
-                            merged["ai_live_bus_active"] = any(
-                                bool(ev.get("is_live_bus")) for ev in live_abp.values()
-                            )
-                            merged["inflight_count"] = sum(
-                                max(1, int(ev.get("inflight_count") or 1)) for ev in live_abp.values()
-                            )
-                            newest_ev = max(live_abp.values(), key=lambda ev: float(ev.get("ts") or 0.0))
-                            merged["current_tool"] = str(newest_ev.get("tool") or merged.get("current_tool") or "")
-                    elif merged.get("ai_active") and (now - float(merged.get("last_event_ts") or 0.0)) > 600.0:
-                        merged["ai_active"] = False
-                        merged["ai_live_bus_active"] = False
-                        merged["inflight_count"] = 0
-                    if float(merged.get("pending_plan_until") or 0.0) <= now:
-                        merged["pending_plan_hash_prefix"] = ""
-                        merged["pending_plan_until"] = 0.0
-                        merged["pending_plan_tool"] = ""
-                    return merged
-        except Exception:
-            pass
-        return default_state
+            data = json.loads(raw_text)
+        except Exception as exc:
+            return {**default_state, "state_read_error": f"Corrupt JSON in {self.state_file.name}: {exc}"}
+
+        if not isinstance(data, dict):
+            return {**default_state, "state_read_error": f"Invalid root object in {self.state_file.name}"}
+
+        merged = {**default_state, **data}
+        now = time.time()
+        # Expire stale ai_active after 600s OR when all tracked active_by_pid processes are dead (#332)
+        raw_abp = merged.get("active_by_pid")
+        if isinstance(raw_abp, dict) and raw_abp:
+            live_abp = {
+                pk: ev for pk, ev in raw_abp.items()
+                if isinstance(ev, dict)
+                and (now - float(ev.get("ts") or 0.0)) <= 600.0
+                and self._is_pid_alive(str(pk))
+            }
+            merged["active_by_pid"] = live_abp
+            if not live_abp:
+                merged["ai_active"] = False
+                merged["ai_live_bus_active"] = False
+                merged["inflight_count"] = 0
+                merged["current_tool"] = ""
+            elif len(live_abp) < len(raw_abp):
+                # Recompute aggregate flags when a subset of tracked PIDs died
+                merged["ai_active"] = True
+                merged["ai_live_bus_active"] = any(
+                    bool(ev.get("ai_live_bus_active") or ev.get("is_live_bus")) for ev in live_abp.values()
+                )
+                merged["inflight_count"] = sum(
+                    max(1, int(ev.get("inflight_count") or 1)) for ev in live_abp.values()
+                )
+                newest_ev = max(live_abp.values(), key=lambda ev: float(ev.get("ts") or 0.0))
+                merged["current_tool"] = str(
+                    newest_ev.get("current_tool") or newest_ev.get("tool") or merged.get("current_tool") or ""
+                )
+        elif merged.get("ai_active") and (now - float(merged.get("last_event_ts") or 0.0)) > 600.0:
+            merged["ai_active"] = False
+            merged["ai_live_bus_active"] = False
+            merged["inflight_count"] = 0
+        if float(merged.get("pending_plan_until") or 0.0) <= now:
+            merged["pending_plan_hash_prefix"] = ""
+            merged["pending_plan_until"] = 0.0
+            merged["pending_plan_tool"] = ""
+        return merged
 
     def read_recent_events(self, limit: int = 80) -> list[dict[str, Any]]:
         cap = max(1, min(int(limit), 300))
@@ -1186,12 +1276,13 @@ def check_ai_priority_shield(
 
     unres = arb_st.get("unresolved_operation") or arbiter.get_unresolved_operation()
     corrupt_err = str(arb_st.get("state_corrupt_error") or "").strip()
-    if (isinstance(unres, dict) and unres.get("active")) or corrupt_err:
+    ai_read_err = str(ai_st.get("state_read_error") or "").strip()
+    if (isinstance(unres, dict) and unres.get("active")) or corrupt_err or ai_read_err:
         return {
             "live_polling_allowed": False,
             "shield_state": "UNRESOLVED_LATCH",
-            "reason_pl": "Magistrala zablokowana (stan UNKNOWN lub uszkodzony plik stanu szyny) — odczyt live zablokowany do czasu weryfikacji.",
-            "reason_en": "Bus latched (UNKNOWN state or corrupt bus state file) — live read blocked until verified.",
+            "reason_pl": "Magistrala zablokowana (stan UNKNOWN lub uszkodzony plik stanu szyny/AI) — odczyt live zablokowany do czasu weryfikacji.",
+            "reason_en": "Bus latched (UNKNOWN state or corrupt bus/AI state file) — live read blocked until verified.",
             "cooldown_remaining_s": 0.0,
         }
 

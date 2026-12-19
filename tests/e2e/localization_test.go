@@ -1,7 +1,6 @@
 package e2e
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -242,17 +241,27 @@ func TestLanguagePersistsAcrossReload(t *testing.T) {
 	b.openPL(t, srv)
 	b.selectLang(t, "en")
 
-	// Reload and read documentElement.lang before any network settles: the inline head script must
-	// already have set it. document-level readyState interrupt gives us a pre-boot() observation.
+	// Reload while holding /api/state so we deterministically observe <html lang> immediately after
+	// HTML parsing (inline <head> script) before async boot() resolves server state.
+	releaseState := make(chan struct{})
+	if err := b.page.Route("**/api/state*", func(route playwright.Route) {
+		<-releaseState
+		_ = route.Continue()
+	}); err != nil {
+		t.Fatalf("route /api/state: %v", err)
+	}
 	if _, err := b.page.Goto(srv.baseURL+"/", playwright.PageGotoOptions{
-		WaitUntil: playwright.WaitUntilStateCommit,
+		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 		Timeout:   playwright.Float(30000),
 	}); err != nil {
+		close(releaseState)
 		t.Fatalf("reload: %v", err)
 	}
 	earlyLang := b.evalString(t, `() => document.documentElement.lang`)
+	close(releaseState)
+	_ = b.page.Unroute("**/api/state*")
 	if earlyLang != "en" {
-		t.Errorf("<html lang> was %q immediately after commit, want \"en\": the language must be resolved before first paint, not in boot()", earlyLang)
+		t.Errorf("<html lang> was %q immediately after DOMContentLoaded, want \"en\": the language must be resolved before first paint, not in boot()", earlyLang)
 	}
 
 	b.waitFor(t, "boot() to finish after the reload",
@@ -288,6 +297,7 @@ func TestLangQueryParameterOverride(t *testing.T) {
 	}
 
 	b.assertNoPageErrors(t)
+	b2.assertNoPageErrors(t)
 }
 
 // TestBrowserLanguageDetection covers the other half of issue #7: a first-time visitor on an English
@@ -331,15 +341,38 @@ func TestConfigUiLanguageDefault(t *testing.T) {
 func TestTimestampLocaleFollowsSelection(t *testing.T) {
 	srv := startUI(t, "pl", true)
 	b := newBrowser(t)
+	if err := b.page.AddInitScript(playwright.Script{
+		Content: playwright.String(`(() => {
+			window.__tsLocales = [];
+			const orig = Date.prototype.toLocaleTimeString;
+			Date.prototype.toLocaleTimeString = function(locale, ...rest) {
+				window.__tsLocales.push(String(locale || ""));
+				return orig.call(this, locale, ...rest);
+			};
+		})();`),
+	}); err != nil {
+		t.Fatalf("AddInitScript: %v", err)
+	}
 	b.openPL(t, srv)
-	b.selectLang(t, "en")
 
-	b.waitFor(t, "the MCP stream to populate",
+	b.waitFor(t, "the MCP stream to populate in PL",
 		`() => document.querySelectorAll('#mcp-timeline .stream-row').length > 0`, 20*time.Second)
 
-	// fmtTime() must consult state.lang. Compare what the page produces for a fixed epoch against
-	// both locales; under EN it must equal the en-GB rendering, which is 24h like pl-PL but is a
-	// different locale object -- so this also fails if the locale argument is ignored entirely.
+	plLocales := b.evalStrings(t, `() => (window.__tsLocales || []).slice()`)
+	assertContainsAny(t, "PL timestamp locale calls", plLocales, []string{"pl-PL"})
+
+	// Clear spy buffer, switch to EN, and verify real fmtTime() calls pass 'en-GB' (not 'pl-PL').
+	if _, err := b.page.Evaluate(`() => { window.__tsLocales = []; }`); err != nil {
+		t.Fatalf("clearing __tsLocales: %v", err)
+	}
+	b.selectLang(t, "en")
+	b.waitFor(t, "fmtTime() to repaint stream timestamps in EN",
+		`() => (window.__tsLocales || []).length > 0`, 10*time.Second)
+
+	enLocales := b.evalStrings(t, `() => (window.__tsLocales || []).slice()`)
+	assertContainsAny(t, "EN timestamp locale calls", enLocales, []string{"en-GB"})
+	assertContainsNone(t, "EN timestamp locale calls", enLocales, []string{"pl-PL"})
+
 	got := b.evalString(t, `() => {
       const row = document.querySelector('#mcp-timeline .stream-row .mono');
       return row ? row.textContent.trim() : '';
@@ -347,14 +380,6 @@ func TestTimestampLocaleFollowsSelection(t *testing.T) {
 	clock := regexp.MustCompile(`\d{2}:\d{2}:\d{2}`)
 	if !clock.MatchString(got) {
 		t.Errorf("stream timestamp %q is not a 24h clock reading", got)
-	}
-
-	// Direct check of the formatter's locale argument via a known epoch.
-	enGB := b.evalString(t, `() => new Date(1765000000000).toLocaleTimeString('en-GB', { hour12: false })`)
-	pageRendered := b.evalString(t, fmt.Sprintf(
-		`() => { const d = new Date(1765000000000); return d.toLocaleTimeString(document.documentElement.lang === 'en' ? 'en-GB' : 'pl-PL', { hour12: false }); }`))
-	if pageRendered != enGB {
-		t.Errorf("EN mode timestamp locale = %q, want en-GB rendering %q", pageRendered, enGB)
 	}
 
 	b.assertNoPageErrors(t)

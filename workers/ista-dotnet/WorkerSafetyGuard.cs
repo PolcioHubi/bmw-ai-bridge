@@ -38,7 +38,7 @@ namespace BmwIstaBridge
             "FS_LESEN", "FS_LESEN_DETAIL", "FS_LESEN_FUNKTIONAL",
             "IS_LESEN", "IS_LESEN_DETAIL", "IS_LESEN_FUNKTIONAL",
             "SVK_LESEN", "SVK_LESEN_FUNKTIONAL", "SVK_AKTUELL",
-            "AIF_LESEN", "C_FG_LESEN", "CALID_CVN_LESEN",
+            "AIF_LESEN", "C_FG_LESEN", "CPS_LESEN", "CALID_CVN_LESEN",
             "SERIENNUMMER_LESEN", "PRUEFSTEMPEL_LESEN",
             "CBS_INFO", "CBS_DATEN_LESEN",
             "ABGLEICHWERTE_LESEN", "ABGLEICH_KRAFTSTOFFQUALITAET_LESEN",
@@ -516,18 +516,39 @@ namespace BmwIstaBridge
             return false;
         }
 
+        private static readonly HashSet<string> ConfigActionMetaKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "name", "actionname", "actiontype", "type", "$type",
+            "parameters", "actionparameters",
+            "id", "description", "comment", "enabled",
+            "timeout", "timeoutms", "timeoutsec", "continueonerror", "order",
+            "globalactions", "actions", "subactions",
+            "preactions", "postactions", "steps", "tasks", "children"
+        };
+
         private static bool IsSafeRoConfigChangeAction(IDictionary dict, Func<string, bool> isAllowedWriteRoot = null)
         {
+            if (HasUnsafeRoParameterValue(dict)) return false;
+
             var paramDicts = new List<IDictionary>();
+            var siblingDict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
             foreach (DictionaryEntry kv in dict)
             {
-                if (string.Equals(kv.Key?.ToString(), "parameters", StringComparison.OrdinalIgnoreCase))
+                string rk = kv.Key?.ToString() ?? "";
+                string kl = rk.Trim().ToLowerInvariant();
+                if (kl == "parameters" || kl == "actionparameters")
                 {
                     if (kv.Value == null) continue;
                     if (!(kv.Value is IDictionary pd)) return false;
-                    paramDicts.Add(pd);
+                    if (pd.Count > 0) paramDicts.Add(pd);
+                }
+                else if (!ConfigActionMetaKeys.Contains(kl))
+                {
+                    siblingDict[rk] = kv.Value;
                 }
             }
+            if (siblingDict.Count > 0)
+                paramDicts.Add(siblingDict);
             if (paramDicts.Count == 0) return true;
 
             var keyValuePairs = new List<KeyValuePair<string, object>>();
@@ -536,6 +557,20 @@ namespace BmwIstaBridge
                 if (HasUnsafeRoParameterValue(pDict)) return false;
                 string singleKey = null;
                 object singleVal = null;
+                bool hasKeyField = false;
+                foreach (DictionaryEntry kv in pDict)
+                {
+                    string pk = (kv.Key?.ToString() ?? "").Trim().ToLowerInvariant();
+                    if (pk == "key")
+                    {
+                        hasKeyField = true;
+                        singleKey = kv.Value?.ToString() ?? "";
+                    }
+                    else if (pk == "value")
+                    {
+                        singleVal = kv.Value;
+                    }
+                }
                 foreach (DictionaryEntry kv in pDict)
                 {
                     string pk = (kv.Key?.ToString() ?? "").Trim().ToLowerInvariant();
@@ -556,13 +591,13 @@ namespace BmwIstaBridge
                     }
                     if (pk == "key")
                     {
-                        singleKey = kv.Value?.ToString() ?? "";
+                        continue;
                     }
-                    else if (pk == "value")
+                    if (pk == "value" && hasKeyField)
                     {
-                        singleVal = kv.Value;
+                        continue;
                     }
-                    else if (pk == "configuration")
+                    if (pk == "configuration")
                     {
                         if (kv.Value is IDictionary cfgDict)
                         {
@@ -579,7 +614,7 @@ namespace BmwIstaBridge
                                 bool foundEntryKey = false;
                                 foreach (DictionaryEntry ekv in entry)
                                 {
-                                    string ek = ekv.Key?.ToString() ?? "";
+                                    string ek = (ekv.Key?.ToString() ?? "").Trim();
                                     if (string.Equals(ek, "key", StringComparison.OrdinalIgnoreCase))
                                     {
                                         entryKey = ekv.Value?.ToString() ?? "";
@@ -588,6 +623,11 @@ namespace BmwIstaBridge
                                     else if (string.Equals(ek, "value", StringComparison.OrdinalIgnoreCase))
                                     {
                                         entryVal = ekv.Value;
+                                    }
+                                    else
+                                    {
+                                        // Fail closed on unexpected sibling keys inside Configuration list entries
+                                        return false;
                                     }
                                 }
                                 if (!foundEntryKey) return false;
@@ -604,14 +644,16 @@ namespace BmwIstaBridge
                         keyValuePairs.Add(new KeyValuePair<string, object>(pk, kv.Value));
                     }
                 }
-                if (singleKey != null)
+                if (hasKeyField)
                 {
-                    keyValuePairs.Add(new KeyValuePair<string, object>(singleKey, singleVal));
+                    keyValuePairs.Add(new KeyValuePair<string, object>(singleKey ?? "", singleVal));
                 }
             }
 
             foreach (var pair in keyValuePairs)
             {
+                if (pair.Value is IDictionary || (!(pair.Value is string) && pair.Value is IEnumerable))
+                    return false;
                 string kl = (pair.Key ?? "").Trim().ToLowerInvariant();
                 if (string.IsNullOrEmpty(kl)) return false;
                 foreach (var bad in ForbiddenRoConfigTokens)
@@ -635,7 +677,7 @@ namespace BmwIstaBridge
                 {
                     if (!(pair.Value is string dirStr) || string.IsNullOrWhiteSpace(dirStr)) return false;
                     string cleanDir = dirStr.Trim();
-                    if (IstaOperationBridge.HasUnsafePathSyntax(cleanDir)) return false;
+                    if (!IstaOperationBridge.IsDriveRootedPath(cleanDir) || IstaOperationBridge.HasUnsafePathSyntax(cleanDir)) return false;
                     if (isAllowedWriteRoot != null && !isAllowedWriteRoot(cleanDir)) return false;
                 }
                 else if (kl == "testergui.xvm_vci_enetip" || kl.EndsWith("enetip", StringComparison.Ordinal) ||
@@ -1022,7 +1064,7 @@ namespace BmwIstaBridge
                     }
                     foundActionHere = true;
                 }
-                if (inActionList && (k == "name" || k == "actionname"))
+                if (k == "actionname" || (inActionList && k == "name"))
                 {
                     if (!(kv.Value is string nv) || string.IsNullOrWhiteSpace(nv))
                         return false; // Fail-closed on numeric enum (e.g. Name: 108) or null!
@@ -1045,12 +1087,13 @@ namespace BmwIstaBridge
             foreach (DictionaryEntry kv in dict)
             {
                 string k = (kv.Key?.ToString() ?? "").ToLowerInvariant();
-                if (k == "globalactions" || k == "actions" || k == "subactions")
+                if (k == "globalactions" || k == "actions" || k == "subactions" ||
+                    k == "preactions" || k == "postactions" || k == "steps" || k == "tasks" || k == "children")
                 {
                     if (!CollectActionNames(kv.Value, outNames, true, depth + 1, ref unsafeConfigChange, isAllowedWriteRoot))
                         return false;
                 }
-                else if (k == "vehiclesactions" || k == "vehicleactions")
+                else if (kv.Value is IDictionary || (!(kv.Value is string) && kv.Value is IEnumerable))
                 {
                     if (!CollectActionNames(kv.Value, outNames, false, depth + 1, ref unsafeConfigChange, isAllowedWriteRoot))
                         return false;

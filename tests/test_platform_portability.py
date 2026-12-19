@@ -108,18 +108,19 @@ def test_registry_writes_fail_loudly_without_winreg(kwarg: str) -> None:
         from bmw_ai_bridge.config import BridgeConfig, PathsConfig, WorkersConfig
         from pathlib import Path
         import tempfile
-        tmp = Path(tempfile.mkdtemp())
-        cfg = BridgeConfig(
-            paths=PathsConfig(
-                esys_home=tmp, psdz_home=tmp, ista_home=tmp, ediabas_bin=tmp, ediabas_ecu=tmp,
-                ista_sqlitedbs=tmp, ista_testmodules=tmp, java_home=tmp, data_dir=tmp,
-            ),
-            workers=WorkersConfig(ista_dotnet_exe=tmp / "w.exe", esys_java_classes=tmp),
-        )
-        res = d.run_setup(cfg, {kwarg})
-        assert isinstance(res, dict), type(res)
-        assert res.get("ok") is False, res
-        assert "winreg" in str(res.get("error", "")), res
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = BridgeConfig(
+                paths=PathsConfig(
+                    esys_home=tmp, psdz_home=tmp, ista_home=tmp, ediabas_bin=tmp, ediabas_ecu=tmp,
+                    ista_sqlitedbs=tmp, ista_testmodules=tmp, java_home=tmp, data_dir=tmp,
+                ),
+                workers=WorkersConfig(ista_dotnet_exe=tmp / "w.exe", esys_java_classes=tmp),
+            )
+            res = d.run_setup(cfg, {kwarg})
+            assert isinstance(res, dict), type(res)
+            assert res.get("ok") is False, res
+            assert "winreg" in str(res.get("error", "")), res
         print("WRITE_REFUSED")
         """
     )

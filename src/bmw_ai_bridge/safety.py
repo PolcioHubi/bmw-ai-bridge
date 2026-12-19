@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from .config import BridgeConfig
 
@@ -367,17 +367,26 @@ def validate_fa_svt_vin_binding(
             }
         svt_vins = extract_svt_xml_vins(svt_root)
         if len(svt_vins) > 1:
-            return cur_fa_vin, {
-                "ok": False,
-                "blocked_by_safety": True,
-                "error_code": "ERR_VIN_MISMATCH",
-                "error": (
-                    f"SVT XML ({svt_p.name}) contains multiple conflicting VINs ({svt_vins}); "
-                    f"refusing cross-vehicle {op_label}."
-                ),
-                "svt_xml_vins": svt_vins,
-                "target_vin": tgt_vin,
-            }
+            long_vins = [v for v in svt_vins if len(v) == 17]
+            short_vins = [v for v in svt_vins if len(v) == 7]
+            other_vins = [v for v in svt_vins if len(v) not in (7, 17)]
+            consistent_single_vehicle = (
+                len(long_vins) == 1
+                and not other_vins
+                and all(long_vins[0].endswith(sv) for sv in short_vins)
+            )
+            if not consistent_single_vehicle:
+                return cur_fa_vin, {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_VIN_MISMATCH",
+                    "error": (
+                        f"SVT XML ({svt_p.name}) contains multiple conflicting VINs ({svt_vins}); "
+                        f"refusing cross-vehicle {op_label}."
+                    ),
+                    "svt_xml_vins": svt_vins,
+                    "target_vin": tgt_vin,
+                }
         if tgt_vin and is_valid_vin(tgt_vin):
             svt_err = svt_vins_match_target(svt_vins, tgt_vin)
             if svt_err:
@@ -975,7 +984,7 @@ class SafetyGate:
                     )
                 else:
                     expected_hmac = self._compute_manifest_hmac(data, key_override=existing_key)
-                    if hmac.compare_digest(claimed_hmac, expected_hmac):
+                    if hmac.compare_digest(claimed_hmac.encode("utf-8"), expected_hmac.encode("utf-8")):
                         provenance_ok = True
                     else:
                         hash_errors.append(
@@ -1123,7 +1132,7 @@ class SafetyGate:
         for c in raw_dirs:
             try:
                 verified_pairs.append((c, self.verify_backup_dir(c, expected_vin=vin_clean)))
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 verified_pairs.append((
                     c,
                     {
@@ -1261,6 +1270,25 @@ class SafetyGate:
         checks: list[dict[str, Any]] = []
         blockers: list[str] = []
         warnings: list[str] = []
+
+        valid_risks = {"read", "clear_faults", "service_actuation", "coding", "flash", "fsc", "security_lifecycle"}
+        risk_norm_str = str(risk or "").strip().lower()
+        if risk_norm_str == "read_only":
+            risk_norm_str = "read"
+        if risk_norm_str not in valid_risks:
+            vin_clean = (vin or "").strip().upper()
+            blockers.append(f"Invalid risk tier '{risk}' (expected one of {sorted(valid_risks)}).")
+            checks.append({"name": "risk_tier_valid", "ok": False, "value": str(risk)})
+            return PreflightResult(
+                passed=False,
+                risk=risk,
+                vin=vin_clean,
+                checks=checks,
+                blockers=blockers,
+                warnings=warnings,
+                plan_hash="",
+            )
+        risk = cast(OperationRisk, risk_norm_str)
 
         if emergency_abort:
             vin_clean = (vin or "").strip().upper()
@@ -1638,7 +1666,19 @@ class SafetyGate:
         norm_targets: set[str] = set()
         invalid_ecu_targets: list[str] = []
         for raw_e in (target_ecus_hex or []):
-            s_e = str(raw_e or "").strip()
+            if raw_e is None:
+                continue
+            if isinstance(raw_e, bool):
+                invalid_ecu_targets.append(str(raw_e))
+                continue
+            if isinstance(raw_e, int):
+                ne = normalize_ecu_hex(raw_e)
+                if ne:
+                    norm_targets.add(ne)
+                else:
+                    invalid_ecu_targets.append(str(raw_e))
+                continue
+            s_e = str(raw_e).strip()
             if not s_e:
                 continue
             ne = normalize_ecu_hex(s_e)

@@ -306,8 +306,34 @@ if (-not $SkipVenv) {
 $buildErrors = @()
 $javac = Find-Jdk11PlusJavac $BuildJavaHome
 if (-not $JavaHomeExplicit -and $javac -and (-not (Test-Java11Plus (Join-Path $JavaHome "bin\java.exe")))) {
-    $JavaHome = Split-Path (Split-Path $javac -Parent) -Parent
-    Write-Ok "Detected JDK 11+ JavaHome: $JavaHome"
+    $detectedHome = ""
+    $javacBinDir = Split-Path $javac -Parent
+    if ((Split-Path $javacBinDir -Leaf) -ieq "bin") {
+        $candHome = Split-Path $javacBinDir -Parent
+        if (Test-Java11Plus (Join-Path $candHome "bin\java.exe")) {
+            $detectedHome = $candHome
+        }
+    }
+    if (-not $detectedHome) {
+        $prevEapJh = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $propOut = & $javac -J-XshowSettings:properties -version 2>&1
+            foreach ($pline in $propOut) {
+                if ("$pline" -match '^\s*java\.home\s*=\s*(.+?)\s*$') {
+                    $candProp = $Matches[1].Trim()
+                    if (Test-Java11Plus (Join-Path $candProp "bin\java.exe")) {
+                        $detectedHome = $candProp
+                        break
+                    }
+                }
+            }
+        } catch { } finally { $ErrorActionPreference = $prevEapJh }
+    }
+    if ($detectedHome) {
+        $JavaHome = $detectedHome
+        Write-Ok "Detected JDK 11+ JavaHome: $JavaHome"
+    }
 }
 if (-not $SkipBuild) {
     Write-Step "3/5 Building native C# (.NET 4.8 x64) and Java 11 (PSdZ) workers..."
@@ -348,26 +374,38 @@ if (-not $SkipBuild) {
 
     $esysLibDir = Join-Path $BuildEsysHome "lib"
     $jars = if (Test-Path -LiteralPath $esysLibDir) { @(Get-ChildItem -LiteralPath $esysLibDir -Recurse -File -Filter "*.jar" | ForEach-Object { $_.FullName }) } else { @() }
-    # Pre-check psdz-api.jar for modern PSdZ 5.x APIs (E-Sys 3.x / Java 8 like 3.30.1 lacks SecureCoding/SFA/KDS, #2)
+    # Pre-check all psdz-api*.jar files (preferring exact psdz-api.jar) for modern PSdZ 5.x APIs
+    # (E-Sys 3.x / Java 8 like 3.30.1 lacks SecureCoding/SFA/KDS, #2)
     $psdzLegacy3x = $false
-    $psdzApiJar = $jars | Where-Object { [System.IO.Path]::GetFileName($_) -match '^psdz-api.*\.jar$' } | Select-Object -First 1
-    if ($psdzApiJar) {
-        try {
-            Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
-            $zf = [System.IO.Compression.ZipFile]::OpenRead($psdzApiJar)
+    $psdzApiJar = ""
+    $psdzApiJars = @(
+        $jars | Where-Object { [System.IO.Path]::GetFileName($_) -match '^psdz-api.*\.jar$' } |
+            Sort-Object { if ([System.IO.Path]::GetFileName($_) -ieq 'psdz-api.jar') { 0 } else { 1 } }, { $_ }
+    )
+    if ($psdzApiJars.Count -gt 0) {
+        $psdzApiJar = $psdzApiJars[0]
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+        $hasSecureCoding = $false
+        $inspectedAny = $false
+        foreach ($candJar in $psdzApiJars) {
             try {
-                $hasSecureCoding = $false
-                foreach ($entry in $zf.Entries) {
-                    if ($entry.FullName -eq "com/bmw/psdz/api/SecureCoding.class") {
-                        $hasSecureCoding = $true
-                        break
+                $zf = [System.IO.Compression.ZipFile]::OpenRead($candJar)
+                $inspectedAny = $true
+                try {
+                    foreach ($entry in $zf.Entries) {
+                        if ($entry.FullName -eq "com/bmw/psdz/api/SecureCoding.class") {
+                            $hasSecureCoding = $true
+                            $psdzApiJar = $candJar
+                            break
+                        }
                     }
+                } finally {
+                    $zf.Dispose()
                 }
-                if (-not $hasSecureCoding) { $psdzLegacy3x = $true }
-            } finally {
-                $zf.Dispose()
-            }
-        } catch { }
+                if ($hasSecureCoding) { break }
+            } catch { }
+        }
+        if ($inspectedAny -and -not $hasSecureCoding) { $psdzLegacy3x = $true }
     }
     if (-not $javac) {
         Write-Warn "JDK 11+ (javac.exe >= 11) not found — skipping Java PSdZ worker build. Install Temurin JDK 11+ or 21."

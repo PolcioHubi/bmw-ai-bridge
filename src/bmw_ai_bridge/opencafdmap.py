@@ -231,13 +231,18 @@ def compute_layout_hash(functions: list[dict[str, Any]]) -> str:
             continue
         st = fn.get("start")
         en = fn.get("end")
-        if st is None or en is None:
+        if st is None or en is None or isinstance(st, bool) or isinstance(en, bool):
+            continue
+        try:
+            st_i = int(st)
+            en_i = int(en)
+        except (TypeError, ValueError):
             continue
         mk = norm_mask_bin(fn.get("mask"), fn.get("mask_bin"))
-        parts.append(f"{int(st)}:{int(en)}:{mk}")
+        parts.append(f"{st_i}:{en_i}:{mk}")
     if not parts:
         return ""
-    return hashlib.md5(";".join(parts).encode("ascii")).hexdigest()[:16]
+    return hashlib.md5(";".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
 def is_trimmed_name(name: Any) -> bool:
@@ -986,12 +991,38 @@ class OpenCafdMapStore:
         with self._lock:
             return list(self._ecu_by_cafd.get(cid, []))
 
+    def _resolve_series_table_key_locked(self, series: str) -> str:
+        """Resolves a BMW chassis or main_series code (e.g. 'F48', 'F048', 'G20') to its key in `_series_codes`."""
+        ser = (series or "").strip().upper()
+        if not ser:
+            return ""
+        if ser in self._series_codes:
+            return ser
+        # Try zero-padded 4-char chassis/main_series form (e.g. G20 -> G020, F30 -> F030)
+        if len(ser) == 3 and ser[0].isalpha() and ser[1:].isdigit():
+            padded = f"{ser[0]}0{ser[1:]}"
+            if padded in self._series_codes:
+                return padded
+        try:
+            from .presets import resolve_bmw_platform
+
+            plat = resolve_bmw_platform(ser, prefer_chassis=True)
+            ms = str(plat.get("mainseries") or "").strip().upper()
+            if ms and ms in self._series_codes:
+                return ms
+            ch = str(plat.get("chassis") or "").strip().upper()
+            if ch and ch in self._series_codes:
+                return ch
+        except Exception:
+            pass
+        return ""
+
     def check_code_for_series(self, series: str, code: str, kind: str = "SA") -> bool | None:
         """Checks whether `code` is listed for `series` (`SA`, `E`, `HO`, `TK`). Returns None if series unknown."""
         self._ensure_meta()
-        ser = (series or "").strip().upper()
         with self._lock:
-            if not ser or ser not in self._series_codes:
+            ser = self._resolve_series_table_key_locked(series)
+            if not ser:
                 return None
             k = (kind or "SA").strip().upper()
             bucket = self._series_codes[ser].get(k)
@@ -1238,6 +1269,27 @@ class OpenCafdMapStore:
                 legacy.setdefault(key, hit)
 
         # 1. Local my_names.tsv / versioned / community / cheatsheet / legacy TSV rows
+        # Pre-pass: collect unverified parent function coordinates per bucket so child value rows
+        # whose column 8 omits "unverified" inherit verified=False (prevents allow_unverified=False bypass!).
+        unverified_fn_coords: set[tuple[str, str, int, int, str, str]] = set()
+        for bucket_kind, verified, cols, versions in comm_rows:
+            if verified:
+                continue
+            addr = norm_did_addr(cols[1])
+            st_s = cols[2].strip()
+            en_s = cols[3].strip()
+            mk_s = cols[4].strip()
+            vh_s = norm_value_hex(cols[5])
+            if not addr or vh_s or not st_s:
+                continue
+            try:
+                st = int(st_s)
+                en = int(en_s) if en_s else st
+            except ValueError:
+                continue
+            mk = norm_mask_bin(mk_s)
+            unverified_fn_coords.add((bucket_kind, addr, st, en, mk, versions))
+
         for bucket_kind, verified, cols, versions in comm_rows:
             addr = norm_did_addr(cols[1])
             st_s = cols[2].strip()
@@ -1248,15 +1300,16 @@ class OpenCafdMapStore:
             comment = cols[7].strip() if len(cols) >= 8 else ""
             if not addr:
                 continue
-            src_label = (
-                ("local_verified" if verified else "local_re_hypothesis")
-                if bucket_kind == "my_names"
-                else bucket_kind
-            )
+            eff_verified = verified
             if not st_s and not en_s and not mk_s and not vh_s:
+                src_label = (
+                    ("local_verified" if eff_verified else "local_re_hypothesis")
+                    if bucket_kind == "my_names"
+                    else bucket_kind
+                )
                 if name:
                     _store_tsv_hit(
-                        bucket_kind, verified, versions, addr, NameHit(name, src_label, verified, comment),
+                        bucket_kind, eff_verified, versions, addr, NameHit(name, src_label, eff_verified, comment),
                         my_ver_v=tbl.my_ver_v_groups, my_ver_u=tbl.my_ver_u_groups,
                         my_v=tbl.my_v_groups, my_u=tbl.my_u_groups,
                         ver_comm=tbl.ver_comm_groups, ver_comm_u=tbl.ver_comm_u_groups,
@@ -1270,21 +1323,32 @@ class OpenCafdMapStore:
             except ValueError:
                 continue
             mk = norm_mask_bin(mk_s)
+            if vh_s and eff_verified:
+                if (
+                    (bucket_kind, addr, st, en, mk, versions) in unverified_fn_coords
+                    or (bucket_kind, addr, st, en, mk, "") in unverified_fn_coords
+                ):
+                    eff_verified = False
+            src_label = (
+                ("local_verified" if eff_verified else "local_re_hypothesis")
+                if bucket_kind == "my_names"
+                else bucket_kind
+            )
             if not vh_s:
                 fkey = (addr, st, en, mk)
                 if comment:
                     if bucket_kind == "my_names":
                         if versions:
-                            tbl.my_ver_comments.append((fkey, versions, comment, verified))
+                            tbl.my_ver_comments.append((fkey, versions, comment, eff_verified))
                         else:
-                            tbl.my_comments.setdefault(fkey, (comment, verified))
+                            tbl.my_comments.setdefault(fkey, (comment, eff_verified))
                     elif bucket_kind == "community_versioned" and versions:
                         tbl.ver_comm_comments.append((fkey, versions, comment))
                     elif bucket_kind in ("community_tsv", "community_versioned"):
                         tbl.comm_comments.setdefault(fkey, comment)
                 if name:
                     _store_tsv_hit(
-                        bucket_kind, verified, versions, fkey, NameHit(name, src_label, verified, comment),
+                        bucket_kind, eff_verified, versions, fkey, NameHit(name, src_label, eff_verified, comment),
                         my_ver_v=tbl.my_ver_v_funcs, my_ver_u=tbl.my_ver_u_funcs,
                         my_v=tbl.my_v_funcs, my_u=tbl.my_u_funcs,
                         ver_comm=tbl.ver_comm_funcs, ver_comm_u=tbl.ver_comm_u_funcs,
@@ -1294,7 +1358,7 @@ class OpenCafdMapStore:
             elif name:
                 vkey = (addr, st, en, mk, vh_s)
                 _store_tsv_hit(
-                    bucket_kind, verified, versions, vkey, NameHit(name, src_label, verified, comment),
+                    bucket_kind, eff_verified, versions, vkey, NameHit(name, src_label, eff_verified, comment),
                     my_ver_v=tbl.my_ver_v_vals, my_ver_u=tbl.my_ver_u_vals,
                     my_v=tbl.my_v_vals, my_u=tbl.my_u_vals,
                     ver_comm=tbl.ver_comm_vals, ver_comm_u=tbl.ver_comm_u_vals,
@@ -1699,16 +1763,37 @@ class OpenCafdMapStore:
             if not addr:
                 raise ValueError(f"Entry #{idx_e}: valid hex did_hex/address is required.")
             raw_start = raw.get("start")
+            raw_end = raw.get("end")
+            raw_mask = raw.get("mask")
+            raw_mask_bin = raw.get("mask_bin")
+            raw_vh = raw.get("value_hex")
             if raw_start is None or str(raw_start).strip() == "":
+                if (
+                    (raw_end is not None and str(raw_end).strip() != "")
+                    or (raw_mask is not None and str(raw_mask).strip() != "")
+                    or (raw_mask_bin is not None and str(raw_mask_bin).strip() != "")
+                    or (raw_vh is not None and str(raw_vh).strip() != "")
+                ):
+                    raise ValueError(
+                        f"Entry #{idx_e}: end/mask/value_hex cannot be provided when start is omitted (would match group row)."
+                    )
                 st_v, en_v, mk_v = None, None, ""
             else:
                 st_v = _parse_strict_int(raw_start, "start", idx_e)
-                raw_end = raw.get("end")
                 en_v = st_v if (raw_end is None or str(raw_end).strip() == "") else _parse_strict_int(raw_end, "end", idx_e)
                 if st_v < 0 or en_v < st_v:
                     raise ValueError(f"Entry #{idx_e}: invalid byte range start={st_v}, end={en_v}.")
-                mk_v = norm_mask_bin(raw.get("mask"), raw.get("mask_bin"))
-            vh_s = norm_value_hex(raw.get("value_hex"))
+                if isinstance(raw_mask, bool) or isinstance(raw_mask_bin, bool):
+                    raise ValueError(f"Entry #{idx_e}: mask/mask_bin cannot be a boolean.")
+                has_explicit_mask = (raw_mask is not None and str(raw_mask).strip() != "") or (
+                    raw_mask_bin is not None and str(raw_mask_bin).strip() != ""
+                )
+                mk_v = norm_mask_bin(raw_mask, raw_mask_bin, default="" if has_explicit_mask else "11111111b")
+                if not mk_v:
+                    raise ValueError(f"Entry #{idx_e}: invalid mask={raw_mask!r} / mask_bin={raw_mask_bin!r}.")
+            vh_s = norm_value_hex(raw_vh)
+            if raw_vh is not None and str(raw_vh).strip() != "" and not vh_s:
+                raise ValueError(f"Entry #{idx_e}: invalid non-hex value_hex={raw_vh!r} (refusing silent function-row delete).")
             ver = validate_versions_spec(str(raw.get("versions") or ""))
             target_keys.add((cid, addr, st_v, en_v, mk_v, vh_s, ver))
 
@@ -1948,11 +2033,13 @@ class OpenCafdMapStore:
         Fail-closed: if a symbolic `function_name` matches multiple distinct byte coordinates in the CAFD,
         returns an explicit ambiguity error rather than guessing.
         """
+        if not isinstance(caf_structure, dict):
+            return list(patches), [], []
         eff_caf = caf_id or str(caf_structure.get("caf_id") or "")
         cid = extract_cafd_id(eff_caf)
         caf_ver = extract_cafd_version(eff_caf)
         tbl = self.get_table(cid) if cid and self.available else None
-        if tbl is None or not isinstance(caf_structure, dict):
+        if tbl is None:
             return list(patches), [], []
 
         # Build index of all real functions in this exact CAFD version + their OpenCAFDMap names
@@ -2227,7 +2314,23 @@ class OpenCafdMapStore:
 
         tk_str = typekey_hint or str(res.get("type_key") or res.get("typeKey") or std_fa_sub.get("type_key") or std_fa_sub.get("typeKey") or "")
         tk_info = self.lookup_typekey(tk_str) if tk_str else None
-        ser_str = series_hint or str(res.get("series") or std_fa_sub.get("series") or (tk_info.get("main_series") if tk_info else "") or "")
+        self._ensure_meta()
+        ser_candidates = [
+            series_hint,
+            tk_info.get("main_series") if tk_info else "",
+            res.get("main_series"),
+            res.get("series"),
+            std_fa_sub.get("series"),
+        ]
+        ser_str = ""
+        with self._lock:
+            for cand in ser_candidates:
+                resolved_ser = self._resolve_series_table_key_locked(str(cand or ""))
+                if resolved_ser:
+                    ser_str = resolved_ser
+                    break
+        if not ser_str:
+            ser_str = next((str(c).strip().upper() for c in ser_candidates if str(c or "").strip()), "")
         unrecognized_for_series: list[str] = []
         compat_codes = list(sa_codes_hint) if sa_codes_hint else list(codes_to_check)
         if ser_str and compat_codes:

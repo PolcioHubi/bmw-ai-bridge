@@ -156,37 +156,37 @@ namespace BmwIstaBridge
         private delegate int ApiResultNameDelegate(uint handle, byte[] buf, ushort index, ushort set);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultFormatDelegate(uint handle, out int fmt, string name, ushort set);
+        private delegate int ApiResultFormatDelegate(uint handle, out int fmt, byte[] name, ushort set);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultCharDelegate(uint handle, out sbyte val, string name, ushort set);
+        private delegate int ApiResultCharDelegate(uint handle, out sbyte val, byte[] name, ushort set);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultByteDelegate(uint handle, out byte val, string name, ushort set);
+        private delegate int ApiResultByteDelegate(uint handle, out byte val, byte[] name, ushort set);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultIntDelegate(uint handle, out short val, string name, ushort set);
+        private delegate int ApiResultIntDelegate(uint handle, out short val, byte[] name, ushort set);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultWordDelegate(uint handle, out ushort val, string name, ushort set);
+        private delegate int ApiResultWordDelegate(uint handle, out ushort val, byte[] name, ushort set);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultLongDelegate(uint handle, out int val, string name, ushort set);
+        private delegate int ApiResultLongDelegate(uint handle, out int val, byte[] name, ushort set);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultDWordDelegate(uint handle, out uint val, string name, ushort set);
+        private delegate int ApiResultDWordDelegate(uint handle, out uint val, byte[] name, ushort set);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultTextDelegate(uint handle, byte[] buf, string name, ushort set, string format);
+        private delegate int ApiResultTextDelegate(uint handle, byte[] buf, byte[] name, ushort set, string format);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultBinaryDelegate(uint handle, byte[] buf, out ushort len, string name, ushort set);
+        private delegate int ApiResultBinaryDelegate(uint handle, byte[] buf, out ushort len, byte[] name, ushort set);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultBinaryExtDelegate(uint handle, byte[] buf, out uint len, uint bufSize, string name, ushort set);
+        private delegate int ApiResultBinaryExtDelegate(uint handle, byte[] buf, out uint len, uint bufSize, byte[] name, ushort set);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Ansi)]
-        private delegate int ApiResultRealDelegate(uint handle, out double val, string name, ushort set);
+        private delegate int ApiResultRealDelegate(uint handle, out double val, byte[] name, ushort set);
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
@@ -268,6 +268,65 @@ namespace BmwIstaBridge
             return Marshal.GetDelegateForFunctionPointer<T>(ptr);
         }
 
+        private static bool PathContainsDir(string pathEnv, string dir)
+        {
+            if (string.IsNullOrWhiteSpace(pathEnv) || string.IsNullOrWhiteSpace(dir)) return false;
+            string normDir = dir.Trim().TrimEnd('\\', '/');
+            foreach (var raw in pathEnv.Split(';'))
+            {
+                string item = raw.Trim().TrimEnd('\\', '/');
+                if (string.Equals(item, normDir, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private void ClearDelegatesLocked()
+        {
+            _apiInit = null;
+            _apiInitExt = null;
+            _apiEnd = null;
+            _apiSetConfig = null;
+            _apiGetConfig = null;
+            _apiJob = null;
+            _apiState = null;
+            _apiStateExt = null;
+            _apiBreak = null;
+            _apiErrorCode = null;
+            _apiErrorText = null;
+            _apiResultSets = null;
+            _apiResultNumber = null;
+            _apiResultName = null;
+            _apiResultFormat = null;
+            _apiResultChar = null;
+            _apiResultByte = null;
+            _apiResultInt = null;
+            _apiResultWord = null;
+            _apiResultLong = null;
+            _apiResultDWord = null;
+            _apiResultText = null;
+            _apiResultBinary = null;
+            _apiResultBinaryExt = null;
+            _apiResultReal = null;
+        }
+
+        private bool TryDetachIfBusyLocked()
+        {
+            if (_handle == 0 || _apiState == null) return false;
+            int st;
+            try { st = _apiState(_handle); }
+            catch { st = 0; }
+            if (st != 0) return false;
+            _detachedBusyHandle = _handle;
+            _hasDetachedBusyHandle = true;
+            _initialized = false;
+            _handle = 0;
+            _activeInterface = "";
+            _activeRemoteHost = "";
+            _activeExplicitPort = 0;
+            return true;
+        }
+
         private void EnsureLoaded()
         {
             if (_hMod != IntPtr.Zero) return;
@@ -285,7 +344,7 @@ namespace BmwIstaBridge
             Environment.SetEnvironmentVariable("EDIABAS_CONFIG_DIR", fullBinDir);
             Environment.SetEnvironmentVariable("SGCLIB_EDIABAS_ECU_PATH", fullEcuDir);
             var curPath = Environment.GetEnvironmentVariable("PATH") ?? "";
-            if (curPath.IndexOf(fullBinDir, StringComparison.OrdinalIgnoreCase) < 0)
+            if (!PathContainsDir(curPath, fullBinDir))
                 Environment.SetEnvironmentVariable("PATH", fullBinDir + ";" + curPath);
 
             IntPtr mod = LoadLibraryEx(dllPath, IntPtr.Zero, LoadWithAlteredSearchPath);
@@ -325,6 +384,7 @@ namespace BmwIstaBridge
             }
             catch
             {
+                ClearDelegatesLocked();
                 _hMod = IntPtr.Zero;
                 try { FreeLibrary(mod); } catch { }
                 throw;
@@ -419,6 +479,9 @@ namespace BmwIstaBridge
                     ["execution_state"] = "UNKNOWN",
                     ["error_code_str"] = "ERR_EXECUTION_STATE_UNKNOWN",
                     ["detach_worker"] = true,
+                    ["process_left_running"] = true,
+                    ["pid"] = Process.GetCurrentProcess().Id,
+                    ["process_name"] = "BmwIstaBridge.exe",
                     ["error_text"] = busyMsg,
                     ["error"] = busyMsg
                 };
@@ -473,6 +536,25 @@ namespace BmwIstaBridge
             EnsureLoaded();
             if (_initialized || _handle != 0)
             {
+                if (TryDetachIfBusyLocked())
+                {
+                    const string busyMsg = "Active EDIABAS handle is still APIBUSY; refusing __apiEnd and recycling worker process.";
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = false,
+                        ["interface"] = iface,
+                        ["ediabas_error_code"] = -1,
+                        ["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN",
+                        ["execution_state"] = "UNKNOWN",
+                        ["error_code_str"] = "ERR_EXECUTION_STATE_UNKNOWN",
+                        ["detach_worker"] = true,
+                        ["process_left_running"] = true,
+                        ["pid"] = Process.GetCurrentProcess().Id,
+                        ["process_name"] = "BmwIstaBridge.exe",
+                        ["error_text"] = busyMsg,
+                        ["error"] = busyMsg
+                    };
+                }
                 if (_handle != 0 && _apiEnd != null)
                 {
                     try { _apiEnd(_handle); } catch { }
@@ -763,54 +845,64 @@ namespace BmwIstaBridge
             _apiJob(_handle, cleanSgbd, cleanJob, cleanArgs, effectiveFilter);
             var sw = Stopwatch.StartNew();
             int state = 0;
-            while (sw.ElapsedMilliseconds < effectiveTimeout)
-            {
-                state = _apiStateExt != null ? _apiStateExt(_handle, 10) : _apiState(_handle);
-                if (state != 0) break;
-                if (_apiStateExt == null) Thread.Sleep(5);
-            }
-            bool timedOut = state == 0;
+            bool timedOut = false;
             bool completedAfterTimeout = false;
             bool handleDetachedBusy = false;
-            if (timedOut)
+            try
             {
-                if (_apiBreak != null)
+                while (sw.ElapsedMilliseconds < effectiveTimeout)
                 {
-                    try { _apiBreak(_handle); } catch { }
+                    state = _apiStateExt != null ? _apiStateExt(_handle, 10) : _apiState(_handle);
+                    if (state != 0) break;
+                    if (_apiStateExt == null) Thread.Sleep(5);
                 }
-                // Poll up to 1500ms for job cancellation or completion
-                var breakSw = Stopwatch.StartNew();
-                int postState = 0;
-                while (breakSw.ElapsedMilliseconds < 1500)
+                timedOut = state == 0;
+                if (timedOut)
                 {
-                    postState = _apiState(_handle);
-                    if (postState != 0) break;
-                    Thread.Sleep(20);
+                    // NEVER call __apiBreak on a MUTATING ECU job (could abort EEPROM/routine/flash state mid-transaction).
+                    if (!isMutatingJob && _apiBreak != null)
+                    {
+                        try { _apiBreak(_handle); } catch { }
+                    }
+                    // Poll up to 1500ms for job cancellation (RO) or natural completion (mutating/RO)
+                    var breakSw = Stopwatch.StartNew();
+                    int postState = 0;
+                    while (breakSw.ElapsedMilliseconds < 1500)
+                    {
+                        postState = _apiState(_handle);
+                        if (postState != 0) break;
+                        Thread.Sleep(20);
+                    }
+                    if (postState == 1 && _apiErrorCode(_handle) == 0)
+                    {
+                        // Job actually completed cleanly right after timeout — recover results instead of hiding an executed mutation!
+                        state = 1;
+                        timedOut = false;
+                        completedAfterTimeout = true;
+                    }
+                    else if (postState == 0)
+                    {
+                        // NEVER call __apiEnd while state == APIBUSY (violates EDIABAS ABI & risks deadlock/crash).
+                        // Detach state fail-closed, refuse future re-init in this worker, and report UNKNOWN execution state!
+                        handleDetachedBusy = true;
+                        _detachedBusyHandle = _handle;
+                        _hasDetachedBusyHandle = true;
+                        _initialized = false;
+                        _handle = 0;
+                        _activeInterface = "";
+                        _activeRemoteHost = "";
+                        _activeExplicitPort = 0;
+                    }
+                    else
+                    {
+                        state = postState;
+                    }
                 }
-                if (postState == 1 && _apiErrorCode(_handle) == 0)
-                {
-                    // Job actually completed cleanly right after timeout — recover results instead of hiding an executed mutation!
-                    state = 1;
-                    timedOut = false;
-                    completedAfterTimeout = true;
-                }
-                else if (postState == 0)
-                {
-                    // NEVER call __apiEnd while state == APIBUSY (violates EDIABAS ABI & risks deadlock/crash).
-                    // Detach state fail-closed, refuse future re-init in this worker, and report UNKNOWN execution state!
-                    handleDetachedBusy = true;
-                    _detachedBusyHandle = _handle;
-                    _hasDetachedBusyHandle = true;
-                    _initialized = false;
-                    _handle = 0;
-                    _activeInterface = "";
-                    _activeRemoteHost = "";
-                    _activeExplicitPort = 0;
-                }
-                else
-                {
-                    state = postState;
-                }
+            }
+            catch
+            {
+                TryDetachIfBusyLocked();
+                throw;
             }
 
             int errCode = _handle != 0 ? _apiErrorCode(_handle) : -1;
@@ -887,7 +979,7 @@ namespace BmwIstaBridge
                                 continue;
                             }
                             int fmt = -1;
-                            if (_apiResultFormat(_handle, out fmt, rName, (ushort)s) == 0)
+                            if (_apiResultFormat(_handle, out fmt, nameBuf, (ushort)s) == 0)
                                 fmt = -1;
 
                             // EDIABAS formats: 0=CHAR, 1=BYTE, 2=INT, 3=WORD, 4=LONG, 5=DWORD, 6=TEXT, 7=BINARY, 8=REAL
@@ -895,42 +987,42 @@ namespace BmwIstaBridge
                             switch (fmt)
                             {
                                 case 0:
-                                    if (_apiResultChar != null && _apiResultChar(_handle, out sbyte cval, rName, (ushort)s) != 0)
+                                    if (_apiResultChar != null && _apiResultChar(_handle, out sbyte cval, nameBuf, (ushort)s) != 0)
                                     {
                                         row[rName] = (int)cval;
                                         readOk = true;
                                     }
                                     break;
                                 case 1:
-                                    if (_apiResultByte != null && _apiResultByte(_handle, out byte bval, rName, (ushort)s) != 0)
+                                    if (_apiResultByte != null && _apiResultByte(_handle, out byte bval, nameBuf, (ushort)s) != 0)
                                     {
                                         row[rName] = (int)bval;
                                         readOk = true;
                                     }
                                     break;
                                 case 2:
-                                    if (_apiResultInt != null && _apiResultInt(_handle, out short ival, rName, (ushort)s) != 0)
+                                    if (_apiResultInt != null && _apiResultInt(_handle, out short ival, nameBuf, (ushort)s) != 0)
                                     {
                                         row[rName] = (int)ival;
                                         readOk = true;
                                     }
                                     break;
                                 case 3:
-                                    if (_apiResultWord != null && _apiResultWord(_handle, out ushort wval, rName, (ushort)s) != 0)
+                                    if (_apiResultWord != null && _apiResultWord(_handle, out ushort wval, nameBuf, (ushort)s) != 0)
                                     {
                                         row[rName] = (int)wval;
                                         readOk = true;
                                     }
                                     break;
                                 case 4:
-                                    if (_apiResultLong != null && _apiResultLong(_handle, out int lval, rName, (ushort)s) != 0)
+                                    if (_apiResultLong != null && _apiResultLong(_handle, out int lval, nameBuf, (ushort)s) != 0)
                                     {
                                         row[rName] = lval;
                                         readOk = true;
                                     }
                                     break;
                                 case 5:
-                                    if (_apiResultDWord != null && _apiResultDWord(_handle, out uint dwval, rName, (ushort)s) != 0)
+                                    if (_apiResultDWord != null && _apiResultDWord(_handle, out uint dwval, nameBuf, (ushort)s) != 0)
                                     {
                                         row[rName] = (long)dwval;
                                         readOk = true;
@@ -940,7 +1032,7 @@ namespace BmwIstaBridge
                                     if (_apiResultBinaryExt != null)
                                     {
                                         var bin = new byte[ApiMaxBinary];
-                                        if (_apiResultBinaryExt(_handle, bin, out uint blenExt, (uint)bin.Length, rName, (ushort)s) != 0)
+                                        if (_apiResultBinaryExt(_handle, bin, out uint blenExt, (uint)bin.Length, nameBuf, (ushort)s) != 0)
                                         {
                                             if (blenExt > (uint)bin.Length)
                                                 binaryTruncated = true;
@@ -952,7 +1044,7 @@ namespace BmwIstaBridge
                                     if (!readOk && _apiResultBinary != null)
                                     {
                                         var bin = new byte[ApiMaxBinary];
-                                        if (_apiResultBinary(_handle, bin, out ushort blen, rName, (ushort)s) != 0)
+                                        if (_apiResultBinary(_handle, bin, out ushort blen, nameBuf, (ushort)s) != 0)
                                         {
                                             if (blen > bin.Length)
                                                 binaryTruncated = true;
@@ -962,7 +1054,7 @@ namespace BmwIstaBridge
                                     }
                                     break;
                                 case 8:
-                                    if (_apiResultReal != null && _apiResultReal(_handle, out double dval, rName, (ushort)s) != 0)
+                                    if (_apiResultReal != null && _apiResultReal(_handle, out double dval, nameBuf, (ushort)s) != 0)
                                     {
                                         row[rName] = (double.IsNaN(dval) || double.IsInfinity(dval))
                                             ? (object)dval.ToString(CultureInfo.InvariantCulture)
@@ -975,7 +1067,7 @@ namespace BmwIstaBridge
                             if (!readOk)
                             {
                                 var txtBuf = new byte[ApiMaxText];
-                                if (_apiResultText(_handle, txtBuf, rName, (ushort)s, "") != 0)
+                                if (_apiResultText(_handle, txtBuf, nameBuf, (ushort)s, "") != 0)
                                     row[rName] = DecodeCp1252Z(txtBuf);
                                 else
                                     unreadFieldsCount++;
@@ -2443,14 +2535,19 @@ namespace BmwIstaBridge
                 catch { return false; }
                 if (st != 0)
                 {
-                    if (apiEnd != null)
-                    {
-                        try { apiEnd(busyH); } catch { }
-                    }
+                    bool claimed = false;
                     lock (_apiLock)
                     {
-                        _hasDetachedBusyHandle = false;
-                        _detachedBusyHandle = 0;
+                        if (_hasDetachedBusyHandle && _detachedBusyHandle == busyH)
+                        {
+                            _hasDetachedBusyHandle = false;
+                            _detachedBusyHandle = 0;
+                            claimed = true;
+                        }
+                    }
+                    if (claimed && apiEnd != null)
+                    {
+                        try { apiEnd(busyH); } catch { }
                     }
                     return true;
                 }
@@ -2463,26 +2560,43 @@ namespace BmwIstaBridge
         {
             lock (_apiLock)
             {
-                if (_hasDetachedBusyHandle)
+                if (_hasDetachedBusyHandle || TryDetachIfBusyLocked())
                 {
                     return new Dictionary<string, object>
                     {
                         ["ok"] = false,
                         ["released"] = false,
                         ["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN",
-                        ["error"] = "Cannot call __apiEnd while a detached APIBUSY handle exists; recycle worker process."
+                        ["execution_state"] = "UNKNOWN",
+                        ["error_code_str"] = "ERR_EXECUTION_STATE_UNKNOWN",
+                        ["detach_worker"] = true,
+                        ["process_left_running"] = true,
+                        ["pid"] = Process.GetCurrentProcess().Id,
+                        ["process_name"] = "BmwIstaBridge.exe",
+                        ["error"] = "Cannot call __apiEnd while an APIBUSY handle exists; recycle worker process."
                     };
                 }
                 bool wasActive = _initialized || _handle != 0;
+                string endErr = null;
                 if (wasActive && _apiEnd != null)
                 {
-                    try { _apiEnd(_handle); } catch { }
+                    try { _apiEnd(_handle); }
+                    catch (Exception ex) { endErr = ex.Message; }
                 }
                 _initialized = false;
                 _handle = 0;
                 _activeInterface = "";
                 _activeRemoteHost = "";
                 _activeExplicitPort = 0;
+                if (!string.IsNullOrEmpty(endErr))
+                {
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = false,
+                        ["released"] = false,
+                        ["error"] = $"__apiEnd failed: {endErr}"
+                    };
+                }
                 return new Dictionary<string, object>
                 {
                     ["ok"] = true,
@@ -2495,8 +2609,8 @@ namespace BmwIstaBridge
         {
             lock (_apiLock)
             {
-                // NEVER call _apiEnd(_handle) when a detached APIBUSY native worker thread is still running on that handle!
-                if (!_hasDetachedBusyHandle && (_initialized || _handle != 0) && _apiEnd != null)
+                // NEVER call _apiEnd(_handle) when a detached or active APIBUSY native worker thread is still running on that handle!
+                if (!_hasDetachedBusyHandle && !TryDetachIfBusyLocked() && (_initialized || _handle != 0) && _apiEnd != null)
                 {
                     try { _apiEnd(_handle); } catch { }
                 }
@@ -2511,6 +2625,7 @@ namespace BmwIstaBridge
                     // Never FreeLibrary api64.dll while a detached APIBUSY native worker thread may still be executing inside it!
                     if (!_hasDetachedBusyHandle)
                     {
+                        ClearDelegatesLocked();
                         try { FreeLibrary(_hMod); } catch { }
                     }
                     _hMod = IntPtr.Zero;

@@ -484,7 +484,9 @@
   async function renderAutoFollow(af) {
     const myGen = (state.autoFollowGen = (state.autoFollowGen || 0) + 1);
     const body = $("#spotlight-body");
-    $("#spotlight-type").textContent = (state.lang === "en" ? (af.title_en || af.title) : af.title) || af.type || L("Kontekst", "Context");
+    const afTitle = (state.lang === "en" ? (af.title_en || af.title) : af.title) || af.type || L("Kontekst", "Context");
+    $("#spotlight-type").textContent = afTitle;
+    const afSourceQs = af.source_db ? `?source_db=${encodeURIComponent(af.source_db)}` : "";
 
     if (af.type === "fault" && af.fault_hex) {
       body.innerHTML = `<div class="empty-box"><p>${esc(L(`Wczytywanie opisu błędu ${af.fault_hex}...`, `Loading fault description ${af.fault_hex}...`))}</p></div>`;
@@ -494,27 +496,27 @@
       wireDocOpenClicks(body);
     } else if (af.type === "document" && af.doc_id) {
       body.innerHTML = `<div class="empty-box"><p>${esc(L(`Wczytywanie dokumentu ${af.doc_id}...`, `Loading document ${af.doc_id}...`))}</p></div>`;
-      const data = await fetchJson(`/api/ista/document/${encodeURIComponent(af.doc_id)}`);
+      const data = await fetchJson(`/api/ista/document/${encodeURIComponent(af.doc_id)}${afSourceQs}`);
       if (myGen !== state.autoFollowGen) return;
       body.innerHTML = buildDocumentHtml(data);
       wireMediaClicks(body);
     } else if (af.type === "wiring" && af.doc_id) {
       body.innerHTML = `<div class="empty-box"><p>${esc(L(`Wczytywanie schematu ${af.doc_id}...`, `Loading diagram ${af.doc_id}...`))}</p></div>`;
-      const data = await fetchJson(`/api/ista/wiring/${encodeURIComponent(af.doc_id)}`);
+      const data = await fetchJson(`/api/ista/wiring/${encodeURIComponent(af.doc_id)}${afSourceQs}`);
       if (myGen !== state.autoFollowGen) return;
       if (data.svg_url) {
         body.innerHTML = `
           <div style="margin-bottom:10px;">
             <button class="btn btn-sm btn-primary" id="btn-af-wiring" type="button">${esc(L("Otwórz schemat z powiększeniem w ISTA+", "Open the diagram zoomed in ISTA+"))}</button>
           </div>
-          <div class="media-item" data-media-url="${esc(data.svg_url)}" data-media-cap="${esc(af.title)}">
-            <img src="${esc(data.svg_url)}" alt="${esc(af.title)}" style="height:260px;" />
+          <div class="media-item" data-media-url="${esc(data.svg_url)}" data-media-cap="${esc(afTitle)}">
+            <img src="${esc(data.svg_url)}" alt="${esc(afTitle)}" style="height:260px;" />
           </div>
         `;
         wireMediaClicks(body);
         body.querySelector("#btn-af-wiring").addEventListener("click", () => {
           switchTab("ista");
-          openIstaWiring(af.doc_id);
+          openIstaWiring(af.doc_id, af.source_db || "");
         });
       } else {
         body.innerHTML = `<div class="empty-box"><p>${esc(L(`Schemat ${af.doc_id} nie zawiera grafiki SVG.`, `Diagram ${af.doc_id} has no SVG graphic.`))}</p></div>`;
@@ -523,9 +525,10 @@
       if (af.media_filename || af.stream_id) {
         const fname = af.media_filename || `ista_stream_${af.stream_id}.svg`;
         const sUrl = `/api/media/${encodeURIComponent(fname)}`;
+        const capTxt = afTitle || `Stream ${af.stream_id || fname}`;
         body.innerHTML = `
-          <div class="media-item" data-media-url="${esc(sUrl)}" data-media-cap="${esc(af.title || `Stream ${af.stream_id || fname}`)}">
-            <img src="${esc(sUrl)}" alt="${esc(af.title || `Stream ${af.stream_id || fname}`)}" style="height:260px;" />
+          <div class="media-item" data-media-url="${esc(sUrl)}" data-media-cap="${esc(capTxt)}">
+            <img src="${esc(sUrl)}" alt="${esc(capTxt)}" style="height:260px;" />
           </div>
         `;
         wireMediaClicks(body);
@@ -535,13 +538,7 @@
         if (myGen !== state.autoFollowGen) return;
         const hits = data.results || [];
         if (hits.length) {
-          body.innerHTML = hits.map((h) => `
-            <div class="doc-card">
-              <div class="doc-title">${esc(h.title || h.doc_id)}</div>
-              <div class="doc-meta"><span class="badge">${esc(h.doc_type || "SSP")}</span><span class="mono">${esc(h.doc_id || "")}</span></div>
-              <button class="btn btn-sm" data-open-doc="${esc(h.doc_id || "")}" data-open-kind="wiring" data-source-db="${esc(h.source_db || "")}" type="button">${esc(L("Otwórz w ISTA+", "Open in ISTA+"))}</button>
-            </div>
-          `).join("");
+          body.innerHTML = `<div class="list-rows">${hits.map((h) => renderIstaDocRow(h, true, 140)).join("")}</div>`;
           wireDocOpenClicks(body);
         } else {
           body.innerHTML = `<div class="empty-box"><p>${esc(L(`Brak schematów SSP pasujących do „${af.query}”.`, `No SSP diagrams match “${af.query}”.`))}</p></div>`;
@@ -752,6 +749,43 @@
     `;
   }
 
+  function renderOpenIstaItem() {
+    const item = state.istaOpenItem;
+    if (!item) return;
+    const { kind, docId, data } = item;
+    if (kind === "doc") {
+      $("#svg-controls").classList.add("hidden");
+      $("#ista-doc-title").textContent = data.title || L(`Dokument ${docId}`, `Document ${docId}`);
+      $("#ista-viewer-body").innerHTML = buildDocumentHtml(data);
+      wireMediaClicks($("#ista-viewer-body"));
+      return;
+    }
+    $("#ista-doc-title").textContent = data.title || L(`Schemat ${docId}`, `Diagram ${docId}`);
+    if (data.ok && data.svg_url) {
+      $("#svg-controls").classList.remove("hidden");
+      const allComps = (
+        data.components
+        || data.component_ids
+        || [...(data.control_units || []), ...(data.fuses || []), ...(data.connectors || []), ...(data.splices || [])]
+      );
+      const comps = allComps.slice(0, 40);
+      const hiddenComps = Math.max(0, allComps.length - comps.length);
+      $("#ista-viewer-body").innerHTML = `
+        <div class="svg-viewport" id="svg-viewport">
+          <div class="svg-stage" id="svg-stage">
+            <img src="${esc(data.svg_url)}" alt="${esc(L(`Schemat SSP ${docId}`, `SSP diagram ${docId}`))}" draggable="false" />
+          </div>
+        </div>
+        ${comps.length ? `<h3>${esc(L("Komponenty na schemacie", "Components in the diagram"))}</h3><div style="display:flex;gap:5px;flex-wrap:wrap;">${comps.map((c) => `<span class="tag tag-neutral mono">${esc(c)}</span>`).join("")}${hiddenComps > 0 ? `<span class="tag tag-warn mono">${esc(L(`+${hiddenComps} więcej (łącznie ${allComps.length})`, `+${hiddenComps} more (${allComps.length} total)`))}</span>` : ""}</div>` : ""}
+      `;
+      updateSvgTransform();
+      initSvgPanZoom();
+    } else {
+      $("#svg-controls").classList.add("hidden");
+      $("#ista-viewer-body").innerHTML = `<div class="empty-box"><p>${esc(L("Ten wpis nie zawiera warstwy graficznej SVG.", "This entry has no SVG graphics layer."))} ${esc(data.error || "")}</p></div>`;
+    }
+  }
+
   async function openIstaDocument(docId, sourceDb = "") {
     const gen = (state.istaViewGen = (state.istaViewGen || 0) + 1);
     $("#svg-controls").classList.add("hidden");
@@ -760,9 +794,8 @@
     const qs = sourceDb ? `?source_db=${encodeURIComponent(sourceDb)}` : "";
     const data = await fetchJson(`/api/ista/document/${encodeURIComponent(docId)}${qs}`);
     if (gen !== state.istaViewGen) return;
-    $("#ista-doc-title").textContent = data.title || L(`Dokument ${docId}`, `Document ${docId}`);
-    $("#ista-viewer-body").innerHTML = buildDocumentHtml(data);
-    wireMediaClicks($("#ista-viewer-body"));
+    state.istaOpenItem = { kind: "doc", docId, sourceDb, data };
+    renderOpenIstaItem();
   }
 
   function updateSvgTransform() {
@@ -806,33 +839,12 @@
     const qs = sourceDb ? `?source_db=${encodeURIComponent(sourceDb)}` : "";
     const data = await fetchJson(`/api/ista/wiring/${encodeURIComponent(docId)}${qs}`);
     if (gen !== state.istaViewGen) return;
-    $("#ista-doc-title").textContent = data.title || L(`Schemat ${docId}`, `Diagram ${docId}`);
-    if (data.ok && data.svg_url) {
-      $("#svg-controls").classList.remove("hidden");
-      state.svgDragging = false;
-      state.svgScale = 1;
-      state.svgX = 0;
-      state.svgY = 0;
-      const allComps = (
-        data.components
-        || data.component_ids
-        || [...(data.control_units || []), ...(data.fuses || []), ...(data.connectors || []), ...(data.splices || [])]
-      );
-      const comps = allComps.slice(0, 40);
-      const hiddenComps = Math.max(0, allComps.length - comps.length);
-      $("#ista-viewer-body").innerHTML = `
-        <div class="svg-viewport" id="svg-viewport">
-          <div class="svg-stage" id="svg-stage">
-            <img src="${esc(data.svg_url)}" alt="${esc(L(`Schemat SSP ${docId}`, `SSP diagram ${docId}`))}" draggable="false" />
-          </div>
-        </div>
-        ${comps.length ? `<h3>${esc(L("Komponenty na schemacie", "Components in the diagram"))}</h3><div style="display:flex;gap:5px;flex-wrap:wrap;">${comps.map((c) => `<span class="tag tag-neutral mono">${esc(c)}</span>`).join("")}${hiddenComps > 0 ? `<span class="tag tag-warn mono">${esc(L(`+${hiddenComps} więcej (łącznie ${allComps.length})`, `+${hiddenComps} more (${allComps.length} total)`))}</span>` : ""}</div>` : ""}
-      `;
-      initSvgPanZoom();
-    } else {
-      $("#svg-controls").classList.add("hidden");
-      $("#ista-viewer-body").innerHTML = `<div class="empty-box"><p>${esc(L("Ten wpis nie zawiera warstwy graficznej SVG.", "This entry has no SVG graphics layer."))} ${esc(data.error || "")}</p></div>`;
-    }
+    state.svgDragging = false;
+    state.svgScale = 1;
+    state.svgX = 0;
+    state.svgY = 0;
+    state.istaOpenItem = { kind: "wiring", docId, sourceDb, data };
+    renderOpenIstaItem();
   }
 
   /* #6: split fetch from render so a language switch can repaint the ISTA+ panel from the cached
@@ -858,6 +870,7 @@
     const data = await fetchJson(url);
     if (gen !== state.istaViewGen) return;
     state.istaLast = { mode, q, model, data };
+    state.istaOpenItem = null;
     renderIstaSearch();
   }
 
@@ -973,14 +986,14 @@
       el.innerHTML = `
         <div class="inst-head">
           <span>${esc(L(cfg.label, cfg.labelEn))}</span>
-          <span class="mono" id="status-${id}" style="font-size:11.5px;color:var(--fg-muted);">OK</span>
+          <span class="mono" id="status-${id}" style="font-size:11.5px;color:var(--fg-muted);">${esc(L("brak", "N/A"))}</span>
         </div>
         <div class="inst-reading">
-          <span class="inst-num mono" id="val-${id}">0</span>
+          <span class="inst-num mono" id="val-${id}">${esc(L("brak", "N/A"))}</span>
           <span class="inst-unit">${esc(cfg.unit)}</span>
         </div>
         <div class="inst-bar-track">
-          <div class="inst-bar-fill ${cfg.cls}" id="bar-${id}"></div>
+          <div class="inst-bar-fill ${cfg.cls}" id="bar-${id}" style="width:0%"></div>
         </div>
         <div class="inst-scale mono">
           <span>${cfg.min}</span>
@@ -996,9 +1009,10 @@
     const barEl = document.getElementById(`bar-${id}`);
     const stEl = document.getElementById(`status-${id}`);
     if (!cfg || !numEl || !barEl) return;
-    if (val == null || Number.isNaN(Number(val))) {
+    if (val == null || typeof val === "boolean" || String(val).trim() === "" || !Number.isFinite(Number(val))) {
       numEl.textContent = L("brak", "N/A");
       barEl.style.width = "0%";
+      barEl.className = `inst-bar-fill ${cfg.cls}`;
       if (stEl) stEl.textContent = L("brak", "N/A");
       return;
     }
@@ -1063,12 +1077,14 @@
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(300, Math.floor(rect.width || 560));
     const h = 230;
-    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
-      canvas.width = w * dpr;
-      canvas.height = h * dpr;
+    const bw = Math.round(w * dpr);
+    const bh = Math.round(h * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
     }
     const ctx = canvas.getContext("2d");
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.setTransform(bw / w, 0, 0, bh / h, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
     // Subtle horizontal gridlines with axis ticks
@@ -1136,7 +1152,7 @@
       ctx.fillStyle = s.color;
       ctx.font = '600 11.5px "IBM Plex Mono", monospace';
       if (latestVal == null) {
-        ctx.fillText("brak", padX + plotW + 8, padY + 14 + sIdx * 20);
+        ctx.fillText(L("brak", "N/A"), padX + plotW + 8, padY + 14 + sIdx * 20);
       } else {
         const formatted = s.decimals ? Number(latestVal).toFixed(s.decimals) : String(Math.round(Number(latestVal)));
         ctx.fillText(`${formatted} ${s.unit}`, padX + plotW + 8, padY + 14 + sIdx * 20);
@@ -1204,6 +1220,8 @@
   function resetTelemetryBuffer(newMode, force = false) {
     if (force || (state.telemetryMode && state.telemetryMode !== newMode)) {
       state.samples = [];
+      state.lastLiveError = null;
+      state.lastEdiabasScalars = null;
       resetPeaks();
       renderSampleMeta();
       drawAllCharts();
@@ -1324,22 +1342,31 @@
       if (ac.signal.aborted || !state.pollingActive || myGen !== state.pollingGen) return;
       if (data._http_status === 409 || data.error_code === "ERR_AI_PRIORITY_YIELD") {
         state.pollingYielded = true;
-        $("#yield-banner-text").textContent = pickNarration(data.error, data.error_en) || L("AI przejęło magistralę. Odczyt live wstrzymany.", "AI acquired the vehicle bus. Live read paused.");
+        state.lastYieldReason = { error: data.error, error_en: data.error_en };
+        $("#yield-banner-text").textContent =
+          pickNarration(data.error, data.error_en) ||
+          L("AI przejęło magistralę. Odczyt live wstrzymany.", "AI acquired the vehicle bus. Live read paused.");
         $("#yield-banner").classList.remove("hidden");
         return;
       }
       if (!data.ok) {
-        // Clear current live gauge displays so stale values never masquerade as live readings after error (#288)
+        // Clear current live gauge displays & cached scalars so stale values never masquerade as live readings after error (#288)
+        state.lastEdiabasScalars = null;
+        state.lastRawReadingRows = null;
+        state.lastLiveError = { error: data.error, error_en: data.error_en };
         updateInstrument("inst-rpm", null, 0, 7500, 0);
         updateInstrument("inst-speed", null, 0, 280, 0);
         updateInstrument("inst-boost", null, -0.8, 2.2, 2);
         updateInstrument("inst-volt", null, 10.0, 15.5, 2);
         updateInstrument("inst-temp", null, 40, 140, 0);
-        $("#raw-readings-grid").innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(pickNarration(data.error, data.error_en) || L("Błąd odczytu EDIABAS.", "EDIABAS read error."))}</p></div>`;
+        const errTxt = pickNarration(data.error, data.error_en) || L("Błąd odczytu EDIABAS.", "EDIABAS read error.");
+        $("#raw-readings-grid").innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(errTxt)}</p></div>`;
         if (data.bus_latched_unresolved) stopLivePolling();
         return;
       }
       state.pollingYielded = false;
+      state.lastYieldReason = null;
+      state.lastLiveError = null;
       $("#yield-banner").classList.add("hidden");
 
       const sc = data.scalars || {};
@@ -1603,6 +1630,7 @@
     const caf = ($("#cs-caf").value || "").trim();
     const res = await fetchJson(`/api/esys/cheatsheets?q=${encodeURIComponent(q)}&caf_id=${encodeURIComponent(caf)}&limit=150`);
     if (gen !== state.csSearchGen) return;
+    state.csLast = res;
     renderCheatSheets(res);
   });
 
@@ -1629,7 +1657,7 @@
                 <td class="mono">${esc(r.cafd_id || r.caf_id || "")}</td>
                 <td class="mono">${esc(r.did_hex || r.did || "")} / ${esc(r.mask || "")}</td>
                 <td class="mono" style="font-weight:600;">${esc(r.name || "")}</td>
-                <td><span class="tag ${r.verified ? "tag-ok" : "tag-warn"}">${r.verified ? "Zweryfikowana" : "Hipoteza RE"}</span></td>
+                <td><span class="tag ${r.verified ? "tag-ok" : "tag-warn"}">${esc(r.verified ? L("Zweryfikowana", "Verified") : L("Hipoteza RE", "RE hypothesis"))}</span></td>
                 <td>${esc(r.comment || "")}</td>
               </tr>
             `).join("")}
@@ -1743,28 +1771,61 @@
   // ------------------------------------------------------------------------
   // SSE Stream & Boot
   // ------------------------------------------------------------------------
-  function connectSse() {
+  function renderSseStatus() {
     const el = $("#sse-status");
+    if (!el) return;
+    if (state.sseState === "connected") {
+      el.classList.add("connected");
+      el.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(L("Strumień SSE aktywny", "SSE stream active"))}</span>`;
+    } else if (state.sseState === "error") {
+      el.classList.remove("connected");
+      el.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(L("Ponawianie strumienia", "Reconnecting stream"))}</span>`;
+    } else {
+      el.classList.remove("connected");
+      el.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(L("Łączenie strumienia", "Connecting stream"))}</span>`;
+    }
+  }
+
+  function renderUnknownBusShield(noSse = false) {
+    const sp = $("#shield-pill");
+    if (!sp) return;
+    sp.classList.remove("state-ok", "state-danger");
+    sp.classList.add("state-warn");
+    $("#shield-text").textContent = noSse
+      ? L("Status magistrali nieznany (brak SSE)", "Bus status unknown (no SSE)")
+      : L("Status magistrali nieznany", "Bus status unknown");
+  }
+
+  function connectSse() {
+    if (state.sseSource) {
+      try { state.sseSource.close(); } catch (_) {}
+    }
+    state.sseState = "connecting";
+    renderSseStatus();
     const es = new EventSource("/api/events/stream");
+    state.sseSource = es;
     es.addEventListener("state", (ev) => {
       try {
         const parsed = JSON.parse(ev.data);
-        el.classList.add("connected");
-        el.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(L("Strumień SSE aktywny", "SSE stream active"))}</span>`;
+        state.sseState = "connected";
+        state.bootStateFailed = false;
+        renderSseStatus();
         applyStateSnapshot(parsed);
       } catch (_) {}
     });
     es.onerror = () => {
-      el.classList.remove("connected");
-      el.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(L("Ponawianie strumienia", "Reconnecting stream"))}</span>`;
-      const sp = $("#shield-pill");
-      if (sp) {
-        sp.classList.remove("state-ok", "state-danger");
-        sp.classList.add("state-warn");
-        $("#shield-text").textContent = L("Status magistrali nieznany (brak SSE)", "Bus status unknown (no SSE)");
-      }
+      state.sseState = "error";
+      renderSseStatus();
+      renderUnknownBusShield(true);
     };
   }
+
+  window.addEventListener("pagehide", () => {
+    if (state.sseSource) {
+      try { state.sseSource.close(); } catch (_) {}
+      state.sseSource = null;
+    }
+  });
 
   // ------------------------------------------------------------------------
   // Bilingual UI (PL / EN)
@@ -2033,22 +2094,46 @@
      no-op for panels the operator has not opened yet. */
   function rerenderLocalizedPanels() {
     initInstruments();
+    if (state.samples && state.samples.length > 0) {
+      const lastPt = state.samples[state.samples.length - 1];
+      updateInstrument("inst-rpm", lastPt.rpm, 0, 7500, 0);
+      updateInstrument("inst-speed", lastPt.speed, 0, 280, 0);
+      updateInstrument("inst-boost", lastPt.boost, -0.8, 2.2, 2);
+      updateInstrument("inst-volt", lastPt.volt, 10.0, 15.5, 2);
+      updateInstrument("inst-temp", lastPt.oil, 40, 140, 0);
+    }
     renderPeaks();
     renderTelemetryPresets();
     renderSampleMeta();
     drawAllCharts();
-    if (state.latest) applyStateSnapshot(state.latest);
+    if (state.demoTimer != null) {
+      $("#btn-gauge-demo").textContent = L("Zatrzymaj symulację", "Stop Simulation");
+    }
+    if (state.sseState === "error") {
+      renderUnknownBusShield(true);
+    } else if (state.bootStateFailed) {
+      renderUnknownBusShield(false);
+    } else if (state.latest) {
+      applyStateSnapshot(state.latest);
+    }
+    if (state.pollingYielded && state.lastYieldReason) {
+      $("#yield-banner-text").textContent =
+        pickNarration(state.lastYieldReason.error, state.lastYieldReason.error_en) ||
+        L("AI przejęło magistralę. Odczyt live wstrzymany.", "AI acquired the vehicle bus. Live read paused.");
+      $("#yield-banner").classList.remove("hidden");
+    }
     // applyStateSnapshot() short-circuits the spotlight when the auto_follow identity is unchanged,
     // which is always the case on a language switch, so repaint it explicitly.
     if (state.lastAutoFollowPayload) renderAutoFollow(state.lastAutoFollowPayload);
     if (state.istaLast) renderIstaSearch();
+    if (state.istaOpenItem) renderOpenIstaItem();
     if (state.esysLoaded && state.esysData) {
       // Mirrors loadEsysOverview() exactly, including the absent-data cases: guarding each call on
       // its payload being present would skip the empty states, and the empty states are where the
       // stale copy is most visible (an operator with no SVT backup yet sees nothing else).
       const esys = state.esysData;
       renderSvtTree(esys.latest_svt);
-      renderCheatSheets(esys.cheatsheets);
+      renderCheatSheets(state.csLast || esys.cheatsheets);
       renderOcm(esys.opencafdmap);
       renderFilesList(esys.backups || [], esys.exports || []);
       renderDictionaries(esys.dictionaries || {}, state.dictFilter);
@@ -2056,17 +2141,24 @@
     if (state.esysFileLast) {
       openEsysFile(state.esysFileLast.scope, state.esysFileLast.rel).catch(() => {});
     }
-    if (state.lastEdiabasScalars) {
+    if (state.lastLiveError) {
+      const errRepaint =
+        pickNarration(state.lastLiveError.error, state.lastLiveError.error_en) ||
+        L("Błąd odczytu EDIABAS.", "EDIABAS read error.");
+      $("#raw-readings-grid").innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(errRepaint)}</p></div>`;
+    } else if (state.lastEdiabasScalars) {
       renderEdiabasSampleTable();
     } else if (state.lastRawReadingRows) {
       $("#raw-readings-grid").innerHTML = renderKvTable(state.lastRawReadingRows());
     }
   }
 
-  function applyUiLang(lang) {
+  function applyUiLang(lang, { persist = false } = {}) {
     const eff = lang === "en" ? "en" : "pl";
     state.lang = eff;
-    try { localStorage.setItem("bmw_bridge_lang", eff); } catch (_) {}
+    if (persist) {
+      try { localStorage.setItem("bmw_bridge_lang", eff); } catch (_) {}
+    }
     document.documentElement.lang = eff;
     const dict = UI_I18N[eff];
     $$("[data-i18n]").forEach((el) => {
@@ -2095,15 +2187,14 @@
       bEn.classList.toggle("active", eff === "en");
       bEn.setAttribute("aria-pressed", String(eff === "en"));
     }
-    const sseEl = $("#sse-status");
-    if (sseEl && sseEl.classList.contains("connected")) {
-      sseEl.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(L("Strumień SSE aktywny", "SSE stream active"))}</span>`;
+    if (state.sseState) {
+      renderSseStatus();
     }
     rerenderLocalizedPanels();
   }
 
-  $("#btn-lang-pl")?.addEventListener("click", () => applyUiLang("pl"));
-  $("#btn-lang-en")?.addEventListener("click", () => applyUiLang("en"));
+  $("#btn-lang-pl")?.addEventListener("click", () => applyUiLang("pl", { persist: true }));
+  $("#btn-lang-en")?.addEventListener("click", () => applyUiLang("en", { persist: true }));
 
   /* #7: resolve the startup language explicitly instead of defaulting everyone to Polish.
      Precedence: ?lang= URL param > operator's saved choice > install-wide [ui] language from
@@ -2138,12 +2229,8 @@
       }
       applyStateSnapshot(initial);
     } else {
-      const sp = $("#shield-pill");
-      if (sp) {
-        sp.classList.remove("state-ok", "state-danger");
-        sp.classList.add("state-warn");
-        $("#shield-text").textContent = L("Status magistrali nieznany", "Bus status unknown");
-      }
+      state.bootStateFailed = true;
+      renderUnknownBusShield(false);
     }
     drawAllCharts();
     setTimeout(connectSse, 1200);

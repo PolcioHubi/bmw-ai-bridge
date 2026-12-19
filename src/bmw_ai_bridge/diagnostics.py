@@ -83,12 +83,15 @@ def is_unresolved_response(res: Any) -> bool:
     """Single source of truth for detecting UNKNOWN / detached / left-running live execution outcomes."""
     if not isinstance(res, dict):
         return False
+    ec = str(res.get("error_code") or "").strip().upper()
     return (
         res.get("process_left_running") is True
         or res.get("detach_worker") is True
+        or res.get("bus_latched_unresolved") is True
         or (res.get("timed_out") is True and res.get("process_left_running") is not False)
         or str(res.get("execution_state") or "").strip().upper() == "UNKNOWN"
-        or str(res.get("error_code") or "") in ("ERR_EXECUTION_STATE_UNKNOWN", "ERR_WORKER_TIMEOUT")
+        or ec == "ERR_EXECUTION_STATE_UNKNOWN"
+        or (ec == "ERR_WORKER_TIMEOUT" and res.get("process_left_running") is not False)
     )
 
 
@@ -165,8 +168,9 @@ def compute_scan_completeness(
             f"Incomplete vehicle health scan: only {responding}/{probed} ECU(s) responded (minimum {min_ok_ecus} required for ok=True)."
         )
         if dtc_reads_failed > 0:
+            attempted_inc = max(responding, dtc_reads_ok + dtc_reads_failed)
             warnings.append(
-                f"FS_LESEN failed on {dtc_reads_failed}/{responding} responding ECU(s) ({dtc_failed_ecus})."
+                f"FS_LESEN failed on {dtc_reads_failed}/{attempted_inc} ECU(s) ({dtc_failed_ecus})."
             )
     else:
         scan_status = "failed"

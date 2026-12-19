@@ -22,7 +22,7 @@ _CAFD_VER_FALLBACK_RE = re.compile(
     re.IGNORECASE,
 )
 
-_BIN_MASK_RE = re.compile(r"^[01]+b$", re.IGNORECASE)
+_BIN_MASK_RE = re.compile(r"^[01]+b$")
 _EXPLICIT_BIN_MASK_RE = re.compile(r"^0b[01]+$", re.IGNORECASE)
 _BARE_BIN_MASK_RE = re.compile(r"^[01]{4,}$")
 _EXPLICIT_HEX_MASK_RE = re.compile(r"^0x[0-9A-Fa-f]+$", re.IGNORECASE)
@@ -57,7 +57,13 @@ def extract_cafd_version(raw: str) -> tuple[int, int, int] | None:
         return None
     parts = [seg for seg in re.split(r"[/\\]+", s) if seg]
     base = parts[-1] if parts else s
-    for pat in (_CAFD_VER_DOT_CAF_RE, _CAFD_VER_EXPLICIT_RE, _CAFD_VER_FALLBACK_RE):
+    has_explicit_cafd = bool(_CAFD_DOT_CAF_RE.search(base) or _CAFD_EXPLICIT_RE.search(base))
+    pats = (_CAFD_VER_DOT_CAF_RE, _CAFD_VER_EXPLICIT_RE) if has_explicit_cafd else (
+        _CAFD_VER_DOT_CAF_RE,
+        _CAFD_VER_EXPLICIT_RE,
+        _CAFD_VER_FALLBACK_RE,
+    )
+    for pat in pats:
         for m in pat.finditer(base):
             ma, su, pa = int(m.group(1)), int(m.group(2)), int(m.group(3))
             if 0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255:
@@ -72,8 +78,15 @@ def extract_cafd_version_str(raw: str) -> str:
 
 
 def normalize_did(raw: Any, *, with_prefix: bool = False, strict: bool = True) -> str:
-    """Normalizes a CAFD datagroup/DID address (e.g. '3020', '0x3020') to `'3020'` or `'0x3020'`."""
-    s = str(raw or "").strip()
+    """Normalizes a CAFD datagroup/DID address (e.g. '3020', '0x3020', 0x3020) to `'3020'` or `'0x3020'`."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, int):
+        if raw < 0 or raw > 0xFFFFFFFF:
+            return ""
+        formatted = f"{raw:04X}" if raw <= 0xFFFF else f"{raw:X}"
+        return f"0x{formatted}" if with_prefix else formatted
+    s = str(raw).strip()
     if not s:
         return ""
     hx = s.lower().removeprefix("0x")
@@ -93,7 +106,7 @@ def parse_bitmask(raw: Any) -> tuple[str, int | None]:
         width = max(8, ((iv.bit_length() + 7) // 8) * 8) if iv > 0 else 8
         return format(iv, f"0{width}b"), iv
     s = str(raw).strip()
-    if not s:
+    if not s or s.lower() == "0b":
         return "", None
     low = s.lower()
     if _EXPLICIT_HEX_MASK_RE.fullmatch(low):
@@ -104,8 +117,8 @@ def parse_bitmask(raw: Any) -> tuple[str, int | None]:
     if _EXPLICIT_BIN_MASK_RE.fullmatch(low):
         bits = low[2:]
         return bits, int(bits, 2)
-    if _BIN_MASK_RE.fullmatch(low):
-        bits = low[:-1]
+    if _BIN_MASK_RE.fullmatch(s):
+        bits = s[:-1]
         return bits, int(bits, 2)
     if _BARE_BIN_MASK_RE.fullmatch(low):
         return low, int(low, 2)
@@ -126,7 +139,7 @@ def norm_mask_bin(mask: Any, mask_bin: Any = None, *, default: str = "11111111b"
             width = max(8, ((iv.bit_length() + 7) // 8) * 8) if iv > 0 else 8
             return format(iv, f"0{width}b") + "b"
         s = str(raw).strip()
-        if not s:
+        if not s or s.lower() == "0b":
             continue
         if _EXPLICIT_BIN_MASK_RE.fullmatch(s):
             bits = s[2:]
@@ -155,7 +168,7 @@ def norm_mask_bin(mask: Any, mask_bin: Any = None, *, default: str = "11111111b"
             val = int(s, 16)
             width = max(8, ((max(len(s) * 4, val.bit_length()) + 7) // 8) * 8)
             return format(val, f"0{width}b") + "b"
-        return s.lower()
+        continue
     return default
 
 

@@ -58,6 +58,25 @@ namespace BmwIstaBridge
         [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "_dup2")]
         private static extern int MsvcrtDup2(int fd1, int fd2);
 
+        [DllImport("ucrtbase.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "_get_osfhandle")]
+        private static extern IntPtr UcrtGetOsfHandle(int fd);
+
+        [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "_get_osfhandle")]
+        private static extern IntPtr MsvcrtGetOsfHandle(int fd);
+
+        private static bool PathContainsDir(string pathEnv, string dir)
+        {
+            if (string.IsNullOrWhiteSpace(pathEnv) || string.IsNullOrWhiteSpace(dir)) return false;
+            string normDir = dir.Trim().TrimEnd('\\', '/');
+            foreach (var raw in pathEnv.Split(';'))
+            {
+                string item = raw.Trim().TrimEnd('\\', '/');
+                if (string.Equals(item, normDir, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
         private static TextWriter CreateIsolatedProtoOut()
         {
             const int STD_OUTPUT_HANDLE = -11;
@@ -87,10 +106,24 @@ namespace BmwIstaBridge
                     if (curErr != IntPtr.Zero && curErr != invalid && curOut != curErr)
                     {
                         SetStdHandle(STD_OUTPUT_HANDLE, curErr);
-                        try { UcrtDup2(2, 1); } catch { }
-                        try { MsvcrtDup2(2, 1); } catch { }
+                        IntPtr ucrtOut = IntPtr.Zero;
+                        IntPtr msvcrtOut = IntPtr.Zero;
+                        try { ucrtOut = UcrtGetOsfHandle(1); } catch { }
+                        try { msvcrtOut = MsvcrtGetOsfHandle(1); } catch { }
+                        bool ucrtDuped = false;
+                        if (ucrtOut != IntPtr.Zero && ucrtOut != invalid && ucrtOut != curErr)
+                        {
+                            try { ucrtDuped = UcrtDup2(2, 1) == 0; } catch { }
+                        }
+                        // Avoid double-closing the same OS handle when both ucrtbase and msvcrt initially wrapped curOut.
+                        bool sameSharedHandle = ucrtDuped && msvcrtOut == ucrtOut && msvcrtOut != IntPtr.Zero && msvcrtOut != invalid;
+                        if (!sameSharedHandle && msvcrtOut != IntPtr.Zero && msvcrtOut != invalid && msvcrtOut != curErr)
+                        {
+                            try { MsvcrtDup2(2, 1); } catch { }
+                        }
                     }
                     Console.SetOut(Console.Error);
+                    DisableStdHandleInheritance();
                     return writer;
                 }
             }
@@ -108,22 +141,38 @@ namespace BmwIstaBridge
             }
             TextWriter fallback = Console.Out;
             Console.SetOut(Console.Error);
+            DisableStdHandleInheritance();
             return fallback;
         }
 
         private static void DisableStdHandleInheritance()
         {
             const uint HANDLE_FLAG_INHERIT = 0x00000001u;
+            IntPtr invalid = new IntPtr(-1);
             foreach (int stdId in new[] { -10, -11, -12 }) // STD_INPUT, STD_OUTPUT, STD_ERROR
             {
                 try
                 {
                     IntPtr h = GetStdHandle(stdId);
-                    if (h != IntPtr.Zero && h != new IntPtr(-1))
+                    if (h != IntPtr.Zero && h != invalid)
                         SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0u);
                 }
                 catch { }
             }
+            try
+            {
+                IntPtr h = UcrtGetOsfHandle(1);
+                if (h != IntPtr.Zero && h != invalid)
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0u);
+            }
+            catch { }
+            try
+            {
+                IntPtr h = MsvcrtGetOsfHandle(1);
+                if (h != IntPtr.Zero && h != invalid)
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0u);
+            }
+            catch { }
         }
 
         [STAThread]
@@ -216,9 +265,9 @@ namespace BmwIstaBridge
             var path = Environment.GetEnvironmentVariable("PATH") ?? "";
             var x64Dir = Path.Combine(_istaBinDir, "x64");
             var pathAdditions = new List<string>();
-            if (path.IndexOf(_istaBinDir, StringComparison.OrdinalIgnoreCase) < 0)
+            if (!PathContainsDir(path, _istaBinDir))
                 pathAdditions.Add(_istaBinDir);
-            if (path.IndexOf(x64Dir, StringComparison.OrdinalIgnoreCase) < 0)
+            if (!PathContainsDir(path, x64Dir))
                 pathAdditions.Add(x64Dir);
             if (pathAdditions.Count > 0)
                 Environment.SetEnvironmentVariable("PATH", string.Join(";", pathAdditions) + ";" + path);
@@ -425,13 +474,12 @@ namespace BmwIstaBridge
                                     ["ok"] = true,
                                     ["bye"] = true
                                 });
-                                if (!WaitForDetachedEdiabasOnExit(ediabas, "Shutdown requested"))
+                                if (!ReferenceEquals(protoOut, Console.Out))
                                 {
-                                    try { db.Dispose(); } catch { }
-                                    return 2;
+                                    try { protoOut.Dispose(); } catch { }
                                 }
-                                try { ediabas.Dispose(); } catch { }
-                                try { db.Dispose(); } catch { }
+                                if (!WaitForDetachedEdiabasOnExit(ediabas, "Shutdown requested"))
+                                    return 2;
                                 return 0;
                             default:
                                 res = new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Unknown cmd: {cmd}" };
@@ -455,6 +503,10 @@ namespace BmwIstaBridge
                             break;
                     }
                 }
+                if (!ReferenceEquals(protoOut, Console.Out))
+                {
+                    try { protoOut.Dispose(); } catch { }
+                }
                 if (!WaitForDetachedEdiabasOnExit(ediabas, "Client disconnected"))
                     return 2;
             }
@@ -467,17 +519,23 @@ namespace BmwIstaBridge
                 return true;
 
             Console.Error.WriteLine($"[BmwIstaBridge] {contextLabel} while native EDIABAS handle is still APIBUSY; waiting without timeout until native completion (#006 [P1]).");
-            bool loggedUnreadable = false;
+            int unreadableFailures = 0;
+            const int maxUnreadableFailures = 20;
             while (ediabas.HasDetachedBusyHandle)
             {
                 if (ediabas.WaitForDetachedBusyHandle(-1))
                     return true;
                 if (ediabas.HasDetachedBusyHandle)
                 {
-                    if (!loggedUnreadable)
+                    unreadableFailures++;
+                    if (unreadableFailures == 1)
                     {
-                        Console.Error.WriteLine($"[BmwIstaBridge] Native EDIABAS handle state unreadable ({contextLabel}) while detached busy handle is still active; holding process alive to avoid aborting native ECU operation.");
-                        loggedUnreadable = true;
+                        Console.Error.WriteLine($"[BmwIstaBridge] Native EDIABAS handle state unreadable ({contextLabel}) while detached busy handle is still active; retrying before bounded exit.");
+                    }
+                    if (unreadableFailures >= maxUnreadableFailures)
+                    {
+                        Console.Error.WriteLine($"[BmwIstaBridge] Native EDIABAS handle remained unreadable after {maxUnreadableFailures} attempts ({contextLabel}); exiting with code 2.");
+                        return false;
                     }
                     Thread.Sleep(500);
                 }

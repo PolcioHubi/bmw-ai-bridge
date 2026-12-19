@@ -45,7 +45,12 @@ def register_resources_and_prompts(
     )
     def res_health() -> str:
         report = run_doctor(cfg)
-        report["ista_kb"] = ista_kb.health()
+        kb_health = ista_kb.health()
+        report["ista_kb"] = kb_health
+        if isinstance(kb_health, dict) and not kb_health.get("ok", True):
+            report["healthy"] = False
+            report["ready_full"] = False
+        report["ok"] = bool(report.get("healthy"))
         return json_dumps(report)
 
     @mcp.resource(
@@ -241,10 +246,10 @@ def register_resources_and_prompts(
     def prompt_battery_replacement(vin: str, changed_spec: str = "no") -> str:
         return (
             f"Guide 12V battery replacement on BMW (VIN={vin}, changed_spec={changed_spec}):\n"
-            "1. Connect via `vehicle_connect` and inspect current IBS data (`universal_battery_ibs_status`).\n"
+            "1. Connect via `vehicle_connect` and inspect current IBS data via `ista_abl_session(action='run_service_procedure', procedure_name='universal_battery_ibs_status')`.\n"
             "2. If battery capacity or type (AGM vs EFB) changed, update E-word in FA via `esys_fa_edit` and VO-code the body controller (FEM/BDC/BCP/CAS, 0x40) — keep DME 0x12/0x13 protected.\n"
             "3. With ignition ON and engine OFF (RPM == 0), preview `ista_abl_session(action='run_service_procedure', procedure_name='universal_battery_register', dry_run=True)` then execute with `dry_run=False, confirm_plan_hash=...`.\n"
-            "4. Re-read `universal_battery_ibs_status` and clear low-voltage faults via `ediabas_clear_faults` (dry_run=True -> confirm_plan_hash -> dry_run=False)."
+            "4. Re-read IBS status via `ista_abl_session(action='run_service_procedure', procedure_name='universal_battery_ibs_status')` and clear low-voltage faults via `ediabas_clear_faults` (dry_run=True -> confirm_plan_hash -> dry_run=False)."
         )
 
     @mcp.prompt(

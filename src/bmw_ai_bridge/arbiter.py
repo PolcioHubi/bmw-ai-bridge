@@ -1236,7 +1236,7 @@ class VehicleBusArbiter:
         os_token = None
         if not already_holds_os_mutex:
             try:
-                os_token = self._os_mutex.acquire(1.0)
+                os_token = self._os_mutex.acquire(3.0)
             except Exception:  # noqa: BLE001
                 os_token = None
         try:
@@ -1352,6 +1352,9 @@ class VehicleBusArbiter:
                     "(pass operator_verified_ecu_state=True after verifying ECU/fault state)."
                 ),
             }
+        # Phase 1: Acquire OS mutex briefly ONLY to snapshot state and immediately persist any WAIT_ABANDONED latch
+        # so slow subprocess checks (tasklist / Get-CimInstance) NEVER starve mark_unresolved_operation across processes
+        # and early returns/interrupts can NEVER lose Windows WAIT_ABANDONED state.
         os_token = self._os_mutex.acquire(5.0)
         try:
             abandoned = isinstance(os_token, tuple) and os_token[0] == "win_abandoned"
@@ -1359,22 +1362,24 @@ class VehicleBusArbiter:
                 self._sync_from_disk()
                 cur = dict(self._unresolved_operation) if self._unresolved_operation else None
                 corrupt_err = self._persist_failure_error or self._state_corrupt_error
-            if abandoned and (not cur or not cur.get("active")):
-                cur = self._make_abandoned_latch(
-                    reason=f"Windows bus mutex '{self._os_mutex.name}' was abandoned (WAIT_ABANDONED) before disk state was written.",
-                )
+                if abandoned and (not cur or not cur.get("active")):
+                    cur = self._make_abandoned_latch(
+                        reason=f"Windows bus mutex '{self._os_mutex.name}' was abandoned (WAIT_ABANDONED) before disk state was written.",
+                    )
+                    self._unresolved_operation = dict(cur)
+                    self._os_mutex.signal_unresolved()
+                    self._write_shared_state(critical=True)
             os_ev_signaled = self._os_mutex.is_unresolved_signaled()
             if (not cur or not cur.get("active")) and not corrupt_err and not os_ev_signaled:
                 return {"ok": True, "cleared": False, "note": "No unresolved bus operation latch was active."}
+        finally:
+            self._os_mutex.release(os_token)
 
-            def _persist_abandoned_if_blocked() -> None:
-                if abandoned and cur and cur.get("active"):
-                    with self._lock:
-                        if not self._unresolved_operation or not self._unresolved_operation.get("active"):
-                            self._unresolved_operation = dict(cur)
-                            self._os_mutex.signal_unresolved()
-                            self._write_shared_state(critical=True)
+        def _persist_abandoned_if_blocked() -> None:
+            # Abandoned latch was already persisted in Phase 1 before releasing the mutex.
+            return
 
+        if True:
             if cur and cur.get("active"):
                 pid = cur.get("pid")
                 proc_name = str(cur.get("process_name") or "")
@@ -1629,76 +1634,94 @@ class VehicleBusArbiter:
                         "error": "Could not verify whether E-Sys/PSdZ JVM (java.exe) processes have exited; refusing to reset corrupt/kernel bus latch.",
                     }
 
-            # Persist cleared state to disk FIRST (with rollback on write failure) BEFORE clearing kernel event!
+            # Phase 2: Re-acquire OS mutex ONLY for the fast atomic TOCTOU nonce-check + clear commit!
             stage_dirs_to_clean: list[str] = []
-            with self._lock:
-                # Re-sync from disk before TOCTOU check so a peer process's newly written latch is never silently overwritten.
-                self._sync_from_disk()
-                # Guard against TOCTOU race: if a newer active unresolved latch arrived while we ran slow process checks,
-                # refuse to wipe it without inspecting its live worker PID.
-                cur_nonce = str((cur or {}).get("latch_nonce") or "")
-                live_now = (
-                    self._unresolved_operation
-                    if (isinstance(self._unresolved_operation, dict) and self._unresolved_operation.get("active"))
-                    else None
-                )
-                live_now_nonce = str((live_now or {}).get("latch_nonce") or "")
-                if live_now is not None and (cur is None or not cur.get("active") or live_now_nonce != cur_nonce):
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
-                        "error": (
-                            f"A newer unresolved operation '{live_now.get('operation')}' was recorded while clearing the previous latch; "
-                            "verify ECU state and retry clear_unresolved_operation."
-                        ),
-                        "unresolved_operation": dict(live_now),
-                    }
-                prev_unres = dict(self._unresolved_operation) if isinstance(self._unresolved_operation, dict) else None
-                prev_corrupt = self._state_corrupt_error
-                prev_persist = self._persist_failure_error
-                prev_nonces = list(self._cleared_latch_nonces)
-                # Clear OS kernel unresolved event FIRST before mutating _cleared_latch_nonces or bus_state.json
-                # so ERR_PERMISSION_DENIED leaves memory, nonces, and on-disk state completely intact.
-                if not self._os_mutex.clear_unresolved():
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_PERMISSION_DENIED",
-                        "error": (
-                            f"Access denied clearing OS kernel unresolved event '{self._os_mutex._unresolved_event_name}'. "
-                            "Only the owning user account or an Administrator can clear an active cross-session unresolved bus lock."
-                        ),
-                    }
-                for rec_src in (cur, self._unresolved_operation):
-                    if isinstance(rec_src, dict):
-                        n0 = str(rec_src.get("latch_nonce") or "")
-                        if n0 and n0 not in self._cleared_latch_nonces:
-                            self._cleared_latch_nonces.append(n0)
-                        for pn in (rec_src.get("prior_nonces") or []):
-                            ps = str(pn or "")
-                            if ps and ps not in self._cleared_latch_nonces:
-                                self._cleared_latch_nonces.append(ps)
-                        for sd in (rec_src.get("stage_dirs") or []):
-                            if sd and str(sd) not in stage_dirs_to_clean:
-                                stage_dirs_to_clean.append(str(sd))
-                self._cleared_latch_nonces = self._cleared_latch_nonces[-32:]
-                self._unresolved_operation = None
-                self._state_corrupt_error = ""
-                self._persist_failure_error = ""
-                persisted = self._write_shared_state(critical=False)
-                if not persisted:
-                    err_msg = self._persist_failure_error or self._state_corrupt_error
-                    self._unresolved_operation = prev_unres
-                    self._cleared_latch_nonces = prev_nonces
-                    if not self._state_corrupt_error:
-                        self._state_corrupt_error = prev_corrupt
-                    if not self._persist_failure_error:
-                        self._persist_failure_error = prev_persist
-                    self._os_mutex.signal_unresolved()
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_BUS_STATE_UNWRITABLE",
-                        "error": err_msg,
-                    }
+            os_token_commit = self._os_mutex.acquire(5.0)
+            try:
+                commit_abandoned = isinstance(os_token_commit, tuple) and os_token_commit[0] == "win_abandoned"
+                with self._lock:
+                    # Re-sync from disk before TOCTOU check so a peer process's newly written latch is never silently overwritten.
+                    self._sync_from_disk()
+                    if commit_abandoned:
+                        ab_rec = self._make_abandoned_latch(
+                            reason=f"Windows bus mutex '{self._os_mutex.name}' was abandoned (WAIT_ABANDONED) during clear verification.",
+                        )
+                        self._unresolved_operation = dict(ab_rec)
+                        self._os_mutex.signal_unresolved()
+                        self._write_shared_state(critical=True)
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
+                            "error": "Another process abandoned the OS bus mutex while verifying previous latch; verify ECU state and retry.",
+                            "unresolved_operation": dict(ab_rec),
+                        }
+                    # Guard against TOCTOU race: if a newer active unresolved latch arrived while we ran slow process checks,
+                    # refuse to wipe it without inspecting its live worker PID.
+                    cur_nonce = str((cur or {}).get("latch_nonce") or "")
+                    live_now = (
+                        self._unresolved_operation
+                        if (isinstance(self._unresolved_operation, dict) and self._unresolved_operation.get("active"))
+                        else None
+                    )
+                    live_now_nonce = str((live_now or {}).get("latch_nonce") or "")
+                    if live_now is not None and (cur is None or not cur.get("active") or live_now_nonce != cur_nonce):
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
+                            "error": (
+                                f"A newer unresolved operation '{live_now.get('operation')}' was recorded while clearing the previous latch; "
+                                "verify ECU state and retry clear_unresolved_operation."
+                            ),
+                            "unresolved_operation": dict(live_now),
+                        }
+                    prev_unres = dict(self._unresolved_operation) if isinstance(self._unresolved_operation, dict) else None
+                    prev_corrupt = self._state_corrupt_error
+                    prev_persist = self._persist_failure_error
+                    prev_nonces = list(self._cleared_latch_nonces)
+                    # Clear OS kernel unresolved event FIRST before mutating _cleared_latch_nonces or bus_state.json
+                    # so ERR_PERMISSION_DENIED leaves memory, nonces, and on-disk state completely intact.
+                    if not self._os_mutex.clear_unresolved():
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_PERMISSION_DENIED",
+                            "error": (
+                                f"Access denied clearing OS kernel unresolved event '{self._os_mutex._unresolved_event_name}'. "
+                                "Only the owning user account or an Administrator can clear an active cross-session unresolved bus lock."
+                            ),
+                        }
+                    for rec_src in (cur, self._unresolved_operation):
+                        if isinstance(rec_src, dict):
+                            n0 = str(rec_src.get("latch_nonce") or "")
+                            if n0 and n0 not in self._cleared_latch_nonces:
+                                self._cleared_latch_nonces.append(n0)
+                            for pn in (rec_src.get("prior_nonces") or []):
+                                ps = str(pn or "")
+                                if ps and ps not in self._cleared_latch_nonces:
+                                    self._cleared_latch_nonces.append(ps)
+                            for sd in (rec_src.get("stage_dirs") or []):
+                                if sd and str(sd) not in stage_dirs_to_clean:
+                                    stage_dirs_to_clean.append(str(sd))
+                    self._cleared_latch_nonces = self._cleared_latch_nonces[-32:]
+                    self._unresolved_operation = None
+                    self._state_corrupt_error = ""
+                    self._persist_failure_error = ""
+                    persisted = self._write_shared_state(critical=False)
+                    if not persisted:
+                        err_msg = self._persist_failure_error or self._state_corrupt_error
+                        self._unresolved_operation = prev_unres
+                        self._cleared_latch_nonces = prev_nonces
+                        if not self._state_corrupt_error:
+                            self._state_corrupt_error = prev_corrupt
+                        if not self._persist_failure_error:
+                            self._persist_failure_error = prev_persist
+                        self._os_mutex.signal_unresolved()
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_BUS_STATE_UNWRITABLE",
+                            "error": err_msg,
+                        }
+            finally:
+                self._os_mutex.release(os_token_commit)
             # Clean up any deferred staging directories preserved for detached workers (strictly inside tempdir/bmw_verified_*)
             tmp_root = Path(tempfile.gettempdir()).resolve()
             for sd_raw in stage_dirs_to_clean:
@@ -1709,8 +1732,6 @@ class VehicleBusArbiter:
                 except OSError:
                     pass
             return {"ok": True, "cleared": True, "previous_unresolved_operation": cur, "cleared_corrupt_state": bool(corrupt_err or os_ev_signaled)}
-        finally:
-            self._os_mutex.release(os_token)
 
     @property
     def state_file(self) -> Path:
@@ -1889,11 +1910,21 @@ class VehicleBusArbiter:
             new_if_fam = _iface_family(interface)
 
             # Prevent cross-vehicle context poisoning when VIN changes, blank VIN acquires a VIN, IP changes,
+            # VIN-less call has blank-vs-non-blank IP mismatch or unverified telemetry against VIN-bound context,
             # transport family switches without matching VIN, or VIN read fails
+            has_telemetry_update = any(x is not None for x in (voltage_v, rpm, vehicle_speed_kmh)) or bool(gear_position)
             vehicle_changed = (
                 (bool(clean_vin) and bool(prev_vin) and clean_vin != prev_vin)
                 or (bool(clean_vin) and not prev_vin and bool(self._last_vehicle))
-                or (bool(new_ip) and bool(prev_ip) and new_ip != prev_ip and not clean_vin)
+                or (bool(new_ip) and bool(prev_ip) and new_ip.lower() != prev_ip.lower() and not clean_vin)
+                or (
+                    bool(prev_vin)
+                    and not clean_vin
+                    and (
+                        new_ip.lower() != prev_ip.lower()
+                        or (not new_ip and not prev_ip and has_telemetry_update)
+                    )
+                )
                 or (bool(new_if_fam) and bool(prev_if_fam) and new_if_fam != prev_if_fam and (not clean_vin or clean_vin != prev_vin))
                 or (reset_if_vin_missing and not clean_vin)
             )

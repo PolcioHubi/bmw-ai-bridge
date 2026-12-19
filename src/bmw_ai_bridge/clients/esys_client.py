@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import BridgeConfig
-from ._worker_ipc import BusGuardMixin
+from ._worker_ipc import BusGuardMixin, terminate_and_reap_process as _terminate_and_reap
 
 _ESYS_SERVER_START_LOCK = threading.Lock()
 
@@ -629,10 +629,11 @@ class EsysClient(BusGuardMixin):
                 "AUTODETECT target is forbidden when require_explicit_target=True; "
                 "provide an explicit 17-character VIN or gateway IP."
             )
-        if iface in ("ENET", "ETHERNET"):
+        if iface in ("ENET", "ETHERNET", "DOIP"):
+            default_enet_port = 13400 if iface == "DOIP" else 6801
             if enet_ip and enet_ip.strip():
                 lines.append("CONNECTION = gateway_url")
-                lines.append(f"URL = {normalize_gateway_url(enet_ip, 6801)}")
+                lines.append(f"URL = {normalize_gateway_url(enet_ip, default_enet_port)}")
             else:
                 lines.append("CONNECTION = vin")
                 v = _prop_val(vin, field_name="GATEWAY_VIN").upper() if (vin or "").strip() else ""
@@ -658,7 +659,7 @@ class EsysClient(BusGuardMixin):
                             f"Invalid GATEWAY_VIN '{vin}'. Pass a valid 17-character VIN (or leave vin empty for AUTODETECT)."
                         )
                 lines.append(f"GATEWAY_VIN = {gw_vin}")
-        elif iface in ("ICOM", "ICOM_ENET", "ICOM_DIRECT"):
+        elif iface in ("ICOM", "ICOM_ENET", "ICOM_DIRECT", "ICOM_P"):
             if require_explicit_target and not enet_ip.strip():
                 raise ValueError(
                     f"Explicit ICOM IP/gateway address is required for interface='{interface}' when require_explicit_target=True."
@@ -666,7 +667,7 @@ class EsysClient(BusGuardMixin):
             lines.append("CONNECTION = icom_ethernet")
             url = normalize_gateway_url(enet_ip, 50160) if enet_ip.strip() else "tcp://169.254.92.38:50160"
             lines.append(f"URL = {url}")
-        elif iface == "ICOM_DCAN":
+        elif iface in ("ICOM_DCAN", "ICOM_D"):
             if require_explicit_target and not enet_ip.strip():
                 raise ValueError(
                     "Explicit ICOM_DCAN gateway IP is required when require_explicit_target=True."
@@ -1011,11 +1012,7 @@ class EsysClient(BusGuardMixin):
                         }
                     if time.monotonic() >= deadline:
                         if proc.poll() is None:
-                            _kill_process_tree(proc.pid)
-                            try:
-                                proc.wait(timeout=3.0)
-                            except Exception:
-                                pass
+                            _terminate_and_reap(proc, kill_tree_fn=_kill_process_tree)
                         return {
                             "ok": False,
                             "ready": False,
@@ -1029,11 +1026,7 @@ class EsysClient(BusGuardMixin):
                     time.sleep(0.5)
             except BaseException:
                 if proc.poll() is None:
-                    _kill_process_tree(proc.pid)
-                    try:
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
+                    _terminate_and_reap(proc, kill_tree_fn=_kill_process_tree)
                 raise
 
     def write_tal_execution_config(
@@ -1166,8 +1159,20 @@ class EsysClient(BusGuardMixin):
         else:
             eff_mutating = bool(mutating) or has_mandatory_mut_flag
         is_emergency_abort = cmd_flags == ["-aborttalexecution"]
+        talcalc_is_live = False
+        if primary_cmd == "-talcalculation":
+            if use_server:
+                talcalc_is_live = True
+            elif len(args) >= 2:
+                try:
+                    t_txt = Path(str(args[1])).read_text(encoding="utf-8", errors="replace")
+                    if re.search(r"(?im)^\s*CONNECTION\s*=", t_txt) or re.search(r"(?im)^\s*TAL_TYPE\s*=\s*idr(?:backup|restore)\b", t_txt):
+                        talcalc_is_live = True
+                except OSError:
+                    talcalc_is_live = True  # fail-closed if properties file unreadable
         is_live_batch = (not dry_run) and (not is_emergency_abort) and (
             eff_mutating
+            or talcalc_is_live
             or not cmd_flags
             or (primary_cmd not in non_live_flags)
             or any(fl not in (non_live_flags | SAFE_AUX_PARAM_FLAGS) for fl in cmd_flags[1:])
@@ -1326,25 +1331,28 @@ class EsysClient(BusGuardMixin):
                 stdout, stderr = proc.communicate(timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                _kill_process_tree(proc.pid)
+                _terminate_and_reap(proc)
                 try:
-                    stdout, stderr = proc.communicate(timeout=5)
+                    stdout, stderr = proc.communicate(timeout=2)
                 except Exception:
                     stdout, stderr = "", ""
+                if proc.poll() is not None:
+                    for fh in (proc.stdout, proc.stderr):
+                        if fh is not None:
+                            try:
+                                fh.close()
+                            except Exception:
+                                pass
                 if proc.poll() is None:
                     process_left_running = True
             except BaseException as exc:
-                _kill_process_tree(proc.pid)
+                _terminate_and_reap(proc)
                 for fh in (proc.stdout, proc.stderr):
                     if fh is not None:
                         try:
                             fh.close()
                         except Exception:
                             pass
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    pass
                 if eff_is_live and proc.poll() is None and self._on_unresolved_hook is not None:
                     self._on_unresolved_hook(
                         str(args[0]).strip().lower() if args else "esys_batch",
@@ -1374,21 +1382,35 @@ class EsysClient(BusGuardMixin):
             log_write_error = f"{type(log_err).__name__}: {log_err}"
 
         if timed_out:
-            if is_mut or process_left_running:
+            # With use_server=True, E-Sys.bat -server is a thin forwarder; killing the thin client leaves the
+            # persistent Batch Server JVM still executing on the live vehicle bus -> must latch UNKNOWN!
+            server_still_running = bool(eff_is_live and use_server)
+            if is_mut or process_left_running or server_still_running:
+                managed_srv_pid: int | None = None
+                if server_still_running:
+                    with self._managed_server_lock:
+                        if self._managed_server_proc is not None and self._managed_server_proc.poll() is None:
+                            managed_srv_pid = self._managed_server_proc.pid
+                eff_pid = managed_srv_pid if server_still_running and managed_srv_pid else proc.pid
                 res_unk: dict[str, Any] = {
                     "ok": False,
                     "timed_out": True,
                     "execution_state": "UNKNOWN",
                     "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
                     "process_left_running": True,
-                    "pid": proc.pid,
-                    "process_name": "E-Sys.bat",
+                    "pid": eff_pid,
+                    "process_name": "java.exe" if (server_still_running and managed_srv_pid) else "E-Sys.bat",
                     "error": (
                         f"Mutating E-Sys command timed out after {timeout_s}s. Process (PID {proc.pid}) was NOT "
                         "terminated to avoid interrupting an active ECU write/flash. Execution state is UNKNOWN: "
                         "wait for E-Sys to finish and verify ECU state (SVT_ist / FS_LESEN) before any retry."
                         if is_mut
-                        else f"Read-only E-Sys batch command timed out after {timeout_s}s and process (PID {proc.pid}) could NOT be confirmed terminated."
+                        else (
+                            f"Live E-Sys -server batch command timed out after {timeout_s}s; killing the thin CLI forwarder "
+                            "does not stop the persistent E-Sys Batch Server JVM on the vehicle bus (execution_state=UNKNOWN)."
+                            if server_still_running
+                            else f"Read-only E-Sys batch command timed out after {timeout_s}s and process (PID {proc.pid}) could NOT be confirmed terminated."
+                        )
                     ),
                     "dry_run": False,
                     "use_server": use_server,

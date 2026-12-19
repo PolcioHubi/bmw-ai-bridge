@@ -727,7 +727,12 @@ UNIVERSAL_SERVICE_PROCEDURES: dict[str, dict[str, Any]] = {
     "universal_gateway_ecu_reset": {
         "sgbd": "g_cas", "fallback_grp": "d_cas", "job": "STEUERGERAETE_RESET", "args": "",
         "mutating": True,
-        "description": "Universal UDS hard reset ($11 $01) on CAS/FEM/BDC/BCP via g_cas",
+        "description": "Universal UDS hard reset ($11 $01) on CAS/FEM/BDC body gateway (0x40) via g_cas",
+    },
+    "universal_zgw_bcp_ecu_reset": {
+        "sgbd": "g_zgw", "fallback_grp": "g_cas", "job": "STEUERGERAETE_RESET", "args": "",
+        "mutating": True,
+        "description": "Universal UDS hard reset ($11 $01) on ZGW / SP21-SP25 BCP central gateway (0x10) via g_zgw",
     },
     "universal_hu_ecu_reset": {
         "sgbd": "g_mmi", "fallback_grp": "d_mmi", "job": "STEUERGERAETE_RESET", "args": "",

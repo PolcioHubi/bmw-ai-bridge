@@ -50,16 +50,34 @@ def kill_process_tree(pid: int) -> None:
         pass
 
 
-def terminate_and_reap_process(proc: subprocess.Popen[str]) -> None:
-    """Kills a live worker process tree with `taskkill` + `terminate`/`kill` fallback and reaps it."""
-    kill_process_tree(proc.pid)
+def terminate_and_reap_process(
+    proc: subprocess.Popen[Any],
+    *,
+    kill_tree_fn: Callable[[int], Any] | None = None,
+) -> None:
+    """Kills a live worker process tree with `taskkill` + `terminate`/`kill` fallback and always reaps it."""
+    (kill_tree_fn or kill_process_tree)(proc.pid)
     try:
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=2.0)
+        proc.wait(timeout=2.0)
+        return
     except Exception:
+        pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+            return
+        except Exception:
+            pass
+    if proc.poll() is None:
         try:
             proc.kill()
+        except Exception:
+            pass
+        try:
             proc.wait(timeout=2.0)
         except Exception:
             pass

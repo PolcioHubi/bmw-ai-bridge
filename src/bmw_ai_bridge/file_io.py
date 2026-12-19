@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
 import threading
@@ -38,9 +39,16 @@ def cross_process_file_lock(lock_path: Path, timeout_s: float = 10.0) -> Iterato
                     getattr(fcntl, "flock")(fd, getattr(fcntl, "LOCK_EX") | getattr(fcntl, "LOCK_NB"))
                 locked = True
                 break
-            except OSError:
+            except OSError as exc:
+                win_err = getattr(exc, "winerror", None)
+                if os.name == "nt":
+                    retryable = win_err in (32, 33, 5) or exc.errno in (errno.EACCES, errno.EDEADLK, errno.EAGAIN)
+                else:
+                    retryable = exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EINTR)
+                if not retryable:
+                    raise
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out waiting for file lock '{lock_path}'")
+                    raise TimeoutError(f"Timed out waiting for file lock '{lock_path}'") from exc
                 time.sleep(0.02)
         yield
     finally:
@@ -120,8 +128,12 @@ def atomic_write_text(
     encoding: str = "utf-8",
     max_bytes: int | None = None,
 ) -> None:
-    """Atomically writes UTF-8 text to `target_path`."""
-    atomic_write_file(target_path, lambda p: p.write_text(text, encoding=encoding), max_bytes=max_bytes)
+    """Atomically writes UTF-8 text to `target_path` without mangling CRLF line endings."""
+    atomic_write_file(
+        target_path,
+        lambda p: p.write_text(text, encoding=encoding, newline=""),
+        max_bytes=max_bytes,
+    )
 
 
 def atomic_write_xml(
@@ -160,7 +172,9 @@ def resolve_safe_child_path(
     raw = (raw_filename or "").strip()
     if (
         not raw
-        or any(sep in raw for sep in ("/", "\\", ":", "..", "\x00", "\r", "\n"))
+        or raw.endswith(".")
+        or any(ord(c) < 32 or ord(c) == 127 for c in (raw_filename or ""))
+        or any(ch in raw for ch in ("/", "\\", ":", "..", "<", ">", '"', "|", "?", "*"))
         or _WIN_RESERVED_DEVICE_RE.fullmatch(raw.split(".", 1)[0].strip())
     ):
         raise ValueError(

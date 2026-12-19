@@ -379,8 +379,9 @@ namespace BmwIstaBridge
             if (validationError != null)
                 return new Dictionary<string, object> { ["ok"] = false, ["error"] = validationError };
 
+            string dbKey = (database ?? "").Trim();
             string fileName;
-            switch ((database ?? "").ToLowerInvariant())
+            switch (dbKey.ToLowerInvariant())
             {
                 case "xml":
                 case "xmlvalueprimitive":
@@ -422,6 +423,8 @@ namespace BmwIstaBridge
             int limit = Math.Max(1, Math.Min(maxRows, 500));
             bool truncated = false;
 
+            try
+            {
             using (var conn = OpenUnencrypted(fileName))
             using (var cmd = conn.CreateCommand())
             {
@@ -573,6 +576,15 @@ namespace BmwIstaBridge
                         ["error"] = $"SQLite query exceeded {DefaultCommandTimeoutSeconds}s timeout and was interrupted ({ex.Message})."
                     };
                 }
+                catch (SQLiteException ex)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = false,
+                        ["database"] = dbKey,
+                        ["error"] = $"SQLite query failed: {ex.Message}"
+                    };
+                }
                 finally
                 {
                     lock (cancelLock)
@@ -590,11 +602,30 @@ namespace BmwIstaBridge
                     }
                 }
             }
+            }
+            catch (FileNotFoundException ex)
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["database"] = dbKey,
+                    ["error"] = ex.Message
+                };
+            }
+            catch (SQLiteException ex)
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["database"] = dbKey,
+                    ["error"] = $"Failed to open SQLite database '{dbKey}': {ex.Message}"
+                };
+            }
 
             return new Dictionary<string, object>
             {
                 ["ok"] = true,
-                ["database"] = database,
+                ["database"] = dbKey,
                 ["columns"] = columns,
                 ["row_count"] = rows.Count,
                 ["truncated"] = truncated,

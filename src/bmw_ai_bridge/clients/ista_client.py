@@ -485,6 +485,9 @@ class IstaDotNetClient(BusGuardMixin):
                     pass
             if kill_if_alive and proc_alive:
                 terminate_and_reap_process(proc)
+                if proc.poll() is None:
+                    self._detached_procs.append((proc, stderr_f, False, dcan))
+                    return
             elif not proc_alive:
                 try:
                     proc.wait(timeout=0.5)
@@ -696,7 +699,7 @@ class IstaDotNetClient(BusGuardMixin):
             norm_params["dry_run"] = _parse_bool_compat(norm_params.get("dry_run"), default=True)
         is_dry_run = _parse_bool_compat(norm_params.get("dry_run"), default=True)
         is_live_cmd = bool(authorize_write) or cmd in (
-            "ediabas_init", "ediabas_job", "ista_run_ta", "ista_run_abl",
+            "ediabas_init", "ediabas_job", "ediabas_end", "ista_run_ta", "ista_run_abl",
         ) or (cmd == "ista_test_automation" and not is_dry_run)
         with self._lock:
             if is_live_cmd and self._pre_live_guard is not None:
@@ -711,6 +714,7 @@ class IstaDotNetClient(BusGuardMixin):
                 plan_hash=plan_hash,
                 use_dcan_worker=use_dcan_worker,
                 expected_config_sha256=expected_config_sha256,
+                is_live_cmd=is_live_cmd,
             )
             if is_live_cmd and isinstance(res, dict) and self._is_unresolved_result(res):
                 if self._on_unresolved_hook is not None:
@@ -729,8 +733,14 @@ class IstaDotNetClient(BusGuardMixin):
         plan_hash: str = "",
         use_dcan_worker: bool | None = None,
         expected_config_sha256: str = "",
+        is_live_cmd: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            if is_live_cmd is None:
+                is_dry = bool((params or {}).get("dry_run", True))
+                is_live_cmd = bool(authorize_write) or cmd in (
+                    "ediabas_init", "ediabas_job", "ediabas_end", "ista_run_ta", "ista_run_abl",
+                ) or (cmd == "ista_test_automation" and not is_dry)
             dcan = self._should_use_dcan_worker(cmd, params) if use_dcan_worker is None else bool(use_dcan_worker)
             explicit_iface = bool(cmd in ("ediabas_init", "ediabas_job") and str((params or {}).get("interface") or "").strip())
             # #768: Only treat ista_build_ta_config as idempotent when explicit out_config_path & result_dir are provided
@@ -748,7 +758,7 @@ class IstaDotNetClient(BusGuardMixin):
                 )
                 or _ta_build_fixed_paths
             )
-            eff_timeout_s = max(5.0, float(timeout_s))
+            eff_timeout_s = max(1.0, float(timeout_s)) if cmd == "ediabas_end" else max(5.0, float(timeout_s))
             last_err: Exception | None = None
             total_deadline: float | None = None
             for attempt in range(2):
@@ -874,7 +884,7 @@ class IstaDotNetClient(BusGuardMixin):
                             pid=worker_pid,
                             process_left_running=still_alive,
                         )
-                    if cmd in ("ista_test_automation", "ediabas_job", "ediabas_init", "ista_run_ta", "ista_run_abl") and proc.poll() is None:
+                    if is_live_cmd and proc.poll() is None:
                         return make_unknown_state_result(
                             f"BmwIstaBridge pipe failed during live '{cmd}': {e} and worker (pid={worker_pid}) survived kill; bus latched UNKNOWN.",
                             process_name="BmwIstaBridge.exe",
@@ -909,7 +919,7 @@ class IstaDotNetClient(BusGuardMixin):
                                     process_left_running=True,
                                 )
                             self._cleanup_handles(kill_if_alive=True, dcan=dcan)
-                            if cmd in ("ista_test_automation", "ediabas_job", "ediabas_init", "ista_run_ta", "ista_run_abl") and proc.poll() is None:
+                            if is_live_cmd and proc.poll() is None:
                                 # Child process tree failed to terminate after timeout -> latch UNKNOWN (RT-8)
                                 return make_unknown_state_result(
                                     (
@@ -970,7 +980,7 @@ class IstaDotNetClient(BusGuardMixin):
                                     pid=worker_pid,
                                     process_left_running=still_alive,
                                 )
-                            if cmd in ("ista_test_automation", "ediabas_job", "ediabas_init", "ista_run_ta", "ista_run_abl") and proc.poll() is None:
+                            if is_live_cmd and proc.poll() is None:
                                 return make_unknown_state_result(
                                     f"BmwIstaBridge EOF during live '{cmd}'{read_err_note} and worker (pid={worker_pid}) survived kill; bus latched UNKNOWN. stderr={err_tail[-500:]}",
                                     process_name="BmwIstaBridge.exe",
@@ -999,7 +1009,7 @@ class IstaDotNetClient(BusGuardMixin):
                                 msg["ok"] = False
                                 msg["protocol_error"] = f"Invalid non-boolean 'ok' field from worker: {raw_ok!r}"
                                 msg.setdefault("error", msg["protocol_error"])
-                            if explicit_iface and msg.get("ok") is True:
+                            if explicit_iface and (msg.get("ok") is True or msg.get("api_ok") is True):
                                 self._last_ediabas_dcan = dcan
                             if dcan:
                                 msg.setdefault("ediabas_worker", "dcan_ediabaslib")
@@ -1020,37 +1030,38 @@ class IstaDotNetClient(BusGuardMixin):
                         continue
                 except BaseException as exc:
                     if not isinstance(exc, (TimeoutError, RuntimeError)):
-                        if authorize_write and self._on_unresolved_hook is not None:
-                            self._on_unresolved_hook(
-                                cmd,
-                                {"params": dict(params or {}), "authorize_write": True},
-                                {
-                                    "ok": False,
-                                    "execution_state": "UNKNOWN",
-                                    "process_left_running": True,
-                                    "pid": getattr(proc, "pid", None),
-                                    "process_name": "BmwIstaBridge.exe",
-                                    "error": f"Interrupted during authorized ISTA/EDIABAS write '{cmd}' ({type(exc).__name__}: {exc})",
-                                },
-                            )
+                        flat_params = dict(params or {})
                         try:
                             self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan, close_stdin=True)
                         except TypeError:
                             self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
-                        if (
-                            not authorize_write
-                            and proc.poll() is None
-                            and cmd in ("ista_test_automation", "ediabas_job", "ediabas_init", "ista_run_ta", "ista_run_abl")
-                            and self._on_unresolved_hook is not None
-                        ):
+                        if authorize_write and self._on_unresolved_hook is not None:
                             self._on_unresolved_hook(
                                 cmd,
-                                {"params": dict(params or {}), "authorize_write": False},
+                                flat_params,
                                 {
                                     "ok": False,
                                     "execution_state": "UNKNOWN",
                                     "process_left_running": True,
-                                    "pid": getattr(proc, "pid", None),
+                                    "pid": worker_pid,
+                                    "process_name": "BmwIstaBridge.exe",
+                                    "error": f"Interrupted during authorized ISTA/EDIABAS write '{cmd}' ({type(exc).__name__}: {exc})",
+                                },
+                            )
+                        elif (
+                            not authorize_write
+                            and is_live_cmd
+                            and proc.poll() is None
+                            and self._on_unresolved_hook is not None
+                        ):
+                            self._on_unresolved_hook(
+                                cmd,
+                                flat_params,
+                                {
+                                    "ok": False,
+                                    "execution_state": "UNKNOWN",
+                                    "process_left_running": True,
+                                    "pid": worker_pid,
                                     "process_name": "BmwIstaBridge.exe",
                                     "error": f"Interrupted during live ISTA/EDIABAS command '{cmd}' and worker survived kill ({type(exc).__name__}: {exc})",
                                 },
@@ -1064,21 +1075,43 @@ class IstaDotNetClient(BusGuardMixin):
         with self._lock:
             if self._closed:
                 return False
-            targets: list[bool] = []
-            for is_dcan, proc in ((False, self._proc), (True, self._dcan_proc)):
-                if proc is not None and proc.poll() is None:
-                    targets.append(is_dcan)
-        if not targets:
-            return False
-        released_any = False
-        for is_dcan in targets:
-            try:
-                res = self.call("ediabas_end", {}, timeout_s=2.0, use_dcan_worker=is_dcan)
-                if isinstance(res, dict) and res.get("released") is True:
-                    released_any = True
-            except Exception:
-                pass
-        return released_any
+            if self._pre_live_guard is not None:
+                try:
+                    self._pre_live_guard("ediabas_end", {})
+                except Exception:
+                    return False
+            released_any = False
+            for is_dcan in (False, True):
+                proc = self._dcan_proc if is_dcan else self._proc
+                if proc is None or proc.poll() is not None:
+                    continue
+                try:
+                    res = self._call_unlocked(
+                        "ediabas_end",
+                        {},
+                        timeout_s=2.0,
+                        use_dcan_worker=is_dcan,
+                        is_live_cmd=True,
+                    )
+                    if isinstance(res, dict) and self._is_unresolved_result(res):
+                        if self._on_unresolved_hook is not None:
+                            self._on_unresolved_hook("ediabas_end", {}, res)
+                        continue
+                    if isinstance(res, dict) and res.get("released") is True:
+                        released_any = True
+                except Exception as exc:
+                    if proc.poll() is None and self._on_unresolved_hook is not None:
+                        self._on_unresolved_hook(
+                            "ediabas_end",
+                            {},
+                            make_unknown_state_result(
+                                f"BmwIstaBridge failed during ediabas_end ({type(exc).__name__}: {exc}) and worker survived termination.",
+                                process_name="BmwIstaBridge.exe",
+                                pid=getattr(proc, "pid", None),
+                                process_left_running=True,
+                            ),
+                        )
+            return released_any
 
     def release_enet_session(self) -> bool:
         """Gracefully close active ENET/ICOM and D-CAN EDIABAS workers so single-client gateways (e.g. F48 BDC 0x10 TCP 6801)

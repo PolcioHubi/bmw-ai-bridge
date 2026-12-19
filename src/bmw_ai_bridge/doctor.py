@@ -123,6 +123,8 @@ def _parse_valid_java_class_major(path: Path) -> int | None:
     if n < 24 or data[:4] != b"\xca\xfe\xba\xbe":
         return None
     major = int.from_bytes(data[6:8], "big")
+    if major < 45:
+        return None
     cp_count = int.from_bytes(data[8:10], "big")
     if cp_count < 1:
         return None
@@ -170,7 +172,6 @@ _VIRTUAL_VPN_ADAPTER_TOKENS = (
     "surfshark",
     "wintun",
     "tap-windows",
-    "bluetooth",
     "vethernet",
     "hyper-v",
     "vmware",
@@ -279,7 +280,7 @@ def check_enet_routing_conflict(routes: list[dict[str, Any]] | None = None) -> d
         al_low = alias.lower()
         desc_low = desc.lower()
         combined_low = f"{al_low} {desc_low}"
-        if any(tok in combined_low for tok in extra_virtual_tokens) or hw_flag is False:
+        if any(tok in combined_low for tok in extra_virtual_tokens):
             vpn_adapters.append(entry)
         elif (
             media in ("1", "8", "9", "10", "wirelesslan", "wirelesswan", "native 802.11", "bluetooth")
@@ -288,9 +289,11 @@ def check_enet_routing_conflict(routes: list[dict[str, Any]] | None = None) -> d
             or "bluetooth" in media
             or any(wt in combined_low for wt in wifi_tokens)
         ):
-            # Exclude wireless/WWAN/Bluetooth adapters regardless of whether HardwareInterface was populated.
+            # Exclude wireless/WWAN/Bluetooth/Wi-Fi Direct adapters regardless of whether HardwareInterface was populated.
             # On Windows Get-NetAdapter, NdisPhysicalMedium: 1=WirelessLan, 8=WirelessWan, 9=Native 802.11, 10=Bluetooth, 14=802.3 Ethernet.
             continue
+        elif hw_flag is False:
+            vpn_adapters.append(entry)
         elif hw_flag is True:
             eth_adapters.append(entry)
         elif any(tok in combined_low for tok in ("ethernet", "enet", "lan", "realtek", "intel", "usb", "local area", "lokalne")):
@@ -350,7 +353,7 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     # 1. E-Sys 25.10
     esys_bat = cfg.paths.esys_bat
     psdz_dir = cfg.paths.esys_home / "lib" / "PsdZ"
-    psdz_jars = [p for p in psdz_dir.glob("*.jar") if p.is_file()] if psdz_dir.is_dir() else []
+    psdz_jars = [p for p in psdz_dir.iterdir() if p.is_file() and p.suffix.lower() == ".jar"] if psdz_dir.is_dir() else []
     add(
         "esys_installation",
         esys_bat.is_file() and len(psdz_jars) > 0,
@@ -489,6 +492,15 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     )
     prog_enabled = str(reg_prog or "").strip().lower() == "true"
     data_swi_ok = cfg.paths.ista_data_swi.is_dir()
+    psdz_data_path_ok = False
+    if isinstance(reg_psdz, str) and reg_psdz.strip():
+        try:
+            cand_psdz = Path(reg_psdz.strip())
+            resolved_psdz = cand_psdz if cand_psdz.is_absolute() else (cfg.paths.ista_release_bin / cand_psdz).resolve()
+            psdz_data_path_ok = resolved_psdz.is_dir()
+        except OSError:
+            psdz_data_path_ok = False
+    prog_data_ok = data_swi_ok or psdz_data_path_ok
     reg_install_matches = False
     if reg_install:
         try:
@@ -499,11 +511,11 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             reg_install_matches = os.path.normcase(os.path.normpath(reg_install)) == os.path.normcase(
                 os.path.normpath(str(cfg.paths.ista_home))
             )
-    reg_ok = bool(reg_install) and reg_install_matches and bool(ispidata) and (not prog_enabled or data_swi_ok)
+    reg_ok = bool(reg_install) and reg_install_matches and bool(ispidata) and (not prog_enabled or prog_data_ok)
     # Standalone ISTA+ installs (e.g. 4.57.30, #2) often omit HKLM InstallLocation/ISPIDATA even when
     # ISTAGUI.exe + SQLiteDBs + Ediabas are valid on disk -> downgrade missing-only registry to warning,
-    # while keeping mismatch or broken programming data_swi as a hard error.
-    reg_hard_error = (bool(reg_install) and not reg_install_matches) or (prog_enabled and not data_swi_ok) or (not ista_gui_ok)
+    # while keeping mismatch or broken programming data_swi/PsdzDataPath as a hard error.
+    reg_hard_error = (bool(reg_install) and not reg_install_matches) or (prog_enabled and not prog_data_ok) or (not ista_gui_ok)
     add(
         "ista_registry_and_env",
         reg_ok,
@@ -513,6 +525,7 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             "ProductVersion": reg_ver,
             "ProgrammingEnabled": reg_prog,
             "PsdzDataPath": reg_psdz,
+            "PsdzDataPathExists": psdz_data_path_ok,
             "ISPIDATA": ispidata,
             "data_swi_exists": data_swi_ok,
         },
@@ -521,17 +534,20 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
 
     # 5. EDIABAS & SGBD (.prg / .grp) catalog
     api64 = cfg.paths.ediabas_bin / "api64.dll"
+    api64_alt = cfg.paths.ediabas_bin / "Api64.dll"
+    api64_eff = api64 if api64.is_file() else (api64_alt if api64_alt.is_file() else api64)
+    api64_ok = api64_eff.is_file()
     ediabaslib_dir = cfg.paths.ista_home / "EdiabasLib"
     ediabaslib_api64_ok = (ediabaslib_dir / "api64.dll").is_file() or (ediabaslib_dir / "Api64.dll").is_file()
-    prg_count = sum(1 for p in cfg.paths.ediabas_ecu.glob("*.prg") if p.is_file()) if cfg.paths.ediabas_ecu.is_dir() else 0
-    grp_count = sum(1 for p in cfg.paths.ediabas_ecu.glob("*.grp") if p.is_file()) if cfg.paths.ediabas_ecu.is_dir() else 0
-    tm_count = sum(1 for p in cfg.paths.ista_testmodules.glob("*.dll") if p.is_file()) if cfg.paths.ista_testmodules.is_dir() else 0
+    prg_count = sum(1 for p in cfg.paths.ediabas_ecu.iterdir() if p.is_file() and p.suffix.lower() == ".prg") if cfg.paths.ediabas_ecu.is_dir() else 0
+    grp_count = sum(1 for p in cfg.paths.ediabas_ecu.iterdir() if p.is_file() and p.suffix.lower() == ".grp") if cfg.paths.ediabas_ecu.is_dir() else 0
+    tm_count = sum(1 for p in cfg.paths.ista_testmodules.iterdir() if p.is_file() and p.suffix.lower() == ".dll") if cfg.paths.ista_testmodules.is_dir() else 0
     add(
         "ediabas_and_testmodules",
-        api64.is_file() and prg_count > 100,
+        api64_ok and prg_count > 100,
         {
-            "api64_dll": str(api64),
-            "api64_exists": api64.is_file(),
+            "api64_dll": str(api64_eff),
+            "api64_exists": api64_ok,
             "ediabaslib_dcan_exists": ediabaslib_api64_ok,
             "sgbd_prg_count": prg_count,
             "sgbd_grp_count": grp_count,
@@ -556,7 +572,8 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
 
     # 6. Toolchains & Compiled Bridge Workers
     import re as _re
-    cfg_java_exe = cfg.paths.java_home / "bin" / "java.exe"
+    java_bin_name = "java.exe" if os.name == "nt" else "java"
+    cfg_java_exe = cfg.paths.java_home / "bin" / java_bin_name
     java_home_exists = cfg_java_exe.is_file()
     java_exe = cfg_java_exe if java_home_exists else Path(shutil.which("java") or "java")
     java_ver = _run_version([str(java_exe), "-version"])
@@ -571,7 +588,12 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         java_runtime_major = int(m_jv.group(2)) if (v1 == 1 and m_jv.group(2)) else v1
     class_major: int | None = _parse_valid_java_class_major(java_class_path)
     java_built = class_major is not None
-    class_compat = java_built and (java_runtime_major is None or class_major is not None and class_major <= (44 + java_runtime_major))
+    class_compat = (
+        java_built
+        and java_runtime_major is not None
+        and class_major is not None
+        and 45 <= class_major <= (44 + java_runtime_major)
+    )
     add(
         "toolchains",
         bool(java_ver) and (bool(dotnet_ver) or dotnet_built),
@@ -598,18 +620,36 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         severity="warning",
     )
 
-    # 7. Dynamic Disk Space across all configured drives
+    # 7. Dynamic Disk Space across all configured drives / mount points
     drives: dict[str, float] = {}
+    seen_devs: set[int] = set()
     for p in (cfg.paths.esys_home, cfg.paths.psdz_home, cfg.paths.ista_home, cfg.paths.data_dir):
         try:
-            anchor = p.resolve().anchor or "C:\\"
+            probe = p.resolve()
         except OSError:
-            anchor = p.anchor or "C:\\"
-        if anchor not in drives and Path(anchor).exists():
-            try:
-                drives[anchor] = round(shutil.disk_usage(anchor).free / (1024**3), 2)
-            except OSError:
-                pass
+            probe = p
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        if not probe.exists():
+            fallback_root = Path("C:\\" if os.name == "nt" else "/")
+            probe = fallback_root if fallback_root.exists() else probe
+        if not probe.exists():
+            continue
+        try:
+            st_dev = os.stat(probe).st_dev
+            if st_dev in seen_devs:
+                continue
+            seen_devs.add(st_dev)
+            label = probe.anchor if (os.name == "nt" and probe.anchor and probe.parent == probe) else str(probe)
+            if os.name == "nt" and probe.anchor:
+                try:
+                    if os.stat(probe.anchor).st_dev == st_dev:
+                        label = probe.anchor
+                except OSError:
+                    pass
+            drives[label] = round(shutil.disk_usage(probe).free / (1024**3), 2)
+        except OSError:
+            pass
     min_free = min(drives.values()) if drives else 0.0
     add(
         "disk_space",
@@ -656,14 +696,18 @@ def _is_windows_junction_or_link(p: Path) -> bool:
     is_j = getattr(p, "is_junction", None)
     if callable(is_j):
         try:
-            if is_j():
-                return True
+            return bool(is_j())
         except OSError:
             pass
     try:
         st = os.lstat(p)
         attrs = getattr(st, "st_file_attributes", 0)
-        return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+        if not (attrs & 0x400):
+            return False
+        tag = getattr(st, "st_reparse_tag", 0)
+        if tag:
+            return tag in (0xA0000003, 0xA000000C)  # IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK
+        return True
     except OSError:
         return False
 
@@ -676,24 +720,40 @@ def run_setup(
     link_data_swi: bool = False,
 ) -> dict[str, Any]:
     """Idempotent configuration helper for ISTA/E-Sys paths and MCP data folders."""
-    # Validate all inputs BEFORE performing any filesystem or registry mutation (#248)!
+    # Validate all inputs and platform preconditions BEFORE performing any filesystem or registry mutation (#248)!
     im_clean: str | None = None
     if interface_mode is not None:
         im_clean = interface_mode.strip().upper()
         if im_clean not in ("ENET", "ICOM", "DCAN"):
             return {"ok": False, "error": f"Invalid interface_mode '{interface_mode}'. Must be ENET, ICOM, or DCAN.", "actions": []}
 
+    if link_data_swi:
+        if os.name != "nt":
+            return {
+                "ok": False,
+                "error": "Creating an NTFS data_swi junction requires Windows (PowerShell New-Item -ItemType Junction is not available on this OS).",
+                "actions": [],
+            }
+        if not cfg.paths.psdzdata_dir.is_dir():
+            return {
+                "ok": False,
+                "error": f"Cannot create data_swi junction: PSdZData directory '{cfg.paths.psdzdata_dir}' does not exist or is not a directory.",
+                "actions": [],
+            }
+
+    if enable_ista_programming is not None:
+        if (blocked := _require_winreg("Toggling ISTA programming")) is not None:
+            return {**blocked, "actions": []}
+
+    if im_clean is not None:
+        if (blocked := _require_winreg("Setting the ISTA VCI default interface")) is not None:
+            return {**blocked, "actions": []}
+
     actions: list[str] = []
     cfg.ensure_data_dirs()
     actions.append(f"Ensured data directories under {cfg.paths.data_dir}")
 
     if link_data_swi:
-        if not cfg.paths.psdzdata_dir.is_dir():
-            return {
-                "ok": False,
-                "error": f"Cannot create data_swi junction: PSdZData directory '{cfg.paths.psdzdata_dir}' does not exist or is not a directory.",
-                "actions": actions,
-            }
         is_link = _is_windows_junction_or_link(cfg.paths.ista_data_swi)
         if not cfg.paths.ista_data_swi.exists() and not is_link:
             try:

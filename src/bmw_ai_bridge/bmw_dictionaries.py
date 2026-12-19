@@ -276,16 +276,23 @@ def enrich_fsc_output(res: dict[str, Any], *, app_id_hint: str = "", upgrade_ind
     def _scan_text(txt: str) -> None:
         if not txt:
             return
-        for m in re.finditer(r"(?:AppID|AppNr|ApplicationNumber|FSC)\s*(?:\d+\s*\(\s*|[:=#(]?\s*)(0x[0-9A-Fa-f]{1,4}|[0-9A-Fa-f]{1,4})\b", txt, re.I):
-            raw_tok = m.group(1)
-            # Avoid misparsing plain English words like "FSC: BAD" as 0x0BAD unless prefixed with 0x, contains a digit, or is a known 4-hex AppID (#364)
-            if not raw_tok.lower().startswith("0x") and not any(ch.isdigit() for ch in raw_tok):
-                if raw_tok.upper().zfill(4) not in FSC_DESCRIPTIONS:
+        for m in re.finditer(
+            r"\b(AppID|AppNr|ApplicationNumber|FSC)\s*(?:[:=#]\s*)?(?:\d+\s*\(\s*|\(\s*)?(0x[0-9A-Fa-f]{1,4}|[0-9A-Fa-f]{1,4})(?![0-9A-Za-z])",
+            txt,
+            re.I,
+        ):
+            kw = m.group(1).upper()
+            raw_tok = m.group(2)
+            # Avoid misparsing plain English words or prose numbers (e.g. "FSC 2026 bytes", "FSC: BAD") unless prefixed with 0x or a known 4-hex AppID (#364)
+            if not raw_tok.lower().startswith("0x"):
+                if kw == "FSC" and raw_tok.upper().zfill(4) not in FSC_DESCRIPTIONS:
+                    continue
+                if not any(ch.isdigit() for ch in raw_tok) and raw_tok.upper().zfill(4) not in FSC_DESCRIPTIONS:
                     continue
             d = lookup_fsc_description(raw_tok)
             if d.get("app_id") and d["app_id"] not in found:
                 found[d["app_id"]] = d
-        for m in re.finditer(r"(?<![0-9A-Fa-f])(?:0x)?([0-9A-Fa-f]{4})_([0-9A-Fa-f]{4})\b", txt, re.I):
+        for m in re.finditer(r"(?<![0-9A-Fa-f])(?:0x)?([0-9A-Fa-f]{4})_([0-9A-Fa-f]{4})(?![0-9A-Fa-f])", txt, re.I):
             c4 = m.group(1).upper()
             if c4 in FSC_DESCRIPTIONS:
                 d = lookup_fsc_description(c4, m.group(2))
@@ -425,8 +432,12 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
     Detects conflicts between attribute and child <diagnosticAddress> forms (#569) and handles non-ASCII digits safely (#570).
     """
     candidates: set[str] = set()
-    for attr_name in ("diagAddress", "diagaddress", "diagAddr", "diagaddr", "diagnosticAddress", "diagnosticaddress"):
-        raw_attr = (ecu_el.attrib.get(attr_name) or "").strip()
+    _diag_attr_names = {"diagaddress", "diagaddr", "diagnosticaddress"}
+    for attr_key, attr_val in ecu_el.attrib.items():
+        local_attr = attr_key.split("}")[-1].lower()
+        if local_attr not in _diag_attr_names:
+            continue
+        raw_attr = (attr_val or "").strip()
         if raw_attr:
             n = normalize_ecu_hex(raw_attr)
             if not n:

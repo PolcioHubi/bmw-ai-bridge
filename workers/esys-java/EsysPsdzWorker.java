@@ -226,12 +226,11 @@ public final class EsysPsdzWorker {
                     return norm;
                 }
                 if (attrs.isOther()) {
-                    // Benign OneDrive/Cloud Files placeholder has the exact same canonical parent directory;
-                    // redirecting NTFS junctions/mount points point outside cur.
-                    java.nio.file.Path realParent = cur.toRealPath();
+                    // Benign OneDrive/Cloud Files placeholder resolves to the exact same path as NOFOLLOW_LINKS;
+                    // redirecting NTFS junctions/mount points (even to a sibling dir!) resolve to a different target.
+                    java.nio.file.Path noFollowCand = candidate.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS);
                     java.nio.file.Path realCand = candidate.toRealPath();
-                    if (realCand.getParent() == null
-                        || !realCand.getParent().toString().equalsIgnoreCase(realParent.toString())) {
+                    if (!realCand.toString().equalsIgnoreCase(noFollowCand.toString())) {
                         return norm;
                     }
                     cur = realCand;
@@ -375,14 +374,14 @@ public final class EsysPsdzWorker {
         return Collections.unmodifiableList(list);
     }
 
-    private static void validateSafePath(String rawPath, boolean forWrite) {
+    private static String validateSafePath(String rawPath, boolean forWrite) {
         if (rawPath == null || rawPath.isBlank()) {
             throw new IllegalArgumentException("File path is empty");
         }
-        String p = rawPath.trim();
-        if (p.indexOf('\0') >= 0 || p.indexOf('\r') >= 0 || p.indexOf('\n') >= 0) {
+        if (rawPath.indexOf('\0') >= 0 || rawPath.indexOf('\r') >= 0 || rawPath.indexOf('\n') >= 0) {
             throw new IllegalArgumentException("Illegal control character in path: " + rawPath);
         }
+        String p = rawPath.trim();
         // Normalize '/' -> '\' FIRST so mixed-slash UNC/device paths like `/\host\share` or `/\.\NUL` are caught!
         String norm = p.replace('/', '\\');
         if (norm.startsWith("\\\\")) {
@@ -417,11 +416,12 @@ public final class EsysPsdzWorker {
         if (forWrite) {
             assertPathUnderAllowedWriteRoots(p);
         }
+        return p;
     }
 
     private static String readXmlFileSafely(String filePath) throws Exception {
-        validateSafePath(filePath, false);
-        File f = new File(filePath);
+        String safePath = validateSafePath(filePath, false);
+        File f = new File(safePath);
         if (!f.exists() || !f.isFile()) {
             throw new IllegalArgumentException("XML file does not exist: " + filePath);
         }
@@ -534,9 +534,9 @@ public final class EsysPsdzWorker {
     }
 
     private static void writeStringAtomically(File target, String content) throws Exception {
-        validateSafePath(target.getPath(), true);
-        assertPathUnderAllowedWriteRoots(target.getPath(), true); // file writes must stay strictly INSIDE an allowed write root!
-        File abs = target.getAbsoluteFile();
+        String safePath = validateSafePath(target.getPath(), true);
+        assertPathUnderAllowedWriteRoots(safePath, true); // file writes must stay strictly INSIDE an allowed write root!
+        File abs = new File(safePath).getAbsoluteFile();
         File parent = abs.getParentFile();
         if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
             throw new IOException("Failed to create parent directory: " + parent.getAbsolutePath());
@@ -790,7 +790,11 @@ public final class EsysPsdzWorker {
         java.util.regex.Matcher m = java.util.regex.Pattern
             .compile("\"_req_id\"\\s*:\\s*\"([^\"]{1,128})\"")
             .matcher(rawLine);
-        return m.find() ? m.group(1) : null;
+        String last = null;
+        while (m.find()) {
+            last = m.group(1);
+        }
+        return last;
     }
 
     @SuppressWarnings("deprecation")
@@ -815,9 +819,7 @@ public final class EsysPsdzWorker {
             try {
                 JsonObject obj = parseJsonCompat(trimmed).getAsJsonObject();
                 String parsedReqId = optString(obj, "_req_id");
-                if (parsedReqId != null && !parsedReqId.isBlank()) {
-                    reqId = parsedReqId;
-                }
+                reqId = (parsedReqId != null && !parsedReqId.isBlank()) ? parsedReqId : null;
                 String cmd = optString(obj, "cmd");
                 if (cmd == null) cmd = "";
                 if ("quit".equals(cmd) || "exit".equals(cmd)) {
@@ -1213,16 +1215,16 @@ public final class EsysPsdzWorker {
             || lower.contains(".swup.") || lower.contains(".fcfa.")) {
             return SGBMID.fromFileName(name);
         }
-        // Support klartext format `CAFD-000017BE-005.016.064` or `SWFL-00001F5B-085.010.005`
+        // Support klartext format `CAFD-000017BE-005.016.064`, `SWFL-00001F5B-085.010.005`, or 3-char `SFA-00001234-001.002.003`
         String normalized = name.toUpperCase(Locale.ROOT);
-        if (normalized.matches("^[A-Z0-9]{4}-[0-9A-F]{8}-[0-9]{3}\\.[0-9]{3}\\.[0-9]{3}$")) {
+        if (normalized.matches("^[A-Z0-9]{3,4}-[0-9A-F]{8}-[0-9]{3}\\.[0-9]{3}\\.[0-9]{3}$")) {
             String[] parts = normalized.split("-");
             String[] ver = parts[2].split("\\.");
             ProcessClass pc = ProcessClass.parse(parts[0]);
             long id = Long.parseLong(parts[1], 16);
             return new SGBMID(pc, id, Integer.parseInt(ver[0]), Integer.parseInt(ver[1]), Integer.parseInt(ver[2]));
         }
-        if (normalized.matches("^[A-Z0-9]{4}_[0-9A-F]{8}_[0-9]{3}_[0-9]{3}_[0-9]{3}$")) {
+        if (normalized.matches("^[A-Z0-9]{3,4}_[0-9A-F]{8}_[0-9]{3}_[0-9]{3}_[0-9]{3}$")) {
             String[] parts = normalized.split("_");
             ProcessClass pc = ProcessClass.parse(parts[0]);
             long id = Long.parseLong(parts[1], 16);
@@ -2110,9 +2112,14 @@ public final class EsysPsdzWorker {
             return null;
         }
         if (start == end) {
-            int m = (maskBin != null && !maskBin.isBlank())
-                ? (parseMaskBigIntStrict(maskBin).intValue() & 0xFF)
-                : ((mask == 0) ? 0xFF : (mask & 0xFF));
+            int m;
+            if (maskBin != null && !maskBin.isBlank()) {
+                BigInteger mb = parseMaskBigIntStrict(maskBin);
+                if (mb.bitLength() > 8) return null;
+                m = mb.intValue() & 0xFF;
+            } else {
+                m = (mask == 0) ? 0xFF : (mask & 0xFF);
+            }
             if (m == 0) return null;
             int shift = Integer.numberOfTrailingZeros(m);
             int val = ((raw[start] & 0xFF) & m) >>> shift;
@@ -2159,7 +2166,7 @@ public final class EsysPsdzWorker {
             throw new IllegalArgumentException("Byte range [" + start + ".." + end + "] out of bounds for block length "
                 + (raw == null ? 0 : raw.length));
         }
-        String cleanHex = valueHex.trim().replace("0x", "").replace("0X", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
+        String cleanHex = valueHex.trim().replaceFirst("(?i)^0x", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
         if (cleanHex.isEmpty() || !cleanHex.matches("^[0-9A-F]+$")) {
             throw new IllegalArgumentException("Invalid hex value: " + valueHex);
         }
@@ -2300,13 +2307,38 @@ public final class EsysPsdzWorker {
         return out;
     }
 
+    private static SGBMID resolveCafSgbmIdWithDocFallback(String target, Document doc) {
+        try {
+            return resolveSgbmId(target);
+        } catch (Throwable ignored) {
+            NodeList identNodes = elementsByLocalName(doc, "cafIdent");
+            if (identNodes != null && identNodes.getLength() > 0 && identNodes.item(0).getNodeType() == Node.ELEMENT_NODE) {
+                Element ident = (Element) identNodes.item(0);
+                String id = childText(ident, "id");
+                String maj = childText(ident, "mainVersion");
+                String sub = childText(ident, "subVersion");
+                String pat = childText(ident, "patchVersion");
+                if (id != null && !id.isBlank() && maj != null && sub != null && pat != null) {
+                    return new SGBMID(
+                        ProcessClass.PC_CAFD,
+                        Long.parseLong(id.trim().replaceFirst("(?i)^0x", ""), 16),
+                        Integer.parseInt(maj.trim()),
+                        Integer.parseInt(sub.trim()),
+                        Integer.parseInt(pat.trim())
+                    );
+                }
+            }
+            throw new IllegalArgumentException("Could not resolve CAF SGBMID from target '" + target + "' or document <cafIdent>");
+        }
+    }
+
     private static Map<String, Object> handleDecodeBlocks(JsonObject req) throws Exception {
         String target = reqString(req, "target");
-        SGBMID targetSgbm = resolveSgbmId(target);
         Document doc = loadCafDoc(target);
         Map<String, byte[]> liveBlocks;
         String ncdFile = optString(req, "ncd_file");
         if (ncdFile != null && !ncdFile.isBlank()) {
+            SGBMID targetSgbm = resolveCafSgbmIdWithDocFallback(target, doc);
             NCD ncd = loadNcdFromFile(ncdFile);
             verifyNcdMatchesCafSgbmId(ncd, targetSgbm, "decode_blocks");
             if (isAdvancedCodingNcd(ncd)) {
@@ -2686,7 +2718,16 @@ public final class EsysPsdzWorker {
         if (el.isJsonPrimitive()) {
             com.google.gson.JsonPrimitive prim = el.getAsJsonPrimitive();
             if (prim.isNumber()) {
-                return BigInteger.valueOf(prim.getAsLong());
+                BigInteger bi;
+                try {
+                    bi = prim.getAsBigDecimal().toBigIntegerExact();
+                } catch (ArithmeticException | NumberFormatException ex) {
+                    throw new IllegalArgumentException("Invalid non-integer numeric mask value: " + el);
+                }
+                if (bi.signum() <= 0) {
+                    throw new IllegalArgumentException("Mask value must be strictly positive: " + el);
+                }
+                return bi;
             }
             if (prim.isString()) {
                 String s = prim.getAsString().trim();
@@ -2797,10 +2838,24 @@ public final class EsysPsdzWorker {
             Integer startReq = optInt(po, "start");
             Integer endReq = optInt(po, "end");
             JsonElement maskEl = po.get("mask");
+            if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
+                && maskEl.getAsString().trim().isEmpty()) {
+                maskEl = null;
+            }
             boolean maskFromHexField = false;
-            if (maskEl == null || maskEl.isJsonNull()) maskEl = po.get("mask_bin");
+            if (maskEl == null || maskEl.isJsonNull()) {
+                maskEl = po.get("mask_bin");
+                if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
+                    && maskEl.getAsString().trim().isEmpty()) {
+                    maskEl = null;
+                }
+            }
             if (maskEl == null || maskEl.isJsonNull()) {
                 maskEl = po.get("mask_hex");
+                if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
+                    && maskEl.getAsString().trim().isEmpty()) {
+                    maskEl = null;
+                }
                 maskFromHexField = (maskEl != null && !maskEl.isJsonNull());
             }
             BigInteger maskReqBig = parseMaskSpecBigInt(maskEl, maskFromHexField);
@@ -3328,7 +3383,7 @@ public final class EsysPsdzWorker {
                     int end = ((Number) fn.get("end")).intValue();
                     int mask = ((Number) fn.get("mask")).intValue();
                     String maskBin = (String) fn.get("mask_bin");
-                    if (start >= 0 && end >= start && commonLen > 0 && !Boolean.TRUE.equals(fn.get("mask_invalid"))) {
+                    if (start >= 0 && end >= start && end < commonLen && !Boolean.TRUE.equals(fn.get("mask_invalid"))) {
                         if (start == end && start < commonLen) {
                             coveredMask[start] |= (mask & 0xFF);
                         } else {
@@ -4161,14 +4216,34 @@ public final class EsysPsdzWorker {
         }
     }
 
+    private static List<String> parseStrictEcuHexArray(JsonObject req, String key) {
+        List<String> out = new ArrayList<>();
+        if (req == null || !req.has(key) || req.get(key).isJsonNull()) return out;
+        JsonElement el = req.get(key);
+        if (!el.isJsonArray()) {
+            throw new IllegalArgumentException(key + " must be a JSON array of ECU hex address strings (got non-array value).");
+        }
+        for (JsonElement item : el.getAsJsonArray()) {
+            if (item == null || item.isJsonNull() || !item.isJsonPrimitive() || !item.getAsJsonPrimitive().isString()) {
+                throw new IllegalArgumentException(key + " contains non-string or null ECU entry: " + item);
+            }
+            String s = item.getAsString().trim();
+            if (s.isEmpty()) {
+                throw new IllegalArgumentException(key + " contains blank ECU entry.");
+            }
+            out.add(s);
+        }
+        return out;
+    }
+
     private static TALFilter buildTalFilter(JsonObject req) throws Exception {
         TALFilter filter = new TALFilter();
         String talFilterFile = optString(req, "tal_filter_file");
         boolean hasFilterFile = talFilterFile != null && !talFilterFile.isBlank();
         boolean codingOnly = optBool(req, "coding_only", false);
         boolean includeExplicitlyProvided = req != null && req.has("include_ecus_hex") && !req.get("include_ecus_hex").isJsonNull();
-        List<String> includeHex = optStringList(req, "include_ecus_hex");
-        List<String> excludeHex = optStringList(req, "exclude_ecus_hex");
+        List<String> includeHex = parseStrictEcuHexArray(req, "include_ecus_hex");
+        List<String> excludeHex = parseStrictEcuHexArray(req, "exclude_ecus_hex");
 
         if (includeExplicitlyProvided && includeHex.isEmpty()) {
             throw new IllegalArgumentException(
@@ -4237,7 +4312,11 @@ public final class EsysPsdzWorker {
         DiagAddress[] arr = new DiagAddress[hexList.size()];
         for (int i = 0; i < hexList.size(); i++) {
             String raw = hexList.get(i);
-            int v = Integer.parseInt(raw.trim().replace("0x", "").replace("0X", ""), 16);
+            String cleaned = raw == null ? "" : raw.trim().replaceFirst("(?i)^0x", "");
+            if (cleaned.isEmpty() || !cleaned.matches("^[0-9A-Fa-f]{1,4}$")) {
+                throw new IllegalArgumentException("Invalid ECU diagnostic address hex: " + raw);
+            }
+            int v = Integer.parseInt(cleaned, 16);
             if (v < 0 || v > 0xFF) {
                 throw new IllegalArgumentException("ECU diagnostic address out of range (expected 0x00..0xFF): " + raw);
             }
@@ -4839,9 +4918,9 @@ public final class EsysPsdzWorker {
                     istepTarget = optString(req, "istep");
                 }
                 String istepShipment = optString(req, "istep_shipment");
-                String hint = (series != null && !series.isBlank())
-                    ? series
-                    : ((istepTarget != null && !istepTarget.isBlank()) ? istepTarget : istepShipment);
+                String hint = (istepTarget != null && !istepTarget.isBlank())
+                    ? istepTarget
+                    : ((istepShipment != null && !istepShipment.isBlank()) ? istepShipment : series);
                 TargetSelector ts = resolveTargetSelector(project, vehicleInfo, hint);
                 if (ts == null) {
                     throw new IllegalArgumentException("Could not resolve TargetSelector for project=" + project
@@ -4879,7 +4958,8 @@ public final class EsysPsdzWorker {
                 if (horizon == null || horizon.length == 0 || (istepShipment != null && !istepShipment.isBlank())) {
                     Set<String> availSet = new LinkedHashSet<>();
                     String vInfoKey = ts.getVehicleInfo();
-                    for (String kCand : new String[]{vInfoKey, series, mapSeriesToVerbund(series)}) {
+                    String brvKey = ts.getBaureihenverbund();
+                    for (String kCand : new String[]{vInfoKey, brvKey, series, mapSeriesToVerbund(series)}) {
                         if (kCand == null || kCand.isBlank()) continue;
                         String kUp = kCand.trim().toUpperCase(Locale.ROOT);
                         try {
@@ -5625,11 +5705,18 @@ public final class EsysPsdzWorker {
         if (isAdvancedCodingNcd(ncdsA[0]) || isAdvancedCodingNcd(ncdsB[0])) {
             Map<String, Object> fdlDiff = tryDiffAdvancedCodingViaFdl(ncdsA[0], ncdsB[0], sgbmId, didFilter);
             Map<String, Object> advOut = new LinkedHashMap<>();
-            boolean filterMatched = fdlDiff == null || !Boolean.FALSE.equals(fdlDiff.get("filter_matched"));
+            boolean hasDidFilter = didFilter != null && !didFilter.isBlank();
+            boolean filterMatched = (fdlDiff == null)
+                ? !hasDidFilter
+                : !Boolean.FALSE.equals(fdlDiff.get("filter_matched"));
             advOut.put("ok", filterMatched);
             if (!filterMatched) {
                 advOut.put("filter_matched", false);
-                advOut.put("error", fdlDiff.get("error") != null ? fdlDiff.get("error") : ("did_filter '" + didFilter + "' matched 0 groups in advanced coding diff."));
+                advOut.put("error", (fdlDiff != null && fdlDiff.get("error") != null)
+                    ? fdlDiff.get("error")
+                    : (fdlDiff == null
+                        ? ("did_filter '" + didFilter + "' could not be applied because advanced coding FDL decoding failed.")
+                        : ("did_filter '" + didFilter + "' matched 0 groups in advanced coding diff.")));
             }
             advOut.put("caf", sgbmId.toString());
             advOut.put("coding_mode", fdlDiff != null ? fdlDiff.get("coding_mode") : "advanced");
@@ -5782,18 +5869,20 @@ public final class EsysPsdzWorker {
         String ifaceRaw = optString(req, "interface");
         String normIface = (ifaceRaw == null || ifaceRaw.isBlank()) ? "ETHERNET" : ifaceRaw.trim().toUpperCase(Locale.ROOT);
         Set<String> allowedIcom = Set.of("ICOM", "ICOM_ENET", "ICOM_DIRECT", "ICOM_P", "ICOM_VCPI", "ICOM_DCAN", "ICOM_D", "ICOM_DOIP");
+        Set<String> allowedEnet = Set.of("ETHERNET", "ENET", "DOIP", "ENET_LOCAL", "ENET_DIRECT", "ENET_HSFZ");
         boolean isIcom = allowedIcom.contains(normIface);
         boolean isIcomDcan = "ICOM_DCAN".equals(normIface) || "ICOM_D".equals(normIface);
-        boolean isEnet = "ETHERNET".equals(normIface) || "ENET".equals(normIface);
+        boolean isEnet = allowedEnet.contains(normIface);
         if (!isIcom && !isEnet) {
             throw new IllegalArgumentException(
-                "Unsupported PSdZ interface '" + ifaceRaw + "'. Supported: ETHERNET, ENET, ICOM, ICOM_ENET, ICOM_DIRECT, ICOM_P, ICOM_VCPI, ICOM_DCAN, ICOM_D, ICOM_DOIP"
+                "Unsupported PSdZ interface '" + ifaceRaw + "'. Supported: ETHERNET, ENET, DOIP, ENET_LOCAL, ENET_DIRECT, ENET_HSFZ, ICOM, ICOM_ENET, ICOM_DIRECT, ICOM_P, ICOM_VCPI, ICOM_DCAN, ICOM_D, ICOM_DOIP"
             );
         }
         int defaultPort = isIcomDcan ? 52410
             : ("ICOM_VCPI".equals(normIface) ? 6801
             : ("ICOM_DOIP".equals(normIface) ? 50162
-            : (isIcom ? 50160 : 6801)));
+            : ("DOIP".equals(normIface) ? 13400
+            : (isIcom ? 50160 : 6801))));
 
         String rawUri = optString(req, "gateway_uri");
         if (rawUri == null || rawUri.isBlank()) {
@@ -5801,7 +5890,7 @@ public final class EsysPsdzWorker {
         }
         String requestedVin = optString(req, "vin");
         if (rawUri == null || rawUri.isBlank()) {
-            String vinMismatchError = null;
+            String discoveryError = null;
             try {
                 VehicleId[] vids = connFactory != null ? connFactory.requestAvailableVehicles() : null;
                 if (vids != null && vids.length > 0) {
@@ -5817,14 +5906,20 @@ public final class EsysPsdzWorker {
                             }
                         }
                         if (picked == null) {
-                            vinMismatchError = "Requested VIN '" + requestedVin + "' did not match any discovered vehicle (" + vids.length + " discovered). Refusing to connect to a different vehicle.";
+                            discoveryError = "Requested VIN '" + requestedVin + "' did not match any discovered vehicle (" + vids.length + " discovered). Refusing to connect to a different vehicle.";
                         }
                     } else {
+                        Map<String, VehicleId> distinctByUrl = new LinkedHashMap<>();
                         for (VehicleId v : vids) {
                             if (v != null && v.getURL() != null) {
-                                picked = v;
-                                break;
+                                String uKey = v.getURL().toString().trim().toLowerCase(Locale.ROOT);
+                                if (!uKey.isEmpty()) distinctByUrl.putIfAbsent(uKey, v);
                             }
+                        }
+                        if (distinctByUrl.size() > 1) {
+                            discoveryError = "Ambiguous multi-vehicle discovery (" + distinctByUrl.size() + " distinct vehicles found). Pass explicit gateway_uri/enet_ip or vin to select the intended vehicle.";
+                        } else if (distinctByUrl.size() == 1) {
+                            picked = distinctByUrl.values().iterator().next();
                         }
                     }
                     if (picked != null && picked.getURL() != null) {
@@ -5832,8 +5927,8 @@ public final class EsysPsdzWorker {
                     }
                 }
             } catch (Throwable ignored) {}
-            if (vinMismatchError != null) {
-                throw new IllegalArgumentException(vinMismatchError);
+            if (discoveryError != null) {
+                throw new IllegalArgumentException(discoveryError);
             }
             if (rawUri == null || rawUri.isBlank()) {
                 throw new IllegalArgumentException(
@@ -6002,8 +6097,9 @@ public final class EsysPsdzWorker {
         Connection conn = ctx.conn;
         try {
             String reqVin = optString(req, "vin");
+            String verifiedLiveVin = null;
             if (reqVin != null && !reqVin.isBlank()) {
-                verifyLiveVinMatches(conn, reqVin, true);
+                verifiedLiveVin = verifyLiveVinMatches(conn, reqVin, true);
             }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("ok", true);
@@ -6026,12 +6122,18 @@ public final class EsysPsdzWorker {
             try {
                 GenericPsdzResult<GenericFailureResponse<String>> vinRes = vcm.requestVINFromMaster(conn);
                 if (vinRes != null && vinRes.getResultObject() != null) {
-                    vin = vinRes.getResultObject().getResultObject();
+                    String rawVin = vinRes.getResultObject().getResultObject();
+                    if (isUsableRealVin(rawVin)) {
+                        vin = rawVin.trim().toUpperCase(Locale.ROOT);
+                    }
                     List<Map<String, Object>> fails = formatEcuFailures(vinRes.getResultObject().getFailures(), localizer);
                     if (!fails.isEmpty()) out.put("vin_failures", fails);
                 }
             } catch (Throwable t) {
                 out.put("vin_error", t.getMessage());
+            }
+            if (vin == null && isUsableRealVin(verifiedLiveVin)) {
+                vin = verifiedLiveVin.trim().toUpperCase(Locale.ROOT);
             }
             out.put("vin", vin);
 
@@ -6062,7 +6164,12 @@ public final class EsysPsdzWorker {
                     if (!fails.isEmpty()) out.put("fa_failures", fails);
                     if (faRes.getResultObject().getResultObject() != null) {
                         StandardFA sfaObj = faRes.getResultObject().getResultObject();
-                        String effLiveVin = (vin != null && !vin.isBlank()) ? vin : sfaObj.getVIN();
+                        String sfaVin = isUsableRealVin(sfaObj.getVIN()) ? sfaObj.getVIN().trim().toUpperCase(Locale.ROOT) : null;
+                        String effLiveVin = isUsableRealVin(vin) ? vin : sfaVin;
+                        if (vin == null && isUsableRealVin(effLiveVin)) {
+                            vin = effLiveVin;
+                            out.put("vin", vin);
+                        }
                         FA fa = standardFaToFa(sfaObj, effLiveVin);
                         out.put("fa", summarizeFa(fa, effLiveVin));
                         if (includeXml) {
@@ -6128,7 +6235,7 @@ public final class EsysPsdzWorker {
                 }
             }
 
-            boolean anySuccess = (vin != null && !vin.isBlank())
+            boolean anySuccess = isUsableRealVin(vin)
                 || out.containsKey("istep_triple")
                 || out.containsKey("fa")
                 || out.containsKey("vcm_svt_ecus")
@@ -6353,7 +6460,10 @@ public final class EsysPsdzWorker {
                 GenericPsdzResult<GenericFailureResponse<VCMStatusInfoEto>> stRes = vcm.requestVCMStatusInfo(conn);
                 if (stRes != null && stRes.getResultObject() != null) {
                     List<Map<String, Object>> fails = formatEcuFailures(stRes.getResultObject().getFailures(), localizer);
-                    if (!fails.isEmpty()) out.put("vcm_status_failures", fails);
+                    if (!fails.isEmpty()) {
+                        out.put("vcm_status_failures", fails);
+                        errors.put("vcm_status_failures", fails.size() + " ECU failure(s)");
+                    }
                     if (stRes.getResultObject().getResultObject() != null) {
                         VCMStatusInfoEto st = stRes.getResultObject().getResultObject();
                         Map<String, Object> vm = new LinkedHashMap<>();
@@ -6382,7 +6492,10 @@ public final class EsysPsdzWorker {
                 GenericPsdzResult<GenericFailureResponse<String>> bVin = vcm.requestVINFromBackup(conn);
                 if (bVin != null && bVin.getResultObject() != null) {
                     List<Map<String, Object>> fails = formatEcuFailures(bVin.getResultObject().getFailures(), localizer);
-                    if (!fails.isEmpty()) vcmBackup.put("vin_failures", fails);
+                    if (!fails.isEmpty()) {
+                        vcmBackup.put("vin_failures", fails);
+                        errors.put("vcm_backup_vin_failures", fails.size() + " ECU failure(s)");
+                    }
                     if (bVin.getResultObject().getResultObject() != null) {
                         vcmBackup.put("vin", bVin.getResultObject().getResultObject());
                     }
@@ -6394,7 +6507,10 @@ public final class EsysPsdzWorker {
                 GenericPsdzResult<GenericFailureResponse<IStufenTriple>> bIs = vcm.requestIStufenFromBackup(conn);
                 if (bIs != null && bIs.getResultObject() != null) {
                     List<Map<String, Object>> fails = formatEcuFailures(bIs.getResultObject().getFailures(), localizer);
-                    if (!fails.isEmpty()) vcmBackup.put("istep_failures", fails);
+                    if (!fails.isEmpty()) {
+                        vcmBackup.put("istep_failures", fails);
+                        errors.put("vcm_backup_istep_failures", fails.size() + " ECU failure(s)");
+                    }
                     if (bIs.getResultObject().getResultObject() != null) {
                         IStufenTriple tr = bIs.getResultObject().getResultObject();
                         Map<String, Object> triple = new LinkedHashMap<>();
@@ -6411,7 +6527,10 @@ public final class EsysPsdzWorker {
                 GenericPsdzResult<GenericFailureResponse<StandardFA>> bFa = vcm.requestFAFromBackup(conn);
                 if (bFa != null && bFa.getResultObject() != null) {
                     List<Map<String, Object>> fails = formatEcuFailures(bFa.getResultObject().getFailures(), localizer);
-                    if (!fails.isEmpty()) vcmBackup.put("fa_failures", fails);
+                    if (!fails.isEmpty()) {
+                        vcmBackup.put("fa_failures", fails);
+                        errors.put("vcm_backup_fa_failures", fails.size() + " ECU failure(s)");
+                    }
                     if (bFa.getResultObject().getResultObject() != null) {
                         StandardFA bSfa = bFa.getResultObject().getResultObject();
                         String bVin = (String) vcmBackup.get("vin");
@@ -6464,10 +6583,14 @@ public final class EsysPsdzWorker {
                     GenericPsdzResult<BatHafSwitch1StatusCto> batRes = prog.requestBatHafSwitch1Status(conn, svtObj);
                     if (batRes != null && batRes.getResultObject() != null) {
                         BatHafSwitch1StatusCto bs = batRes.getResultObject();
+                        List<Map<String, Object>> batFails = formatEcuFailures(bs.getFailures(), localizer);
                         Map<String, Object> bm = new LinkedHashMap<>();
                         bm.put("status", bs.getBatHafSwitch1Status());
-                        bm.put("failures", formatEcuFailures(bs.getFailures(), localizer));
+                        bm.put("failures", batFails);
                         out.put("bat_haf_switch1", bm);
+                        if (!batFails.isEmpty()) {
+                            errors.put("bat_haf_switch1_failures", batFails.size() + " ECU failure(s)");
+                        }
                     }
                 }
             } catch (Throwable t) {
@@ -6560,6 +6683,10 @@ public final class EsysPsdzWorker {
                 Object secEcus = ((Map<?, ?>) out.get("secoc_state")).get("ecus");
                 hasSecocData = secEcus instanceof List && !((List<?>) secEcus).isEmpty();
             }
+            boolean hasBatHafData = false;
+            if (out.get("bat_haf_switch1") instanceof Map) {
+                hasBatHafData = ((Map<?, ?>) out.get("bat_haf_switch1")).get("status") != null;
+            }
             boolean anyData = hasEcuContext
                 || out.containsKey("odometer")
                 || out.containsKey("vcm_status")
@@ -6568,7 +6695,7 @@ public final class EsysPsdzWorker {
                 || vcmBackup.containsKey("istep_triple")
                 || out.containsKey("msm_status")
                 || hasSecocData
-                || out.containsKey("bat_haf_switch1")
+                || hasBatHafData
                 || out.containsKey("swt_status");
             boolean svtOk = svtObj != null;
             boolean healthOk = svtOk && anyData;
@@ -8123,9 +8250,9 @@ public final class EsysPsdzWorker {
         }
 
         String talFile = reqString(req, "tal_file");
-        String backupDirStr = reqString(req, "backup_dir");
+        String backupDirStr = validateSafePath(reqString(req, "backup_dir"), true);
         validateSafePath(talFile, false);
-        validateSafePath(backupDirStr, true);
+        assertPathUnderAllowedWriteRoots(backupDirStr, true);
         File backupDir = new File(backupDirStr);
         boolean isRestoreMode = "restore_offline".equals(m) || "restore_live".equals(m);
         if (isRestoreMode) {
@@ -8145,6 +8272,7 @@ public final class EsysPsdzWorker {
         Idr idr = ServiceLocator.locate(Idr.class);
 
         TAL outTal;
+        String liveBackupVinToManifest = null;
         if ("restore_offline".equals(m)) {
             outTal = idr.generateIDRestoreTAL(backupDir, baseTal, filter);
         } else {
@@ -8212,23 +8340,21 @@ public final class EsysPsdzWorker {
                         );
                     }
                 } else if ("backup_live".equals(m)) {
-                    // Prevent cross-VIN contamination when an unmanifested IDBackup.bak already exists in backupDir!
-                    File existingBak = new File(backupDir, "IDBackup.bak");
-                    if (existingBak.exists() && boundDirVin == null) {
-                        throw new SecurityException(
-                            "Refusing backup_live into '" + backupDirStr + "': directory already contains an unmanifested IDBackup.bak (could belong to another vehicle)."
-                        );
+                    // Prevent cross-VIN contamination when ANY unmanifested files/subdirs already exist in backupDir!
+                    if (boundDirVin == null) {
+                        String[] existingEntries = backupDir.list();
+                        if (existingEntries == null || existingEntries.length > 0) {
+                            throw new SecurityException(
+                                "Refusing backup_live into non-empty unmanifested directory '" + backupDirStr + "' (could contain files from another vehicle)."
+                            );
+                        }
                     }
                 }
                 outTal = "backup_live".equals(m)
                     ? idr.generateIDBackupTAL(conn, backupDir, baseTal, filter)
                     : idr.generateIDRestoreTAL(conn, backupDir, baseTal, filter);
                 if ("backup_live".equals(m)) {
-                    Map<String, Object> iman = new LinkedHashMap<>();
-                    iman.put("vin", verifiedLiveVin);
-                    iman.put("mode", "backup_live");
-                    iman.put("source", "EsysPsdzWorker");
-                    writeStringAtomically(new File(backupDir, "idr_manifest.json"), GSON.toJson(iman));
+                    liveBackupVinToManifest = verifiedLiveVin;
                 }
             } finally {
                 try { conn.close(); } catch (Throwable ignored) {}
@@ -8241,6 +8367,13 @@ public final class EsysPsdzWorker {
         String xml = outTal.getAsXML();
         if (xml == null || xml.isBlank()) {
             throw new IllegalStateException("PSdZ Idr produced TAL with null/empty XML for mode=" + m);
+        }
+        if (liveBackupVinToManifest != null) {
+            Map<String, Object> iman = new LinkedHashMap<>();
+            iman.put("vin", liveBackupVinToManifest);
+            iman.put("mode", "backup_live");
+            iman.put("source", "EsysPsdzWorker");
+            writeStringAtomically(new File(backupDir, "idr_manifest.json"), GSON.toJson(iman));
         }
         String outTalFile = optString(req, "out_tal_file");
         if (outTalFile != null && !outTalFile.isBlank()) {
@@ -8360,6 +8493,7 @@ public final class EsysPsdzWorker {
             }
             out.put("quick_checks", quickResults);
             boolean anyQuickSucceeded = false;
+            boolean explicitQuickSucceeded = false;
             for (Map<String, Object> qm : quickResults) {
                 if (qm.containsKey("failure")) {
                     continue;
@@ -8383,14 +8517,25 @@ public final class EsysPsdzWorker {
                     continue;
                 }
                 anyQuickSucceeded = true;
-                break;
+                if (explicitKid != null && qm.get("kds_id") instanceof Number
+                    && ((Number) qm.get("kds_id")).intValue() == explicitKid.getValue()) {
+                    explicitQuickSucceeded = true;
+                }
             }
-            boolean kdsOk = (quickCheck && explicitKid != null)
-                ? anyQuickSucceeded
-                : (refurbishSucceeded || anyQuickSucceeded);
+            boolean kdsOk;
+            if (quickCheck && explicitKid != null) {
+                kdsOk = explicitQuickSucceeded;
+            } else if (quickCheck && !dedupIds.isEmpty()) {
+                kdsOk = anyQuickSucceeded;
+            } else {
+                kdsOk = refurbishSucceeded || anyQuickSucceeded;
+            }
+            out.put("partial_errors", !errors.isEmpty());
             out.put("ok", kdsOk);
             if (!kdsOk) {
-                out.put("error", "KDS check returned no valid data");
+                out.put("error", (quickCheck && explicitKid != null)
+                    ? ("Explicit KDS quick check failed for kds_id=" + explicitKid.getAsHexString())
+                    : "KDS check returned no valid data");
             }
             out.put("errors", errors);
             return out;

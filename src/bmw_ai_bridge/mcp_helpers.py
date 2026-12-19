@@ -61,6 +61,7 @@ _READ_ONLY_EXACT_JOBS = frozenset({
     "SVK_AKTUELL",
     "AIF_LESEN",
     "C_FG_LESEN",
+    "CPS_LESEN",
     "CALID_CVN_LESEN",
     "SERIENNUMMER_LESEN",
     "PRUEFSTEMPEL_LESEN",
@@ -999,8 +1000,16 @@ def json_bounded(
     }
     if export_err:
         summary["export_error"] = export_err
-    # Always preserve critical error metadata BEFORE data preview keys even under tight max_bytes (#585)
-    priority_err_keys = ("error_code", "error", "remediation", "blocked_by_safety")
+    # Always preserve critical error & unresolved-bus metadata BEFORE data preview keys even under tight max_bytes (#585)
+    priority_err_keys = (
+        "error_code",
+        "error",
+        "remediation",
+        "blocked_by_safety",
+        "execution_state",
+        "bus_latched_unresolved",
+        "unresolved_operation",
+    )
     if isinstance(data, dict):
         for ek in priority_err_keys:
             if ek in data and ek not in summary:
@@ -1089,10 +1098,10 @@ def json_bounded(
     out = json_dumps(summary)
     if len(out.encode("utf-8")) <= max_bytes:
         return out
-    # Pull error metadata from original `data` (not trimmed `summary`) so compact fallbacks never lose error_code/error
+    # Pull error metadata from original `data` (not trimmed `summary`) so compact fallbacks never lose error_code/error/latch
     src_err: dict[str, Any] = {}
     if isinstance(data, dict):
-        for ek in ("error_code", "error", "export_error"):
+        for ek in ("error_code", "error", "export_error", "execution_state", "bus_latched_unresolved"):
             if ek in data and data[ek] is not None:
                 src_err[ek] = data[ek]
     if export_err and "export_error" not in src_err:
@@ -1103,7 +1112,7 @@ def json_bounded(
         "full_output_bytes": summary["full_output_bytes"],
         "full_output_path": summary["full_output_path"],
     }
-    for ek in ("error_code", "error", "export_error"):
+    for ek in ("error_code", "error", "export_error", "execution_state", "bus_latched_unresolved"):
         if ek in src_err:
             ev = src_err[ek]
             if isinstance(ev, str) and len(ev) > 120:
@@ -1113,8 +1122,9 @@ def json_bounded(
     if len(compact.encode("utf-8")) <= max_bytes:
         return compact
     tiny_obj: dict[str, Any] = {"ok": summary.get("ok", True), "truncated": True}
-    if "error_code" in src_err:
-        tiny_obj["error_code"] = src_err["error_code"]
+    for ek in ("error_code", "execution_state", "bus_latched_unresolved"):
+        if ek in src_err:
+            tiny_obj[ek] = src_err[ek]
     if "error" in src_err:
         ev_s = str(src_err["error"])
         tiny_obj["error"] = ev_s[:64] + ("..." if len(ev_s) > 64 else "")
