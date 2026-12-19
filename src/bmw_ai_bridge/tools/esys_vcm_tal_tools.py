@@ -429,19 +429,22 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     f"Unknown vcm_target '{vcm_target}'. Valid: FA, SVT, SVT_REF, SVT_SMAC, VPC, VCP, FP, ISTUFEN, SVTSOLL, VIN, STATUS, VERSIONS, BACKUP_FA, BACKUP_ISTUFEN, BACKUP_VIN, BACKUP_STATUS, BACKUP_VERSIONS, WRITE_MASTER_FA, WRITE_MASTER_ISTUFEN, WRITE_MASTER_SVTSOLL, WRITE_BACKUP_FA, WRITE_BACKUP_ISTUFEN, DISCOVER.",
                 )
 
-            res = orch.execute_readonly(
-                owner="esys",
-                operation=f"esys_vcm_{vt}",
-                interface=interface,
-                target_ip=eff_ip,
-                vin=eff_vin,
-                use_esys_server=use_server,
-                fn=lambda: esys_cli.run_batch(args, use_server=use_server, dry_run=False, log_prefix="vcm"),
-            )
+            if dry_run:
+                res = esys_cli.run_batch(args, use_server=use_server, dry_run=True, log_prefix="vcm")
+            else:
+                res = orch.execute_readonly(
+                    owner="esys",
+                    operation=f"esys_vcm_{vt}",
+                    interface=interface,
+                    target_ip=eff_ip,
+                    vin=eff_vin,
+                    use_esys_server=use_server,
+                    fn=lambda: esys_cli.run_batch(args, use_server=use_server, dry_run=False, log_prefix="vcm"),
+                )
             if conn_cfg is not None:
                 res["connection_config"] = str(conn_cfg)
             res["out_dir"] = str(out_dir)
-            safety.write_audit("esys_read_vcm", {"target": vt, "ok": res.get("ok"), "dry_run": False})
+            safety.write_audit("esys_read_vcm", {"target": vt, "ok": res.get("ok"), "dry_run": bool(dry_run)})
             return _json(res)
 
         if vt == "DISCOVER":

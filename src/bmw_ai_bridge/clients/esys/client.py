@@ -29,6 +29,7 @@ from .tal_filter import build_tal_filter_xml as _build_tal_filter_xml
 _ESYS_SERVER_START_LOCK = threading.Lock()
 _LEGACY_REMOVED_BATCH_ACTIONS = frozenset({"-addtlscertificate", "-service29csr"})
 _MANIFEST_IMPL_VERSION_RE = re.compile(r"(?im)^Implementation-Version\s*:\s*([^\r\n]+)")
+_POM_VERSION_RE = re.compile(r"(?im)^version\s*=\s*([^\r\n]+)")
 _BATCH_HTML_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_])-([A-Za-z][A-Za-z0-9]+|\?)")
 
 
@@ -222,6 +223,19 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                         m_ver = _MANIFEST_IMPL_VERSION_RE.search(mf_text)
                         if m_ver:
                             version = m_ver.group(1).strip()
+                    if not version:
+                        # E-Sys 26.10+ dropped Implementation-Version from esysCore.jar MANIFEST.MF;
+                        # read Maven pom.properties inside esysCore.jar as fallback.
+                        pom_entry = (
+                            "META-INF/maven/com.bmw.esys/esysCore/pom.properties"
+                            if "META-INF/maven/com.bmw.esys/esysCore/pom.properties" in names
+                            else next((nm for nm in names if nm.endswith("/esysCore/pom.properties")), None)
+                        )
+                        if pom_entry:
+                            pom_text = zf.read(pom_entry).decode("utf-8", errors="replace")
+                            m_pom = _POM_VERSION_RE.search(pom_text)
+                            if m_pom:
+                                version = m_pom.group(1).strip()
 
                     def _find_entry(canonical: str, suffix: str) -> str | None:
                         if canonical in names:
@@ -266,7 +280,29 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, KeyError, zlib.error, EOFError, RuntimeError):
                 actions = None
                 props = None
-        else:
+        if not version:
+            # Final fallback: read Implementation-Version from lib/PsdZ/psdz-api*.jar
+            psdz_dir = esys_home / "lib" / "PsdZ"
+            api_candidates: list[Path] = []
+            if psdz_dir.is_dir():
+                exact_api = psdz_dir / "psdz-api.jar"
+                if exact_api.is_file():
+                    api_candidates.append(exact_api)
+                api_candidates.extend(
+                    p for p in sorted(psdz_dir.glob("psdz-api*.jar")) if p != exact_api and p.is_file()
+                )
+            for api_jar in api_candidates:
+                try:
+                    with zipfile.ZipFile(api_jar, "r") as azf:
+                        if "META-INF/MANIFEST.MF" in azf.namelist():
+                            amf = azf.read("META-INF/MANIFEST.MF").decode("utf-8", errors="replace")
+                            m_aver = _MANIFEST_IMPL_VERSION_RE.search(amf)
+                            if m_aver:
+                                version = m_aver.group(1).strip()
+                                break
+                except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, KeyError, zlib.error, EOFError, RuntimeError):
+                    continue
+        if not core_jar.is_file():
             # Fallback to doc/batch_instructions.html only when esysCore.jar itself is absent
             batch_html = esys_home / "doc" / "batch_instructions.html"
             if batch_html.is_file():

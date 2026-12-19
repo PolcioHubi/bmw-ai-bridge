@@ -289,9 +289,11 @@ class EsysPropertiesMixin:
             f"SVT_SOLL = {_prop_path(svt_soll_path)}",
             f"GENERATED_TAL = {_prop_path(generated_tal_path)}",
             f"TAL_TYPE = {tt_clean}",
-            f"ENFORCE_UDS_FLASH = {'on' if enforce_uds_flash else 'off'}",
-            f"SEPARATE_RESET_FROM_CODING = {'on' if separate_reset_from_coding else 'off'}",
         ]
+        if enforce_uds_flash or self.supports_batch_property("ENFORCE_UDS_FLASH"):
+            lines.append(f"ENFORCE_UDS_FLASH = {'on' if enforce_uds_flash else 'off'}")
+        if separate_reset_from_coding or self.supports_batch_property("SEPARATE_RESET_FROM_CODING"):
+            lines.append(f"SEPARATE_RESET_FROM_CODING = {'on' if separate_reset_from_coding else 'off'}")
         if tal_filter_path:
             lines.append(f"TAL_FILTER = {_prop_path(tal_filter_path)}")
         if idr_backup_path:
@@ -510,9 +512,10 @@ class EsysPropertiesMixin:
             f"USE_LOCAL_NCD = {'on' if use_local_ncd else 'off'}",
             f"PARALLEL_PROGRAMMING = {'on' if parallel_programming else 'off'}",
             f"CHECK_PROGRAMMING_COUNTER = {'on' if check_programming_counter else 'off'}",
-            f"SEPARATE_RESET_FROM_CODING = {'on' if separate_reset_from_coding else 'off'}",
-            "EVENT = all",
         ]
+        if separate_reset_from_coding or self.supports_batch_property("SEPARATE_RESET_FROM_CODING"):
+            lines.append(f"SEPARATE_RESET_FROM_CODING = {'on' if separate_reset_from_coding else 'off'}")
+        lines.append("EVENT = all")
         if filter_preprocessing_only:
             self._require_supported_property("FILTER_PREPROCESSING_ONLY", min_version_hint="E-Sys 26.10+")
             lines.append("FILTER_PREPROCESSING_ONLY = on")

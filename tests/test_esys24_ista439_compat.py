@@ -478,8 +478,8 @@ class TestEsys2404Capabilities:
             vehicle_info="F056",
         )
         content = prop_file.read_text(encoding="ascii")
-        assert "ENFORCE_UDS_FLASH = off" in content
-        assert "SEPARATE_RESET_FROM_CODING = off" in content
+        assert "ENFORCE_UDS_FLASH" not in content
+        assert "SEPARATE_RESET_FROM_CODING" not in content
         assert "APPLY_APPROVED_BIP_REF" not in content
 
         # Explicitly requesting unsupported True properties raises actionable ValueError
@@ -508,7 +508,7 @@ class TestEsys2404Capabilities:
             project="F056",
             vehicle_info="F056",
         )
-        assert "SEPARATE_RESET_FROM_CODING = off" in exec_default.read_text(encoding="ascii")
+        assert "SEPARATE_RESET_FROM_CODING" not in exec_default.read_text(encoding="ascii")
 
         for kw, prop_name in (
             ({"separate_reset_from_coding": True}, "SEPARATE_RESET_FROM_CODING"),
@@ -965,3 +965,79 @@ class TestIsta439StandaloneAndBitness:
 
     def test_arbiter_external_bmw_procs_includes_psdz_service_host(self) -> None:
         assert "PsdzServiceHost.exe" in _EXTERNAL_BMW_PROCS
+
+
+class TestLiveSimulationBugfixes:
+    def test_installed_esys_version_falls_back_to_pom_properties_and_psdz_api_manifest(
+        self, tmp_path: Path
+    ) -> None:
+        # Case 1: E-Sys 26.10.01 style — esysCore.jar MANIFEST.MF lacks Implementation-Version,
+        # version lives in META-INF/maven/com.bmw.esys/esysCore/pom.properties.
+        cfg_pom = _make_bridge_config(tmp_path / "work_pom")
+        with zipfile.ZipFile(cfg_pom.paths.esys_home / "lib" / "esysCore.jar", "w") as zf:
+            zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nBuild-Jdk: 17.0.16\n")
+            zf.writestr(
+                "META-INF/maven/com.bmw.esys/esysCore/pom.properties",
+                "groupId=com.bmw.esys\nartifactId=esysCore\nversion=26.10.01\n",
+            )
+        assert EsysClient(cfg_pom).installed_esys_version() == "26.10.01"
+
+        # Case 2: Both MANIFEST.MF and pom.properties absent in esysCore.jar — fall back to psdz-api.jar MANIFEST.MF
+        cfg_api = _make_bridge_config(tmp_path / "work_api")
+        with zipfile.ZipFile(cfg_api.paths.esys_home / "lib" / "esysCore.jar", "w") as zf:
+            zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
+        with zipfile.ZipFile(cfg_api.paths.esys_home / "lib" / "PsdZ" / "psdz-api.jar", "w") as zf:
+            zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nImplementation-Version: 26.10.01\n")
+        assert EsysClient(cfg_api).installed_esys_version() == "26.10.01"
+
+    def test_tal_configs_omit_unsupported_off_properties_on_esys_2310_2404(self, tmp_path: Path) -> None:
+        cfg = _make_bridge_config(tmp_path / "work_props")
+        _write_esys_core_jar(
+            cfg.paths.esys_home,
+            impl_version="24.04.00",
+            batch_actions=("readfa", "talcalculation", "talexecution"),
+            batch_parameters=("readfa", "talcalculation", "talexecution"),
+            batch_properties=("PROJECT", "VEHICLEINFO", "CONNECTION", "SVT_IST", "SVT_SOLL", "TAL", "FA"),
+        )
+        cli = EsysClient(cfg)
+
+        calc_prop = cli.write_tal_calculation_config(
+            svt_ist_path=tmp_path / "svt_ist.xml",
+            svt_soll_path=tmp_path / "svt_soll.xml",
+            generated_tal_path=tmp_path / "tal.xml",
+            include_connection=False,
+        )
+        calc_txt = calc_prop.read_text(encoding="utf-8")
+        assert "ENFORCE_UDS_FLASH" not in calc_txt
+        assert "SEPARATE_RESET_FROM_CODING" not in calc_txt
+
+        exec_prop = cli.write_tal_execution_config(
+            tal_path=tmp_path / "tal.xml",
+            fa_path=tmp_path / "fa.xml",
+            include_connection=False,
+        )
+        exec_txt = exec_prop.read_text(encoding="utf-8")
+        assert "SEPARATE_RESET_FROM_CODING" not in exec_txt
+
+    def test_esys_read_vcm_batch_honors_dry_run_true(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bmw_ai_bridge.server import create_server
+
+        cfg = _make_bridge_config(tmp_path / "work_vcm")
+        cfg.paths.esys_bat.write_text("@echo off\n", encoding="utf-8")
+        mcp = create_server(cfg)
+        read_vcm_fn = mcp._tool_manager._tools["esys_read_vcm"].fn
+
+        popen_called = False
+
+        def _forbid_popen(*_a: Any, **_kw: Any) -> Any:
+            nonlocal popen_called
+            popen_called = True
+            raise AssertionError("subprocess.Popen must NOT be invoked when dry_run=True")
+
+        monkeypatch.setattr("bmw_ai_bridge.clients.esys.client.subprocess.Popen", _forbid_popen)
+        res = json.loads(read_vcm_fn(mode="batch", vcm_target="FA", vin=VIN_SYNTH, enet_ip="169.254.1.1", dry_run=True))
+        assert res["ok"] is True
+        assert res["dry_run"] is True
+        assert popen_called is False
