@@ -199,7 +199,7 @@ Run `bmw_ai_bridge.cli ui` and open `http://127.0.0.1:8765` (instant **PL / EN**
 | Python | 3.11+ (64-bit) |
 | JDK (for Java worker compilation) | JDK 11+ or 21 (e.g. Eclipse Temurin) |
 | .NET SDK (for C# worker compilation) | .NET SDK 8/9 + **.NET Framework 4.8 Developer Pack** |
-| BMW E-Sys | **25.10** (local installation required) |
+| BMW E-Sys | **25.10** *(also verified: **23.10.00** JDK 11, **26.10.01** JDK 17)* |
 | BMW PSdZData | **4.62.12** (Lite for coding / Full for flashing) |
 | BMW ISTA+ | **4.62.11** (with `SQLiteDBs` and `Testmodule`) |
 | EDIABAS | **7.7.3** (bundled with ISTA+ or standalone) |
@@ -210,7 +210,7 @@ Run `bmw_ai_bridge.cli ui` and open `http://127.0.0.1:8765` (instant **PL / EN**
 
 Because `setup.ps1` compiles both workers locally against your installed libraries, 64-bit **ISTA+ 4.35–4.6x+** (with `api64.dll`) and 64-bit **E-Sys 23.x–26.x+** (Java 11+) have a good chance of working out of the box. Planned versions to formally verify next:
 
-- **E-Sys:** `26.10.01`, `24.04.00`, `23.10` *(in addition to verified `25.10`)*
+- **E-Sys:** **Verified:** `23.10.00` (JDK 11), `25.10` (JDK 11), `26.10.01` (JDK 17). *Planned:* `24.04.00`.
 - **ISTA+ Standalone:** `4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`, `4.39.20` *(in addition to verified `4.62.11`)*
 
 Older 32-bit ISTA (`< 4.32`) or legacy E-Sys (`3.27–3.40` / `22.x` without newer PSdZ classes) may fail during `javac` compilation. If your version fails, open a **[Version Support Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new?template=version_support.md)** with the plain-text error log and `compat_report.txt` from the template (**never upload proprietary BMW `.jar`, `.dll`, `.exe`, or `.sqlite` files**).

@@ -207,6 +207,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
             str(java_exe),
             f"-Xmx{heap_mb}m",
             "-XX:ThreadStackSize=1024",
+            "--add-opens=java.base/java.lang=ALL-UNNAMED",
             "-cp",
             self._classpath(),
             "EsysPsdzWorker",

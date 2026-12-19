@@ -16,7 +16,6 @@ import com.bmw.psdz.api.data.SVT;
 import com.bmw.psdz.api.data.StandardFA;
 import com.bmw.psdz.api.data.StandardSVT;
 import com.bmw.psdz.api.data.TargetSelector;
-import com.bmw.psdz.api.data.VCMStatusInfoEto;
 import com.bmw.psdz.api.data.caf.NCD;
 import com.bmw.psdz.api.data.certificate.GenericFailureResponse;
 import com.bmw.psdz.api.data.certificate.SecOcStateCto;
@@ -432,31 +431,40 @@ final class PsdzLiveVehicleService {
                 errors.put("odometer", t.getClass().getSimpleName() + ": " + t.getMessage());
             }
 
-            // 3. VCM Status Info
+            // 3. VCM Status Info (E-Sys 24+/25+/26+; cleanly skipped when absent on E-Sys 23.10)
             try {
-                GenericPsdzResult<GenericFailureResponse<VCMStatusInfoEto>> stRes = vcm.requestVCMStatusInfo(conn);
-                if (stRes != null && stRes.getResultObject() != null) {
-                    List<Map<String, Object>> fails = PsdzSessionManager.formatEcuFailures(stRes.getResultObject().getFailures(), localizer);
-                    if (!fails.isEmpty()) {
-                        out.put("vcm_status_failures", fails);
-                        errors.put("vcm_status_failures", fails.size() + " ECU failure(s)");
-                    }
-                    if (stRes.getResultObject().getResultObject() != null) {
-                        VCMStatusInfoEto st = stRes.getResultObject().getResultObject();
-                        Map<String, Object> vm = new LinkedHashMap<>();
-                        vm.put("version", st.getVersionStatusList());
-                        vm.put("timestamp", PsdzPathXmlUtils.formatDateIso(st.getTimeStamp()));
-                        vm.put("fa_status", PsdzPathXmlUtils.enumName(st.getFaStatus()));
-                        vm.put("fa_signature_status", PsdzPathXmlUtils.enumName(st.getFaSignatureStatus()));
-                        vm.put("fp_status", PsdzPathXmlUtils.enumName(st.getFpStatus()));
-                        vm.put("fp_signature_status", PsdzPathXmlUtils.enumName(st.getFpSignatureStatus()));
-                        vm.put("istep_triple_status", PsdzPathXmlUtils.enumName(st.getIStufenTripleStatus()));
-                        vm.put("istep_triple_signature_status", PsdzPathXmlUtils.enumName(st.getIStufenTripleSignatureStatus()));
-                        vm.put("soll_svt_status", PsdzPathXmlUtils.enumName(st.getSollSvtStatus()));
-                        vm.put("soll_svt_signature_status", PsdzPathXmlUtils.enumName(st.getSollSvtSignatureStatus()));
-                        vm.put("vin_status", PsdzPathXmlUtils.enumName(st.getVinStatus()));
-                        vm.put("vpc_status", PsdzPathXmlUtils.enumName(st.getVpcStatus()));
-                        out.put("vcm_status", vm);
+                if (PsdzPathXmlUtils.hasMethod(vcm, "requestVCMStatusInfo", Connection.class)) {
+                    Object stRes = PsdzPathXmlUtils.invokeMethod(
+                        vcm, "requestVCMStatusInfo", new Class<?>[] { Connection.class }, conn
+                    );
+                    Object stResInner = PsdzPathXmlUtils.invokeOptionalNoArg(stRes, "getResultObject");
+                    if (stResInner != null) {
+                        List<Map<String, Object>> fails = PsdzSessionManager.formatEcuFailuresRaw(
+                            PsdzPathXmlUtils.invokeOptionalNoArg(stResInner, "getFailures"), localizer
+                        );
+                        if (!fails.isEmpty()) {
+                            out.put("vcm_status_failures", fails);
+                            errors.put("vcm_status_failures", fails.size() + " ECU failure(s)");
+                        }
+                        Object st = PsdzPathXmlUtils.invokeOptionalNoArg(stResInner, "getResultObject");
+                        if (st != null) {
+                            Map<String, Object> vm = new LinkedHashMap<>();
+                            vm.put("version", PsdzPathXmlUtils.invokeOptionalNoArg(st, "getVersionStatusList"));
+                            Object tsObj = PsdzPathXmlUtils.invokeOptionalNoArg(st, "getTimeStamp");
+                            vm.put("timestamp", tsObj instanceof java.util.Date
+                                ? PsdzPathXmlUtils.formatDateIso((java.util.Date) tsObj) : null);
+                            vm.put("fa_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFaStatus")));
+                            vm.put("fa_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFaSignatureStatus")));
+                            vm.put("fp_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFpStatus")));
+                            vm.put("fp_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFpSignatureStatus")));
+                            vm.put("istep_triple_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getIStufenTripleStatus")));
+                            vm.put("istep_triple_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getIStufenTripleSignatureStatus")));
+                            vm.put("soll_svt_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getSollSvtStatus")));
+                            vm.put("soll_svt_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getSollSvtSignatureStatus")));
+                            vm.put("vin_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getVinStatus")));
+                            vm.put("vpc_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getVpcStatus")));
+                            out.put("vcm_status", vm);
+                        }
                     }
                 }
             } catch (Throwable t) {
@@ -617,7 +625,7 @@ final class PsdzLiveVehicleService {
                                 sm.put("diag_addr", cid != null && cid.getDiagAddress() != null
                                     ? PsdzPathXmlUtils.normalizeEcuHex(cid.getDiagAddress().getOffsetAsHex()) : null);
                                 sm.put("base_variant", cid != null ? cid.getBaseVariant() : null);
-                                sm.put("secoc_status", PsdzPathXmlUtils.enumName(st.getSecOcStatus()));
+                                sm.put("secoc_status", PsdzPathXmlUtils.readSecOcStatus(st));
                                 sm.put("lcs_one_status", PsdzPathXmlUtils.enumName(st.getLcsOneCurrentStatus()));
                                 sm.put("keypack_status_hex", PsdzPathXmlUtils.bytesToHex(st.getKeypackStatus()));
                                 sm.put("keypack_creation_time_hex", PsdzPathXmlUtils.bytesToHex(st.getKeypackCreationTimeStatus()));

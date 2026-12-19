@@ -20,9 +20,7 @@ import com.bmw.psdz.api.data.ecu.ECUIdentifier;
 import com.bmw.psdz.api.data.ecu.ECUStatusInfo;
 import com.bmw.psdz.api.data.kis.CafdBootloaderMappingCto;
 import com.bmw.psdz.api.data.kis.ErrorDetailsCto;
-import com.bmw.psdz.api.data.kis.PotentialBntnSgbmIdsCto;
 import com.bmw.psdz.api.data.kis.PotentialCafdsResultCto;
-import com.bmw.psdz.api.data.kis.PotentialSoftwareUnitsResultCto;
 import com.bmw.psdz.api.data.svb.Sollverbauung;
 import com.bmw.psdz.api.data.svb.SollverbauungGenerateConfig;
 import com.bmw.psdz.api.data.svb.SollverbauungMatchWrapper;
@@ -1254,37 +1252,66 @@ final class PsdzSvtTalKisService {
                     throw new IllegalArgumentException("Could not infer istep; pass istep explicitly");
                 }
                 List<String> diagAddrsRaw = PsdzPathXmlUtils.optStringList(req, "diag_addrs");
-                PotentialSoftwareUnitsResultCto res;
-                if (!diagAddrsRaw.isEmpty()) {
-                    Set<DiagAddress> addrSet = new LinkedHashSet<>(Arrays.asList(parseDiagAddressArray(diagAddrsRaw)));
-                    res = PsdzSessionManager.logic.calculatePotentialSoftwareUnits(istep.trim(), PsdzFaService.ensureNonNullVinClone(fa), addrSet);
-                } else {
-                    res = PsdzSessionManager.logic.calculatePotentialSoftwareUnits(istep.trim(), PsdzFaService.ensureNonNullVinClone(fa));
+                Object res;
+                try {
+                    if (!diagAddrsRaw.isEmpty()) {
+                        if (!PsdzPathXmlUtils.hasMethod(PsdzSessionManager.logic, "calculatePotentialSoftwareUnits", String.class, FA.class, Set.class)) {
+                            throw new UnsupportedOperationException("potential_swes (calculatePotentialSoftwareUnits) requires E-Sys 24+/25+ PSdZ API.");
+                        }
+                        Set<DiagAddress> addrSet = new LinkedHashSet<>(Arrays.asList(parseDiagAddressArray(diagAddrsRaw)));
+                        res = PsdzPathXmlUtils.invokeMethod(
+                            PsdzSessionManager.logic,
+                            "calculatePotentialSoftwareUnits",
+                            new Class<?>[] { String.class, FA.class, Set.class },
+                            istep.trim(), PsdzFaService.ensureNonNullVinClone(fa), addrSet
+                        );
+                    } else {
+                        if (!PsdzPathXmlUtils.hasMethod(PsdzSessionManager.logic, "calculatePotentialSoftwareUnits", String.class, FA.class)) {
+                            throw new UnsupportedOperationException("potential_swes (calculatePotentialSoftwareUnits) requires E-Sys 24+/25+ PSdZ API.");
+                        }
+                        res = PsdzPathXmlUtils.invokeMethod(
+                            PsdzSessionManager.logic,
+                            "calculatePotentialSoftwareUnits",
+                            new Class<?>[] { String.class, FA.class },
+                            istep.trim(), PsdzFaService.ensureNonNullVinClone(fa)
+                        );
+                    }
+                } catch (Exception e) {
+                    throw e;
+                } catch (Error e) {
+                    throw e;
+                } catch (Throwable t) {
+                    throw new IllegalStateException("calculatePotentialSoftwareUnits failed: " + PsdzPathXmlUtils.compactErrorMessage(t), t);
                 }
 
                 List<Map<String, Object>> ecusOut = new ArrayList<>();
                 List<String> errors = new ArrayList<>();
                 MessageLocalizer localizer = PsdzSessionManager.tryLocateLocalizer();
                 if (res != null) {
-                    if (res.getPotentialSoftwareUnits() != null) {
-                        for (Map.Entry<DiagAddress, List<PotentialBntnSgbmIdsCto>> e : res.getPotentialSoftwareUnits().entrySet()) {
+                    Object unitsObj = PsdzPathXmlUtils.invokeOptionalNoArg(res, "getPotentialSoftwareUnits");
+                    if (unitsObj instanceof Map<?, ?>) {
+                        for (Map.Entry<?, ?> e : ((Map<?, ?>) unitsObj).entrySet()) {
                             if (limit > 0 && ecusOut.size() >= limit) break;
+                            DiagAddress da = (e.getKey() instanceof DiagAddress) ? (DiagAddress) e.getKey() : null;
                             Map<String, Object> ecuRow = new LinkedHashMap<>();
-                            ecuRow.put("diag_addr", e.getKey() != null ? PsdzPathXmlUtils.normalizeEcuHex(e.getKey().getOffsetAsHex()) : null);
+                            ecuRow.put("diag_addr", da != null ? PsdzPathXmlUtils.normalizeEcuHex(da.getOffsetAsHex()) : null);
                             List<Map<String, Object>> variants = new ArrayList<>();
-                            if (e.getValue() != null) {
-                                for (PotentialBntnSgbmIdsCto bntn : e.getValue()) {
+                            if (e.getValue() instanceof Iterable<?>) {
+                                for (Object bntn : (Iterable<?>) e.getValue()) {
                                     if (bntn == null) continue;
                                     Map<String, Object> vr = new LinkedHashMap<>();
-                                    vr.put("bntn_name", bntn.getBntnName());
+                                    vr.put("bntn_name", PsdzPathXmlUtils.invokeOptionalNoArg(bntn, "getBntnName"));
                                     Map<String, List<String>> perSnr = new LinkedHashMap<>();
-                                    if (bntn.getPotentialSoftwareUnitsPerSnr() != null) {
-                                        for (Map.Entry<String, List<SGBMID>> se : bntn.getPotentialSoftwareUnitsPerSnr().entrySet()) {
+                                    Object perSnrObj = PsdzPathXmlUtils.invokeOptionalNoArg(bntn, "getPotentialSoftwareUnitsPerSnr");
+                                    if (perSnrObj instanceof Map<?, ?>) {
+                                        for (Map.Entry<?, ?> se : ((Map<?, ?>) perSnrObj).entrySet()) {
                                             List<String> sList = new ArrayList<>();
-                                            if (se.getValue() != null) {
-                                                for (SGBMID s : se.getValue()) sList.add(s.toString());
+                                            if (se.getValue() instanceof Iterable<?>) {
+                                                for (Object s : (Iterable<?>) se.getValue()) {
+                                                    if (s != null) sList.add(s.toString());
+                                                }
                                             }
-                                            perSnr.put(se.getKey(), sList);
+                                            perSnr.put(se.getKey() != null ? se.getKey().toString() : null, sList);
                                         }
                                     }
                                     vr.put("snr_sgbmids", perSnr);
@@ -1295,9 +1322,15 @@ final class PsdzSvtTalKisService {
                             ecusOut.add(ecuRow);
                         }
                     }
-                    if (res.getErrorMessages() != null) {
-                        for (LocalizableMessageTo msg : res.getErrorMessages()) {
-                            errors.add(PsdzSessionManager.localizeMessage(localizer, msg));
+                    Object errObjs = PsdzPathXmlUtils.invokeOptionalNoArg(res, "getErrorMessages", "getFailures");
+                    if (errObjs instanceof Iterable<?>) {
+                        for (Object msg : (Iterable<?>) errObjs) {
+                            if (msg instanceof LocalizableMessageTo) {
+                                errors.add(PsdzSessionManager.localizeMessage(localizer, (LocalizableMessageTo) msg));
+                            } else if (msg != null) {
+                                Object errTxt = PsdzPathXmlUtils.invokeOptionalNoArg(msg, "getErrorMessage");
+                                errors.add(errTxt != null ? errTxt.toString() : msg.toString());
+                            }
                         }
                     }
                 }

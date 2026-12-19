@@ -31,6 +31,7 @@ import java.io.File;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -446,7 +447,17 @@ final class PsdzSessionManager {
         } else {
             builder = Connections.buildEthernet(uri);
         }
-        builder.tlsAllowed(tlsAllowed);
+        if (PsdzPathXmlUtils.hasMethod(builder, "tlsAllowed", boolean.class)) {
+            try {
+                PsdzPathXmlUtils.invokeMethod(builder, "tlsAllowed", new Class<?>[] { boolean.class }, tlsAllowed);
+            } catch (Exception e) {
+                throw e;
+            } catch (Error e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException("Failed to configure tlsAllowed on PSdZ Connections.Builder", t);
+            }
+        }
         VIN psdzVin = parsePsdzVin(requestedVin);
         if (psdzVin != null && psdzVin != VIN.EMPTY_VIN) {
             builder.vin(psdzVin);
@@ -517,6 +528,19 @@ final class PsdzSessionManager {
             return new VIN(clean);
         }
         return VIN.EMPTY_VIN;
+    }
+
+    static List<Map<String, Object>> formatEcuFailuresRaw(Object rawFailures, MessageLocalizer localizer) {
+        if (!(rawFailures instanceof Set<?>)) {
+            return new ArrayList<>();
+        }
+        Set<EcuFailureResponseCto> typed = new LinkedHashSet<>();
+        for (Object item : (Set<?>) rawFailures) {
+            if (item instanceof EcuFailureResponseCto) {
+                typed.add((EcuFailureResponseCto) item);
+            }
+        }
+        return formatEcuFailures(typed, localizer);
     }
 
     static List<Map<String, Object>> formatEcuFailures(Set<EcuFailureResponseCto> failures, MessageLocalizer localizer) {

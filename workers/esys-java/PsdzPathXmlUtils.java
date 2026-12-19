@@ -602,6 +602,102 @@ final class PsdzPathXmlUtils {
         return sb.toString();
     }
 
+    private static java.lang.reflect.Method findPublicMethodInInterfaces(
+        Class<?>[] ifaces,
+        String methodName,
+        Class<?>[] paramTypes,
+        Set<Class<?>> visited
+    ) {
+        for (Class<?> iface : ifaces) {
+            if (iface == null || !visited.add(iface)) continue;
+            if (java.lang.reflect.Modifier.isPublic(iface.getModifiers())) {
+                try {
+                    java.lang.reflect.Method m = iface.getMethod(methodName, paramTypes);
+                    if (java.lang.reflect.Modifier.isPublic(m.getDeclaringClass().getModifiers())) {
+                        return m;
+                    }
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+            java.lang.reflect.Method nested = findPublicMethodInInterfaces(iface.getInterfaces(), methodName, paramTypes, visited);
+            if (nested != null) return nested;
+        }
+        return null;
+    }
+
+    private static java.lang.reflect.Method findPublicMethod(Class<?> cls, String methodName, Class<?>[] paramTypes) throws NoSuchMethodException {
+        if (cls == null || methodName == null) {
+            throw new NoSuchMethodException(String.valueOf(methodName));
+        }
+        Set<Class<?>> visitedIfaces = new java.util.HashSet<>();
+        for (Class<?> cur = cls; cur != null; cur = cur.getSuperclass()) {
+            if (java.lang.reflect.Modifier.isPublic(cur.getModifiers())) {
+                try {
+                    java.lang.reflect.Method m = cur.getMethod(methodName, paramTypes);
+                    if (java.lang.reflect.Modifier.isPublic(m.getDeclaringClass().getModifiers())) {
+                        return m;
+                    }
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+            java.lang.reflect.Method im = findPublicMethodInInterfaces(cur.getInterfaces(), methodName, paramTypes, visitedIfaces);
+            if (im != null) return im;
+        }
+        throw new NoSuchMethodException(cls.getName() + "." + methodName);
+    }
+
+    static boolean hasMethod(Object target, String methodName, Class<?>... paramTypes) {
+        if (target == null || methodName == null) return false;
+        try {
+            findPublicMethod(target.getClass(), methodName, paramTypes);
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    static Object invokeMethod(Object target, String methodName, Class<?>[] paramTypes, Object... args) throws Throwable {
+        if (target == null) {
+            throw new NullPointerException("Cannot invoke '" + methodName + "' on null target");
+        }
+        java.lang.reflect.Method m = findPublicMethod(target.getClass(), methodName, paramTypes);
+        try {
+            return m.invoke(target, args);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            throw ite.getCause() != null ? ite.getCause() : ite;
+        }
+    }
+
+    static Object invokeOptionalNoArg(Object target, String... methodNames) {
+        if (target == null || methodNames == null) return null;
+        Class<?> cls = target.getClass();
+        Class<?>[] empty = new Class<?>[0];
+        for (String name : methodNames) {
+            if (name == null || name.isBlank()) continue;
+            java.lang.reflect.Method m;
+            try {
+                m = findPublicMethod(cls, name, empty);
+            } catch (NoSuchMethodException ignored) {
+                continue;
+            }
+            try {
+                return m.invoke(target);
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
+                if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+                if (cause instanceof Error) throw (Error) cause;
+                throw new RuntimeException(cause);
+            } catch (IllegalAccessException iae) {
+                throw new RuntimeException(iae);
+            }
+        }
+        return null;
+    }
+
+    static String readSecOcStatus(Object secOcState) {
+        return enumName(invokeOptionalNoArg(secOcState, "getSecOcStatus", "getSecocStatus"));
+    }
+
     static byte[] hexToBytes(String hex) {
         if (hex == null) throw new IllegalArgumentException("Hex string is null");
         String s = hex.replaceAll("\\s+", "");
