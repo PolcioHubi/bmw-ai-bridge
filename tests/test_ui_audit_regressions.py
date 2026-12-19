@@ -29,7 +29,7 @@ from bmw_ai_bridge.config import (  # noqa: E402
     UiConfig,
     WorkersConfig,
 )
-from bmw_ai_bridge.ui_events import McpUiEventBus, check_ai_priority_shield  # noqa: E402
+from bmw_ai_bridge.ui_events import McpUiEventBus, _safe_int, check_ai_priority_shield  # noqa: E402
 from bmw_ai_bridge.ui_server import (  # noqa: E402
     _scan_backups,
     _validate_ui_enet_target,
@@ -300,11 +300,53 @@ def test_check_ai_priority_shield_fails_closed_on_direct_malformed_live_state(
     assert shield["shield_state"] == "UNRESOLVED_LATCH"
 
 
+def test_unresolved_bool_pid_is_never_stored_as_pid_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """JSON `pid: true` must not be coerced to PID 1 when latching unresolved operations."""
+    cfg = _make_ui_cfg(tmp_path)
+    arb = _make_clear_arbiter(cfg, monkeypatch)
+    eb = McpUiEventBus(cfg.paths.audit_dir)
+
+    class _BoolPidNet:
+        def call(self, cmd: str, params: dict[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "execution_state": "UNKNOWN",
+                "process_left_running": True,
+                "pid": True,
+                "process_name": "BmwIstaBridge.exe",
+                "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                "error": "stuck with bool pid",
+            }
+
+    app = create_ui_app(cfg, arbiter=arb, ista_net=_BoolPidNet(), event_bus=eb)  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/live/sample",
+            json={
+                "interface": "ENET",
+                "enet_ip": "169.254.1.10",
+                "items": [{"label": "rpm", "sgbd": "g_motor", "job": "STATUS_LESEN", "args": "ARG;INMOT"}],
+            },
+        )
+    assert resp.status_code == 503 and resp.json().get("bus_latched_unresolved") is True
+    latch = arb.get_unresolved_operation()
+    assert isinstance(latch, dict) and latch.get("active") is True
+    assert latch.get("pid") is None
+
+
 def test_write_state_recovers_from_corrupt_existing_numeric_fields(tmp_path: Path) -> None:
+    assert _safe_int(float("inf"), 7) == 7
+    assert _safe_int(float("nan"), 7) == 7
+    assert _safe_int(True, 7) == 7
+
     eb = McpUiEventBus(tmp_path / "audit")
     eb.audit_dir.mkdir(parents=True, exist_ok=True)
     eb.state_file.write_text(
-        json.dumps({"tool_call_count": "bad", "active_by_pid": {"123": {"ts": "bad", "inflight_count": "x"}}}),
+        '{"tool_call_count": Infinity, "pending_plan_hash_prefix": "abcdef123456", '
+        '"pending_plan_until": Infinity, "ai_active_until": Infinity, '
+        '"active_by_pid": {"123": {"ts": "bad", "inflight_count": Infinity}}}',
         encoding="utf-8",
     )
     cid = eb.on_tool_start("ista_vin_decode", {"vin": "WBA5R1C07LFH12345"})
@@ -313,6 +355,9 @@ def test_write_state_recovers_from_corrupt_existing_numeric_fields(tmp_path: Pat
     assert not st.get("state_read_error"), st
     assert st["current_tool"] == "ista_vin_decode"
     assert st["tool_call_count"] >= 1
+    assert st["pending_plan_hash_prefix"] == ""
+    assert st["pending_plan_until"] == 0.0
+    assert isinstance(st["ai_active_until"], float) and st["ai_active_until"] <= time.time() + 10.0
 
 
 def test_short_or_rejected_plan_hash_cannot_clear_active_pending_plan(tmp_path: Path) -> None:
@@ -363,10 +408,13 @@ def test_frontend_accessibility_and_state_sync_invariants() -> None:
     assert 'mediaDialog.addEventListener("close"' in app_js
     assert "if (mediaDialog?.open) return;" in app_js
 
-    # rerenderLocalizedPanels must repaint state.latest before overlaying SSE error shield
+    # rerenderLocalizedPanels must repaint state.latest with { repaint: true } before overlaying SSE error shield
+    # so an active HTTP 409 yield banner is preserved and re-translated rather than dismissed on language switch.
     block = app_js[app_js.index("function rerenderLocalizedPanels()"):]
     block = block[: block.index("\n  function applyUiLang")]
-    assert block.index("applyStateSnapshot(state.latest)") < block.index("renderUnknownBusShield(true)")
+    assert "applyStateSnapshot(state.latest, { repaint: true })" in block
+    assert block.index("applyStateSnapshot(state.latest, { repaint: true })") < block.index("renderUnknownBusShield(true)")
+    assert "if (!repaint) {" in app_js
 
     # resetTelemetryBuffer must clear lastRawReadingRows and reset gauges
     rt_block = app_js[app_js.index("function resetTelemetryBuffer("):]

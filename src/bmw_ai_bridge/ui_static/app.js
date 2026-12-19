@@ -255,7 +255,7 @@
   // ------------------------------------------------------------------------
   // Topbar, AI Strip, ECU Matrix, MCP Stream & Safety Render
   // ------------------------------------------------------------------------
-  function applyStateSnapshot(st) {
+  function applyStateSnapshot(st, { repaint = false } = {}) {
     if (!st || !st.ok) return;
     state.latest = st;
 
@@ -304,25 +304,28 @@
     }
     sp.title = L(shield.reason_pl || "", shield.reason_en || shield.reason_pl || "");
 
-    // AI-Priority Yield banner
-    if (state.pollingActive && !shield.live_polling_allowed) {
-      state.pollingYielded = true;
-      state.lastYieldReason = {
-        error: shield.reason_pl || "",
-        error_en: shield.reason_en || "",
-      };
-      $("#yield-banner-text").textContent = pickNarration(
-        shield.reason_pl || "Odczyt live wstrzymany. AI przejęło magistralę.",
-        shield.reason_en || "Live read paused. AI acquired the vehicle bus.",
-      );
-      $("#yield-banner").classList.remove("hidden");
-    } else if (state.pollingActive && shield.live_polling_allowed && state.pollingYielded) {
-      state.pollingYielded = false;
-      state.lastYieldReason = null;
-      $("#yield-banner").classList.add("hidden");
-    } else if (!state.pollingActive) {
-      state.lastYieldReason = null;
-      $("#yield-banner").classList.add("hidden");
+    // AI-Priority Yield banner (skip mutating yield state on language-only repaints so an active
+    // HTTP 409 yield reason is preserved and re-translated by rerenderLocalizedPanels)
+    if (!repaint) {
+      if (state.pollingActive && !shield.live_polling_allowed) {
+        state.pollingYielded = true;
+        state.lastYieldReason = {
+          error: shield.reason_pl || "",
+          error_en: shield.reason_en || "",
+        };
+        $("#yield-banner-text").textContent = pickNarration(
+          shield.reason_pl || "Odczyt live wstrzymany. AI przejęło magistralę.",
+          shield.reason_en || "Live read paused. AI acquired the vehicle bus.",
+        );
+        $("#yield-banner").classList.remove("hidden");
+      } else if (state.pollingActive && shield.live_polling_allowed && state.pollingYielded) {
+        state.pollingYielded = false;
+        state.lastYieldReason = null;
+        $("#yield-banner").classList.add("hidden");
+      } else if (!state.pollingActive) {
+        state.lastYieldReason = null;
+        $("#yield-banner").classList.add("hidden");
+      }
     }
 
     // AI status strip
@@ -2139,7 +2142,7 @@
       $("#btn-gauge-demo").textContent = L("Zatrzymaj symulację", "Stop Simulation");
     }
     if (state.latest) {
-      applyStateSnapshot(state.latest);
+      applyStateSnapshot(state.latest, { repaint: true });
     }
     if (state.sseState === "error") {
       renderUnknownBusShield(true);
@@ -2151,6 +2154,8 @@
         pickNarration(state.lastYieldReason.error, state.lastYieldReason.error_en) ||
         L("AI przejęło magistralę. Odczyt live wstrzymany.", "AI acquired the vehicle bus. Live read paused.");
       $("#yield-banner").classList.remove("hidden");
+    } else if (!state.pollingActive) {
+      $("#yield-banner").classList.add("hidden");
     }
     // applyStateSnapshot() short-circuits the spotlight when the auto_follow identity is unchanged,
     // which is always the case on a language switch, so repaint it explicitly.

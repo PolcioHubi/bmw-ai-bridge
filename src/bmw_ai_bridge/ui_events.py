@@ -74,9 +74,11 @@ def _strict_finite_float(val: Any) -> float:
 def _safe_int(val: Any, default: int = 0) -> int:
     if val is None or val == "" or isinstance(val, bool):
         return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -938,7 +940,7 @@ class McpUiEventBus:
                     merged[keep_k] = ex_val
                 elif isinstance(cur_val, dict) and isinstance(ex_val, dict):
                     try:
-                        if float(ex_val.get("ts") or 0.0) > float(cur_val.get("ts") or 0.0):
+                        if _strict_finite_float(ex_val.get("ts")) > _strict_finite_float(cur_val.get("ts")):
                             merged[keep_k] = ex_val
                     except (TypeError, ValueError):
                         pass
@@ -946,12 +948,12 @@ class McpUiEventBus:
             # Preserve unexpired pending_plan_* across multi-PID writers unless explicitly cleared by matching hash
             ex_plan_prefix = str(existing.get("pending_plan_hash_prefix") or "").strip()
             try:
-                ex_plan_until = float(existing.get("pending_plan_until") or 0.0)
+                ex_plan_until = _strict_finite_float(existing.get("pending_plan_until"))
             except (TypeError, ValueError):
                 ex_plan_until = 0.0
             cur_plan_prefix = str(merged.get("pending_plan_hash_prefix") or "").strip()
             try:
-                cur_plan_until = float(merged.get("pending_plan_until") or 0.0)
+                cur_plan_until = _strict_finite_float(merged.get("pending_plan_until"))
             except (TypeError, ValueError):
                 cur_plan_until = 0.0
             cleared_existing = bool(
@@ -970,11 +972,11 @@ class McpUiEventBus:
 
             # Preserve longer live-bus cooldown window across concurrent MCP processes
             try:
-                ex_cooldown = float(existing.get("ai_active_until") or 0.0)
+                ex_cooldown = _strict_finite_float(existing.get("ai_active_until"))
             except (TypeError, ValueError):
                 ex_cooldown = 0.0
             try:
-                cur_cooldown = float(merged.get("ai_active_until") or 0.0)
+                cur_cooldown = _strict_finite_float(merged.get("ai_active_until"))
             except (TypeError, ValueError):
                 cur_cooldown = 0.0
             if ex_cooldown > cur_cooldown and ex_cooldown > now:
