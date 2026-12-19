@@ -5,6 +5,7 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -12,12 +13,15 @@ from ..file_io import (
     atomic_write_text,
     cross_process_file_lock as _cross_process_file_lock,
 )
+from .dtc_index import OfflineDtcIndex
 from .enrichment import (
     enrich_caf_payload as _enrich_caf_payload,
     enrich_diff_result as _enrich_diff_result,
     enrich_fa_decode as _enrich_fa_decode,
     resolve_symbolic_patches as _resolve_symbolic_patches,
 )
+from .fa_options import FaOptionsValidator, _norm_opt_code
+from .fp_decoder import FpCriteriaDecoder
 from .models import _MY_NAMES_HEADER, _RULE_SA_RE, NameHit
 from .table import _CafdTable
 from .versions import (
@@ -74,10 +78,18 @@ class OpenCafdMapStore:
         self._ecu_by_cafd: dict[str, list[str]] = {}
         self._series_codes: dict[str, dict[str, set[str]]] = {}
         self._typekeys: dict[str, dict[str, str]] = {}
+        data_dir = self.root_dir / "data"
+        self._dtc_index = OfflineDtcIndex(data_dir)
+        self._fa_options = FaOptionsValidator(data_dir)
+        self._fp_decoder = FpCriteriaDecoder(data_dir)
 
     @property
     def available(self) -> bool:
         return self.root_dir.exists() and self.root_dir.is_dir()
+
+    @property
+    def dtc_index_available(self) -> bool:
+        return self.available and self._dtc_index.available
 
     @property
     def my_names_path(self) -> Path:
@@ -111,6 +123,9 @@ class OpenCafdMapStore:
             self._ecu_by_cafd.clear()
             self._series_codes.clear()
             self._typekeys.clear()
+            self._dtc_index.reload()
+            self._fa_options.reload()
+            self._fp_decoder.reload()
             if cid and not sig_changed:
                 self._cafd_cache.pop(cid, None)
             else:
@@ -243,13 +258,12 @@ class OpenCafdMapStore:
         c = (code or "").strip().upper().lstrip("$+-")
         if not c:
             return None
+        norm = _norm_opt_code(c)
         with self._lock:
             if c in self._sa_codes:
                 return dict(self._sa_codes[c])
-            if len(c) == 4 and c[0] in ("S", "0") and c[1:] in self._sa_codes:
-                return dict(self._sa_codes[c[1:]])
-            if len(c) == 5 and c.startswith("SA") and c[2:] in self._sa_codes:
-                return dict(self._sa_codes[c[2:]])
+            if norm and norm in self._sa_codes:
+                return dict(self._sa_codes[norm])
             return None
 
     def lookup_typekey(self, typekey: str) -> dict[str, str] | None:
@@ -303,10 +317,8 @@ class OpenCafdMapStore:
             if not bucket:
                 return None
             c = (code or "").strip().upper().lstrip("$+-")
-            if k == "SA" and len(c) == 5 and c.startswith("SA"):
-                c = c[2:]
-            elif k == "SA" and len(c) == 4 and c[0] in ("S", "0"):
-                c = c[1:]
+            if k == "SA":
+                c = _norm_opt_code(c)
             return c in bucket
 
     def annotate_rule_sa_titles(self, series_rules: dict[str, Any] | str) -> dict[str, str]:
@@ -1191,20 +1203,87 @@ class OpenCafdMapStore:
             preserve_function_name=preserve_function_name,
         )
 
+    def lookup_dtc(self, fault_hex: str, *, ecu_addr: str = "", limit: int = 15) -> dict[str, Any]:
+        """Looks up a BMW hex DTC code in OpenCAFDMap's offline DTC fault index."""
+        if not self.dtc_index_available:
+            return {
+                "ok": False,
+                "error": "OpenCAFDMap offline DTC index (data/dtc/faults.tsv.gz) is not available.",
+                "hits": [],
+                "count": 0,
+            }
+        return self._dtc_index.lookup_dtc(fault_hex, ecu_addr=ecu_addr, limit=limit)
+
+    def lookup_dtc_module(self, ecu_addr: str) -> dict[str, str] | None:
+        """Looks up an ECU module title by diagnostic address in OpenCAFDMap's offline DTC module table."""
+        if not self.available or not self._dtc_index.modules_path.is_file():
+            return None
+        return self._dtc_index.lookup_module(ecu_addr)
+
+    def _resolve_typekey_info(self, typekey_or_info: str | Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if isinstance(typekey_or_info, str):
+            row = self.lookup_typekey(typekey_or_info)
+            return dict[str, Any](row) if row is not None else None
+        if isinstance(typekey_or_info, Mapping):
+            return dict[str, Any](typekey_or_info)
+        return None
+
+    def validate_fa_options(
+        self,
+        typekey_or_info: str | Mapping[str, Any] | None,
+        sa_codes: list[str],
+        *,
+        time_criteria: str = "",
+    ) -> dict[str, Any] | None:
+        """Validates SA codes against a typekey's factory options list and optional Zeitkriterium."""
+        info = self._resolve_typekey_info(typekey_or_info)
+        return self._fa_options.validate_fa_options(info, sa_codes, time_criteria=time_criteria)
+
+    def lookup_typekey_options(
+        self,
+        typekey_or_info: str | Mapping[str, Any] | None,
+        *,
+        code_filter: str = "",
+        time_criteria: str = "",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Returns matching factory options and production windows for a typekey."""
+        info = self._resolve_typekey_info(typekey_or_info)
+        return self._fa_options.lookup_typekey_options(
+            info,
+            code_filter=code_filter,
+            time_criteria=time_criteria,
+            limit=limit,
+        )
+
+    def lookup_fp_category(self, cat_id: int) -> str | None:
+        """Looks up a human-readable Vehicle Profile (FP) category name by numeric category ID."""
+        return self._fp_decoder.lookup_category(cat_id)
+
+    def lookup_fp_criterion(self, crit_id: int, cat_id: int | None = None) -> dict[str, Any] | None:
+        """Looks up an offline Vehicle Profile (FP) criterion by ID and optional category ID."""
+        return self._fp_decoder.lookup_criterion(crit_id, cat_id=cat_id)
+
+    def enrich_fp_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Non-destructively enriches a `decode_fa_fp` payload with OpenCAFDMap FP criteria labels."""
+        return self._fp_decoder.enrich_fp_payload(payload)
+
     def enrich_fa_decode(
         self,
         res: dict[str, Any],
         sa_codes_hint: list[str] | None = None,
         typekey_hint: str = "",
         series_hint: str = "",
+        time_criteria_hint: str = "",
     ) -> dict[str, Any]:
-        """Adds offline OpenCAFDMap SA option titles, typekey decode, and series-compatibility info to FA payloads."""
+        """Adds offline OpenCAFDMap SA option titles, typekey decode, option-window checks, and FP enrichment to FA payloads."""
         return _enrich_fa_decode(
             self,
             res,
             sa_codes_hint=sa_codes_hint,
             typekey_hint=typekey_hint,
             series_hint=series_hint,
+            time_criteria_hint=time_criteria_hint,
         )
 
     def summary(self) -> dict[str, Any]:
@@ -1233,4 +1312,7 @@ class OpenCafdMapStore:
             "typekeys_count": len(self._typekeys),
             "ecu_cafd_mappings": len(self._ecu_by_cafd),
             "series_fa_tables": len(self._series_codes),
+            "dtc_index_available": self.dtc_index_available,
+            "fa_options_available": self._fa_options.available,
+            "fp_decoder_available": self._fp_decoder.available,
         }

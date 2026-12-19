@@ -278,15 +278,23 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             try:
                 # Forward diff: fa_file=original src -> fa_file_b=edited out_fa (checks valid_b for edited FA!)
                 psdz_validation = esys_java.call("decode_fa_fp", {"fa_file": str(src), "fa_file_b": str(out_fa)}, timeout_s=60.0)
-                if isinstance(psdz_validation, dict):
-                    if not include_fp_criteria and isinstance(psdz_validation.get("criteria_by_category"), dict):
-                        psdz_validation["criteria_category_count"] = len(psdz_validation.pop("criteria_by_category"))
-                    if "standard_fa" in psdz_validation:
-                        psdz_validation["source_vs_edited_note"] = (
-                            "standard_fa reflects source_fa (BEFORE edit); final post-edit FA is in edited_standard_fa (and psdz_validation.standard_fa_b)."
-                        )
             except Exception as e:
                 psdz_validation = {"ok": False, "warning": f"PSdZ FA validation failed: {e}"}
+            if isinstance(psdz_validation, dict):
+                if not include_fp_criteria:
+                    if ocm_store.available:
+                        try:
+                            ocm_store.enrich_fp_payload(psdz_validation)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if isinstance(psdz_validation.get("criteria_by_category"), dict):
+                        psdz_validation["criteria_category_count"] = len(psdz_validation.pop("criteria_by_category"))
+                    if isinstance(psdz_validation.get("criteria_by_category_b"), dict):
+                        psdz_validation["criteria_category_b_count"] = len(psdz_validation.pop("criteria_by_category_b"))
+                if "standard_fa" in psdz_validation:
+                    psdz_validation["source_vs_edited_note"] = (
+                        "standard_fa reflects source_fa (BEFORE edit); final post-edit FA is in edited_standard_fa (and psdz_validation.standard_fa_b)."
+                    )
 
         def _extract_codes(container_local: str, item_local: str, norm_fn=lambda x: x.strip().upper()) -> list[str]:
             codes_out: list[str] = []
@@ -346,6 +354,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 sa_codes_hint=list(dict.fromkeys(cur_sas)),
                 typekey_hint=(std_fa.get("typeKey", "") or "").strip().upper(),
                 series_hint=(std_fa.get("series", "") or "").strip().upper(),
+                time_criteria_hint=(std_fa.get("timeCriteria", "") or "").strip().upper(),
             )
         if write_to_vcm:
             if not dry_run:
@@ -552,7 +561,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             if not fa_xml_path:
                 return err_response("ERR_INVALID_INPUT", "fa_xml_path is required for action='decode_fa_fp'")
             fa_fp_res = esys_java.call("decode_fa_fp", {"fa_file": fa_xml_path})
-            if ocm_store.available and fa_fp_res.get("ok"):
+            if ocm_store.available and isinstance(fa_fp_res, dict) and fa_fp_res.get("ok"):
                 ocm_store.enrich_fa_decode(fa_fp_res)
             return _bounded(fa_fp_res, prefix="decode_fa_fp")
 

@@ -307,7 +307,7 @@ def create_ui_app(
         Route("/static/{filename:str}", static_asset, methods=["GET"]),
         Route("/{filename:str}", static_asset, methods=["GET"]),
         *build_live_routes(live_ctx),
-        *build_ista_routes(cfg, eff_kb),
+        *build_ista_routes(cfg, eff_kb, ocm_store),
         *build_esys_routes(cfg, cs_catalog, ocm_store),
     ]
 

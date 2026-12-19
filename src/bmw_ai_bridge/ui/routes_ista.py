@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
+from ..clients.ista_kb.parsers import parse_fault_hex_query
 from ..config import BridgeConfig
 from .helpers import (
     _ALLOWED_MEDIA_EXTS,
@@ -19,9 +20,14 @@ from .helpers import (
 
 if TYPE_CHECKING:
     from ..clients.ista_kb import IstaKnowledgeBase
+    from ..opencafdmap import OpenCafdMapStore
 
 
-def build_ista_routes(cfg: BridgeConfig, eff_kb: IstaKnowledgeBase) -> list[Route]:
+def build_ista_routes(
+    cfg: BridgeConfig,
+    eff_kb: IstaKnowledgeBase,
+    ocm_store: OpenCafdMapStore | None = None,
+) -> list[Route]:
     """Builds strictly read-only ISTA+ offline Knowledge Base & confined media HTTP routes."""
 
     async def api_ista_search(request: Request) -> JSONResponse:
@@ -38,8 +44,53 @@ def build_ista_routes(cfg: BridgeConfig, eff_kb: IstaKnowledgeBase) -> list[Rout
 
     async def api_ista_fault(request: Request) -> JSONResponse:
         fhex = str(request.path_params.get("fault_hex") or "").strip()
+        fault_err, _, _, _ = parse_fault_hex_query(fhex)
+        if fault_err is not None:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error_code": "ERR_INVALID_INPUT",
+                    "error": str(fault_err.get("error") or "Invalid fault_hex."),
+                    "fault_hex": fhex,
+                },
+                status_code=400,
+            )
         model = (request.query_params.get("model") or "").strip()
-        res = await asyncio.to_thread(eff_kb.lookup_fault_in_kb, fhex, model_filter=model, limit=20)
+        raw_res = await asyncio.to_thread(eff_kb.lookup_fault_in_kb, fhex, model_filter=model, limit=20)
+        res: dict[str, Any] = dict(raw_res) if isinstance(raw_res, dict) else {"ok": False, "error": "Invalid KB response"}
+        dtc_flag = getattr(ocm_store, "dtc_index_available", None) if ocm_store is not None else None
+        dtc_avail = (
+            bool(dtc_flag)
+            if dtc_flag is not None
+            else bool(
+                ocm_store is not None
+                and ocm_store.available
+                and getattr(getattr(ocm_store, "_dtc_index", None), "available", False)
+            )
+        )
+        if ocm_store is not None and dtc_avail:
+            try:
+                ocm_dtc = await asyncio.to_thread(ocm_store.lookup_dtc, fhex, limit=20)
+            except Exception as exc:  # noqa: BLE001
+                ocm_dtc = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": [], "count": 0}
+            if isinstance(ocm_dtc, dict):
+                res["opencafdmap_dtc_hits"] = ocm_dtc.get("hits", [])
+                res["opencafdmap_dtc_count"] = ocm_dtc.get("count", 0)
+                if not ocm_dtc.get("ok") and ocm_dtc.get("error"):
+                    res["opencafdmap_dtc_error"] = ocm_dtc.get("error")
+                if not res.get("ok") and ocm_dtc.get("ok") and int(ocm_dtc.get("count") or 0) > 0:
+                    kb_ec = str(res.get("error_code") or "")
+                    if kb_ec != "ERR_INVALID_INPUT":
+                        kb_err = str(res.pop("error", "") or "")
+                        if kb_err:
+                            res["kb_error"] = kb_err
+                        res["ok"] = True
+                        res["offline_fallback"] = True
+                        res.setdefault("fault_hex", ocm_dtc.get("fault_hex") or fhex)
+                        if res.get("fault_decimal") is None:
+                            res["fault_decimal"] = ocm_dtc.get("fault_decimal")
+                        res.setdefault("results", [])
+                        res.setdefault("count", 0)
         return JSONResponse(_sanitize_json_strict(res))
 
     async def api_ista_document(request: Request) -> JSONResponse:

@@ -9,7 +9,7 @@
 W pakiecie jest również lokalny **Kokpit Web UI Zero-Write** (`http://127.0.0.1:8765`, PL / EN) do podglądu wywołań AI, przeglądania offline baz ISTA+/E-Sys oraz odczytu telemetrii tylko do odczytu.
 
 - **Stack:** Python 3.11+ · worker Java 11 PSdZ · worker C# .NET 4.8 x64 · Windows x64
-- **Zakres:** 40 narzędzi MCP · 10 zasobów MCP · 6 promptów MCP · 208 testów automatycznych na zielono
+- **Zakres:** 40 narzędzi MCP · 10 zasobów MCP · 6 promptów MCP · 239 testów automatycznych na zielono
 - **Licencja:** [PolyForm Noncommercial 1.0.0](LICENSE) *(bezpłatna pisemna zgoda dla niezależnych warsztatów BMW na prośbę — patrz [Licencja](#licencja))*
 
 ---
@@ -27,7 +27,7 @@ Projekt jest rozwijany i sprawdzany na prawdziwym samochodzie, **ale jak dotąd 
   - Pierwszy zapis kodowania do ECU na żywo (`dry_run=False`) to kolejny krok — z podłączonym stabilizowanym zasilaczem warsztatowym.
   - Kod obsługuje **258 kodów nadwozi BMW / MINI / Rolls-Royce / Motorrad** (23 `mainseries` PSdZ) oraz **32 uniwersalne procedury EDIABAS `.grp`**, ale **fizycznie przetestowane było tylko F48**. Wiele niuansów konkretnych modeli i sterowników da się potwierdzić dopiero na innych samochodach.
   - Wersje ISTA+ i E-Sys inne niż lokalna konfiguracja bazowa (`E-Sys 25.10`, `PSdZData 4.62.12`, `ISTA+ 4.62.11`, `EDIABAS 7.7.3`) nie są jeszcze wszystkie potwierdzone w praktyce.
-- **Testy automatyczne:** `208/208` testów pytest na zielono, `ruff = 0`, `mypy = 0`, bajtkod Java 11 (`v55`), C# `.NET 4.8` (`Release` + `x64\Release`, `0` ostrzeżeń / `0` błędów), `go vet` czyste na Windows i Linux.
+- **Testy automatyczne:** `239/239` testów pytest na zielono, `ruff = 0`, `mypy = 0`, bajtkod Java 11 (`v55`), C# `.NET 4.8` (`Release` + `x64\Release`, `0` ostrzeżeń / `0` błędów), `go vet` czyste na Windows i Linux.
 
 Jeśli uruchomisz `bmw-ai-bridge` na innej serii BMW lub innej wersji ISTA+/E-Sys i trafisz na problem, [załóż Issue na GitHubie](https://github.com/PolcioHubi/bmw-ai-bridge/issues) z logami — raporty z innych aut to najlepsza droga, żeby potwierdzić pełną zgodność.
 
@@ -40,7 +40,7 @@ Jeśli uruchomisz `bmw-ai-bridge` na innej serii BMW lub innej wersji ISTA+/E-Sy
 | Funkcja | Szczegóły | Główne narzędzia MCP |
 |---|---|---|
 | **Odczyt VCM i SVT** | Odczyt na żywo VIN, I-Step, FA i `SVT_ist` po ENET / ICOM + auto-wykrywanie | `esys_read_vcm`, `vehicle_discover_enet` |
-| **Edycja FA / VO** | Dodawanie/usuwanie kodów SALAPA (`6CP`, `S06CPA` itd.), HO-Wort, Zeitkriterium, dekodowanie FP offline | `esys_fa_edit` |
+| **Edycja FA / VO** | Dodawanie/usuwanie kodów SALAPA (`6CP`, `S06CPA` itd.), HO-Wort, Zeitkriterium, dekodowanie kryteriów FP offline i walidacja 1,15 mln okien produkcyjnych | `esys_fa_edit` |
 | **Obliczanie SVT_soll i TAL** | Topologia docelowa, filtrowane generowanie TAL i inspekcja XML | `esys_svt_tal_calculate` |
 | **Wyszukiwanie i odczyt CAFD** | 588 społecznościowych tabel **OpenCAFDMap** (+ wersjonowane mapy ECU) + **23 pliki Cheat Sheets XML** | `esys_cafd_inspect_search` |
 | **Patchowanie FDL (Coding 1 / 2 / 3)** | Patchowanie `.ncd` (maski bitowe i nazwy symboliczne), CPS, fail-closed podpisywanie BTLD, `SubCVN` | `esys_fdl_patch_ncd` |
@@ -57,7 +57,7 @@ Jeśli uruchomisz `bmw-ai-bridge` na innej serii BMW lub innej wersji ISTA+/E-Sy
 | Funkcja | Szczegóły | Główne narzędzia MCP |
 |---|---|---|
 | **Lokalna baza SQLite ISTA+** | Dwufazowe wyszukiwanie BM25 FTS5 po `xmlvalueprimitive` i `streamdataprimitive` | `ista_search_documents`, `ista_get_document` |
-| **Wyszukiwarka DTC i Dekoder VIN** | Kody błędów hex/dec + dekoder VIN ISO 3779 całej grupy BMW offline | `ista_fault_lookup`, `ista_vin_decode` |
+| **Wyszukiwarka DTC i Dekoder VIN** | Kody błędów hex/dec (ISTA+ KB + `.prg` + 90 tys. dwujęzycznych DTC EN/DE offline z OpenCAFDMap) + dekoder VIN ISO 3779 całej grupy BMW | `ista_fault_lookup`, `ista_vin_decode` |
 | **Schematy elektryczne SVG (SSP)** | Wyszukiwanie, eksport i podświetlanie komponentów oraz pinów | `ista_wiring_diagram`, `ista_component_lookup` |
 | **Momenty dokręcania i płyny** | Strukturalne wartości Nm / kąt / wymiana śrub oraz normy olejów i płynów | `ista_torques_and_specs` |
 | **ISTA+ TestAutomation** | Test pojazdu, plan testów i plan środków + parser raportów XML/JSON/HTML | `ista_vehicle_test`, `ista_calculate_test_plan`, `ista_measures_plan`, `ista_test_automation_workflow` |
@@ -91,7 +91,7 @@ flowchart LR
 
 ### Modułowa architektura SRP (v0.3.0)
 
-W wersji `v0.3.0` dawne monolity (`server.py` > 13 tys. linii i `EsysPsdzWorker.java` > 10 tys. linii) zostały całkowicie rozbite zgodnie z **Zasadą Jednej Odpowiedzialności (SRP)** — **133 pliki produkcyjne, 0 plików powyżej 1 800 linii**:
+W wersji `v0.3.0` dawne monolity (`server.py` > 13 tys. linii i `EsysPsdzWorker.java` > 10 tys. linii) zostały całkowicie rozbite zgodnie z **Zasadą Jednej Odpowiedzialności (SRP)** — **136 plików produkcyjnych, 0 plików powyżej 1 800 linii**:
 
 ```text
 src/bmw_ai_bridge/
@@ -107,7 +107,7 @@ src/bmw_ai_bridge/
 │   ├── esys_java_client.py # Stały klient NDJSON dla workera Java 11
 │   ├── ista/               # Stały klient NDJSON dla workera C# .NET 4.8 (ENET + D-CAN)
 │   └── ista_kb/            # Offline ISTA+ SQLite FTS5, parsery XML/SVG, dekoder VIN
-├── opencafdmap/            # Społecznościowy silnik un-trimmingu CAFD i wersjonowane TSV
+├── opencafdmap/            # Un-trimming CAFD, 90 tys. DTC offline, okna produkcyjne FA i dekoder FP
 ├── cheatsheets/            # Katalog, parser i walidator Cheat Sheets XML
 ├── diagnostics/            # Deterministyczny silnik werdyktów zdrowia i audytu
 └── ui/ + ui_static/        # Backend Kokpitu Zero-Write (9 modułów) + moduły JS/CSS pod ścisłym CSP
@@ -157,7 +157,7 @@ Skrypt `setup.ps1` wykrywa lokalne instalacje BMW, tworzy `.venv`, kompiluje oba
 # Uruchomienie Kokpitu Web UI Zero-Write (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Instalacja zależności dev i uruchomienie pełnego zestawu testów (208 testów)
+# Instalacja zależności dev i uruchomienie pełnego zestawu testów (239 testów)
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
@@ -220,7 +220,7 @@ Starsza 32-bitowa ISTA (`< 4.32`) lub starszy E-Sys (`3.27–3.40` / `22.x` bez 
 ## Roadmapa
 
 - [x] Pełny modułowy refaktor SRP w Pythonie, Java 11, C# .NET 4.8, Kokpicie UI i testach (`v0.3.0`, 0 plików > 1 800 linii).
-- [x] Wielofalowe audyty bezpieczeństwa, IPC, parserów, ISTA+ KB oraz workerów natywnych (`208/208` testów na zielono).
+- [x] Wielofalowe audyty bezpieczeństwa, IPC, parserów, ISTA+ KB oraz workerów natywnych (`239/239` testów na zielono).
 - [ ] Weryfikacja zapisu kodowania na żywo (`dry_run=False`) na BMW F48 z podłączonym prostownikiem/zasilaczem.
 - [ ] Testy terenowe na kolejnych seriach BMW (E/F/G/U/I) oraz sprzęcie D-CAN dzięki zgłoszeniom społeczności.
 - [ ] Potwierdzenie zgodności z planowaną macierzą wersji E-Sys (`23.10`–`26.10`) i ISTA+ (`4.39`–`4.61`).

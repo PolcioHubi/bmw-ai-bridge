@@ -67,11 +67,32 @@ class EdiabasScanner:
         ista_net: Any,
         *,
         ista_kb: Any | None = None,
+        ocm_store: Any | None = None,
         latch_fn: Callable[[dict[str, Any], str], dict[str, Any] | None] | None = None,
     ) -> None:
         self._ista_net = ista_net
         self._ista_kb = ista_kb
+        self._ocm_store = ocm_store
+        self._ocm_store_resolved = ocm_store is not None
         self._latch_fn = latch_fn
+
+    def _get_ocm_store(self) -> Any | None:
+        if self._ocm_store_resolved:
+            return self._ocm_store
+        self._ocm_store_resolved = True
+        cfg = getattr(self._ista_kb, "cfg", None) or getattr(self._ista_net, "cfg", None)
+        ocm_dir = getattr(getattr(cfg, "paths", None), "opencafdmap_dir", None)
+        if ocm_dir is None:
+            return None
+        try:
+            from ..opencafdmap import OpenCafdMapStore
+
+            store = OpenCafdMapStore(ocm_dir)
+            if store.available:
+                self._ocm_store = store
+        except Exception:  # noqa: BLE001
+            self._ocm_store = None
+        return self._ocm_store
 
     def _call_checked(self, op_tag: str, cmd: str, params: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
         call_params = dict(params)
@@ -201,6 +222,7 @@ class EdiabasScanner:
                 break
 
             real_prg = ""
+            ecu_addr_raw = ""
             ident_res: dict[str, Any] | None = None
             ecu_id_key: tuple[str, str] | None = None
             hook_extra: dict[str, Any] = {}
@@ -605,6 +627,37 @@ class EdiabasScanner:
                                 extra_warnings.append(
                                     f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during ISTA KB decoding on {sgbd}."
                                 )
+                need_ocm_fallback = (decode_kb_dtcs and not entry.get("ista_kb_top")) or (
+                    decode_prg_dtcs and not entry.get("prg_hits") and not str(entry.get("ecu_text") or "").strip()
+                )
+                if need_ocm_fallback and (deadline is None or time.monotonic() < deadline):
+                    ocm_store = self._get_ocm_store()
+                    if ocm_store is not None and getattr(ocm_store, "available", False):
+                        try:
+                            ecu_addr_hex = ecu_addr_raw if re.fullmatch(r"0x[0-9a-f]{1,2}", ecu_addr_raw) else ""
+                            ocm_hit = ocm_store.lookup_dtc(code_hex, ecu_addr=ecu_addr_hex, limit=2)
+                            if (
+                                ecu_addr_hex
+                                and isinstance(ocm_hit, dict)
+                                and ocm_hit.get("ok")
+                                and not ocm_hit.get("hits")
+                            ):
+                                ocm_hit = ocm_store.lookup_dtc(code_hex, limit=2)
+                            if isinstance(ocm_hit, dict) and ocm_hit.get("ok"):
+                                hits = list(ocm_hit.get("hits") or [])[:2]
+                                if hits:
+                                    entry["opencafdmap_dtc_hits"] = hits
+                                    if not str(entry.get("description") or "").strip():
+                                        first_hit = hits[0] if isinstance(hits[0], dict) else {}
+                                        primary_desc = str(
+                                            first_hit.get("primary_en")
+                                            or first_hit.get("primary_de")
+                                            or ""
+                                        ).strip()
+                                        if primary_desc:
+                                            entry["description"] = primary_desc
+                        except Exception:  # noqa: BLE001
+                            pass
                 ecu_faults.append(entry)
                 faults_summary.append(entry)
 

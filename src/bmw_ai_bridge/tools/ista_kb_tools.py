@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ..clients.ista_kb import parse_fault_hex_query
 from ..mcp_helpers import (
     RO_OFFLINE_ANN,
     WRITE_LOCAL_ANN,
@@ -19,12 +20,25 @@ from ..server_helpers import _fresh_vehicle_ctx
 from .context import ServerContext
 
 
+def _is_ocm_dtc_available(ocm_store: Any) -> bool:
+    if ocm_store is None:
+        return False
+    dtc_flag = getattr(ocm_store, "dtc_index_available", None)
+    if dtc_flag is not None:
+        return bool(dtc_flag)
+    return bool(
+        getattr(ocm_store, "available", False)
+        and getattr(getattr(ocm_store, "_dtc_index", None), "available", False)
+    )
+
+
 def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     cfg = ctx.cfg
     arbiter = ctx.arbiter
     ista_kb = ctx.ista_kb
     ista_net = ctx.ista_net
     esys_java = ctx.esys_java
+    ocm_store = ctx.ocm_store
     wrap_tool_errors = ctx.wrap_tool_errors
     _bounded = ctx._bounded
 
@@ -145,7 +159,10 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         search_all_prgs: bool = False,
         limit: int = 15,
     ) -> str:
-        """Look up a BMW hex DTC (e.g. 8041B6, 140010) in BOTH ISTA+ XML KB (`<FKB>` prioritized, hex + decimal) AND factory `.prg` SGBD fault tables (optional full 1,433-PRG scan)."""
+        """Look up a BMW hex DTC (e.g. 8041B6, 140010) in ISTA+ XML KB (`<FKB>` prioritized, hex + decimal), factory `.prg` SGBD fault tables (optional full 1,433-PRG scan), AND OpenCAFDMap offline DTC index."""
+        fault_err, _, _, _ = parse_fault_hex_query(fault_hex)
+        if fault_err is not None:
+            return err_response("ERR_INVALID_INPUT", str(fault_err.get("error") or "Invalid fault_hex."))
         try:
             kb_res = ista_kb.lookup_fault_in_kb(fault_hex, model_filter=model_filter, limit=limit)
         except Exception as exc:  # noqa: BLE001
@@ -154,24 +171,41 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
             prg_res = ista_net.call("ediabas_lookup_dtc", {"fault_hex": fault_hex, "sgbd_hint": sgbd_hint, "search_all": search_all_prgs, "limit": limit})
         except Exception as exc:  # noqa: BLE001
             prg_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": [], "count": 0}
+        dtc_avail = _is_ocm_dtc_available(ocm_store)
+        ocm_res: dict[str, Any] = {"ok": False, "hits": [], "count": 0}
+        if dtc_avail and ocm_store is not None:
+            try:
+                ocm_res = ocm_store.lookup_dtc(fault_hex, limit=limit)
+            except Exception as exc:  # noqa: BLE001
+                ocm_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": [], "count": 0}
         kb_ok = bool(kb_res.get("ok"))
         prg_ok = bool(prg_res.get("ok"))
-        ok = bool(kb_ok or prg_ok)
+        ocm_ok = bool(ocm_res.get("ok")) if dtc_avail else False
+        sources_ok = {"ista_kb": kb_ok, "ediabas_prg": prg_ok, "opencafdmap_dtc": ocm_ok}
+        active_source_ok = [kb_ok, prg_ok] + ([ocm_ok] if dtc_avail else [])
+        ok = any(active_source_ok)
+        fault_dec = kb_res.get("fault_decimal")
+        if fault_dec is None:
+            fault_dec = ocm_res.get("fault_decimal")
         out_fl: dict[str, Any] = {
             "ok": ok,
-            "partial": ok and (kb_ok != prg_ok),
-            "sources_ok": {"ista_kb": kb_ok, "ediabas_prg": prg_ok},
-            "fault_hex": kb_res.get("fault_hex") or fault_hex,
-            "fault_decimal": kb_res.get("fault_decimal"),
+            "partial": ok and not all(active_source_ok),
+            "sources_ok": sources_ok,
+            "fault_hex": kb_res.get("fault_hex") or ocm_res.get("fault_hex") or fault_hex,
+            "fault_decimal": fault_dec,
             "prg_factory_hits": prg_res.get("hits", []),
             "prg_hit_count": prg_res.get("count", 0),
             "ista_kb_hits": kb_res.get("results", []),
             "ista_kb_count": kb_res.get("count", 0),
+            "opencafdmap_dtc_hits": ocm_res.get("hits", []),
+            "opencafdmap_dtc_count": ocm_res.get("count", 0),
         }
         if not kb_res.get("ok") and kb_res.get("error"):
             out_fl["kb_error"] = kb_res.get("error")
         if not prg_res.get("ok") and (prg_res.get("error") or prg_res.get("error_text")):
             out_fl["prg_error"] = prg_res.get("error") or prg_res.get("error_text")
+        if dtc_avail and not ocm_res.get("ok") and ocm_res.get("error"):
+            out_fl["opencafdmap_dtc_error"] = ocm_res.get("error")
         return _bounded(out_fl, prefix="fault_lookup")
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
@@ -202,6 +236,7 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
             validated_codes.append((canonical_c, clean_c))
         from ..clients.ista_kb import _assess_model_validity as _assess_abl_model
 
+        dtc_avail = _is_ocm_dtc_available(ocm_store)
         plan = []
         any_source_ok = False
         any_source_failed = False
@@ -218,6 +253,12 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
                 abls = ista_net.call("abl_catalog", {"query": canonical_code, "limit": 50})
             except Exception as exc:  # noqa: BLE001
                 abls = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "matches": []}
+            ocm_dtc: dict[str, Any] = {"ok": False, "hits": []}
+            if dtc_avail and ocm_store is not None:
+                try:
+                    ocm_dtc = ocm_store.lookup_dtc(clean_code, limit=5)
+                except Exception as exc:  # noqa: BLE001
+                    ocm_dtc = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": []}
             # Filter ABL matches by exact alphanumeric token boundary matching canonical_code, clean_code, and stripped form (#531, #532, #739, #740)
             raw_abls = list(abls.get("matches") or []) if abls.get("ok") else []
             stripped_c = canonical_code.lstrip("0")
@@ -234,32 +275,50 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
                 filtered_abls.append(abl_s)
                 if len(filtered_abls) >= 5:
                     break
+            ocm_ok = bool(ocm_dtc.get("ok")) if dtc_avail else False
             src_status = {
                 "ista_kb": bool(docs.get("ok")),
                 "ediabas_prg": bool(prg.get("ok")),
                 "abl_catalog": bool(abls.get("ok")),
+                "opencafdmap_dtc": ocm_ok,
             }
-            if any(src_status.values()):
+            active_src_ok = [
+                src_status["ista_kb"],
+                src_status["ediabas_prg"],
+                src_status["abl_catalog"],
+            ] + ([ocm_ok] if dtc_avail else [])
+            if any(active_src_ok):
                 any_source_ok = True
-            if not all(src_status.values()):
+            if not all(active_src_ok):
                 any_source_failed = True
+            fault_dec_tp = docs.get("fault_decimal")
+            if fault_dec_tp is None:
+                fault_dec_tp = ocm_dtc.get("fault_decimal")
+            err_sources: list[tuple[str, dict[str, Any]]] = [
+                ("ista_kb", docs),
+                ("ediabas_prg", prg),
+                ("abl_catalog", abls),
+            ]
+            if dtc_avail:
+                err_sources.append(("opencafdmap_dtc", ocm_dtc))
             plan.append({
                 "fault_hex": canonical_code,
-                "fault_decimal": docs.get("fault_decimal"),
+                "fault_decimal": fault_dec_tp,
                 "sources_ok": src_status,
                 "source_errors": {
                     k: str(r.get("error") or r.get("error_text") or "failed")
-                    for k, r in (("ista_kb", docs), ("ediabas_prg", prg), ("abl_catalog", abls))
+                    for k, r in err_sources
                     if not r.get("ok")
                 },
                 "prg_factory_hits": prg.get("hits", []),
                 "ista_docs": docs.get("results", []),
+                "opencafdmap_dtc_hits": ocm_dtc.get("hits", []),
                 "matching_abls": filtered_abls,
             })
         if not any_source_ok:
             return err_response(
                 "ERR_TEST_PLAN_SOURCES_FAILED",
-                "All test plan sources (ISTA KB, EDIABAS PRG DTC lookup, ABL catalog) failed.",
+                "All test plan sources (ISTA KB, EDIABAS PRG DTC lookup, ABL catalog, OpenCAFDMap DTC index) failed.",
                 extra={"model_filter": eff_model, "test_plan": plan},
             )
         return _bounded(

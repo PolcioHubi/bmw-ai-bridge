@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any
 
+from .fa_options import _norm_opt_code
 from .versions import (
     _parse_int_pair,
     build_layout_hashes,
@@ -545,37 +546,70 @@ def enrich_fa_decode(
     sa_codes_hint: list[str] | None = None,
     typekey_hint: str = "",
     series_hint: str = "",
+    time_criteria_hint: str = "",
 ) -> dict[str, Any]:
-    """Adds offline OpenCAFDMap SA option titles, typekey decode, and series-compatibility info to FA payloads."""
+    """Adds offline OpenCAFDMap SA option titles, typekey decode, option-window validation, and FP enrichment to FA payloads."""
     if not store.available or not isinstance(res, dict):
         return res
     store._ensure_meta()
     sa_titles: dict[str, dict[str, str]] = {}
-    codes_to_check: list[str] = list(sa_codes_hint or [])
     raw_std_fa = res.get("standard_fa")
     std_fa_sub: dict[str, Any] = raw_std_fa if isinstance(raw_std_fa, dict) else {}
-    for src_obj in (res, std_fa_sub):
-        for k in ("sa_codes", "salapa", "added_sa", "removed_sa", "sa_added", "sa_removed"):
+    raw_edited_std_fa = res.get("edited_standard_fa")
+    edited_std_fa_sub: dict[str, Any] = raw_edited_std_fa if isinstance(raw_edited_std_fa, dict) else {}
+
+    def _extract_codes(src_obj: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
+        out: list[str] = []
+        for k in keys:
             v = src_obj.get(k)
             if isinstance(v, list):
                 for item in v:
                     if isinstance(item, str):
-                        codes_to_check.append(item)
+                        out.append(item)
                     elif isinstance(item, dict) and item.get("code"):
-                        codes_to_check.append(str(item["code"]))
+                        out.append(str(item["code"]))
+        return out
+
+    codes_to_check: list[str] = list(sa_codes_hint or [])
+    all_sa_keys = ("sa_codes", "salapa", "added_sa", "removed_sa", "sa_added", "sa_removed")
+    for src_obj in (edited_std_fa_sub, res, std_fa_sub):
+        codes_to_check.extend(_extract_codes(src_obj, all_sa_keys))
     for c in codes_to_check:
         info = store.lookup_sa(c)
         if info:
             sa_titles[info["code"]] = info
 
-    tk_str = typekey_hint or str(res.get("type_key") or res.get("typeKey") or std_fa_sub.get("type_key") or std_fa_sub.get("typeKey") or "")
+    tk_str = str(typekey_hint or "").strip()
+    if not tk_str:
+        for src_obj in (edited_std_fa_sub, res, std_fa_sub):
+            for tk_key in ("type_key", "typeKey"):
+                raw_tk = src_obj.get(tk_key)
+                if raw_tk is not None and str(raw_tk).strip():
+                    tk_str = str(raw_tk).strip()
+                    break
+            if tk_str:
+                break
     tk_info = store.lookup_typekey(tk_str) if tk_str else None
-    store._ensure_meta()
+
+    eff_time_criteria = str(time_criteria_hint or "").strip()
+    if not eff_time_criteria:
+        for src_obj in (edited_std_fa_sub, res, std_fa_sub):
+            for tc_key in ("time_criteria", "timeCriteria", "zeitkriterium"):
+                raw_tc = src_obj.get(tc_key)
+                if raw_tc is not None and str(raw_tc).strip():
+                    eff_time_criteria = str(raw_tc).strip()
+                    break
+            if eff_time_criteria:
+                break
+
     ser_candidates = [
-        series_hint,
+        str(series_hint or "").strip(),
         tk_info.get("main_series") if tk_info else "",
+        edited_std_fa_sub.get("main_series"),
+        edited_std_fa_sub.get("series"),
         res.get("main_series"),
         res.get("series"),
+        std_fa_sub.get("main_series"),
         std_fa_sub.get("series"),
     ]
     ser_str = ""
@@ -587,13 +621,29 @@ def enrich_fa_decode(
                 break
     if not ser_str:
         ser_str = next((str(c).strip().upper() for c in ser_candidates if str(c or "").strip()), "")
+
+    if sa_codes_hint is not None:
+        compat_codes = list(sa_codes_hint)
+    elif isinstance(edited_std_fa_sub.get("sa_codes"), list) or isinstance(
+        edited_std_fa_sub.get("salapa"), list
+    ):
+        compat_codes = _extract_codes(edited_std_fa_sub, ("sa_codes", "salapa"))
+    else:
+        compat_codes = []
+        active_sa_keys = ("sa_codes", "salapa", "added_sa", "sa_added")
+        for src_obj in (res, std_fa_sub):
+            compat_codes.extend(_extract_codes(src_obj, active_sa_keys))
+
     unrecognized_for_series: list[str] = []
-    compat_codes = list(sa_codes_hint) if sa_codes_hint else list(codes_to_check)
+    seen_unrec: set[str] = set()
     if ser_str and compat_codes:
         for c in compat_codes:
             ok_ser = store.check_code_for_series(ser_str, c, kind="SA")
             if ok_ser is False:
-                unrecognized_for_series.append(c)
+                dedup_key = _norm_opt_code(c) or c.strip().upper()
+                if dedup_key not in seen_unrec:
+                    seen_unrec.add(dedup_key)
+                    unrecognized_for_series.append(c)
 
     offline_meta: dict[str, Any] = {}
     if sa_titles:
@@ -605,8 +655,16 @@ def enrich_fa_decode(
             f"SA '{c}' is not listed for series '{ser_str}' in OpenCAFDMap offline FA tables (verify with PSdZ FP)."
             for c in unrecognized_for_series
         ]
+    if tk_info and compat_codes:
+        opt_val = store.validate_fa_options(tk_info, compat_codes, time_criteria=eff_time_criteria)
+        if opt_val is not None:
+            offline_meta["option_window_validation"] = opt_val
+            if opt_val.get("warnings"):
+                offline_meta["typekey_option_warnings"] = opt_val["warnings"]
     if offline_meta:
         res["opencafdmap_fa"] = offline_meta
+    if store._fp_decoder.available:
+        store.enrich_fp_payload(res)
     return res
 
 

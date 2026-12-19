@@ -4,12 +4,23 @@ from ..file_io import (
     atomic_write_text,
     cross_process_file_lock as _cross_process_file_lock,
 )
+from .dtc_index import (
+    OfflineDtcIndex,
+    normalize_dtc_code,
+    normalize_ecu_addr,
+)
 from .enrichment import (
     enrich_caf_payload,
     enrich_diff_result,
     enrich_fa_decode,
     resolve_symbolic_patches,
 )
+from .fa_options import (
+    FaOptionRule,
+    FaOptionsValidator,
+    parse_zeitkriterium_yyyymm,
+)
+from .fp_decoder import FpCriteriaDecoder
 from .models import (
     _EXACT_TRIPLET_RE,
     _GENERIC_WERT_RE,
@@ -49,7 +60,11 @@ from .versions import (
 )
 
 __all__ = [
+    "FaOptionRule",
+    "FaOptionsValidator",
+    "FpCriteriaDecoder",
     "NameHit",
+    "OfflineDtcIndex",
     "OpenCafdMapStore",
     "_CafdTable",
     "_EXACT_TRIPLET_RE",
@@ -82,8 +97,11 @@ __all__ = [
     "norm_mask_bin",
     "norm_value_hex",
     "normalize_did",
+    "normalize_dtc_code",
+    "normalize_ecu_addr",
     "normalize_hex_bytes",
     "parse_strict_int",
+    "parse_zeitkriterium_yyyymm",
     "resolve_symbolic_patches",
     "validate_versions_spec",
     "version_matches_spec",
