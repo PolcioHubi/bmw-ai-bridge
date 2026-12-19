@@ -13,8 +13,8 @@ using Microsoft.Win32.SafeHandles;
 namespace BmwIstaBridge
 {
     /// <summary>
-    /// NDJSON stdio worker bridging Python MCP server to native ISTA+ 4.62.11 .NET 4.8.1
-    /// assemblies (SQLiteDBs, IstaOperation, TestAutomation, 23,437 Testmodules) and genuine EDIABAS api64.dll.
+    /// NDJSON stdio worker bridging Python MCP server to native ISTA+ 4.39+ .NET 4.8
+    /// assemblies (SQLiteDBs, IstaOperation, TestAutomation, Testmodules) and native EDIABAS api64.dll / api32.dll.
     /// </summary>
     internal static class Program
     {
@@ -265,12 +265,12 @@ namespace BmwIstaBridge
             };
 
             var path = Environment.GetEnvironmentVariable("PATH") ?? "";
-            var x64Dir = Path.Combine(_istaBinDir, "x64");
+            var nativeArchDir = Path.Combine(_istaBinDir, IntPtr.Size == 4 ? "x86" : "x64");
             var pathAdditions = new List<string>();
             if (!PathContainsDir(path, _istaBinDir))
                 pathAdditions.Add(_istaBinDir);
-            if (!PathContainsDir(path, x64Dir))
-                pathAdditions.Add(x64Dir);
+            if (!PathContainsDir(path, nativeArchDir))
+                pathAdditions.Add(nativeArchDir);
             if (pathAdditions.Count > 0)
                 Environment.SetEnvironmentVariable("PATH", string.Join(";", pathAdditions) + ";" + path);
 
@@ -288,6 +288,7 @@ namespace BmwIstaBridge
                     ["language"] = _language,
                     ["ediabas_bin"] = _ediabasBinDir,
                     ["ecu_dir"] = _ecuDir,
+                    ["arch"] = IntPtr.Size == 4 ? "x86" : "x64",
                     ["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id
                 }))
                 {

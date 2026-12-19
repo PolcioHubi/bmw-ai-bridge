@@ -56,7 +56,7 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         model_filter: str = "",
         limit: int = 20,
     ) -> str:
-        """BM25-ranked FTS5 search across 47.6 GB ISTA+ 4.62.11 ENGB + OTHER databases (REP, SSP, PIB, EBO, CON, AZD, TD, FUB, FEB, SPE, SIT, SBS, TOOL, HINT, INTRO)."""
+        """BM25-ranked FTS5 search across ISTA+ 4.39+ ENGB + OTHER SQLiteDBs (REP, SSP, PIB, EBO, CON, AZD, TD, FUB, FEB, SPE, SIT, SBS, TOOL, HINT, INTRO)."""
         return _bounded(ista_kb.search_documents(query, info_type=info_type, model_filter=model_filter, limit=limit), prefix="ista_search")
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
@@ -159,7 +159,7 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         search_all_prgs: bool = False,
         limit: int = 15,
     ) -> str:
-        """Look up a BMW hex DTC (e.g. 8041B6, 140010) in ISTA+ XML KB (`<FKB>` prioritized, hex + decimal), factory `.prg` SGBD fault tables (optional full 1,433-PRG scan), AND OpenCAFDMap offline DTC index."""
+        """Look up a BMW hex DTC (e.g. 8041B6, 140010) in ISTA+ XML KB (`<FKB>` prioritized, hex + decimal), factory `.prg` SGBD fault tables (optional full PRG scan), AND OpenCAFDMap offline DTC index."""
         fault_err, _, _, _ = parse_fault_hex_query(fault_hex)
         if fault_err is not None:
             return err_response("ERR_INVALID_INPUT", str(fault_err.get("error") or "Invalid fault_hex."))
@@ -334,7 +334,7 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def ista_service_functions_list(query: str = "", limit: int = 50) -> str:
-        """Search all 23,437 official BMW ISTA+ 4.62.11 ABL Testmodule DLLs (cached sub-ms) AND list all universal + F48/UKL2 EDIABAS service procedures."""
+        """Search all installed official BMW ISTA+ 4.39+ ABL Testmodule DLLs (cached sub-ms) AND list all universal + F48/UKL2 EDIABAS service procedures."""
         q_clean = (query or "").strip()
         cap = max(1, min(int(limit), 200))
         abls = ista_net.call("abl_catalog", {"query": q_clean, "limit": cap})
@@ -377,7 +377,7 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         exclude_ecus_hex: list[str] | None = None,
         include_xml: bool = False,
     ) -> str:
-        """Calculate a programming measures plan (SVT_soll + structured TAL summary + DME 0x12 alert) using shared ISTA/E-Sys PSdZ 4.62 data_swi, saving XMLs to exports_dir."""
+        """Calculate a programming measures plan (SVT_soll + structured TAL summary + DME 0x12 alert) using shared ISTA/E-Sys PSdZ data_swi, saving XMLs to exports_dir."""
         # Cross-validate FA.xml vs SVT_ist.xml VINs (fail-closed on cross-vehicle mismatch!)
         if not Path(fa_xml_path).is_file():
             return err_response("ERR_FILE_NOT_FOUND", f"fa_xml_path not found: {fa_xml_path}")

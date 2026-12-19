@@ -10,7 +10,7 @@ using System.Threading;
 namespace BmwIstaBridge
 {
     /// <summary>
-    /// Clean read-only ISTA+ 4.62.11 SQLiteDBs health &amp; query bridge with strict `using` disposal,
+    /// Clean read-only ISTA+ 4.39+ SQLiteDBs health &amp; query bridge with strict `using` disposal,
     /// active sqlite3_interrupt query timeout enforcement, and zero-allocation BLOB inspection.
     /// </summary>
     public sealed class ConWoyDbBridge : IDisposable
@@ -304,9 +304,37 @@ namespace BmwIstaBridge
             return null;
         }
 
+        private static bool IsSqliteBitnessMismatch(Exception ex)
+        {
+            for (var cur = ex; cur != null; cur = cur.InnerException)
+            {
+                if (cur is BadImageFormatException) return true;
+                if ((cur.Message ?? "").IndexOf("0x8007000B", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
+        }
+
+        private static string FormatSqliteBitnessDiagnostic(Exception ex)
+        {
+            string workerArch = IntPtr.Size == 4 ? "x86 (32-bit)" : "x64 (64-bit)";
+            string recommendedArch = IntPtr.Size == 4 ? "x64" : "x86";
+            string recommendedExe = IntPtr.Size == 4
+                ? @"workers\ista-dotnet\bin\Release\net48\BmwIstaBridge.exe"
+                : @"workers\ista-dotnet\bin\Release\x86\BmwIstaBridge.exe";
+            string baseMsg = ex?.GetBaseException()?.Message ?? ex?.Message ?? "BadImageFormatException";
+            return $"SQLite.Interop.dll bitness mismatch (BadImageFormatException 0x8007000B): current worker is {workerArch}, " +
+                   $"but the ISTA installation ships an incompatible native SQLite.Interop.dll (e.g. ISTA+ 4.39.20 Standalone ships 32-bit x86 SQLite.Interop.dll only). " +
+                   $"Use the {recommendedArch} worker build ('{recommendedExe}'). Original error: {baseMsg}";
+        }
+
         public Dictionary<string, object> HealthAndSchema()
         {
             var dbs = new Dictionary<string, object>();
+            int queryableOkCount = 0;
+            bool sqliteRuntimeFailed = false;
+            bool bitnessMismatch = false;
+            string firstRuntimeError = "";
+
             foreach (var entry in new[]
             {
                 new { Name = $"XmlValuePrimitive_{_language}", File = $"xmlvalueprimitive_{_language}.sqlite" },
@@ -327,6 +355,7 @@ namespace BmwIstaBridge
                         {
                             while (rdr.Read()) tables.Add(rdr.GetString(0));
                         }
+                        queryableOkCount++;
                         dbs[entry.Name] = new Dictionary<string, object>
                         {
                             ["ok"] = true,
@@ -335,9 +364,29 @@ namespace BmwIstaBridge
                         };
                     }
                 }
+                catch (FileNotFoundException ex)
+                {
+                    dbs[entry.Name] = new Dictionary<string, object>
+                    {
+                        ["ok"] = false,
+                        ["missing"] = true,
+                        ["error"] = ex.Message
+                    };
+                }
                 catch (Exception ex)
                 {
-                    dbs[entry.Name] = new Dictionary<string, object> { ["ok"] = false, ["error"] = ex.Message };
+                    sqliteRuntimeFailed = true;
+                    bool isBitness = IsSqliteBitnessMismatch(ex);
+                    if (isBitness) bitnessMismatch = true;
+                    string errMsg = isBitness ? FormatSqliteBitnessDiagnostic(ex) : ex.Message;
+                    if (string.IsNullOrEmpty(firstRuntimeError)) firstRuntimeError = errMsg;
+                    var entryDict = new Dictionary<string, object>
+                    {
+                        ["ok"] = false,
+                        ["error"] = errMsg
+                    };
+                    if (isBitness) entryDict["bitness_mismatch"] = true;
+                    dbs[entry.Name] = entryDict;
                 }
             }
 
@@ -358,18 +407,27 @@ namespace BmwIstaBridge
                 if (kv.Value is Dictionary<string, object> d && d.ContainsKey("ok") && d["ok"] is bool b && b)
                     okCount++;
             }
-            bool anyDbOk = okCount > 0;
+            // NEVER report ok=true when SQLite queries/opens fail (e.g. BadImageFormatException 0x8007000B)
+            // or when zero queryable SQLite DBs can be opened, even if DiagDocDb/ConWoyDb exist on disk!
+            bool healthOk = queryableOkCount > 0 && !sqliteRuntimeFailed && !bitnessMismatch;
             var res = new Dictionary<string, object>
             {
-                ["ok"] = anyDbOk,
+                ["ok"] = healthOk,
                 ["available_count"] = okCount,
+                ["queryable_ok_count"] = queryableOkCount,
                 ["total_count"] = dbs.Count,
+                ["worker_arch"] = IntPtr.Size == 4 ? "x86" : "x64",
+                ["bitness_mismatch"] = bitnessMismatch,
                 ["sqlite_dir"] = _sqliteDir,
                 ["language"] = _language,
                 ["databases"] = dbs
             };
-            if (!anyDbOk)
-                res["error"] = $"No ISTA SQLite databases are available in '{_sqliteDir}'.";
+            if (!healthOk)
+            {
+                res["error"] = !string.IsNullOrEmpty(firstRuntimeError)
+                    ? firstRuntimeError
+                    : $"No queryable ISTA SQLite databases are available in '{_sqliteDir}'.";
+            }
             return res;
         }
 
@@ -619,6 +677,17 @@ namespace BmwIstaBridge
                     ["ok"] = false,
                     ["database"] = dbKey,
                     ["error"] = $"Failed to open SQLite database '{dbKey}': {ex.Message}"
+                };
+            }
+            catch (Exception ex) when (IsSqliteBitnessMismatch(ex))
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["database"] = dbKey,
+                    ["bitness_mismatch"] = true,
+                    ["worker_arch"] = IntPtr.Size == 4 ? "x86" : "x64",
+                    ["error"] = FormatSqliteBitnessDiagnostic(ex)
                 };
             }
 

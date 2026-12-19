@@ -61,6 +61,23 @@ class EsysPropertiesMixin:
 
     cfg: BridgeConfig
 
+    def supports_batch_property(self, prop_name: str) -> bool:
+        """Overridden by EsysClient to inspect `BatchProperties` inside `esysCore.jar` (fail-open True)."""
+        return True
+
+    def installed_esys_version(self) -> str:
+        """Overridden by EsysClient to report `Implementation-Version` from `esysCore.jar`."""
+        return ""
+
+    def _require_supported_property(self, prop_name: str, *, min_version_hint: str) -> None:
+        if not self.supports_batch_property(prop_name):
+            ver = self.installed_esys_version()
+            ver_label = f"E-Sys {ver}" if ver else f"installed E-Sys at {self.cfg.paths.esys_home}"
+            raise ValueError(
+                f"Batch property '{prop_name}' is not supported by {ver_label} "
+                f"(absent from esysCore.jar BatchProperties; requires {min_version_hint})."
+            )
+
     def connection_properties_lines(
         self,
         *,
@@ -175,6 +192,7 @@ class EsysPropertiesMixin:
         if secure_diagnostics:
             lines.append("CONNECTION_WITH_AUTHENTICATION = on")
         if smart_vehicle_finder is not None:
+            self._require_supported_property("SMART_VEHICLE_FINDER", min_version_hint="E-Sys 26.10+")
             lines.append(f"SMART_VEHICLE_FINDER = {'on' if smart_vehicle_finder else 'off'}")
         return lines
 
@@ -262,6 +280,10 @@ class EsysPropertiesMixin:
             raise ValueError("TAL_TYPE='idrRestore' requires non-empty idr_backup_path")
         if not str(svt_ist_path or "").strip() or not str(svt_soll_path or "").strip() or not str(generated_tal_path or "").strip():
             raise ValueError("write_tal_calculation_config requires non-empty svt_ist_path, svt_soll_path, and generated_tal_path")
+        if enforce_uds_flash:
+            self._require_supported_property("ENFORCE_UDS_FLASH", min_version_hint="E-Sys 25.10+")
+        if separate_reset_from_coding:
+            self._require_supported_property("SEPARATE_RESET_FROM_CODING", min_version_hint="E-Sys 25.10+")
         lines += [
             f"SVT_IST = {_prop_path(svt_ist_path)}",
             f"SVT_SOLL = {_prop_path(svt_soll_path)}",
@@ -275,6 +297,7 @@ class EsysPropertiesMixin:
         if idr_backup_path:
             lines.append(f"IDR_BACKUP_PATH = {_prop_path(idr_backup_path)}")
         if apply_approved_bip_ref:
+            self._require_supported_property("APPLY_APPROVED_BIP_REF", min_version_hint="E-Sys 26.10+")
             lines.append("APPLY_APPROVED_BIP_REF = on")
         return self._write_properties_file(lines, prefix="esys_talcalc", out_path=out_path)
 
@@ -480,6 +503,8 @@ class EsysPropertiesMixin:
         if idr_backup_path:
             lines.append(f"IDR_BACKUP_PATH = {_prop_path(idr_backup_path)}")
 
+        if separate_reset_from_coding:
+            self._require_supported_property("SEPARATE_RESET_FROM_CODING", min_version_hint="E-Sys 25.10+")
         lines += [
             f"CODING_TYPE = {ct_clean}",
             f"USE_LOCAL_NCD = {'on' if use_local_ncd else 'off'}",
@@ -489,8 +514,10 @@ class EsysPropertiesMixin:
             "EVENT = all",
         ]
         if filter_preprocessing_only:
+            self._require_supported_property("FILTER_PREPROCESSING_ONLY", min_version_hint="E-Sys 26.10+")
             lines.append("FILTER_PREPROCESSING_ONLY = on")
         if enable_expected_sgbmid_check_smac is not None:
+            self._require_supported_property("ENABLE_EXPECTED_SGBMID_CHECK_SMAC", min_version_hint="E-Sys 26.10+")
             lines.append(
                 f"ENABLE_EXPECTED_SGBMID_CHECK_SMAC = {'on' if enable_expected_sgbmid_check_smac else 'off'}"
             )

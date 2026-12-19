@@ -41,7 +41,7 @@ namespace BmwIstaBridge
             "ServiceHostGlobalAction", "PsdzGlobalAction", "ConfigurationChangeAction",
             "VehicleIdentificationAction", "VehicleIdentificationAndTestAction", "VehicleIdentificationByVinAction",
             "CalculateTestPlanAction", "CalculateMeasurePlanAction",
-            "GenerateReportAction", "FinalizeTestAction", "CompareAction", "ZipResultAction", "WaitAction"
+            "GenerateReportAction", "GenerateVehicleReportAction", "FinalizeTestAction", "CompareAction", "ZipResultAction", "WaitAction"
         };
 
         private static readonly HashSet<string> BenignMetadataKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)

@@ -345,6 +345,32 @@ function Get-EsysInstallRank([string]$DirPath) {
     }
 }
 
+function Get-PeArch([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        if ($fs.Length -lt 64) { return "" }
+        $dos = New-Object byte[] 64
+        $readDos = $fs.Read($dos, 0, 64)
+        if ($readDos -lt 64 -or $dos[0] -ne 0x4D -or $dos[1] -ne 0x5A) { return "" }
+        $peOff = [System.BitConverter]::ToInt32($dos, 60)
+        if ($peOff -lt 64 -or ($peOff + 6) -gt $fs.Length) { return "" }
+        [void]$fs.Seek($peOff, [System.IO.SeekOrigin]::Begin)
+        $hdr = New-Object byte[] 6
+        $readHdr = $fs.Read($hdr, 0, 6)
+        if ($readHdr -lt 6 -or $hdr[0] -ne 0x50 -or $hdr[1] -ne 0x45 -or $hdr[2] -ne 0x00 -or $hdr[3] -ne 0x00) { return "" }
+        $machine = [System.BitConverter]::ToUInt16($hdr, 4)
+        if ($machine -eq 0x8664) { return "x64" }
+        if ($machine -eq 0x014C) { return "x86" }
+    } catch {
+        return ""
+    } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+    return ""
+}
+
 function Find-FirstExisting([string[]]$Candidates) {
     foreach ($c in $Candidates) {
         if ($c -and (Test-Path -LiteralPath $c)) {
@@ -401,13 +427,29 @@ if (-not $PsdzHome) {
 }
 
 if (-not $IstaHome) {
+    $regIstaHome = ""
+    foreach ($regPath in @(
+        "HKLM:\SOFTWARE\BMWGroup\ISPI\ISTA",
+        "HKLM:\SOFTWARE\WOW6432Node\BMWGroup\ISPI\ISTA"
+    )) {
+        try {
+            $val = (Get-ItemProperty -LiteralPath $regPath -Name "InstallLocation" -ErrorAction SilentlyContinue).InstallLocation
+            if ($val -and (Test-Path -LiteralPath $val -PathType Container)) {
+                $regIstaHome = $val
+                break
+            }
+        } catch { }
+    }
     $istaCandidates = @(
         "C:\EC-APPS\ISTA",
         "D:\BMW\ISPI\TRIC\ISTA",
         "C:\BMW\ISPI\TRIC\ISTA",
         "C:\Program Files\BMW\ISPI\TRIC\ISTA",
+        "C:\EC-APPS\Rheingold",
         "C:\Rheingold",
-        "D:\ISTA"
+        "D:\Rheingold",
+        "D:\ISTA",
+        $regIstaHome
     )
     $IstaHome = Prompt-Path "ISTA+ install directory" (Find-FirstExisting $istaCandidates) "C:\EC-APPS\ISTA"
 }
@@ -552,8 +594,15 @@ if (-not $SkipVenv) {
     Write-Ok "Using existing Python ($PythonExe)"
 }
 
-# 3. Build C# (.NET 4.8 x64) and Java (PSdZ) workers
+# 3. Build C# (.NET 4.8 x64/x86) and Java (PSdZ) workers
 $buildErrors = @()
+$buildIstaGui = if ($BuildIstaHome) { Join-Path $BuildIstaHome "TesterGUI\bin\Release\ISTAGUI.exe" } else { "" }
+$buildIstaArch = Get-PeArch $buildIstaGui
+$buildWorkerArch = if ($buildIstaArch -eq "x86") { "x86" } else { "x64" }
+$cfgIstaGui = if ($IstaHome) { Join-Path $IstaHome "TesterGUI\bin\Release\ISTAGUI.exe" } else { "" }
+$cfgIstaArch = Get-PeArch $cfgIstaGui
+$cfgWorkerArch = if ($cfgIstaArch -eq "x86") { "x86" } else { "x64" }
+
 $javac = Find-Jdk11PlusJavac -PreferredJavaHome $BuildJavaHome -MinMajor $buildMinJavaMajor
 if (-not $JavaHomeExplicit -and (-not (Test-Java11Plus (Join-Path $JavaHome "bin\java.exe") -MinMajor $minJavaMajor))) {
     $javacForHome = if ($javac -and (Test-Javac11Plus $javac -MinMajor $minJavaMajor)) { $javac } else { Find-Jdk11PlusJavac -PreferredJavaHome $JavaHome -MinMajor $minJavaMajor }
@@ -564,7 +613,7 @@ if (-not $JavaHomeExplicit -and (-not (Test-Java11Plus (Join-Path $JavaHome "bin
     }
 }
 if (-not $SkipBuild) {
-    Write-Step "3/5 Building native C# (.NET 4.8 x64) and Java (PSdZ, JDK $buildMinJavaMajor+) workers..."
+    Write-Step "3/5 Building native C# (.NET 4.8 $buildWorkerArch) and Java (PSdZ, JDK $buildMinJavaMajor+) workers..."
 
     $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source
     $hasDotnetSdk = $false
@@ -585,7 +634,12 @@ if (-not $SkipBuild) {
     } else {
         $csproj = Join-Path $RepoRoot "workers\ista-dotnet\BmwIstaBridge.csproj"
         $escapedIstaBinDir = $istaBinDir -replace ';', '%3B'
-        $dotnetArgs = @("build", $csproj, "-c", "Release", "-p:Platform=x64", "-p:IstaBinDir=$escapedIstaBinDir")
+        if ($buildWorkerArch -eq "x86") {
+            Write-Ok "Detected 32-bit x86 ISTAGUI.exe — building x86 C# worker (bin\Release\x86\BmwIstaBridge.exe)"
+            $dotnetArgs = @("build", $csproj, "-c", "Release", "-p:PlatformTarget=x86", "-p:OutputPath=bin\Release\x86\", "-p:IstaBinDir=$escapedIstaBinDir")
+        } else {
+            $dotnetArgs = @("build", $csproj, "-c", "Release", "-p:PlatformTarget=x64", "-p:IstaBinDir=$escapedIstaBinDir")
+        }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
@@ -596,7 +650,7 @@ if (-not $SkipBuild) {
             Write-Warn "C# worker build failed (exit $dotnetRc) — ensure .NET Framework 4.8 Developer Pack is installed. Continuing setup for Java worker & config..."
             $buildErrors += "C# worker build failed (exit $dotnetRc)"
         } else {
-            Write-Ok "Built BmwIstaBridge.exe (.NET 4.8 x64)"
+            Write-Ok "Built BmwIstaBridge.exe (.NET 4.8 $buildWorkerArch)"
         }
     }
 
@@ -712,7 +766,20 @@ if (-not $SkipBuild) {
 Write-Step "4/5 Generating config/bridge.toml..."
 $cfgPath = Join-Path $RepoRoot "config\bridge.toml"
 $dataDir = Join-Path $RepoRoot "data"
-$dotnetExe = Join-Path $RepoRoot "workers\ista-dotnet\bin\x64\Release\net48\BmwIstaBridge.exe"
+if ($cfgWorkerArch -eq "x86") {
+    $dotnetExe = Find-FirstExisting @(
+        (Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\x86\BmwIstaBridge.exe"),
+        (Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\x86\net48\BmwIstaBridge.exe")
+    )
+    if (-not $dotnetExe) { $dotnetExe = Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\x86\BmwIstaBridge.exe" }
+} else {
+    $dotnetExe = Find-FirstExisting @(
+        (Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\net48\BmwIstaBridge.exe"),
+        (Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\BmwIstaBridge.exe"),
+        (Join-Path $RepoRoot "workers\ista-dotnet\bin\x64\Release\net48\BmwIstaBridge.exe")
+    )
+    if (-not $dotnetExe) { $dotnetExe = Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\net48\BmwIstaBridge.exe" }
+}
 $javaClasses = Join-Path $RepoRoot "workers\esys-java\build"
 
 if ((Test-Path -LiteralPath $cfgPath) -and (-not $ForceConfig)) {

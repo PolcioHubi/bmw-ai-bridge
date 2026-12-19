@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from ...config import BridgeConfig
+from ...doctor import _read_pe_arch
 from .._worker_ipc import (
     BusGuardMixin,
     close_proc_streams,
@@ -69,18 +70,54 @@ class IstaDotNetClient(BusGuardMixin):
     def ediabas_lib_dir(self) -> Path:
         return self.cfg.paths.ista_home / "EdiabasLib"
 
+    def _is_x86_worker_or_ista(self) -> bool:
+        worker_arch = _read_pe_arch(self.cfg.workers.ista_dotnet_exe)
+        if worker_arch == "x86":
+            return True
+        if worker_arch == "x64":
+            return False
+        return _read_pe_arch(self.cfg.paths.ista_release_bin / "ISTAGUI.exe") == "x86"
+
     def _has_ediabas_lib_64(self) -> bool:
         lib_dir = self.ediabas_lib_dir
         return lib_dir.is_dir() and ((lib_dir / "api64.dll").exists() or (lib_dir / "Api64.dll").exists())
+
+    def _has_ediabas_lib_32(self) -> bool:
+        lib_dir = self.ediabas_lib_dir
+        return lib_dir.is_dir() and ((lib_dir / "api32.dll").exists() or (lib_dir / "Api32.dll").exists())
+
+    def _has_ediabas_lib(self) -> bool:
+        return self._has_ediabas_lib_32() if self._is_x86_worker_or_ista() else self._has_ediabas_lib_64()
+
+    def _has_native_obd32(self) -> bool:
+        if not self._is_x86_worker_or_ista():
+            return False
+        bin_dir = self.cfg.paths.ediabas_bin
+        return bin_dir.is_dir() and ((bin_dir / "OBD32.dll").is_file() or (bin_dir / "obd32.dll").is_file())
 
     def dcan_info(self, *, probe_open: bool = False) -> dict[str, Any]:
         lib_dir = self.ediabas_lib_dir
         ports = list_com_ports(probe_open=probe_open)
         kdcan = [p for p in ports if p.get("likely_kdcan")]
         warnings = [w for p in kdcan for w in (p.get("warnings") or [])]
+        ediabas_lib_avail = self._has_ediabas_lib()
+        native_obd32_avail = self._has_native_obd32()
+        dcan_backend = (
+            "ediabaslib"
+            if ediabas_lib_avail
+            else ("native_obd32" if native_obd32_avail else "none")
+        )
+        obd_ini_exists = (
+            (self.cfg.paths.ediabas_bin / "OBD.INI").is_file()
+            or (self.cfg.paths.ediabas_bin / "obd.ini").is_file()
+        )
         return {
             "ediabas_lib_dir": str(lib_dir),
-            "ediabas_lib_available": self._has_ediabas_lib_64(),
+            "ediabas_lib_available": ediabas_lib_avail,
+            "native_obd32_available": native_obd32_avail,
+            "dcan_available": ediabas_lib_avail or native_obd32_avail,
+            "dcan_backend": dcan_backend,
+            "obd_ini_exists": obd_ini_exists,
             "com_ports": ports,
             "kdcan_candidates": kdcan,
             "recommended_com_port": kdcan[0]["port"] if len(kdcan) == 1 else "",
@@ -93,10 +130,16 @@ class IstaDotNetClient(BusGuardMixin):
         iface = str((params or {}).get("interface") or "").strip().upper()
         if not iface:
             # Preserve active D-CAN routing when interface is omitted on subsequent ediabas_job/ediabas_end calls
-            return self._last_ediabas_dcan and self._has_ediabas_lib_64()
+            return self._last_ediabas_dcan and self._has_ediabas_lib()
         if iface not in _DCAN_INTERFACES:
             return False
-        return self._has_ediabas_lib_64()
+        # Prefer isolated EdiabasLib worker when available (required on x64 ISTA 4.5x+/4.62);
+        # on 32-bit x86 ISTA 4.39.20 with native Ediabas\BIN\OBD32.dll, route to the primary x86 worker directly.
+        if self._has_ediabas_lib():
+            return True
+        if self._has_native_obd32():
+            return False
+        return False
 
     @staticmethod
     def _stdout_pump(
@@ -262,7 +305,8 @@ class IstaDotNetClient(BusGuardMixin):
         log_path = self.cfg.paths.audit_dir / ("ista_dotnet_dcan_worker.log" if dcan else "ista_dotnet_worker.log")
         _rotate_log_if_large(log_path)
         stderr_file = log_path.open("a", encoding="utf-8", errors="replace")
-        ediabas_bin_dir = self.ediabas_lib_dir if dcan else self.cfg.paths.ediabas_bin
+        use_ediabas_lib = dcan and self._has_ediabas_lib()
+        ediabas_bin_dir = self.ediabas_lib_dir if use_ediabas_lib else self.cfg.paths.ediabas_bin
         if dcan:
             self._dcan_stderr_log_path = log_path
             self._dcan_stderr_file = stderr_file
@@ -287,7 +331,7 @@ class IstaDotNetClient(BusGuardMixin):
             "--exports-dir",
             str(self.cfg.paths.exports_dir),
         ]
-        if dcan:
+        if use_ediabas_lib:
             cmd.append("--dcan-worker")
         # Per-process cryptographic token passed via environment (never CLI args) for C# WorkerSafetyGuard
         tok = secrets.token_hex(32)
@@ -778,7 +822,16 @@ class IstaDotNetClient(BusGuardMixin):
                             if explicit_iface and (msg.get("ok") is True or msg.get("api_ok") is True):
                                 self._last_ediabas_dcan = dcan
                             if dcan:
-                                msg.setdefault("ediabas_worker", "dcan_ediabaslib")
+                                msg.setdefault(
+                                    "ediabas_worker",
+                                    "dcan_ediabaslib" if self._has_ediabas_lib() else "dcan_native_obd32",
+                                )
+                            elif (
+                                explicit_iface
+                                and str((params or {}).get("interface") or "").strip().upper() in _DCAN_INTERFACES
+                                and self._has_native_obd32()
+                            ):
+                                msg.setdefault("ediabas_worker", "native_obd32")
                             # If C# worker left a live mutating child (e.g. TestAutomation.exe) or APIBUSY native handle,
                             # detach WITHOUT taskkill /T /F and close stdin so Program.cs reaches WaitForDetachedBusyHandle
                             # and releases COM ports cleanly once the ECU transaction finishes (ISTA-1).

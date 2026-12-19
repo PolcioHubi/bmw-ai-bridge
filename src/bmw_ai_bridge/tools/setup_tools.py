@@ -57,7 +57,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def bridge_doctor(compact: bool = False) -> str:
-        """Run full environment diagnostics for E-Sys 25.10, PSdZData 4.62.12, ISTA+ 4.62.11, EDIABAS, compiled workers, external BMW processes, and bus state. Pass `compact=True` for a low-token startup summary."""
+        """Run full environment diagnostics for E-Sys (23.10–26.10+), PSdZData, ISTA+ 4.39+, EDIABAS, compiled workers, external BMW processes, and bus state. Pass `compact=True` for a low-token startup summary."""
         report = run_doctor(cfg)
         bus = arbiter.status(check_external=True)
         kb_h = ista_kb.health()

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from pathlib import Path
@@ -124,6 +126,170 @@ def _is_valid_pe_exe(path: Path) -> bool:
             return f.read(4) == b"PE\x00\x00"
     except OSError:
         return False
+
+
+def _read_pe_arch(path: Path) -> str | None:
+    """Pure-Python PE COFF machine reader returning 'x64' (0x8664), 'x86' (0x014C), or None."""
+    if not path.is_file():
+        return None
+    try:
+        sz = path.stat().st_size
+        if sz < 64:
+            return None
+        with path.open("rb") as f:
+            dos = f.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return None
+            pe_off = int.from_bytes(dos[60:64], "little")
+            if pe_off < 64 or pe_off + 6 > sz:
+                return None
+            f.seek(pe_off)
+            hdr = f.read(6)
+            if len(hdr) < 6 or hdr[:4] != b"PE\x00\x00":
+                return None
+            machine = int.from_bytes(hdr[4:6], "little")
+            if machine == 0x8664:
+                return "x64"
+            if machine == 0x014C:
+                return "x86"
+            return None
+    except OSError:
+        return None
+
+
+class _VS_FIXEDFILEINFO(ctypes.Structure):
+    _fields_ = [
+        ("dwSignature", ctypes.c_uint32),
+        ("dwStrucVersion", ctypes.c_uint32),
+        ("dwFileVersionMS", ctypes.c_uint32),
+        ("dwFileVersionLS", ctypes.c_uint32),
+        ("dwProductVersionMS", ctypes.c_uint32),
+        ("dwProductVersionLS", ctypes.c_uint32),
+        ("dwFileFlagsMask", ctypes.c_uint32),
+        ("dwFileFlags", ctypes.c_uint32),
+        ("dwFileOS", ctypes.c_uint32),
+        ("dwFileType", ctypes.c_uint32),
+        ("dwFileSubtype", ctypes.c_uint32),
+        ("dwFileDateMS", ctypes.c_uint32),
+        ("dwFileDateLS", ctypes.c_uint32),
+    ]
+
+
+def _read_pe_file_version(path: Path) -> str | None:
+    """Reads Windows PE VS_FIXEDFILEINFO FileVersion ('M.m.b.r') via version.dll; returns None off-Windows."""
+    if os.name != "nt" or not path.is_file():
+        return None
+    windll_cls = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        return None
+    try:
+        ver_dll = windll_cls("version")
+        ver_dll.GetFileVersionInfoSizeW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32)]
+        ver_dll.GetFileVersionInfoSizeW.restype = ctypes.c_uint32
+        ver_dll.GetFileVersionInfoW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        ver_dll.GetFileVersionInfoW.restype = ctypes.c_int
+        ver_dll.VerQueryValueW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        ver_dll.VerQueryValueW.restype = ctypes.c_int
+
+        handle = ctypes.c_uint32(0)
+        size = int(ver_dll.GetFileVersionInfoSizeW(str(path), ctypes.byref(handle)))
+        if size <= 0:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        if not ver_dll.GetFileVersionInfoW(str(path), 0, size, buf):
+            return None
+        ptr = ctypes.c_void_p()
+        length = ctypes.c_uint32(0)
+        if not ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+            return None
+        if not ptr.value or length.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
+            return None
+        ffi = _VS_FIXEDFILEINFO.from_address(int(ptr.value))
+        if ffi.dwSignature != 0xFEEF04BD:
+            return None
+        v1 = (ffi.dwFileVersionMS >> 16) & 0xFFFF
+        v2 = ffi.dwFileVersionMS & 0xFFFF
+        v3 = (ffi.dwFileVersionLS >> 16) & 0xFFFF
+        v4 = ffi.dwFileVersionLS & 0xFFFF
+        return f"{v1}.{v2}.{v3}.{v4}"
+    except Exception:
+        return None
+
+
+def _read_ista_config_settings(config_path: Path) -> dict[str, str]:
+    """Reads <appSettings><add key=... value=.../></appSettings> from ISTAGUI.exe.config."""
+    if not config_path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    try:
+        tree = ET.parse(config_path)
+        root = tree.getroot()
+        app_settings = root.find("appSettings")
+        if app_settings is None:
+            return {}
+        for elem in app_settings.findall("add"):
+            key = elem.attrib.get("key")
+            val = elem.attrib.get("value")
+            if key is not None and val is not None:
+                out[key.strip()] = val.strip()
+    except Exception:
+        return {}
+    return out
+
+
+def _find_file_ci(directory: Path, names: tuple[str, ...]) -> Path:
+    """Finds the first existing file matching any candidate casing in `directory`, falling back to `directory / names[0]`."""
+    for name in names:
+        cand = directory / name
+        if cand.is_file():
+            return cand
+    if directory.is_dir():
+        wanted = {n.lower() for n in names}
+        try:
+            for entry in directory.iterdir():
+                if entry.is_file() and entry.name.lower() in wanted:
+                    return entry
+        except OSError:
+            pass
+    return directory / names[0]
+
+
+def _find_sqlite_interop_info(ista_release_bin: Path, worker_arch: str | None) -> dict[str, Any]:
+    """Inspects x64/x86/root SQLite.Interop.dll bitness under ISTA TesterGUI\\bin\\Release."""
+    candidates = (
+        ("x64_subdir", ista_release_bin / "x64" / "SQLite.Interop.dll"),
+        ("x86_subdir", ista_release_bin / "x86" / "SQLite.Interop.dll"),
+        ("root", ista_release_bin / "SQLite.Interop.dll"),
+    )
+    available_arches: list[str] = []
+    paths: dict[str, str] = {}
+    for label, path in candidates:
+        if path.is_file():
+            arch = _read_pe_arch(path)
+            if arch:
+                paths[label] = f"{path} ({arch})"
+                if arch not in available_arches:
+                    available_arches.append(arch)
+            else:
+                paths[label] = str(path)
+    matches_worker: bool | None = None
+    if worker_arch is not None and available_arches:
+        matches_worker = worker_arch in available_arches
+    return {
+        "available_arches": available_arches,
+        "paths": paths,
+        "matches_worker": matches_worker,
+    }
 
 
 def _parse_valid_java_class_major(path: Path) -> int | None:
@@ -474,6 +640,7 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     import sqlite3
     ista_gui = cfg.paths.ista_release_bin / "ISTAGUI.exe"
     conwoy_dll = cfg.paths.ista_release_bin / "RheingoldConWoyDataConnector.dll"
+    sqlite_connector_dll = cfg.paths.ista_release_bin / "RheingoldDatabaseSQLiteConnector.dll"
     op_exe = cfg.paths.ista_release_bin / "IstaOperation.exe"
     ta_exe = cfg.paths.ista_release_bin / "TestAutomation.exe"
     lang = cfg.vehicle.default_language.upper()
@@ -483,7 +650,7 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         "xmlvalueprimitive_OTHER.sqlite",
         "streamdataprimitive_OTHER.sqlite",
     )
-    # ConWoyDb.sqlite is absent on some ISTA+ Standalone builds (e.g. 4.57.30, #2) and not required by clients/ista_kb/.
+    # ConWoyDb.sqlite is absent on some ISTA+ Standalone builds (e.g. 4.39.20, 4.57.30) and not required by clients/ista_kb/.
     optional_dbs = ("ConWoyDb.sqlite", f"streamdataprimitive_{lang}.sqlite")
     encrypted_ista_dbs = {"DiagDocDb.sqlite", "ConWoyDb.sqlite"}
     dbs: dict[str, float | None] = {}
@@ -525,25 +692,49 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             db_valid[db] = False
     leftover_xzw = list(cfg.paths.ista_sqlitedbs.glob("*_xzw_*")) if cfg.paths.ista_sqlitedbs.is_dir() else []
     ista_gui_ok = _is_valid_pe_exe(ista_gui)
+    ista_gui_arch = _read_pe_arch(ista_gui)
+    worker_arch = _read_pe_arch(cfg.workers.ista_dotnet_exe)
+    sqlite_interop = _find_sqlite_interop_info(cfg.paths.ista_release_bin, worker_arch)
+    worker_matches_ista_arch: bool | None = (
+        (worker_arch == ista_gui_arch) if (worker_arch is not None and ista_gui_arch is not None) else None
+    )
+    sqlite_interop_matches_worker: bool | None = sqlite_interop["matches_worker"]
+    bitness_mismatch = (worker_matches_ista_arch is False) or (sqlite_interop_matches_worker is False)
     conwoy_dll_ok = _is_valid_pe_exe(conwoy_dll)
+    sqlite_connector_ok = _is_valid_pe_exe(sqlite_connector_dll)
+    data_connector_ok = conwoy_dll_ok or sqlite_connector_ok
     op_exe_ok = _is_valid_pe_exe(op_exe)
     ta_exe_ok = _is_valid_pe_exe(ta_exe)
+    ista_install_detail: dict[str, Any] = {
+        "ista_home": str(cfg.paths.ista_home),
+        "istagui_exists": ista_gui_ok,
+        "istagui_arch": ista_gui_arch,
+        "conwoy_dll_exists": conwoy_dll_ok,
+        "sqlite_connector_exists": sqlite_connector_ok,
+        "data_connector_exists": data_connector_ok,
+        "worker_arch": worker_arch,
+        "worker_arch_matches_ista": worker_matches_ista_arch,
+        "sqlite_interop_arches": sqlite_interop["available_arches"],
+        "sqlite_interop_matches_worker": sqlite_interop_matches_worker,
+        "ista_operation_exists": op_exe_ok,
+        "test_automation_exists": ta_exe_ok,
+        "sqlitedbs_gb": dbs,
+        "sqlitedbs_valid": db_valid,
+        "unjoined_xzw_count": len(leftover_xzw),
+    }
+    if bitness_mismatch:
+        ista_install_detail["bitness_warning"] = (
+            f"Worker BmwIstaBridge.exe is {worker_arch}, while ISTAGUI.exe is {ista_gui_arch or 'unknown'} "
+            f"and SQLite.Interop.dll provides {sqlite_interop['available_arches'] or ['none']}. "
+            f"Re-run setup.ps1 to build the matching {ista_gui_arch or 'x86'} worker."
+        )
     add(
         "ista_installation",
         ista_gui_ok
-        and conwoy_dll_ok
+        and data_connector_ok
         and all(dbs[db] is not None and db_valid[db] for db in required_dbs)
         and len(leftover_xzw) == 0,
-        {
-            "ista_home": str(cfg.paths.ista_home),
-            "istagui_exists": ista_gui_ok,
-            "conwoy_dll_exists": conwoy_dll_ok,
-            "ista_operation_exists": op_exe_ok,
-            "test_automation_exists": ta_exe_ok,
-            "sqlitedbs_gb": dbs,
-            "sqlitedbs_valid": db_valid,
-            "unjoined_xzw_count": len(leftover_xzw),
-        },
+        ista_install_detail,
     )
     add(
         "ista_operation_and_test_automation",
@@ -555,7 +746,7 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         severity="warning",
     )
 
-    # 4. ISTA Registry & ISPIDATA (fall back to WOW6432Node on 64-bit Windows for standalone installs)
+    # 4. ISTA Registry & ISPIDATA (fall back to WOW6432Node, ISTAGUI.exe PE FileVersion & ISTAGUI.exe.config for standalone installs)
     reg_install = _read_reg_value(_HKLM, r"SOFTWARE\BMWGroup\ISPI\ISTA", "InstallLocation") or _read_reg_value(
         _HKLM, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\ISTA", "InstallLocation"
     )
@@ -571,17 +762,6 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     ispidata = os.environ.get("ISPIDATA") or _read_reg_value(
         _HKLM, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "ISPIDATA"
     )
-    prog_enabled = str(reg_prog or "").strip().lower() == "true"
-    data_swi_ok = cfg.paths.ista_data_swi.is_dir()
-    psdz_data_path_ok = False
-    if isinstance(reg_psdz, str) and reg_psdz.strip():
-        try:
-            cand_psdz = Path(reg_psdz.strip())
-            resolved_psdz = cand_psdz if cand_psdz.is_absolute() else (cfg.paths.ista_release_bin / cand_psdz).resolve()
-            psdz_data_path_ok = resolved_psdz.is_dir()
-        except OSError:
-            psdz_data_path_ok = False
-    prog_data_ok = data_swi_ok or psdz_data_path_ok
     reg_install_matches = False
     if reg_install:
         try:
@@ -592,20 +772,78 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             reg_install_matches = os.path.normcase(os.path.normpath(reg_install)) == os.path.normcase(
                 os.path.normpath(str(cfg.paths.ista_home))
             )
+    pe_file_ver = _read_pe_file_version(ista_gui) if ista_gui_ok else None
+    ista_cfg_settings = _read_ista_config_settings(cfg.paths.ista_release_bin / "ISTAGUI.exe.config")
+    cfg_prog = ista_cfg_settings.get("BMW.Rheingold.Programming.Enabled")
+    cfg_psdz = ista_cfg_settings.get("BMW.Rheingold.Programming.PsdzDataPath")
+
+    if reg_ver and reg_install_matches:
+        effective_ver: str | None = reg_ver
+        ver_source: str | None = "registry"
+    elif pe_file_ver:
+        effective_ver = pe_file_ver
+        ver_source = "pe_file_version"
+    elif reg_ver:
+        effective_ver = reg_ver
+        ver_source = "registry"
+    else:
+        effective_ver = None
+        ver_source = None
+
+    if reg_prog is not None and reg_install_matches:
+        effective_prog: str | None = reg_prog
+        prog_source: str | None = "registry"
+    elif cfg_prog is not None:
+        effective_prog = cfg_prog
+        prog_source = "istagui_config"
+    elif reg_prog is not None:
+        effective_prog = reg_prog
+        prog_source = "registry"
+    else:
+        effective_prog = None
+        prog_source = None
+
+    if reg_psdz is not None and reg_install_matches:
+        effective_psdz: str | None = reg_psdz
+    elif cfg_psdz is not None:
+        effective_psdz = cfg_psdz
+    else:
+        effective_psdz = reg_psdz
+
+    prog_enabled = str(effective_prog or "").strip().lower() == "true"
+    data_swi_ok = cfg.paths.ista_data_swi.is_dir()
+    psdz_data_path_ok = False
+    if isinstance(effective_psdz, str) and effective_psdz.strip():
+        try:
+            cand_psdz = Path(effective_psdz.strip())
+            resolved_psdz = cand_psdz if cand_psdz.is_absolute() else (cfg.paths.ista_release_bin / cand_psdz).resolve()
+            psdz_data_path_ok = resolved_psdz.is_dir()
+        except OSError:
+            psdz_data_path_ok = False
+    prog_data_ok = data_swi_ok or psdz_data_path_ok
     reg_ok = bool(reg_install) and reg_install_matches and bool(ispidata) and (not prog_enabled or prog_data_ok)
-    # Standalone ISTA+ installs (e.g. 4.57.30, #2) often omit HKLM InstallLocation/ISPIDATA even when
-    # ISTAGUI.exe + SQLiteDBs + Ediabas are valid on disk -> downgrade missing-only registry to warning,
-    # while keeping mismatch or broken programming data_swi/PsdzDataPath as a hard error.
-    reg_hard_error = (bool(reg_install) and not reg_install_matches) or (prog_enabled and not prog_data_ok) or (not ista_gui_ok)
+    # Standalone ISTA+ installs (e.g. 4.39.20, 4.57.30) often omit HKLM InstallLocation/ISPIDATA and ship
+    # ISTAGUI.exe.config with Programming.Enabled=true even for diagnosis-only installs without optional SDP
+    # (PSdZ\data_swi) -> downgrade missing-only registry and config-only missing data_swi to warning,
+    # while keeping registry mismatch or registry-enabled missing programming data_swi/PsdzDataPath as a hard error.
+    reg_hard_error = (
+        (bool(reg_install) and not reg_install_matches)
+        or (prog_enabled and not prog_data_ok and prog_source == "registry")
+        or (not ista_gui_ok)
+    )
     add(
         "ista_registry_and_env",
         reg_ok,
         {
             "InstallLocation": reg_install,
             "InstallLocationMatchesConfig": reg_install_matches,
-            "ProductVersion": reg_ver,
-            "ProgrammingEnabled": reg_prog,
-            "PsdzDataPath": reg_psdz,
+            "ProductVersion": effective_ver,
+            "RegistryProductVersion": reg_ver,
+            "PeFileVersion": pe_file_ver,
+            "VersionSource": ver_source,
+            "ProgrammingEnabled": effective_prog,
+            "ProgrammingSource": prog_source,
+            "PsdzDataPath": effective_psdz,
             "PsdzDataPathExists": psdz_data_path_ok,
             "ISPIDATA": ispidata,
             "data_swi_exists": data_swi_ok,
@@ -614,26 +852,88 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     )
 
     # 5. EDIABAS & SGBD (.prg / .grp) catalog
-    api64 = cfg.paths.ediabas_bin / "api64.dll"
-    api64_alt = cfg.paths.ediabas_bin / "Api64.dll"
-    api64_eff = api64 if api64.is_file() else (api64_alt if api64_alt.is_file() else api64)
+    api64_eff = _find_file_ci(cfg.paths.ediabas_bin, ("api64.dll", "Api64.dll"))
+    ebas64_eff = _find_file_ci(cfg.paths.ediabas_bin, ("ebas64.dll", "Ebas64.dll"))
+    api64_exe_eff = _find_file_ci(cfg.paths.ediabas_bin, ("API64.EXE", "api64.exe"))
+    api32_eff = _find_file_ci(cfg.paths.ediabas_bin, ("api32.dll", "Api32.dll"))
+    ebas32_eff = _find_file_ci(cfg.paths.ediabas_bin, ("ebas32.dll", "Ebas32.dll"))
+    obd32_eff = _find_file_ci(cfg.paths.ediabas_bin, ("OBD32.dll", "obd32.dll"))
     api64_ok = api64_eff.is_file()
+    ebas64_ok = ebas64_eff.is_file()
+    api64_exe_ok = api64_exe_eff.is_file()
+    api32_ok = api32_eff.is_file()
+    ebas32_ok = ebas32_eff.is_file()
+    obd32_ok = obd32_eff.is_file()
+    ediabas_bin_is_ediabaslib = (
+        _find_file_ci(cfg.paths.ediabas_bin, ("EdiabasLib.dll", "EdiabasLib.config")).is_file()
+    )
+    # EDIABAS 7.3.0 (ISTA 4.39.20) ships a 24 KB api64.dll thunk that spawns API64.EXE, which is absent,
+    # alongside no ebas64.dll. Native 64-bit EDIABAS 7.7+ ships ebas64.dll; EdiabasLib ships EdiabasLib.dll/config.
+    api64_broken_730_stub = api64_ok and (not ebas64_ok) and (not api64_exe_ok) and (not ediabas_bin_is_ediabaslib)
+    ediabas_x64_valid = api64_ok and (not api64_broken_730_stub)
+    ediabas_x86_valid = api32_ok and (ebas32_ok or ediabas_bin_is_ediabaslib)
+
+    ediabas_error: str | None = None
+    if worker_arch == "x86":
+        ediabas_runtime_ok = ediabas_x86_valid
+        if not ediabas_runtime_ok:
+            ediabas_error = (
+                "BmwIstaBridge.exe is 32-bit (x86), but api32.dll + ebas32.dll were not found in "
+                f"'{cfg.paths.ediabas_bin}'. Point [paths].ediabas_bin to a 32-bit EDIABAS BIN directory "
+                "or rebuild BmwIstaBridge.exe as x64 to match 64-bit EDIABAS."
+            )
+    elif worker_arch == "x64":
+        ediabas_runtime_ok = ediabas_x64_valid
+        if api64_broken_730_stub:
+            ediabas_error = (
+                f"Detected broken EDIABAS 7.3.0 api64.dll stub at '{api64_eff}' (ebas64.dll and API64.EXE are missing) "
+                "while BmwIstaBridge.exe is 64-bit (x64). This ISTA installation ships 32-bit x86 EDIABAS "
+                "(api32.dll + ebas32.dll). Re-run setup.ps1 (which auto-selects the x86 worker build) or build with "
+                "-p:PlatformTarget=x86 -p:OutputPath=bin\\Release\\x86\\ and point [workers].ista_dotnet_exe to it."
+            )
+        elif not ediabas_runtime_ok and ediabas_x86_valid:
+            ediabas_error = (
+                f"BmwIstaBridge.exe is 64-bit (x64), but '{cfg.paths.ediabas_bin}' only provides 32-bit EDIABAS "
+                "(api32.dll + ebas32.dll). Re-run setup.ps1 to build and select the x86 worker."
+            )
+    else:
+        ediabas_runtime_ok = ediabas_x64_valid or (ediabas_x86_valid and ista_gui_arch == "x86")
+        if api64_broken_730_stub and not ediabas_runtime_ok:
+            ediabas_error = (
+                f"Detected broken EDIABAS 7.3.0 api64.dll stub at '{api64_eff}' (ebas64.dll and API64.EXE are missing)."
+            )
+
     ediabaslib_dir = cfg.paths.ista_home / "EdiabasLib"
     ediabaslib_api64_ok = (ediabaslib_dir / "api64.dll").is_file() or (ediabaslib_dir / "Api64.dll").is_file()
+    ediabaslib_api32_ok = (ediabaslib_dir / "api32.dll").is_file() or (ediabaslib_dir / "Api32.dll").is_file()
+    is_x86_target = worker_arch == "x86" or (worker_arch is None and ista_gui_arch == "x86")
+    dcan_ready = (ediabaslib_api32_ok or obd32_ok) if is_x86_target else ediabaslib_api64_ok
     prg_count = sum(1 for p in cfg.paths.ediabas_ecu.iterdir() if p.is_file() and p.suffix.lower() == ".prg") if cfg.paths.ediabas_ecu.is_dir() else 0
     grp_count = sum(1 for p in cfg.paths.ediabas_ecu.iterdir() if p.is_file() and p.suffix.lower() == ".grp") if cfg.paths.ediabas_ecu.is_dir() else 0
     tm_count = sum(1 for p in cfg.paths.ista_testmodules.iterdir() if p.is_file() and p.suffix.lower() == ".dll") if cfg.paths.ista_testmodules.is_dir() else 0
+    ediabas_detail: dict[str, Any] = {
+        "api64_dll": str(api64_eff),
+        "api64_exists": api64_ok,
+        "ebas64_exists": ebas64_ok,
+        "api64_exe_exists": api64_exe_ok,
+        "api64_broken_730_stub": api64_broken_730_stub,
+        "api32_dll": str(api32_eff),
+        "api32_exists": api32_ok,
+        "ebas32_exists": ebas32_ok,
+        "obd32_exists": obd32_ok,
+        "ediabas_arch": "x86" if (is_x86_target and ediabas_x86_valid) else ("x64" if ediabas_x64_valid else ("x86" if ediabas_x86_valid else None)),
+        "worker_arch": worker_arch,
+        "ediabaslib_dcan_exists": ediabaslib_api64_ok,
+        "sgbd_prg_count": prg_count,
+        "sgbd_grp_count": grp_count,
+        "abl_testmodule_dll_count": tm_count,
+    }
+    if ediabas_error:
+        ediabas_detail["error"] = ediabas_error
     add(
         "ediabas_and_testmodules",
-        api64_ok and prg_count > 100,
-        {
-            "api64_dll": str(api64_eff),
-            "api64_exists": api64_ok,
-            "ediabaslib_dcan_exists": ediabaslib_api64_ok,
-            "sgbd_prg_count": prg_count,
-            "sgbd_grp_count": grp_count,
-            "abl_testmodule_dll_count": tm_count,
-        },
+        ediabas_runtime_ok and prg_count > 100,
+        ediabas_detail,
     )
     add(
         "ista_abl_testmodules",
@@ -643,10 +943,17 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     )
     add(
         "ediabaslib_dcan",
-        ediabaslib_api64_ok,
+        dcan_ready,
         {
             "ediabaslib_dir": str(ediabaslib_dir),
             "ediabaslib_dcan_exists": ediabaslib_api64_ok,
+            "ediabaslib_api32_exists": ediabaslib_api32_ok,
+            "native_obd32_exists": obd32_ok,
+            "dcan_backend": (
+                "ediabaslib"
+                if (ediabaslib_api32_ok if is_x86_target else ediabaslib_api64_ok)
+                else ("native_obd32" if (is_x86_target and obd32_ok) else "none")
+            ),
         },
         severity="warning",
     )
@@ -727,22 +1034,41 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         toolchain_detail,
     )
 
+    compiled_workers_detail: dict[str, Any] = {
+        "ista_dotnet_exe": str(cfg.workers.ista_dotnet_exe),
+        "ista_dotnet_built": dotnet_built,
+        "ista_dotnet_arch": worker_arch,
+        "istagui_arch": ista_gui_arch,
+        "sqlite_interop_arches": sqlite_interop["available_arches"],
+        "sqlite_interop_matches_worker": sqlite_interop_matches_worker,
+        "bitness_compatible": not bitness_mismatch,
+        "esys_java_classes": str(cfg.workers.esys_java_classes),
+        "esys_java_built": java_built,
+        "esys_java_class_major": class_major,
+        "esys_java_runtime_compatible": class_compat,
+        "esys_java_required_classes_count": len(_REQUIRED_JAVA_WORKER_CLASSES),
+        "esys_java_missing_or_invalid_classes": missing_or_invalid_java_classes,
+        "psdz_api_class_major": psdz_api_major,
+        "esys_min_java_major": esys_min_java_major,
+    }
+    if bitness_mismatch:
+        target_arch = ista_gui_arch or (sqlite_interop["available_arches"][0] if sqlite_interop["available_arches"] else "x86")
+        rebuild_hint = (
+            "dotnet build -c Release -p:PlatformTarget=x86 -p:OutputPath=bin\\Release\\x86\\"
+            if target_arch == "x86"
+            else "dotnet build -c Release"
+        )
+        compiled_workers_detail["error"] = (
+            f"Architecture mismatch: BmwIstaBridge.exe is {worker_arch}, while ISTA+ ISTAGUI.exe is "
+            f"{ista_gui_arch or 'unknown'} and SQLite.Interop.dll provides "
+            f"{sqlite_interop['available_arches'] or ['none']}. Re-run setup.ps1 (which auto-selects the "
+            f"{target_arch} worker build) or rebuild with `{rebuild_hint}`."
+        )
     add(
         "compiled_workers",
-        dotnet_built and java_built and class_compat,
-        {
-            "ista_dotnet_exe": str(cfg.workers.ista_dotnet_exe),
-            "ista_dotnet_built": dotnet_built,
-            "esys_java_classes": str(cfg.workers.esys_java_classes),
-            "esys_java_built": java_built,
-            "esys_java_class_major": class_major,
-            "esys_java_runtime_compatible": class_compat,
-            "esys_java_required_classes_count": len(_REQUIRED_JAVA_WORKER_CLASSES),
-            "esys_java_missing_or_invalid_classes": missing_or_invalid_java_classes,
-            "psdz_api_class_major": psdz_api_major,
-            "esys_min_java_major": esys_min_java_major,
-        },
-        severity="warning",
+        dotnet_built and java_built and class_compat and (not bitness_mismatch),
+        compiled_workers_detail,
+        severity="error" if bitness_mismatch else "warning",
     )
 
     # 7. Dynamic Disk Space across all configured drives / mount points

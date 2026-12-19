@@ -16,6 +16,7 @@ _EXTERNAL_BMW_PROCS = (
     "ISTAGUI.exe",
     "IstaOperation.exe",
     "TestAutomation.exe",
+    "PsdzServiceHost.exe",
     "E-Sys.exe",
     "Esys.exe",
     "Tool32.exe",

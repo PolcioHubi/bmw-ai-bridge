@@ -35,7 +35,7 @@ def build_tal_filter_xml(
 ) -> Path:
     """Generates a 100% XSD-valid E-Sys 23.10–26.10+ `talfilter.xml` per `xsd/psdz/talfilter.xsd`."""
     if not include_sfa_deploy and allow_sfa_deploy:
-        raise ValueError("sfaDeploy category is not supported by E-Sys 23.10 talfilter.xsd")
+        raise ValueError("sfaDeploy category is not supported by E-Sys 23.10–24.04 talfilter.xsd")
     categories = (
         ALL_TAL_CATEGORIES
         if include_sfa_deploy

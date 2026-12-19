@@ -9,7 +9,7 @@
 W pakiecie jest również lokalny **Kokpit Web UI Zero-Write** (`http://127.0.0.1:8765`, PL / EN) do podglądu wywołań AI, przeglądania offline baz ISTA+/E-Sys oraz odczytu telemetrii tylko do odczytu.
 
 - **Stack:** Python 3.11+ · worker Java 11 PSdZ · worker C# .NET 4.8 x64 · Windows x64
-- **Zakres:** 40 narzędzi MCP · 10 zasobów MCP · 6 promptów MCP · 265 testów automatycznych na zielono
+- **Zakres:** 40 narzędzi MCP · 10 zasobów MCP · 6 promptów MCP · 284 testy automatyczne na zielono
 - **Licencja:** [PolyForm Noncommercial 1.0.0](LICENSE) *(bezpłatna pisemna zgoda dla niezależnych warsztatów BMW na prośbę — patrz [Licencja](#licencja))*
 
 ---
@@ -27,7 +27,7 @@ Projekt jest rozwijany i sprawdzany na prawdziwym samochodzie, **ale jak dotąd 
   - Pierwszy zapis kodowania do ECU na żywo (`dry_run=False`) to kolejny krok — z podłączonym stabilizowanym zasilaczem warsztatowym.
   - Kod obsługuje **258 kodów nadwozi BMW / MINI / Rolls-Royce / Motorrad** (23 `mainseries` PSdZ) oraz **32 uniwersalne procedury EDIABAS `.grp`**, ale **fizycznie przetestowane było tylko F48**. Wiele niuansów konkretnych modeli i sterowników da się potwierdzić dopiero na innych samochodach.
   - Wersje ISTA+ i E-Sys inne niż lokalna konfiguracja bazowa (`E-Sys 25.10`, `PSdZData 4.62.12`, `ISTA+ 4.62.11`, `EDIABAS 7.7.3`) nie są jeszcze wszystkie potwierdzone w praktyce.
-- **Testy automatyczne:** `265/265` testów pytest na zielono, `ruff = 0`, `mypy = 0`, bajtkod Java 11 (`v55`), C# `.NET 4.8` (`Release` + `x64\Release`, `0` ostrzeżeń / `0` błędów), `go vet` czyste na Windows i Linux.
+- **Testy automatyczne:** `284/284` testów pytest na zielono, `ruff = 0`, `mypy = 0`, bajtkod Java 11 (`v55`), C# `.NET 4.8` (`Release` + `x64\Release`, `0` ostrzeżeń / `0` błędów), `go vet` czyste na Windows i Linux.
 
 Jeśli uruchomisz `bmw-ai-bridge` na innej serii BMW lub innej wersji ISTA+/E-Sys i trafisz na problem, [załóż Issue na GitHubie](https://github.com/PolcioHubi/bmw-ai-bridge/issues) z logami — raporty z innych aut to najlepsza droga, żeby potwierdzić pełną zgodność.
 
@@ -157,7 +157,7 @@ Skrypt `setup.ps1` wykrywa lokalne instalacje BMW, tworzy `.venv`, kompiluje oba
 # Uruchomienie Kokpitu Web UI Zero-Write (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Instalacja zależności dev i uruchomienie pełnego zestawu testów (265 testów)
+# Instalacja zależności dev i uruchomienie pełnego zestawu testów (284 testy)
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
@@ -199,19 +199,19 @@ Uruchom `bmw_ai_bridge.cli ui` i otwórz `http://127.0.0.1:8765` (przełącznik 
 | Python | 3.11+ (64-bit) |
 | JDK (do kompilacji workera Java) | JDK 11+ lub 21 (np. Eclipse Temurin) |
 | .NET SDK (do kompilacji workera C#) | .NET SDK 8/9 + **.NET Framework 4.8 Developer Pack** |
-| BMW E-Sys | **25.10** *(zweryfikowane też: **23.10.00** JDK 11, **26.10.01** JDK 17)* |
+| BMW E-Sys | **25.10** *(zweryfikowane wszystkie 4 wersje: **23.10.00** JDK 11 · **24.04.00** JDK 11 · **25.10** JDK 11 · **26.10.01** JDK 17)* |
 | BMW PSdZData | **4.62.12** (Lite do kodowania / Full do flashowania) |
-| BMW ISTA+ | **4.62.11** (z `SQLiteDBs` i `Testmodule`) |
-| EDIABAS | **7.7.3** (wbudowany w ISTA+ lub osobny) |
+| BMW ISTA+ | **4.62.11** (64-bit x64, `SQLiteDBs` + `Testmodule`) · **4.39.20.24455** Standalone (32-bit x86) |
+| EDIABAS | **7.7.3** (x64 `api64.dll`) · **7.3.0** (x86 `api32.dll` / natywne `OBD32.dll`) |
 
 *W repozytorium nie ma żadnych własnościowych plików BMW — program korzysta wyłącznie z Twoich lokalnych instalacji.*
 
 ### Inne wersje E-Sys i ISTA+
 
-Ponieważ `setup.ps1` kompiluje oba workery lokalnie przeciwko Twoim plikom, 64-bitowa **ISTA+ 4.35–4.6x+** (z `api64.dll`) i 64-bitowy **E-Sys 23.x–26.x+** (Java 11+) mają dużą szansę zadziałać od razu. Kolejne wersje zaplanowane do formalnego potwierdzenia:
+Ponieważ `setup.ps1` kompiluje oba workery lokalnie przeciwko Twoim plikom (z auto-doborem x64 lub x86 dla ISTA+), **ISTA+ 4.39–4.6x+** (x86 `api32.dll`/`OBD32.dll` lub x64 `api64.dll`) i 64-bitowy **E-Sys 23.x–26.x+** (Java 11+/17+) mają dużą szansę zadziałać od razu. Aktualny stan weryfikacji:
 
-- **E-Sys:** **Zweryfikowana wielowersyjna zgodność:** `23.10.00` (JDK 11) · `25.10` (JDK 11) · `26.10.01` (JDK 17), z automatycznym wykrywaniem wersji bajtkodu `psdz-api.jar` w `setup.ps1`/`doctor.py` oraz chronionymi refleksją funkcjami PSdZ i CLI z 26.10 (CRL/CA, kwalifikacja NCD, KDS SP25, TAL preprocessing-only/SMAC/BIP ref, narzędzia offline PDX/NCD-to-FWL, VCM VPC i backup, smart vehicle finder). *Planowane:* `24.04.00`.
-- **ISTA+ Standalone:** `4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`, `4.39.20` *(oprócz zweryfikowanej `4.62.11`)*
+- **E-Sys:** **Zweryfikowana zgodność we wszystkich 4 wersjach:** `23.10.00` (JDK 11) · `24.04.00` (JDK 11) · `25.10` (JDK 11) · `26.10.01` (JDK 17), z automatycznym wykrywaniem wersji bajtkodu `psdz-api.jar` w `setup.ps1`/`doctor.py` oraz chronionymi refleksją funkcjami PSdZ i CLI z 26.10 (CRL/CA, kwalifikacja NCD, KDS SP25, TAL preprocessing-only/SMAC/BIP ref, narzędzia offline PDX/NCD-to-FWL, VCM VPC i backup, smart vehicle finder).
+- **ISTA+ Standalone:** **Zweryfikowane:** **ISTA+ `4.62.11`** (64-bit x64, EDIABAS 7.7.3) oraz **ISTA+ `4.39.20.24455` Standalone** (32-bit x86, EDIABAS 7.3.0, natywne `OBD32.dll`, `RheingoldDatabaseSQLiteConnector.dll`, automatyczna kompilacja workera x86 i dynamiczne akcje `TestAutomation`). *Planowane w kolejnym kroku:* `4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`.
 
 Starsza 32-bitowa ISTA (`< 4.32`) lub starszy E-Sys (`3.27–3.40` / `22.x` bez nowszych klas PSdZ) mogą nie przejść kompilacji `javac`. Jeśli trafisz na błąd w swojej wersji, otwórz **[zgłoszenie Version Support](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new?template=version_support.md)** z tekstowym logiem błędu i plikiem `compat_report.txt` z szablonu (**nigdy nie wrzucaj własnościowych plików BMW `.jar`, `.dll`, `.exe` ani `.sqlite`**).
 
@@ -220,10 +220,10 @@ Starsza 32-bitowa ISTA (`< 4.32`) lub starszy E-Sys (`3.27–3.40` / `22.x` bez 
 ## Roadmapa
 
 - [x] Pełny modułowy refaktor SRP w Pythonie, Java 11, C# .NET 4.8, Kokpicie UI i testach (`v0.3.0`, 0 plików > 1 800 linii).
-- [x] Wielofalowe audyty bezpieczeństwa, IPC, parserów, ISTA+ KB oraz workerów natywnych (`265/265` testów na zielono).
+- [x] Wielofalowe audyty bezpieczeństwa, IPC, parserów, ISTA+ KB oraz workerów natywnych (`284/284` testów na zielono).
 - [ ] Weryfikacja zapisu kodowania na żywo (`dry_run=False`) na BMW F48 z podłączonym prostownikiem/zasilaczem.
 - [ ] Testy terenowe na kolejnych seriach BMW (E/F/G/U/I) oraz sprzęcie D-CAN dzięki zgłoszeniom społeczności.
-- [ ] Potwierdzenie zgodności z planowaną macierzą wersji E-Sys (`23.10`–`26.10`) i ISTA+ (`4.39`–`4.61`).
+- [ ] Potwierdzenie zgodności z pozostałą planowaną macierzą ISTA+ (`4.57`–`4.61`) (wszystkie 4 E-Sys `23.10`/`24.04`/`25.10`/`26.10` oraz ISTA+ `4.39.20` + `4.62.11` zweryfikowane).
 - [ ] Rozbudowa presetów modelowych obok uniwersalnych presetów `.grp` i F48.
 
 ---

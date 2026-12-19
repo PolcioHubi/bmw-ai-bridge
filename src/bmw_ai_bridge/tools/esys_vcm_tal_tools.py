@@ -406,7 +406,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 if esys_cli.supports_read_vcm_vpc():
                     args = ["-readVcmVpc", *conn_args]
                 else:
-                    args = ["-readVcmVcp", *conn_args, "-out", str(out_dir)]
+                    args = ["-readVcmVcp", *conn_args]
             elif vt in ("FP", "ISTUFEN", "SVTSOLL"):
                 args = ["-readVcmMaster", vt, *conn_args, "-out", str(out_dir)]
             elif vt in ("BACKUP_FA", "BACKUP_ISTUFEN"):

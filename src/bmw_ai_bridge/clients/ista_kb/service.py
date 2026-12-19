@@ -36,7 +36,7 @@ from .xml_decode import (
 
 
 class IstaKnowledgeBase(IstaDbBase):
-    """Fast read-only native FTS5 client over ISTA+ 4.62.11 SQLiteDBs."""
+    """Fast read-only native FTS5 client over ISTA+ 4.39+ SQLiteDBs."""
 
     def health(self) -> dict[str, Any]:
         out: dict[str, Any] = {"ok": True, "databases": {}}

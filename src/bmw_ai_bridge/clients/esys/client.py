@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 import subprocess
 import sys
 import threading
 import time
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -25,6 +27,58 @@ from .properties import EsysPropertiesMixin, _prop_path
 from .tal_filter import build_tal_filter_xml as _build_tal_filter_xml
 
 _ESYS_SERVER_START_LOCK = threading.Lock()
+_LEGACY_REMOVED_BATCH_ACTIONS = frozenset({"-addtlscertificate", "-service29csr"})
+_MANIFEST_IMPL_VERSION_RE = re.compile(r"(?im)^Implementation-Version\s*:\s*([^\r\n]+)")
+_BATCH_HTML_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_])-([A-Za-z][A-Za-z0-9]+|\?)")
+
+
+def _parse_class_utf8_constants(data: bytes) -> set[str] | None:
+    """Extracts all CONSTANT_Utf8 strings from a valid JVM `.class` constant pool, or None if invalid/stub."""
+    if len(data) < 10 or data[:4] != b"\xca\xfe\xba\xbe":
+        return None
+    major = struct.unpack(">H", data[6:8])[0]
+    if not (45 <= major <= 80):
+        return None
+    cp_count = struct.unpack(">H", data[8:10])[0]
+    if cp_count < 2:
+        return None
+    pos = 10
+    idx = 1
+    out: set[str] = set()
+    n = len(data)
+    while idx < cp_count:
+        if pos >= n:
+            return None
+        tag = data[pos]
+        pos += 1
+        if tag == 1:  # CONSTANT_Utf8
+            if pos + 2 > n:
+                return None
+            ln = struct.unpack(">H", data[pos : pos + 2])[0]
+            pos += 2
+            if pos + ln > n:
+                return None
+            out.add(data[pos : pos + ln].decode("utf-8", errors="replace"))
+            pos += ln
+        elif tag in (3, 4):  # Integer, Float
+            pos += 4
+        elif tag in (5, 6):  # Long, Double (occupies 2 constant-pool slots)
+            if idx + 1 >= cp_count:
+                return None
+            pos += 8
+            idx += 1
+        elif tag in (7, 8, 16, 19, 20):  # Class, String, MethodType, Module, Package
+            pos += 2
+        elif tag in (9, 10, 11, 12, 17, 18):  # Fieldref..InvokeDynamic
+            pos += 4
+        elif tag == 15:  # MethodHandle
+            pos += 3
+        else:
+            return None
+        if pos > n:
+            return None
+        idx += 1
+    return out or None
 
 
 def _kill_process_tree(pid: int) -> bool:
@@ -59,7 +113,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
     """100% Spec-Compliant wrapper for E-Sys 23.10–26.10+ Batch CLI (`E-Sys.bat`) & Server-Client Mode.
 
     Every command, config `.properties` file, and `talfilter.xml` adheres strictly to
-    `batch_instructions.html` and `xsd/psdz/talfilter.xsd` across E-Sys 23.10, 25.10, and 26.10+.
+    `batch_instructions.html` and `xsd/psdz/talfilter.xsd` across E-Sys 23.10, 24.04, 25.10, and 26.10+.
     """
 
     def __init__(self, cfg: BridgeConfig) -> None:
@@ -72,9 +126,10 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         self._managed_server_pids: set[int] = set()
         self._sfa_deploy_filter_cache: dict[str, bool] = {}
         self._read_vcm_vpc_cache: dict[str, bool] = {}
+        self._core_caps_cache: dict[str, tuple[frozenset[str] | None, frozenset[str] | None, str]] = {}
 
     def supports_sfa_deploy_filter(self) -> bool:
-        """Returns True iff installed E-Sys `talfilter.xsd` defines `sfaDeploy` (25.10+; False on 23.10)."""
+        """Returns True iff installed E-Sys `talfilter.xsd` defines `sfaDeploy` (25.10+; False on 23.10–24.04)."""
         esys_home = self.cfg.paths.esys_home
         cache_key = str(esys_home)
         cached = self._sfa_deploy_filter_cache.get(cache_key)
@@ -140,6 +195,162 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
 
         self._read_vcm_vpc_cache[cache_key] = supported
         return supported
+
+    def _load_esys_core_capabilities(self) -> tuple[frozenset[str] | None, frozenset[str] | None, str]:
+        """Inspects `esysCore.jar` once per `esys_home` for supported batch actions, batch properties, and version.
+
+        Returns `(actions_lower, props_upper, version)`. Either set is `None` when `esysCore.jar` is absent,
+        unreadable, or a synthetic test stub without valid JVM classfiles (causing callers to fail-open to True).
+        """
+        esys_home = self.cfg.paths.esys_home
+        cache_key = str(esys_home)
+        cached = self._core_caps_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        actions: frozenset[str] | None = None
+        props: frozenset[str] | None = None
+        version = ""
+        core_jar = esys_home / "lib" / "esysCore.jar"
+
+        if core_jar.is_file():
+            try:
+                with zipfile.ZipFile(core_jar, "r") as zf:
+                    names = set(zf.namelist())
+                    if "META-INF/MANIFEST.MF" in names:
+                        mf_text = zf.read("META-INF/MANIFEST.MF").decode("utf-8", errors="replace")
+                        m_ver = _MANIFEST_IMPL_VERSION_RE.search(mf_text)
+                        if m_ver:
+                            version = m_ver.group(1).strip()
+
+                    def _find_entry(canonical: str, suffix: str) -> str | None:
+                        if canonical in names:
+                            return canonical
+                        for nm in names:
+                            if nm.endswith(suffix):
+                                return nm
+                        return None
+
+                    ba_entry = _find_entry("com/bmw/esys/domain/batch/BatchAction.class", "BatchAction.class")
+                    bpar_entry = _find_entry("com/bmw/esys/domain/batch/BatchParameters.class", "BatchParameters.class")
+                    if ba_entry and bpar_entry:
+                        ba_utf8 = _parse_class_utf8_constants(zf.read(ba_entry))
+                        bpar_utf8 = _parse_class_utf8_constants(zf.read(bpar_entry))
+                        if ba_utf8 is not None and bpar_utf8 is not None:
+                            ba_lower = {s.lower() for s in ba_utf8}
+                            bpar_lower = {s.lower() for s in bpar_utf8}
+                            help_aliases = {s.lower() for s in ("h", "?") if s in bpar_utf8}
+                            actions = frozenset((ba_lower & bpar_lower) | help_aliases)
+
+                    bprop_entry = _find_entry("com/bmw/esys/domain/batch/BatchProperties.class", "BatchProperties.class")
+                    if bprop_entry:
+                        bprop_utf8 = _parse_class_utf8_constants(zf.read(bprop_entry))
+                        if bprop_utf8 is not None:
+                            combined_props = set(bprop_utf8)
+                            for canon, suf in (
+                                (
+                                    "com/bmw/esys/domain/batch/config/ConnectionPropertiesReader.class",
+                                    "ConnectionPropertiesReader.class",
+                                ),
+                                (
+                                    "com/bmw/esys/domain/batch/config/ConnectionPropertiesReader$ConnectionType.class",
+                                    "ConnectionPropertiesReader$ConnectionType.class",
+                                ),
+                            ):
+                                conn_entry = _find_entry(canon, suf)
+                                if conn_entry:
+                                    conn_utf8 = _parse_class_utf8_constants(zf.read(conn_entry))
+                                    if conn_utf8:
+                                        combined_props |= conn_utf8
+                            props = frozenset(s.upper() for s in combined_props)
+            except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, KeyError, zlib.error, EOFError, RuntimeError):
+                actions = None
+                props = None
+        else:
+            # Fallback to doc/batch_instructions.html only when esysCore.jar itself is absent
+            batch_html = esys_home / "doc" / "batch_instructions.html"
+            if batch_html.is_file():
+                try:
+                    html_txt = batch_html.read_text(encoding="utf-8", errors="replace")
+                    found = {m.lower() for m in _BATCH_HTML_FLAG_RE.findall(html_txt)}
+                    if found:
+                        actions = frozenset(found)
+                except OSError:
+                    actions = None
+
+        result = (actions, props, version)
+        self._core_caps_cache[cache_key] = result
+        return result
+
+    def installed_esys_version(self) -> str:
+        """Returns `Implementation-Version` from `esysCore.jar` manifest, or `""` if unavailable."""
+        return self._load_esys_core_capabilities()[2]
+
+    def supports_batch_action(self, action: str) -> bool:
+        """Returns True iff installed E-Sys supports `action` (e.g. `'-readSvtReference'`); fails open to True if `esysCore.jar` is absent."""
+        raw = str(action or "").strip()
+        if not raw:
+            return False
+        parts = raw.split()
+        action_tok = (
+            parts[1]
+            if parts[0].lower() == "-server" and len(parts) >= 2 and parts[1].startswith("-")
+            else parts[0]
+        )
+        tok = action_tok.lstrip("-").lower()
+        if not tok:
+            return False
+        actions = self._load_esys_core_capabilities()[0]
+        if actions is None:
+            return True
+        return tok in actions
+
+    def supports_batch_property(self, prop_name: str) -> bool:
+        """Returns True iff installed E-Sys `BatchProperties` supports `prop_name`; fails open to True if `esysCore.jar` is absent."""
+        norm = str(prop_name or "").strip().upper()
+        if not norm:
+            return False
+        props = self._load_esys_core_capabilities()[1]
+        if props is None:
+            return True
+        return norm in props
+
+    def _unsupported_batch_action_error(
+        self,
+        args: list[str],
+        *,
+        use_server: bool,
+        dry_run: bool,
+    ) -> dict[str, Any] | None:
+        if not args:
+            return None
+        first = str(args[0]).strip()
+        action_flag = (
+            str(args[1]).strip()
+            if first.lower() == "-server" and len(args) >= 2 and str(args[1]).strip().startswith("-")
+            else first
+        )
+        if self.supports_batch_action(action_flag):
+            return None
+        ver = self.installed_esys_version()
+        ver_label = f"E-Sys {ver}" if ver else f"installed E-Sys at {self.cfg.paths.esys_home}"
+        hint = (
+            "This flag was only available in older E-Sys releases (e.g. E-Sys 24.04) and was removed in E-Sys 25.10+."
+            if action_flag.lower() in _LEGACY_REMOVED_BATCH_ACTIONS
+            else "This action requires a newer E-Sys version (e.g. E-Sys 25.10+ or 26.10+)."
+        )
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "use_server": use_server,
+            "error_code": "ERR_UNSUPPORTED_ESYS_VERSION",
+            "unsupported_action": action_flag,
+            "installed_esys_version": ver,
+            "error": (
+                f"Batch action '{action_flag}' is not supported by {ver_label} "
+                f"(absent from esysCore.jar BatchAction/BatchParameters). {hint}"
+            ),
+        }
 
     def _prune_managed_servers_locked(self) -> None:
         alive_procs: list[subprocess.Popen[Any]] = []
@@ -321,6 +532,9 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
     ) -> dict[str, Any]:
         # Always validate batch arguments FIRST (even if E-Sys.bat is absent on this machine)
         _validate_batch_args(args)
+        unsupported_err = self._unsupported_batch_action_error(args, use_server=use_server, dry_run=dry_run)
+        if unsupported_err is not None:
+            return unsupported_err
         primary_cmd = str(args[0]).strip().lower()
         cmd_flags = [str(a).strip().lower() for a in args if str(a).strip().startswith("-")]
         non_live_flags = (
@@ -407,6 +621,9 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
     ) -> dict[str, Any]:
         # Always validate batch arguments FIRST (even if E-Sys.bat is absent on this machine)
         _validate_batch_args(args)
+        unsupported_err = self._unsupported_batch_action_error(args, use_server=use_server, dry_run=dry_run)
+        if unsupported_err is not None:
+            return unsupported_err
         bat = self.cfg.paths.esys_bat
         if not bat.exists():
             return {"ok": False, "error_code": "ERR_FILE_NOT_FOUND", "error": f"E-Sys.bat not found at {bat}"}

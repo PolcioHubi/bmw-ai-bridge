@@ -8,11 +8,11 @@ using System.Text;
 namespace BmwIstaBridge
 {
     /// <summary>
-    /// Host wrapper for ISTA+ 4.62.11:
-    ///  - 23,437 official ABL Testmodule DLLs catalog (thread-safe lazy cache)
+    /// Host wrapper for ISTA+ 4.39+:
+    ///  - Official ABL Testmodule DLLs catalog (thread-safe lazy cache)
     ///  - IstaOperationController contract reflection
     ///  - Official BMW TestAutomation.exe headless config builder, runner (with process-tree kill &amp; auto result parsing), and report parser
-    ///  - Live ISTA+ session logs &amp; diagnostic protocol reader (C:\ProgramData\BMW\ISPI\...)
+    ///  - Live ISTA+ session logs &amp; diagnostic protocol reader (%ISPIDATA%\BMW\ISPI\... and standalone &lt;ista_home&gt;\Logs, &lt;ista_home&gt;\Print)
     /// </summary>
     public sealed partial class IstaOperationBridge
     {
@@ -423,27 +423,31 @@ namespace BmwIstaBridge
             return SafeWalkFilesWithDepthFlag(rootDir, pattern, recursive, out ignored, maxDepth, maxFiles);
         }
 
-        private static List<Dictionary<string, object>> SafeEnumerateRecentFiles(string dir, string pattern, SearchOption opt, int cap)
+        private static List<Dictionary<string, object>> SafeEnumerateRecentFilesMulti(IEnumerable<string> dirs, string pattern, SearchOption opt, int cap)
         {
             var items = new List<Tuple<DateTime, Dictionary<string, object>>>();
-            if (!Directory.Exists(dir)) return new List<Dictionary<string, object>>();
-            foreach (var p in SafeWalkFiles(dir, pattern, opt == SearchOption.AllDirectories))
+            var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var dir in dirs)
             {
-                try
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+                foreach (var p in SafeWalkFiles(dir, pattern, opt == SearchOption.AllDirectories))
                 {
-                    var f = new FileInfo(p);
-                    if (!f.Exists) continue;
-                    DateTime mtime = f.LastWriteTimeUtc;
-                    long len = f.Length;
-                    items.Add(Tuple.Create(mtime, new Dictionary<string, object>
+                    try
                     {
-                        ["file"] = f.FullName,
-                        ["name"] = f.Name,
-                        ["size_kb"] = Math.Round(len / 1024.0, 1),
-                        ["modified_utc"] = mtime.ToString("o")
-                    }));
+                        var f = new FileInfo(p);
+                        if (!f.Exists || !seenFiles.Add(f.FullName)) continue;
+                        DateTime mtime = f.LastWriteTimeUtc;
+                        long len = f.Length;
+                        items.Add(Tuple.Create(mtime, new Dictionary<string, object>
+                        {
+                            ["file"] = f.FullName,
+                            ["name"] = f.Name,
+                            ["size_kb"] = Math.Round(len / 1024.0, 1),
+                            ["modified_utc"] = mtime.ToString("o")
+                        }));
+                    }
+                    catch { }
                 }
-                catch { }
             }
             return items.OrderByDescending(x => x.Item1).Take(cap).Select(x => x.Item2).ToList();
         }
@@ -453,16 +457,37 @@ namespace BmwIstaBridge
             string ispiData = GetIspiDataDir();
             string logsDir = Path.Combine(ispiData, "BMW", "ISPI", "logs", "TRIC", "ISTA");
             string protoDir = Path.Combine(ispiData, "BMW", "ISPI", "data", "protocols", "ISTA");
+            string standaloneLogsDir = string.IsNullOrWhiteSpace(_istaHome) ? "" : Path.Combine(_istaHome, "Logs");
+            string standalonePrintDir = string.IsNullOrWhiteSpace(_istaHome) ? "" : Path.Combine(_istaHome, "Print");
             int cap = Math.Max(1, Math.Min(limit, 50));
 
-            var logs = SafeEnumerateRecentFiles(logsDir, "*.log", SearchOption.TopDirectoryOnly, cap);
-            var protocols = SafeEnumerateRecentFiles(protoDir, "*.*", SearchOption.AllDirectories, cap);
+            var logDirs = new List<string> { logsDir };
+            if (!string.IsNullOrWhiteSpace(standaloneLogsDir) &&
+                !string.Equals(standaloneLogsDir, logsDir, StringComparison.OrdinalIgnoreCase))
+            {
+                logDirs.Add(standaloneLogsDir);
+            }
 
-            // Find the newest *_ISTA.log independently of `cap` so newer non-ISTA logs never evict it (#98)
+            var protoDirs = new List<string> { protoDir };
+            if (!string.IsNullOrWhiteSpace(standalonePrintDir) &&
+                !string.Equals(standalonePrintDir, protoDir, StringComparison.OrdinalIgnoreCase))
+            {
+                protoDirs.Add(standalonePrintDir);
+            }
+
+            var logs = SafeEnumerateRecentFilesMulti(logDirs, "*.log", SearchOption.TopDirectoryOnly, cap);
+            var protocols = SafeEnumerateRecentFilesMulti(protoDirs, "*.*", SearchOption.AllDirectories, cap);
+
+            // Find the newest *_ISTA.log independently of `cap` so newer non-ISTA logs never evict it (#98);
+            // fall back to newest standalone <ista_home>\Logs\*.log when no *_ISTA.log exists (e.g. ISTA 4.39.20 Standalone)
             string latestIstaLogTail = "";
             string latestIstaLogFile = "";
-            var istaLogs = SafeEnumerateRecentFiles(logsDir, "*_ISTA.log", SearchOption.TopDirectoryOnly, 1);
+            var istaLogs = SafeEnumerateRecentFilesMulti(logDirs, "*_ISTA.log", SearchOption.TopDirectoryOnly, 1);
             var newestIstaLog = istaLogs.FirstOrDefault();
+            if (newestIstaLog == null && !string.IsNullOrWhiteSpace(standaloneLogsDir))
+            {
+                newestIstaLog = SafeEnumerateRecentFilesMulti(new[] { standaloneLogsDir }, "*.log", SearchOption.TopDirectoryOnly, 1).FirstOrDefault();
+            }
             if (newestIstaLog != null && tailLines > 0)
             {
                 latestIstaLogFile = newestIstaLog["file"].ToString();
@@ -473,13 +498,22 @@ namespace BmwIstaBridge
                 catch { }
             }
 
+            bool standaloneLogsExists = !string.IsNullOrWhiteSpace(standaloneLogsDir) && Directory.Exists(standaloneLogsDir);
+            bool standalonePrintExists = !string.IsNullOrWhiteSpace(standalonePrintDir) && Directory.Exists(standalonePrintDir);
+
             return new Dictionary<string, object>
             {
                 ["ok"] = true,
                 ["logs_dir"] = logsDir,
                 ["logs_dir_exists"] = Directory.Exists(logsDir),
+                ["standalone_logs_dir"] = standaloneLogsDir,
+                ["standalone_logs_dir_exists"] = standaloneLogsExists,
+                ["scanned_logs_dirs"] = logDirs,
                 ["protocols_dir"] = protoDir,
                 ["protocols_dir_exists"] = Directory.Exists(protoDir),
+                ["standalone_print_dir"] = standalonePrintDir,
+                ["standalone_print_dir_exists"] = standalonePrintExists,
+                ["scanned_protocols_dirs"] = protoDirs,
                 ["recent_logs"] = logs,
                 ["recent_protocols"] = protocols,
                 ["latest_ista_log_file"] = latestIstaLogFile,

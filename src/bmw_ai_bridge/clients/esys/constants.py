@@ -51,7 +51,8 @@ ESYS_BATCH_CATALOG: dict[str, list[str]] = {
         "-deleteCert", "-deleteCertKeys", "-deleteCertTimestamps",
         "-writeBindings", "-generateCSR", "-writeCsrToFile", "-getCbbResponseFromRequest",
         "-printPublicKey", "-printClientCertificateExpirationDate", "-getTLSCertificates",
-        "-deleteExpiredTLSCertificate", "-importClientCertificate", "-importService29Cert",
+        "-addTLSCertificate", "-deleteExpiredTLSCertificate", "-importClientCertificate",
+        "-service29Csr", "-importService29Cert",
         "-readSecOCState", "-readSecOCDetails", "-getSecOCCounter", "-setSecOCCounter",
         "-getSecOCMasterCounter", "-setSecOCMasterCounter", "-activateSecOC", "-deactivateSecOC",
         "-readIPsecStatus", "-readIpsecBitmask", "-generateWriteIpsecBitmask", "-writeIpsecBitmask",
@@ -76,7 +77,8 @@ NO_CONNECTION_FLAG_COMMANDS = {
     "-listPdxSweVersions", "-updateSvt", "-generateSvtFromPdx", "-convertorderxml", "-readVPCFromFA",
     "-cvncalculation", "-setLogPath", "-setHttpBandwidthLimit", "-printHttpBandwidthLimit",
     "-printPublicKey", "-writeCsrToFile", "-printClientCertificateExpirationDate",
-    "-getTLSCertificates", "-deleteExpiredTLSCertificate", "-importClientCertificate", "-importService29Cert",
+    "-getTLSCertificates", "-addTLSCertificate", "-deleteExpiredTLSCertificate",
+    "-importClientCertificate", "-service29Csr", "-importService29Cert",
     "-importSwlSecCertificate", "-authenticationCoding", "-authenticationSfa",
     "-removeAuthenticationSfa", "-backendCheckSigning", "-setProxy", "-removeProxy",
     "-readStatusProxy", "-hashUsername", "-unsignedTokenCreation",
@@ -125,7 +127,8 @@ SECURITY_LIFECYCLE_BATCH_COMMANDS = {
     "-certexecution", "-deletecert", "-deletecertkeys", "-deletecerttimestamps",
     "-writeecucertificatecrl", "-deleteecuscertificatecrl",
     "-writebindings", "-generatecsr", "-writecsrtofile", "-getcbbresponsefromrequest",
-    "-deleteexpiredtlscertificate", "-importclientcertificate", "-importservice29cert",
+    "-addtlscertificate", "-deleteexpiredtlscertificate", "-importclientcertificate",
+    "-service29csr", "-importservice29cert",
     "-importswlseccertificate",
     # SFA / Secure Tokens / LCS / ACL / ECU operating modes
     "-switchecumode", "-switchecumodefield", "-switchecumodeonline", "-createrequestecumode",
@@ -178,7 +181,7 @@ SAFE_AUX_PARAM_FLAGS: frozenset[str] = frozenset({
     "-filter", "-processclass", "-usage",
 })
 
-# All 18 categories from doc/xsd/psdz/talfilter.xsd (E-Sys 25.10–26.10+; E-Sys 23.10 omits sfaDeploy)
+# All 18 categories from doc/xsd/psdz/talfilter.xsd (E-Sys 25.10–26.10+; E-Sys 23.10–24.04 omits sfaDeploy)
 ALL_TAL_CATEGORIES = (
     "blUpdate", "cdDeploy", "fscBackup", "fscDeploy",
     "hwDeinstall", "hwInstall", "idBackup", "idRestore",

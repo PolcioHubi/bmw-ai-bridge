@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -14,14 +15,136 @@ namespace BmwIstaBridge
     {
         private static readonly HashSet<string> PostFinalizeActions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "CompareAction", "ComparePsdzServicesAction", "SearchAction", "GenerateReportAction", "ZipResultAction"
+            "CompareAction", "ComparePsdzServicesAction", "SearchAction", "GenerateReportAction", "GenerateVehicleReportAction", "ZipResultAction"
         };
 
+        private readonly object _taActionsLock = new object();
+        private HashSet<string> _cachedTaActions;
+        private bool _taActionsProbed;
+
+        private sealed class TaActionDiscoveryProxy : MarshalByRefObject
+        {
+            public string[] DiscoverActionNames(string istaReleaseDir)
+            {
+                var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (string.IsNullOrWhiteSpace(istaReleaseDir) || !Directory.Exists(istaReleaseDir))
+                    return new string[0];
+
+                ResolveEventHandler resolver = (sender, ev) =>
+                {
+                    try
+                    {
+                        string shortName = new AssemblyName(ev.Name).Name;
+                        foreach (string ext in new[] { ".dll", ".exe" })
+                        {
+                            var p = Path.Combine(istaReleaseDir, shortName + ext);
+                            if (File.Exists(p)) return Assembly.ReflectionOnlyLoadFrom(p);
+                        }
+                    }
+                    catch { }
+                    try { return Assembly.ReflectionOnlyLoad(ev.Name); } catch { }
+                    return null;
+                };
+
+                AppDomain.CurrentDomain.ReflectionOnlyAssemblyResolve += resolver;
+                try
+                {
+                    foreach (string fileName in new[] { "TestAutomation.exe", "TestAutomationCore.dll", "TestAutomation.Core.dll" })
+                    {
+                        string fullPath = Path.Combine(istaReleaseDir, fileName);
+                        if (!File.Exists(fullPath)) continue;
+                        try
+                        {
+                            var asm = Assembly.ReflectionOnlyLoadFrom(fullPath);
+                            IEnumerable<Type> loadedTypes;
+                            try { loadedTypes = asm.GetTypes(); }
+                            catch (ReflectionTypeLoadException rtle) { loadedTypes = (rtle.Types ?? new Type[0]).Where(t => t != null); }
+                            foreach (var t in loadedTypes)
+                            {
+                                if (t != null && !t.IsAbstract && t.Name.EndsWith("Action", StringComparison.Ordinal))
+                                    found.Add(t.Name);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                finally
+                {
+                    AppDomain.CurrentDomain.ReflectionOnlyAssemblyResolve -= resolver;
+                }
+                return found.ToArray();
+            }
+        }
+
+        private HashSet<string> GetSupportedTestAutomationActions()
+        {
+            lock (_taActionsLock)
+            {
+                if (_taActionsProbed)
+                    return _cachedTaActions;
+                _taActionsProbed = true;
+
+                if (string.IsNullOrWhiteSpace(_releaseDir) || !Directory.Exists(_releaseDir))
+                {
+                    _cachedTaActions = null;
+                    return null;
+                }
+
+                bool anyTaFile =
+                    File.Exists(Path.Combine(_releaseDir, "TestAutomation.exe")) ||
+                    File.Exists(Path.Combine(_releaseDir, "TestAutomationCore.dll")) ||
+                    File.Exists(Path.Combine(_releaseDir, "TestAutomation.Core.dll"));
+                if (!anyTaFile)
+                {
+                    _cachedTaActions = null;
+                    return null;
+                }
+
+                AppDomain child = null;
+                try
+                {
+                    var setup = new AppDomainSetup
+                    {
+                        ApplicationBase = AppDomain.CurrentDomain.BaseDirectory,
+                        ConfigurationFile = AppDomain.CurrentDomain.SetupInformation.ConfigurationFile
+                    };
+                    child = AppDomain.CreateDomain("TaActionDiscover_" + Guid.NewGuid().ToString("N"), null, setup);
+                    var proxy = (TaActionDiscoveryProxy)child.CreateInstanceFromAndUnwrap(
+                        typeof(TaActionDiscoveryProxy).Assembly.Location,
+                        typeof(TaActionDiscoveryProxy).FullName);
+                    string[] names = proxy.DiscoverActionNames(_releaseDir);
+                    if (names != null && names.Length > 0)
+                    {
+                        _cachedTaActions = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+                    }
+                }
+                catch
+                {
+                    _cachedTaActions = null;
+                }
+                finally
+                {
+                    if (child != null)
+                    {
+                        try { AppDomain.Unload(child); } catch { }
+                    }
+                }
+                return _cachedTaActions;
+            }
+        }
+
+        private static bool SupportsTaAction(HashSet<string> discoveredActions, string actionName, bool defaultWhenUnknown)
+        {
+            if (discoveredActions == null || discoveredActions.Count == 0)
+                return defaultWhenUnknown;
+            return discoveredActions.Contains(actionName);
+        }
+
         /// <summary>
-        /// Builds a schema-exact ISTA TestAutomation SimulationConfig JSON matching TestAutomation.Core.dll /
-        /// TestAutomation.Config.dll (verified against JsonReaderService.GetJson).
-        /// Supported workflows: vin_ident_and_test, calculate_test_plan, calculate_measure_plan, vin_lookup_offline, zip_results.
-        /// Auto-injects ENET VCI ConfigurationChangeAction when interface="ENET".
+        /// Builds a schema-exact ISTA TestAutomation SimulationConfig JSON matching the installed
+        /// TestAutomation.exe / TestAutomationCore.dll / TestAutomation.Core.dll action catalog.
+        /// Supported workflows: vin_ident_and_test, calculate_test_plan, calculate_measure_plan, execute_abl, vin_lookup_offline, zip_results.
+        /// Conditionally emits ConfigurationChangeAction, SearchAction, and GenerateReportAction (falling back to GenerateVehicleReportAction on ISTA 4.39.20).
         /// </summary>
         public Dictionary<string, object> BuildTestAutomationConfig(
             string workflow,
@@ -92,6 +215,16 @@ namespace BmwIstaBridge
 
             var globalActions = new List<Dictionary<string, object>>();
             var vehicleActions = new List<Dictionary<string, object>>();
+            var buildWarnings = new List<string>();
+
+            var supportedTaActions = GetSupportedTestAutomationActions();
+            bool supportsConfigChange = SupportsTaAction(supportedTaActions, "ConfigurationChangeAction", true);
+            bool supportsSearch = SupportsTaAction(supportedTaActions, "SearchAction", true);
+            bool supportsGenerateReport = SupportsTaAction(supportedTaActions, "GenerateReportAction", true);
+            bool supportsGenerateVehicleReport = SupportsTaAction(supportedTaActions, "GenerateVehicleReportAction", false);
+            string reportActionName = supportsGenerateReport
+                ? "GenerateReportAction"
+                : (supportsGenerateVehicleReport ? "GenerateVehicleReportAction" : null);
 
             bool needsVci = wf != "vin_lookup_offline" && wf != "zip_results";
             if (needsVci)
@@ -122,34 +255,43 @@ namespace BmwIstaBridge
                     };
                 }
 
-                var cfgPairs = new List<Dictionary<string, object>>
+                if (supportsConfigChange)
                 {
-                    new Dictionary<string, object> { ["Key"] = "TesterGUI.xVM_VCI_DefaultInterfaceType", ["Value"] = mappedIface },
-                    new Dictionary<string, object> { ["Key"] = "BMW.Rheingold.ApiMode", ["Value"] = "true" },
-                    new Dictionary<string, object> { ["Key"] = "BMW.Rheingold.ApiMode.DefaultDirectoryForSavingFiles", ["Value"] = resolvedResultDir }
-                };
-                if (isEnetIface)
-                {
-                    cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "OPAPI.UseNetworkVehicleConnections", ["Value"] = "true" });
-                    if (!string.IsNullOrEmpty(cleanEnetIp))
-                        cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "TesterGUI.xVM_VCI_EnetIp", ["Value"] = cleanEnetIp });
-                }
-                else if (isIcomIface)
-                {
-                    cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "OPAPI.UseNetworkVehicleConnections", ["Value"] = "true" });
-                    if (!string.IsNullOrEmpty(cleanEnetIp))
-                        cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "TesterGUI.xVM_VCI_IcomIp", ["Value"] = cleanEnetIp });
-                }
-
-                vehicleActions.Add(new Dictionary<string, object>
-                {
-                    ["Name"] = "ConfigurationChangeAction",
-                    ["Parameters"] = new Dictionary<string, object>
+                    var cfgPairs = new List<Dictionary<string, object>>
                     {
-                        ["RestartFzgSimulation"] = false,
-                        ["Configuration"] = cfgPairs
+                        new Dictionary<string, object> { ["Key"] = "TesterGUI.xVM_VCI_DefaultInterfaceType", ["Value"] = mappedIface },
+                        new Dictionary<string, object> { ["Key"] = "BMW.Rheingold.ApiMode", ["Value"] = "true" },
+                        new Dictionary<string, object> { ["Key"] = "BMW.Rheingold.ApiMode.DefaultDirectoryForSavingFiles", ["Value"] = resolvedResultDir }
+                    };
+                    if (isEnetIface)
+                    {
+                        cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "OPAPI.UseNetworkVehicleConnections", ["Value"] = "true" });
+                        if (!string.IsNullOrEmpty(cleanEnetIp))
+                            cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "TesterGUI.xVM_VCI_EnetIp", ["Value"] = cleanEnetIp });
                     }
-                });
+                    else if (isIcomIface)
+                    {
+                        cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "OPAPI.UseNetworkVehicleConnections", ["Value"] = "true" });
+                        if (!string.IsNullOrEmpty(cleanEnetIp))
+                            cfgPairs.Add(new Dictionary<string, object> { ["Key"] = "TesterGUI.xVM_VCI_IcomIp", ["Value"] = cleanEnetIp });
+                    }
+
+                    vehicleActions.Add(new Dictionary<string, object>
+                    {
+                        ["Name"] = "ConfigurationChangeAction",
+                        ["Parameters"] = new Dictionary<string, object>
+                        {
+                            ["RestartFzgSimulation"] = false,
+                            ["Configuration"] = cfgPairs
+                        }
+                    });
+                }
+                else
+                {
+                    buildWarnings.Add(
+                        "Installed TestAutomation.exe does not support ConfigurationChangeAction (e.g. ISTA+ 4.39.20 Standalone); omitted ConfigurationChangeAction — configure VCI interface in ISTAGUI.exe.config / EDIABAS.INI."
+                    );
+                }
             }
 
             string description;
@@ -165,7 +307,7 @@ namespace BmwIstaBridge
                         ["Vin"] = cleanVin,
                         ["SpecialMeasurementPlan"] = false
                     }));
-                    AppendExtraActionsWithFinalize(vehicleActions, extraActions, resolvedResultDir);
+                    AppendExtraActionsWithFinalize(vehicleActions, extraActions, resolvedResultDir, supportsGenerateReport, supportsGenerateVehicleReport, buildWarnings);
                     break;
 
                 case "calculate_test_plan":
@@ -177,7 +319,7 @@ namespace BmwIstaBridge
                         ["SpecialMeasurementPlan"] = false
                     }));
                     vehicleActions.Add(MakeAction("CalculateTestPlanAction", null));
-                    AppendExtraActionsWithFinalize(vehicleActions, extraActions, resolvedResultDir);
+                    AppendExtraActionsWithFinalize(vehicleActions, extraActions, resolvedResultDir, supportsGenerateReport, supportsGenerateVehicleReport, buildWarnings);
                     break;
 
                 case "calculate_measure_plan":
@@ -190,7 +332,7 @@ namespace BmwIstaBridge
                         ["SpecialMeasurementPlan"] = false
                     }));
                     vehicleActions.Add(MakeAction("CalculateMeasurePlanAction", null));
-                    AppendExtraActionsWithFinalize(vehicleActions, extraActions, resolvedResultDir);
+                    AppendExtraActionsWithFinalize(vehicleActions, extraActions, resolvedResultDir, supportsGenerateReport, supportsGenerateVehicleReport, buildWarnings);
                     break;
 
                 case "vin_lookup_offline":
@@ -202,7 +344,7 @@ namespace BmwIstaBridge
                     {
                         ["Vin"] = cleanVin
                     }));
-                    AppendExtraActionsWithFinalize(vehicleActions, extraActions, resolvedResultDir);
+                    AppendExtraActionsWithFinalize(vehicleActions, extraActions, resolvedResultDir, supportsGenerateReport, supportsGenerateVehicleReport, buildWarnings);
                     break;
 
                 case "execute_abl":
@@ -239,27 +381,43 @@ namespace BmwIstaBridge
                     }));
                     vehicleActions.Add(MakeAction("CalculateTestPlanAction", null));
                     // Per BMW TestAutomation.exe IsPreconditionPreserved, FinalizeTestAction must precede
-                    // SearchAction, GenerateReportAction, CompareAction, ComparePsdzServicesAction, and ZipResultAction!
+                    // SearchAction, GenerateReportAction / GenerateVehicleReportAction, CompareAction, ComparePsdzServicesAction, and ZipResultAction!
                     SplitExtraActions(extraActions, out var ablPreExtras, out var ablPostExtras);
-                    AppendExtraActions(vehicleActions, ablPreExtras, resolvedResultDir);
+                    AppendExtraActions(vehicleActions, ablPreExtras, resolvedResultDir, supportsGenerateReport, supportsGenerateVehicleReport, buildWarnings);
                     vehicleActions.Add(MakeAction("FinalizeTestAction", null));
-                    vehicleActions.Add(MakeAction("SearchAction", new Dictionary<string, object>
+                    if (supportsSearch)
                     {
-                        ["SearchData"] = new List<Dictionary<string, object>>
+                        vehicleActions.Add(MakeAction("SearchAction", new Dictionary<string, object>
                         {
-                            new Dictionary<string, object>
+                            ["SearchData"] = new List<Dictionary<string, object>>
                             {
-                                ["Id"] = Guid.NewGuid().ToString(),
-                                ["Match"] = true,
-                                // Real BMW TestAutomation.exe SearchAction only handles "therapyplan" and "vehicle"
-                                // (logging "Search type: 'abl' is not handled." for Type="ABL").
-                                ["Type"] = "therapyplan",
-                                ["Pattern"] = ablName.Trim()
+                                new Dictionary<string, object>
+                                {
+                                    ["Id"] = Guid.NewGuid().ToString(),
+                                    ["Match"] = true,
+                                    // Real BMW TestAutomation.exe SearchAction only handles "therapyplan" and "vehicle"
+                                    // (logging "Search type: 'abl' is not handled." for Type="ABL").
+                                    ["Type"] = "therapyplan",
+                                    ["Pattern"] = ablName.Trim()
+                                }
                             }
-                        }
-                    }));
-                    vehicleActions.Add(MakeAction("GenerateReportAction", null));
-                    AppendExtraActions(vehicleActions, ablPostExtras, resolvedResultDir);
+                        }));
+                    }
+                    else
+                    {
+                        buildWarnings.Add(
+                            "Installed TestAutomation.exe does not support SearchAction (e.g. ISTA+ 4.39.20 Standalone); omitted SearchAction."
+                        );
+                    }
+                    if (!string.IsNullOrEmpty(reportActionName))
+                    {
+                        vehicleActions.Add(MakeAction(reportActionName, null));
+                    }
+                    else
+                    {
+                        buildWarnings.Add("Installed TestAutomation.exe supports neither GenerateReportAction nor GenerateVehicleReportAction; omitted report generation action.");
+                    }
+                    AppendExtraActions(vehicleActions, ablPostExtras, resolvedResultDir, supportsGenerateReport, supportsGenerateVehicleReport, buildWarnings);
                     break;
 
                 case "zip_results":
@@ -276,14 +434,17 @@ namespace BmwIstaBridge
                     {
                         ["Vin"] = cleanVin
                     }));
-                    // ZipResultAction.IsPreconditionPreserved() requires FinalizeTestAction or GenerateReportAction before ZipResultAction!
+                    // ZipResultAction.IsPreconditionPreserved() requires FinalizeTestAction or GenerateReportAction/GenerateVehicleReportAction before ZipResultAction!
                     vehicleActions.Add(MakeAction("FinalizeTestAction", null));
-                    vehicleActions.Add(MakeAction("GenerateReportAction", null));
+                    if (!string.IsNullOrEmpty(reportActionName))
+                    {
+                        vehicleActions.Add(MakeAction(reportActionName, null));
+                    }
                     vehicleActions.Add(MakeAction("ZipResultAction", new Dictionary<string, object>
                     {
                         ["DestinationDirectory"] = resolvedResultDir
                     }));
-                    AppendExtraActions(vehicleActions, extraActions, resolvedResultDir);
+                    AppendExtraActions(vehicleActions, extraActions, resolvedResultDir, supportsGenerateReport, supportsGenerateVehicleReport, buildWarnings);
                     break;
 
                 default:
@@ -352,23 +513,22 @@ namespace BmwIstaBridge
                 ["workflow"] = wf,
                 ["config"] = simConfig
             };
-            var buildWarnings = new List<string>();
-            if (wf == "execute_abl")
+            if (wf == "execute_abl" && supportsSearch)
             {
                 buildWarnings.Add(
                     "BMW TestAutomation.exe SearchAction only searches generated therapyplan/vehicle XML reports and does NOT directly launch arbitrary ABL Testmodule DLLs; use ista_abl_session(action='run_service_procedure' or 'start_session') for direct live ECU service execution."
                 );
             }
-            if (!string.IsNullOrEmpty(cleanEnetIp) && (iface == "ENET" || iface == "ETHERNET"))
+            if (supportsConfigChange && !string.IsNullOrEmpty(cleanEnetIp) && (iface == "ENET" || iface == "ETHERNET"))
             {
                 buildWarnings.Add(
-                    "ISTA 4.62 ignores TesterGUI.xVM_VCI_EnetIp at runtime (retained for bridge target-binding audit); ENET target selection relies on OPAPI.UseNetworkVehicleConnections and VIN."
+                    "ISTA+ ignores TesterGUI.xVM_VCI_EnetIp at runtime (retained for bridge target-binding audit); ENET target selection relies on OPAPI.UseNetworkVehicleConnections and VIN."
                 );
             }
-            else if (!string.IsNullOrEmpty(cleanEnetIp) && iface.StartsWith("ICOM", StringComparison.OrdinalIgnoreCase))
+            else if (supportsConfigChange && !string.IsNullOrEmpty(cleanEnetIp) && iface.StartsWith("ICOM", StringComparison.OrdinalIgnoreCase))
             {
                 buildWarnings.Add(
-                    "ICOM IP was recorded in TesterGUI.xVM_VCI_IcomIp for target-binding audit; ISTA 4.62 runtime ICOM selection also depends on OPAPI network discovery and VIN."
+                    "ICOM IP was recorded in TesterGUI.xVM_VCI_IcomIp for target-binding audit; ISTA+ runtime ICOM selection also depends on OPAPI network discovery and VIN."
                 );
             }
             if (buildWarnings.Count > 0)
@@ -416,18 +576,24 @@ namespace BmwIstaBridge
         private static void AppendExtraActionsWithFinalize(
             List<Dictionary<string, object>> actions,
             List<object> extraActions,
-            string resultDir)
+            string resultDir,
+            bool supportsGenerateReport = true,
+            bool supportsGenerateVehicleReport = false,
+            List<string> buildWarnings = null)
         {
             SplitExtraActions(extraActions, out var pre, out var post);
-            AppendExtraActions(actions, pre, resultDir);
+            AppendExtraActions(actions, pre, resultDir, supportsGenerateReport, supportsGenerateVehicleReport, buildWarnings);
             actions.Add(MakeAction("FinalizeTestAction", null));
-            AppendExtraActions(actions, post, resultDir);
+            AppendExtraActions(actions, post, resultDir, supportsGenerateReport, supportsGenerateVehicleReport, buildWarnings);
         }
 
         private static void AppendExtraActions(
             List<Dictionary<string, object>> actions,
             List<object> extraActions,
-            string resultDir)
+            string resultDir,
+            bool supportsGenerateReport = true,
+            bool supportsGenerateVehicleReport = false,
+            List<string> buildWarnings = null)
         {
             if (extraActions == null || extraActions.Count == 0) return;
             foreach (var rawObj in extraActions)
@@ -446,6 +612,18 @@ namespace BmwIstaBridge
                     }
                     if (string.IsNullOrWhiteSpace(dictName))
                         throw new ArgumentException("Each extra_actions object must specify a non-empty 'Name' field.");
+                    if (dictName.Equals("GenerateReportAction", StringComparison.OrdinalIgnoreCase) && !supportsGenerateReport && supportsGenerateVehicleReport)
+                    {
+                        var mapped = new Dictionary<string, object>(actionDict);
+                        foreach (var key in mapped.Keys.ToList())
+                        {
+                            if (key.Equals("Name", StringComparison.OrdinalIgnoreCase))
+                                mapped[key] = "GenerateVehicleReportAction";
+                        }
+                        buildWarnings?.Add("Substituted GenerateReportAction with GenerateVehicleReportAction for installed TestAutomation.exe.");
+                        actions.Add(mapped);
+                        continue;
+                    }
                     if (dictName.Equals("ZipResultAction", StringComparison.OrdinalIgnoreCase))
                     {
                         if (actions.Any(a => a.ContainsKey("Name") && string.Equals(a["Name"]?.ToString(), "ZipResultAction", StringComparison.OrdinalIgnoreCase)))
@@ -466,6 +644,11 @@ namespace BmwIstaBridge
                 }
                 string name = rawObj.ToString().Trim();
                 if (string.IsNullOrWhiteSpace(name)) continue;
+                if (name.Equals("GenerateReportAction", StringComparison.OrdinalIgnoreCase) && !supportsGenerateReport && supportsGenerateVehicleReport)
+                {
+                    name = "GenerateVehicleReportAction";
+                    buildWarnings?.Add("Substituted GenerateReportAction with GenerateVehicleReportAction for installed TestAutomation.exe.");
+                }
                 if (name.Equals("ZipResultAction", StringComparison.OrdinalIgnoreCase))
                 {
                     if (actions.Any(a => a.ContainsKey("Name") && string.Equals(a["Name"]?.ToString(), "ZipResultAction", StringComparison.OrdinalIgnoreCase)))

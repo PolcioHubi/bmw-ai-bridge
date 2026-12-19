@@ -12,8 +12,8 @@ using System.Threading;
 namespace BmwIstaBridge
 {
     /// <summary>
-    /// Native 64-bit EDIABAS bridge wrapping D:\BMW\ISPI\TRIC\ISTA\Ediabas\BIN\api64.dll
-    /// using the exact multi-handle `__api*` ABI (verified against apiNET464.dll &amp; api64.dll),
+    /// Native EDIABAS bridge wrapping EDIABAS api64.dll (x64) / api32.dll (x86)
+    /// using the exact multi-handle `__api*` ABI (CallingConvention.Winapi / __stdcall on x86),
     /// plus offline BEST/2 (.prg / .grp) job info, table directory/row introspector,
     /// hex DTC dictionary lookup, and ENET HSFZ + DoIP UDP auto-discovery.
     /// </summary>
@@ -46,6 +46,7 @@ namespace BmwIstaBridge
         private string _activeInterface = "";
         private string _activeRemoteHost = "";
         private int _activeExplicitPort = 0;
+        private string _loadedDllName = "";
         private IntPtr _hMod = IntPtr.Zero;
 
         public string ActiveInterface { get { lock (_apiLock) { return _activeInterface; } } }
@@ -88,10 +89,66 @@ namespace BmwIstaBridge
             var ptr = GetProcAddress(_hMod, name);
             if (ptr == IntPtr.Zero)
             {
-                if (required) throw new EntryPointNotFoundException($"Missing export '{name}' in api64.dll");
+                string dllName = string.IsNullOrEmpty(_loadedDllName) ? (IntPtr.Size == 4 ? "api32.dll" : "api64.dll") : _loadedDllName;
+                if (required) throw new EntryPointNotFoundException($"Missing export '{name}' in {dllName}");
                 return null;
             }
             return Marshal.GetDelegateForFunctionPointer<T>(ptr);
+        }
+
+        private bool IsEdiabasLibDirectory(string binDir)
+        {
+            if (_isDcanWorker) return true;
+            if (string.IsNullOrWhiteSpace(binDir)) return false;
+            if (binDir.IndexOf("EdiabasLib", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            try
+            {
+                return File.Exists(Path.Combine(binDir, "EdiabasLib.config"))
+                    || File.Exists(Path.Combine(binDir, "EdiabasLib.dll"));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool HasNativeObd32(string binDir)
+        {
+            if (IntPtr.Size != 4 || string.IsNullOrWhiteSpace(binDir) || IsEdiabasLibDirectory(binDir))
+                return false;
+            try
+            {
+                return File.Exists(Path.Combine(binDir, "OBD32.dll"));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool IsBrokenX64Ediabas730Thunk(string binDir, out string errorMsg)
+        {
+            errorMsg = "";
+            if (IntPtr.Size != 8 || string.IsNullOrWhiteSpace(binDir) || IsEdiabasLibDirectory(binDir))
+                return false;
+            try
+            {
+                string fullBinDir = Path.GetFullPath(binDir);
+                bool hasApi64 = File.Exists(Path.Combine(fullBinDir, "api64.dll"))
+                    || File.Exists(Path.Combine(fullBinDir, "Api64.dll"));
+                if (!hasApi64) return false;
+                bool hasEbas64 = File.Exists(Path.Combine(fullBinDir, "ebas64.dll"));
+                bool hasApi64Exe = File.Exists(Path.Combine(fullBinDir, "API64.EXE"));
+                if (!hasEbas64 && !hasApi64Exe)
+                {
+                    errorMsg =
+                        $"EDIABAS at '{fullBinDir}' ships 32-bit EDIABAS 7.3.0 (api64.dll is a 24 KB thunk without ebas64.dll or API64.EXE, e.g. ISTA+ 4.39.20 Standalone) and cannot be loaded by the 64-bit x64 worker. " +
+                        "Use the 32-bit x86 worker build ('workers\\ista-dotnet\\bin\\Release\\x86\\BmwIstaBridge.exe', built with: dotnet build -c Release -p:PlatformTarget=x86 -p:OutputPath=bin\\Release\\x86\\) or install 64-bit EDIABAS (7.7.3+).";
+                    return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         private static bool PathContainsDir(string pathEnv, string dir)
@@ -156,16 +213,24 @@ namespace BmwIstaBridge
         private void EnsureLoaded()
         {
             if (_hMod != IntPtr.Zero) return;
+            bool isX86 = IntPtr.Size == 4;
             string fullBinDir = Path.GetFullPath(_ediabasBinDir);
             string fullEcuDir = string.IsNullOrWhiteSpace(_ecuDir) ? _ecuDir : Path.GetFullPath(_ecuDir);
-            var dllPath = Path.Combine(fullBinDir, "api64.dll");
+
+            if (IsBrokenX64Ediabas730Thunk(fullBinDir, out string brokenStubErr))
+                throw new InvalidOperationException(brokenStubErr);
+
+            string primaryDll = isX86 ? "api32.dll" : "api64.dll";
+            string altDll = isX86 ? "Api32.dll" : "Api64.dll";
+            var dllPath = Path.Combine(fullBinDir, primaryDll);
             if (!File.Exists(dllPath))
             {
-                var altPath = Path.Combine(fullBinDir, "Api64.dll");
+                var altPath = Path.Combine(fullBinDir, altDll);
                 if (File.Exists(altPath)) dllPath = altPath;
-                else throw new FileNotFoundException("EDIABAS api64.dll not found", dllPath);
+                else throw new FileNotFoundException($"EDIABAS {primaryDll} not found", dllPath);
             }
             dllPath = Path.GetFullPath(dllPath);
+            _loadedDllName = Path.GetFileName(dllPath);
 
             Environment.SetEnvironmentVariable("EDIABAS_CONFIG_DIR", fullBinDir);
             Environment.SetEnvironmentVariable("SGCLIB_EDIABAS_ECU_PATH", fullEcuDir);
@@ -262,27 +327,52 @@ namespace BmwIstaBridge
             string iface = NormalizeInterface(interfaceType);
             ParseHostAndPort(remoteHost, out string host, out int explicitPort);
 
-            // Check D-CAN / STD:OBD handling BEFORE loading/re-initializing genuine EDIABAS 7.7.3 api64.dll
-            bool isEdiabasLibMode = _isDcanWorker || _ediabasBinDir.IndexOf("EdiabasLib", StringComparison.OrdinalIgnoreCase) >= 0;
-            if (iface == "STD:OBD" && !isEdiabasLibMode)
+            // Check D-CAN / STD:OBD handling BEFORE loading/re-initializing genuine EDIABAS
+            bool isX86 = IntPtr.Size == 4;
+            bool isEdiabasLibMode = IsEdiabasLibDirectory(_ediabasBinDir);
+            bool hasNativeObd32 = HasNativeObd32(_ediabasBinDir);
+            if (iface == "STD:OBD" && !isEdiabasLibMode && !hasNativeObd32)
             {
+                string libDllName = isX86 ? "Api32.dll" : "Api64.dll";
                 string ediabasLibPath = string.IsNullOrWhiteSpace(_istaHome)
                     ? ""
-                    : Path.Combine(_istaHome, "EdiabasLib", "Api64.dll");
+                    : Path.Combine(_istaHome, "EdiabasLib", libDllName);
                 bool ediabasLibExists = !string.IsNullOrWhiteSpace(ediabasLibPath) && File.Exists(ediabasLibPath);
-                string msg = ediabasLibExists
-                    ? $"STD:OBD (D-CAN) is not included in genuine EDIABAS 7.7.3 api64.dll. Shipped EdiabasLib was detected at '{ediabasLibPath}'; launch a dedicated D-CAN worker with --ediabas-bin \"{Path.GetDirectoryName(ediabasLibPath)}\" --dcan-worker (in-process DLL swap is disabled to keep ENET/ICOM stable)."
-                    : "STD:OBD (D-CAN) is not included in genuine EDIABAS 7.7.3. Use ENET/ICOM or configure a dedicated EdiabasLib worker for D-CAN.";
-                return new Dictionary<string, object>
+                string nativeObd32Path = string.IsNullOrWhiteSpace(_ediabasBinDir)
+                    ? ""
+                    : Path.Combine(_ediabasBinDir, "OBD32.dll");
+                bool obd32OnDisk = !string.IsNullOrWhiteSpace(nativeObd32Path) && File.Exists(nativeObd32Path);
+                string msg;
+                if (ediabasLibExists)
+                {
+                    msg = $"STD:OBD (D-CAN) is not included in genuine EDIABAS 7.7.3 {(isX86 ? "api32.dll" : "api64.dll")}. Shipped EdiabasLib was detected at '{ediabasLibPath}'; launch a dedicated D-CAN worker with --ediabas-bin \"{Path.GetDirectoryName(ediabasLibPath)}\" --dcan-worker (in-process DLL swap is disabled to keep ENET/ICOM stable).";
+                }
+                else if (!isX86 && obd32OnDisk)
+                {
+                    msg = $"STD:OBD (D-CAN) native OBD32.dll was detected at '{nativeObd32Path}', which requires the 32-bit x86 worker build ('workers\\ista-dotnet\\bin\\Release\\x86\\BmwIstaBridge.exe') instead of the 64-bit x64 worker.";
+                }
+                else
+                {
+                    msg = "STD:OBD (D-CAN) is not included in genuine EDIABAS 7.7.3. Use ENET/ICOM, an x86 worker with EDIABAS 7.3.0 native OBD32.dll, or a dedicated EdiabasLib worker for D-CAN.";
+                }
+                var errRes = new Dictionary<string, object>
                 {
                     ["ok"] = false,
                     ["interface"] = iface,
                     ["error_code"] = 37,
                     ["ediabas_lib_available"] = ediabasLibExists,
                     ["ediabas_lib_path"] = ediabasLibExists ? ediabasLibPath : "",
+                    ["native_obd32_available"] = obd32OnDisk,
                     ["error_text"] = msg,
                     ["error"] = msg
                 };
+                if (!isX86 && obd32OnDisk && !ediabasLibExists)
+                {
+                    errRes["bitness_mismatch"] = true;
+                    errRes["worker_arch"] = "x64";
+                    errRes["required_worker_arch"] = "x86";
+                }
+                return errRes;
             }
 
             lock (_apiLock)
@@ -359,6 +449,21 @@ namespace BmwIstaBridge
                 }
             }
 
+            if (IsBrokenX64Ediabas730Thunk(_ediabasBinDir, out string brokenStubErr))
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["interface"] = iface,
+                    ["error_code"] = -1,
+                    ["bitness_mismatch"] = true,
+                    ["worker_arch"] = "x64",
+                    ["required_worker_arch"] = "x86",
+                    ["error_text"] = brokenStubErr,
+                    ["error"] = brokenStubErr
+                };
+            }
+
             EnsureLoaded();
             if (_initialized || _handle != 0)
             {
@@ -397,6 +502,10 @@ namespace BmwIstaBridge
             //  - ICOM / ICOM_ENET / ICOM_DIRECT / ICOM_P: RPLUS:ICOM_P[:Remotehost=<ip>;Port=<50160|explicit>]
             //  - ICOM_DCAN / ICOM_D: RPLUS:ICOM_D[:Remotehost=<ip>;Port=<52410|explicit>]
             //  - DCAN / STD:OBD (dedicated EdiabasLib worker mode): key is `ObdComPort` (verified in EdiabasLib\Api64.dll & EdiabasLib.config!)
+            //  - DCAN / STD:OBD (x86 native EDIABAS 7.3.0 OBD32.dll): do NOT pass EdiabasLib-only `ObdComPort=`; COM port is configured in OBD.INI ([OBD] Port=ComX)
+            bool isEdiabasLibMode = IsEdiabasLibDirectory(_ediabasBinDir);
+            bool usingNativeObd32 = iface == "STD:OBD" && HasNativeObd32(_ediabasBinDir);
+            string obdIniNote = "";
             string ifh;
             string unit = "_";
             string app = "BMW-AI-BRIDGE";
@@ -404,7 +513,21 @@ namespace BmwIstaBridge
             if (iface == "STD:OBD")
             {
                 ifh = "STD:OBD";
-                reserved = !string.IsNullOrWhiteSpace(host) ? $"ObdComPort={host}" : "";
+                if (usingNativeObd32)
+                {
+                    reserved = "";
+                    string obdIniPath = Path.Combine(Path.GetFullPath(_ediabasBinDir), "OBD.INI");
+                    bool obdIniExists = File.Exists(obdIniPath);
+                    if (!string.IsNullOrWhiteSpace(host) || !obdIniExists)
+                    {
+                        string portHint = string.IsNullOrWhiteSpace(host) ? "Com1" : host;
+                        obdIniNote = $"Native 32-bit OBD32.dll configures its COM port via OBD.INI ([OBD] Port={portHint} in '{obdIniPath}' or C:\\Windows\\OBD.INI) rather than EdiabasLib's ObdComPort= parameter.";
+                    }
+                }
+                else
+                {
+                    reserved = !string.IsNullOrWhiteSpace(host) ? $"ObdComPort={host}" : "";
+                }
             }
             else if (iface == "ICOM_DCAN" || iface == "ICOM_D")
             {
@@ -434,9 +557,15 @@ namespace BmwIstaBridge
             {
                 ifh = "ENET";
                 int diagPort = explicitPort > 0 ? explicitPort : 6801;
+                // EDIABAS 7.3.0 (x86-only, e.g. ISTA 4.39.20) XEnet32.dll rejects unknown `PortDoIP=13400` with API-0013 (133)
+                bool isLegacy730 = IntPtr.Size == 4
+                    && !string.IsNullOrWhiteSpace(_ediabasBinDir)
+                    && !File.Exists(Path.Combine(_ediabasBinDir, "ebas64.dll"));
                 reserved = string.IsNullOrWhiteSpace(host)
                     ? ""
-                    : $"RemoteHost={host};DiagnosticPort={diagPort};ControlPort=6811;PortDoIP=13400";
+                    : (isLegacy730
+                        ? $"RemoteHost={host};DiagnosticPort={diagPort};ControlPort=6811"
+                        : $"RemoteHost={host};DiagnosticPort={diagPort};ControlPort=6811;PortDoIP=13400");
             }
             else
             {
@@ -453,6 +582,17 @@ namespace BmwIstaBridge
 
             uint handle = 0;
             int ok = _apiInitExt(ref handle, ifh, unit, app, reserved);
+            if ((ok == 0 || handle == 0) && iface == "ENET" && reserved.IndexOf(";PortDoIP=13400", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                int firstErr = handle != 0 ? _apiErrorCode(handle) : -1;
+                if (firstErr == 133)
+                {
+                    try { _apiEnd(handle); } catch { }
+                    handle = 0;
+                    reserved = reserved.Replace(";PortDoIP=13400", "");
+                    ok = _apiInitExt(ref handle, ifh, unit, app, reserved);
+                }
+            }
             _handle = handle;
             _initialized = ok != 0 && _handle != 0;
 
@@ -463,7 +603,7 @@ namespace BmwIstaBridge
             {
                 setEcuOk = _apiSetConfig(_handle, "EcuPath", _ecuDir);
                 _apiSetConfig(_handle, "Simulation", "0");
-                if (iface == "STD:OBD" && !string.IsNullOrWhiteSpace(host))
+                if (iface == "STD:OBD" && isEdiabasLibMode && !string.IsNullOrWhiteSpace(host))
                 {
                     try { _apiSetConfig(_handle, "ObdComPort", host); } catch { }
                 }
@@ -509,7 +649,12 @@ namespace BmwIstaBridge
                 }
             }
 
-            return new Dictionary<string, object>
+            if (!_initialized && !string.IsNullOrEmpty(obdIniNote))
+            {
+                errText = string.IsNullOrEmpty(errText) ? obdIniNote : (errText + " " + obdIniNote);
+            }
+
+            var initRes = new Dictionary<string, object>
             {
                 ["ok"] = _initialized,
                 ["handle"] = _handle,
@@ -517,6 +662,8 @@ namespace BmwIstaBridge
                 ["ifh"] = ifh,
                 ["remote_host"] = host,
                 ["ecu_dir"] = _ecuDir,
+                ["worker_arch"] = IntPtr.Size == 4 ? "x86" : "x64",
+                ["ediabas_dll"] = _loadedDllName,
                 ["set_ecu_path_ok"] = setEcuOk != 0,
                 ["ecu_path_mismatch"] = ecuPathMismatch,
                 ["verified_ecu_path"] = actualEcuPath,
@@ -524,6 +671,9 @@ namespace BmwIstaBridge
                 ["error_text"] = errText,
                 ["error"] = _initialized ? "" : errText
             };
+            if (!string.IsNullOrEmpty(obdIniNote))
+                initRes["obd_ini_note"] = obdIniNote;
+            return initRes;
         }
 
         private static int ResolveEffectivePort(string iface, int explicitPort)

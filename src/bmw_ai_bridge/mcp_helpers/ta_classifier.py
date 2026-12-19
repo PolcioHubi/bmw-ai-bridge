@@ -20,6 +20,7 @@ _TA_READ_ONLY_ACTIONS = {
     "calculatemeasureplanaction",
     "finalizetestaction",
     "generatereportaction",
+    "generatevehiclereportaction",
     "compareaction",
     "zipresultaction",
     "waitaction",

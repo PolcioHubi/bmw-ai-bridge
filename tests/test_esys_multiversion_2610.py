@@ -852,12 +852,12 @@ def test_vcm_batch_dispatches_readVcmVpc_on_2610_and_readVcmVcp_on_older(
     assert dispatched[-1][0] == "-readVcmVpc"
     assert "-out" not in dispatched[-1]
 
-    # 23.10 / 25.10 (supports_read_vcm_vpc == False): -readVcmVcp ... -out <dir>
+    # 23.10 / 24.04 / 25.10 (supports_read_vcm_vpc == False): -readVcmVcp with NO -out
     monkeypatch.setattr(orch.esys_cli, "supports_read_vcm_vpc", lambda: False)
     r_old = json.loads(read_vcm_fn(mode="batch", vcm_target=vcm_target, vin=VIN_SYNTH, enet_ip=IP_SYNTH))
     assert r_old["ok"] is True
     assert dispatched[-1][0] == "-readVcmVcp"
-    assert "-out" in dispatched[-1]
+    assert "-out" not in dispatched[-1]
 
 
 def test_vcm_psdz_vpc_discover_and_programming_protection_forwarding(
