@@ -918,6 +918,8 @@ h3 {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  font-family: inherit;
+  color: inherit;
 }
 .media-item:hover { border-color: var(--accent-hi); }
 

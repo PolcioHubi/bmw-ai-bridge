@@ -3002,6 +3002,7 @@ def test_wave28_audit_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
                 mutex_name=f"Local\\BmwAiBridge_Ui_{tmp_path.name}",
                 state_file=tmp_path / "ui_bus_state.json",
             )
+            monkeypatch.setattr(ui_arb, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
             ui_arb.record_vehicle_context(vin=VIN_A, interface="ENET", target_ip=IP_A, voltage_v=13.4, rpm=0.0)
             ui_audit = tmp_path / "ui_audit"
             ui_audit.mkdir(exist_ok=True)
@@ -3046,9 +3047,10 @@ def test_wave28_audit_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
 
         # 14. Live Java EsysPsdzWorker: Coding 2/3 CPS + mask_hex='0b'/'1b' + Coding 2/3 did_filter
         esys_lib = orch.cfg.paths.esys_home / "lib"
-        if (esys_lib / "PsdZ" / "psdz-core.jar").is_file() and shutil.which("java"):
+        esys_java_build = Path(__file__).resolve().parent.parent / "workers" / "esys-java" / "build"
+        if (esys_lib / "PsdZ" / "psdz-core.jar").is_file() and (esys_java_build / "EsysPsdzWorker.class").is_file() and shutil.which("java"):
             cp_dirs = sorted({str(j.parent) for j in esys_lib.rglob("*.jar")})
-            cp_all = ";".join([str(Path(__file__).resolve().parent.parent / "workers" / "esys-java" / "build")] + [f"{d}/*" for d in cp_dirs])
+            cp_all = ";".join([str(esys_java_build)] + [f"{d}/*" for d in cp_dirs])
             j_probe_dir = tmp_path / "w28_java_probe"
             j_probe_dir.mkdir(exist_ok=True)
             (j_probe_dir / "W28JavaProbe.java").write_text(
@@ -3268,7 +3270,7 @@ def test_wave30_113_to_164_audit_fixes(tmp_path: Path, monkeypatch: pytest.Monke
     # 1. #134: load_config resolves relative safety.bus_state_file against config base dir
     cfg_dir = tmp_path / "cfg_w30"
     cfg_dir.mkdir()
-    base_toml = (Path(__file__).resolve().parents[1] / "config" / "bridge.toml").read_text(encoding="utf-8")
+    base_toml = (Path(__file__).resolve().parents[1] / "src" / "bmw_ai_bridge" / "default_bridge.toml").read_text(encoding="utf-8")
     cfg_toml = cfg_dir / "bridge.toml"
     cfg_toml.write_text(
         base_toml.replace("[safety]", '[safety]\nbus_state_file = "data/state/bus.json"', 1),

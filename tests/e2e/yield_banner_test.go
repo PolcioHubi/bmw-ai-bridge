@@ -98,6 +98,19 @@ func routeStateWithShield(t *testing.T, b *browser, srv *uiServer, shield map[st
 	}); err != nil {
 		t.Fatalf("route /api/state: %v", err)
 	}
+	// Pin /api/events/stream too: boot() connects SSE after 1200ms and an unpinned SSE heartbeat
+	// would overwrite state.latest.shield with the real server verdict on slow runners.
+	// retry: 60000 prevents EventSource from reconnecting and flapping #yield-banner mid-assertion.
+	sseBody := "retry: 60000\nevent: state\ndata: " + string(patched) + "\n\n"
+	if err := b.page.Route("**/api/events/stream*", func(route playwright.Route) {
+		_ = route.Fulfill(playwright.RouteFulfillOptions{
+			Status:      playwright.Int(200),
+			ContentType: playwright.String("text/event-stream"),
+			Body:        sseBody,
+		})
+	}); err != nil {
+		t.Fatalf("route /api/events/stream: %v", err)
+	}
 	return real
 }
 
@@ -141,6 +154,13 @@ func TestYieldBannerRendersEnglishOnServerYield(t *testing.T) {
 	// The 409 is the server's real verdict; Chromium logs every failed response to the console.
 	b.allowPageError("status of 409")
 
+	var server409 atomic.Bool
+	b.page.On("response", func(resp playwright.Response) {
+		if strings.Contains(resp.URL(), "/api/live/sample") && resp.Status() == http.StatusConflict {
+			server409.Store(true)
+		}
+	})
+
 	b.openPL(t, srv)
 	b.selectLang(t, "en")
 	b.gotoView(t, "telemetry")
@@ -149,6 +169,9 @@ func TestYieldBannerRendersEnglishOnServerYield(t *testing.T) {
 	b.waitFor(t, "the yield banner to become visible",
 		`() => { const el = document.querySelector('#yield-banner');
 		         return !!el && !el.classList.contains('hidden'); }`, 20*time.Second)
+	if !server409.Load() {
+		t.Error("expected a real HTTP 409 from POST /api/live/sample; the pre-flight short-circuit fired instead")
+	}
 	got := b.evalString(t, `() => document.querySelector('#yield-banner-text').textContent.trim()`)
 	assertNoPolish(t, "#yield-banner-text (real server 409)", []string{got})
 

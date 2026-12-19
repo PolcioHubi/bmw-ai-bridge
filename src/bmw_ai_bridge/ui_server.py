@@ -179,7 +179,7 @@ def _validate_ui_enet_target(interface: str, target: str) -> str | None:
         ip = ipaddress.ip_address(host_only.strip("[]"))
     except ValueError:
         return f"Invalid IP address target '{target}' for UI live telemetry."
-    if not (ip.is_private or ip.is_link_local or ip.is_loopback):
+    if ip.is_unspecified or ip.is_multicast or not (ip.is_private or ip.is_link_local or ip.is_loopback):
         return f"Refusing non-local/public IP target '{target}' from Zero-Write UI."
     return None
 
@@ -328,15 +328,32 @@ def _scan_backups(backups_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
     try:
         if not backups_dir.is_dir():
             return []
+        backups_res = backups_dir.resolve()
         candidates: list[tuple[tuple[int, float, float, str], float, str, Path]] = []
+
+        def _is_confined_dir(d_path: Path) -> bool:
+            try:
+                return not d_path.is_symlink() and d_path.is_dir() and d_path.resolve().is_relative_to(backups_res)
+            except OSError:
+                return False
+
+        def _is_confined_manifest(m_path: Path, parent_res: Path) -> bool:
+            try:
+                return not m_path.is_symlink() and m_path.is_file() and m_path.resolve().is_relative_to(parent_res)
+            except OSError:
+                return False
 
         def _backup_cand_sort_key(d_path: Path, mt: float) -> tuple[int, float, float, str]:
             created_ts = -1.0
             has_valid = 0
+            try:
+                d_res = d_path.resolve()
+            except OSError:
+                return (has_valid, created_ts, mt, d_path.name)
             mp = d_path / "golden_manifest.json"
-            if not mp.is_file():
+            if not _is_confined_manifest(mp, d_res):
                 mp = d_path / "manifest.json"
-            if mp.is_file():
+            if _is_confined_manifest(mp, d_res):
                 try:
                     md = json.loads(mp.read_text(encoding="utf-8"))
                     if isinstance(md, dict):
@@ -353,16 +370,20 @@ def _scan_backups(backups_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
 
         for top in backups_dir.iterdir():
             try:
-                if not top.is_dir():
+                if not _is_confined_dir(top):
                     continue
-                if (top / "golden_manifest.json").is_file() or (top / "manifest.json").is_file():
+                top_res = top.resolve()
+                if _is_confined_manifest(top / "golden_manifest.json", top_res) or _is_confined_manifest(top / "manifest.json", top_res):
                     mt = _safe_path_mtime(top)
                     if mt is not None:
                         candidates.append((_backup_cand_sort_key(top, mt), mt, top.name, top))
                 # Always also inspect nested subdirectories so nested backups inside a flat dir are discovered (#557)
                 for sub in top.iterdir():
                     try:
-                        if sub.is_dir() and ((sub / "golden_manifest.json").is_file() or (sub / "manifest.json").is_file()):
+                        if not _is_confined_dir(sub):
+                            continue
+                        sub_res = sub.resolve()
+                        if _is_confined_manifest(sub / "golden_manifest.json", sub_res) or _is_confined_manifest(sub / "manifest.json", sub_res):
                             mt = _safe_path_mtime(sub)
                             if mt is not None:
                                 candidates.append((_backup_cand_sort_key(sub, mt), mt, f"{top.name}/{sub.name}", sub))
@@ -376,13 +397,15 @@ def _scan_backups(backups_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
             if len(rows) >= limit:
                 break
             try:
+                if not _is_confined_dir(d):
+                    continue
                 d_res = d.resolve()
                 manifest_p = d / "golden_manifest.json"
-                if not manifest_p.is_file():
+                if not _is_confined_manifest(manifest_p, d_res):
                     manifest_p = d / "manifest.json"
                 manifest: dict[str, Any] = {}
                 manifest_corrupt = False
-                if manifest_p.is_file():
+                if _is_confined_manifest(manifest_p, d_res):
                     try:
                         parsed_m = json.loads(manifest_p.read_text(encoding="utf-8"))
                         if isinstance(parsed_m, dict):
@@ -391,7 +414,7 @@ def _scan_backups(backups_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
                             manifest_corrupt = True
                     except Exception:
                         manifest_corrupt = True
-                files = sorted(p.name for p in d.iterdir() if p.is_file())
+                files = sorted(p.name for p in d.iterdir() if not p.is_symlink() and p.is_file())
                 raw_m_files = manifest.get("files")
                 m_files: dict[str, Any] = raw_m_files if isinstance(raw_m_files, dict) else {}
 
@@ -877,13 +900,13 @@ def create_ui_app(
         if not q:
             return JSONResponse({"ok": False, "error_code": "ERR_INVALID_INPUT", "error": "Provide ?q=..."}, status_code=400)
         res = await asyncio.to_thread(eff_kb.search_documents, q, info_type=info_type, model_filter=model, limit=limit)
-        return JSONResponse(res)
+        return JSONResponse(_sanitize_json_strict(res))
 
     async def api_ista_fault(request: Request) -> JSONResponse:
         fhex = str(request.path_params.get("fault_hex") or "").strip()
         model = (request.query_params.get("model") or "").strip()
         res = await asyncio.to_thread(eff_kb.lookup_fault_in_kb, fhex, model_filter=model, limit=20)
-        return JSONResponse(res)
+        return JSONResponse(_sanitize_json_strict(res))
 
     async def api_ista_document(request: Request) -> JSONResponse:
         doc_id = str(request.path_params.get("doc_id") or "").strip()
@@ -903,7 +926,7 @@ def create_ui_app(
                     item["url"] = _rel_media_url(cfg.paths.exports_dir, str(item["path"]))
         if isinstance(res, dict) and res.get("exported_path"):
             res["exported_url"] = _rel_media_url(cfg.paths.exports_dir, str(res["exported_path"]))
-        return JSONResponse(res)
+        return JSONResponse(_sanitize_json_strict(res))
 
     async def api_ista_wiring(request: Request) -> JSONResponse:
         doc_id = str(request.path_params.get("doc_id") or "").strip()
@@ -921,7 +944,7 @@ def create_ui_app(
             svg_path = res.get("highlighted_svg_path") or res.get("exported_svg_path") or res.get("exported_path") or ""
             if svg_path:
                 res["svg_url"] = _rel_media_url(cfg.paths.exports_dir, str(svg_path))
-        return JSONResponse(res)
+        return JSONResponse(_sanitize_json_strict(res))
 
     async def api_ista_torques(request: Request) -> JSONResponse:
         q = (request.query_params.get("q") or "").strip()
@@ -937,19 +960,19 @@ def create_ui_app(
             errs.append(f"torques: {torques.get('error') if isinstance(torques, dict) else 'failed'}")
         if not f_ok:
             errs.append(f"fluids: {fluids.get('error') if isinstance(fluids, dict) else 'failed'}")
-        return JSONResponse({
+        return JSONResponse(_sanitize_json_strict({
             "ok": t_ok and f_ok,
             "partial_ok": (t_ok or f_ok) and not (t_ok and f_ok),
             **({"error": "; ".join(errs)} if errs else {}),
             "query": q,
             "torques": torques,
             "fluids_and_specs": fluids,
-        })
+        }))
 
     async def api_ista_vin(request: Request) -> JSONResponse:
         vin = str(request.path_params.get("vin") or "").strip().upper()
         res = await asyncio.to_thread(eff_kb.decode_vin_offline, vin)
-        return JSONResponse(res)
+        return JSONResponse(_sanitize_json_strict(res))
 
     # --- Strictly Confined Media Serving (ISTA repair images & SVG diagrams) ---
     async def api_media(request: Request) -> Response:
@@ -1038,7 +1061,7 @@ def create_ui_app(
         if bad_lim is not None or limit is None:
             return bad_lim or JSONResponse({"ok": False, "error": "Invalid limit"}, status_code=400)
         res = await asyncio.to_thread(cs_catalog.search, query=q, caf_id=caf_id, ecu=ecu, limit=limit, include_files=True, include_patches=True)
-        return JSONResponse(res)
+        return JSONResponse(_sanitize_json_strict(res))
 
     async def api_esys_file(request: Request) -> JSONResponse:
         scope = (request.query_params.get("scope") or "exports").strip().lower()
@@ -1119,7 +1142,7 @@ def create_ui_app(
                 {"ok": False, "error_code": "ERR_FILE_READ_FAILED", "error": f"Failed to read file '{rel}': {exc}"},
                 status_code=status_c,
             )
-        return JSONResponse({
+        return JSONResponse(_sanitize_json_strict({
             "ok": True,
             "scope": scope,
             "rel": rel,
@@ -1129,7 +1152,7 @@ def create_ui_app(
             "json": parsed_json,
             "svt": svt_described,
             "text": text if parsed_json is None else "",
-        })
+        }))
 
     # --- Strictly Read-Only Telemetry Presets & AI-Yielding Live Sample ---
     async def api_telemetry_presets(_request: Request) -> JSONResponse:
@@ -1160,7 +1183,8 @@ def create_ui_app(
         preset_key = str(body.get("preset") or "cockpit_sport_gauges").strip()
         raw_items = body.get("items")
         max_ui_items = 8
-        if "items" in body and raw_items is not None:
+        is_custom_items = "items" in body and raw_items is not None
+        if is_custom_items:
             if not isinstance(raw_items, list) or len(raw_items) == 0:
                 return JSONResponse(
                     {"ok": False, "error_code": "ERR_INVALID_INPUT", "error": "'items' must be a non-empty list of telemetry channel descriptors."},
@@ -1292,6 +1316,35 @@ def create_ui_app(
                                 eff_vin_hint = str(_ui_enet_cache["vin"])
                     if not eff_enet_ip:
                         disc = client.call("enet_discover", {"timeout_ms": 1200}, timeout_s=5.0)
+                        if is_unresolved_response(disc):
+                            latched_unresolved = True
+                            pid_val = disc.get("pid") if isinstance(disc, dict) else None
+                            raw_unres_ec = (
+                                disc.get("error_code_str")
+                                or (disc.get("error_code") if isinstance(disc.get("error_code"), str) and str(disc.get("error_code")).strip() else "ERR_EXECUTION_STATE_UNKNOWN")
+                                if isinstance(disc, dict)
+                                else "ERR_EXECUTION_STATE_UNKNOWN"
+                            )
+                            raw_unres_err = (
+                                (disc.get("error_text") or disc.get("error"))
+                                if isinstance(disc, dict)
+                                else ""
+                            ) or "UI ENET auto-discovery entered UNKNOWN state"
+                            eff_arbiter.mark_unresolved_operation(
+                                operation="ui_live_enet_discover",
+                                owner="ediabas",
+                                process_name=str((disc.get("process_name") if isinstance(disc, dict) else None) or "BmwIstaBridge.exe"),
+                                pid=int(pid_val) if isinstance(pid_val, int) and pid_val > 0 else None,
+                                vin=eff_vin_hint,
+                                error_code=str(raw_unres_ec),
+                                reason=str(raw_unres_err),
+                            )
+                            return 503, {
+                                "ok": False,
+                                "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                                "bus_latched_unresolved": True,
+                                "error": "ENET discovery returned UNKNOWN/process_left_running; bus latched safely.",
+                            }
                         valid_vs = [
                             v for v in (disc.get("vehicles") or [])
                             if isinstance(v, dict) and str(v.get("ip") or "").strip()
@@ -1446,17 +1499,43 @@ def create_ui_app(
                             fv = float(raw_v)
                             return fv if math.isfinite(fv) else None
 
-                        rpm_sc = scalars.get("rpm") if isinstance(scalars.get("rpm"), dict) else None
-                        ibs_sc = scalars.get("ibs") if isinstance(scalars.get("ibs"), dict) else None
-                        spd_sc = scalars.get("vehicle_speed") if isinstance(scalars.get("vehicle_speed"), dict) else None
-                        ibs_unit = str((ibs_sc or {}).get("unit") or "").strip().lower()
+                        # Only update safety-relevant telemetry (RPM / speed / KL30) from vetted built-in presets,
+                        # never from caller-supplied arbitrary custom item labels, and strictly normalize units.
+                        rec_rpm: float | None = None
+                        rec_speed_kmh: float | None = None
+                        rec_volt: float | None = None
+                        if not is_custom_items:
+                            rpm_sc = scalars.get("rpm") if isinstance(scalars.get("rpm"), dict) else None
+                            ibs_sc = scalars.get("ibs") if isinstance(scalars.get("ibs"), dict) else None
+                            spd_sc = scalars.get("vehicle_speed") if isinstance(scalars.get("vehicle_speed"), dict) else None
+
+                            rpm_raw = _finite_float_nonbool(rpm_sc)
+                            rpm_unit = str((rpm_sc or {}).get("unit") or "").strip().lower()
+                            if rpm_raw is not None and rpm_raw >= 0.0 and rpm_unit in ("", "rpm", "1/min", "u/min", "min-1", "/min"):
+                                rec_rpm = rpm_raw
+
+                            spd_raw = _finite_float_nonbool(spd_sc)
+                            spd_unit = str((spd_sc or {}).get("unit") or "").strip().lower()
+                            if spd_raw is not None and spd_raw >= 0.0:
+                                if spd_unit in ("", "km/h", "kmh", "kph"):
+                                    rec_speed_kmh = spd_raw
+                                elif spd_unit in ("m/s", "mps"):
+                                    rec_speed_kmh = round(spd_raw * 3.6, 3)
+                                elif spd_unit == "mph":
+                                    rec_speed_kmh = round(spd_raw * 1.60934, 3)
+
+                            ibs_raw = _finite_float_nonbool(ibs_sc)
+                            ibs_unit = str((ibs_sc or {}).get("unit") or "").strip().lower()
+                            if ibs_raw is not None and 0.0 < ibs_raw <= 30.0 and ibs_unit in ("v", "volt", "volts"):
+                                rec_volt = ibs_raw
+
                         eff_arbiter.record_vehicle_context(
                             interface=interface,
                             target_ip=eff_enet_ip,
                             vin=eff_vin_hint,
-                            rpm=_finite_float_nonbool(rpm_sc),
-                            vehicle_speed_kmh=_finite_float_nonbool(spd_sc),
-                            voltage_v=_finite_float_nonbool(ibs_sc) if ibs_unit in ("v", "volt", "volts") else None,
+                            rpm=rec_rpm,
+                            vehicle_speed_kmh=rec_speed_kmh,
+                            voltage_v=rec_volt,
                         )
                     except Exception:
                         pass

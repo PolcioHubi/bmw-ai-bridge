@@ -174,6 +174,7 @@
   });
 
   document.addEventListener("keydown", (e) => {
+    if (mediaDialog?.open) return;
     const tag = (document.activeElement?.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select") return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -224,6 +225,9 @@
     $("#media-dialog-stage").innerHTML = "";
   }
   $("#media-dialog-close").addEventListener("click", closeMediaDialog);
+  mediaDialog.addEventListener("close", () => {
+    $("#media-dialog-stage").innerHTML = "";
+  });
   mediaDialog.addEventListener("click", (e) => {
     if (e.target === mediaDialog) closeMediaDialog();
   });
@@ -237,7 +241,8 @@
   function wireDocOpenClicks(root) {
     root.querySelectorAll("[data-open-doc]").forEach((el) => {
       el.addEventListener("click", () => {
-        const docId = el.dataset.openDoc;
+        const docId = (el.dataset.openDoc || "").trim();
+        if (!docId) return;
         const kind = el.dataset.openKind || "doc";
         const sourceDb = el.dataset.sourceDb || "";
         switchTab("ista");
@@ -302,6 +307,10 @@
     // AI-Priority Yield banner
     if (state.pollingActive && !shield.live_polling_allowed) {
       state.pollingYielded = true;
+      state.lastYieldReason = {
+        error: shield.reason_pl || "",
+        error_en: shield.reason_en || "",
+      };
       $("#yield-banner-text").textContent = pickNarration(
         shield.reason_pl || "Odczyt live wstrzymany. AI przejęło magistralę.",
         shield.reason_en || "Live read paused. AI acquired the vehicle bus.",
@@ -309,8 +318,10 @@
       $("#yield-banner").classList.remove("hidden");
     } else if (state.pollingActive && shield.live_polling_allowed && state.pollingYielded) {
       state.pollingYielded = false;
+      state.lastYieldReason = null;
       $("#yield-banner").classList.add("hidden");
     } else if (!state.pollingActive) {
+      state.lastYieldReason = null;
       $("#yield-banner").classList.add("hidden");
     }
 
@@ -469,8 +480,8 @@
             <span class="tag tag-${esc(sev)}">${esc(ev.badge || ev.phase || "MCP")}</span>
             <span class="mono" style="font-size:11.5px;color:var(--fg-muted);">${esc(fmtTime(ev.ts))}${dur ? ` (${esc(dur)})` : ""}</span>
           </div>
-          <div class="stream-title">${esc(pickNarration(ev.title_pl || ev.tool, ev.title_en || ev.tool))}</div>
-          ${ev.detail_pl ? `<div class="stream-detail">${esc(pickNarration(ev.detail_pl, ev.detail_en))}</div>` : ""}
+          <div class="stream-title">${esc(pickNarration(ev.title_pl, ev.title_en) || ev.tool || "")}</div>
+          ${(ev.detail_pl || ev.detail_en) ? `<div class="stream-detail">${esc(pickNarration(ev.detail_pl, ev.detail_en))}</div>` : ""}
           <div class="stream-meta mono">
             <span>${esc(ev.tool || "")}</span>
             ${ev.target_ecu ? `<span>ECU ${esc(ev.target_ecu)}</span>` : ""}
@@ -509,9 +520,9 @@
           <div style="margin-bottom:10px;">
             <button class="btn btn-sm btn-primary" id="btn-af-wiring" type="button">${esc(L("Otwórz schemat z powiększeniem w ISTA+", "Open the diagram zoomed in ISTA+"))}</button>
           </div>
-          <div class="media-item" data-media-url="${esc(data.svg_url)}" data-media-cap="${esc(afTitle)}">
+          <button class="media-item" type="button" style="width:100%;" data-media-url="${esc(data.svg_url)}" data-media-cap="${esc(afTitle)}">
             <img src="${esc(data.svg_url)}" alt="${esc(afTitle)}" style="height:260px;" />
-          </div>
+          </button>
         `;
         wireMediaClicks(body);
         body.querySelector("#btn-af-wiring").addEventListener("click", () => {
@@ -527,9 +538,9 @@
         const sUrl = `/api/media/${encodeURIComponent(fname)}`;
         const capTxt = afTitle || `Stream ${af.stream_id || fname}`;
         body.innerHTML = `
-          <div class="media-item" data-media-url="${esc(sUrl)}" data-media-cap="${esc(capTxt)}">
+          <button class="media-item" type="button" style="width:100%;" data-media-url="${esc(sUrl)}" data-media-cap="${esc(capTxt)}">
             <img src="${esc(sUrl)}" alt="${esc(capTxt)}" style="height:260px;" />
-          </div>
+          </button>
         `;
         wireMediaClicks(body);
       } else if (af.query) {
@@ -1222,6 +1233,14 @@
       state.samples = [];
       state.lastLiveError = null;
       state.lastEdiabasScalars = null;
+      state.lastRawReadingRows = null;
+      updateInstrument("inst-rpm", null, 0, 7500, 0);
+      updateInstrument("inst-speed", null, 0, 280, 0);
+      updateInstrument("inst-boost", null, -0.8, 2.2, 2);
+      updateInstrument("inst-volt", null, 10.0, 15.5, 2);
+      updateInstrument("inst-temp", null, 40, 140, 0);
+      const emptyCopy = (UI_I18N[state.lang] || UI_I18N.pl).empty_raw_readings || "";
+      $("#raw-readings-grid").innerHTML = `<div class="empty-box"><p data-i18n="empty_raw_readings">${esc(emptyCopy)}</p></div>`;
       resetPeaks();
       renderSampleMeta();
       drawAllCharts();
@@ -1321,6 +1340,10 @@
     try {
       if (state.latest?.shield && !state.latest.shield.live_polling_allowed) {
         state.pollingYielded = true;
+        state.lastYieldReason = {
+          error: state.latest.shield.reason_pl || "",
+          error_en: state.latest.shield.reason_en || "",
+        };
         // Same banner as the snapshot path above; it must pick the arm, not hardcode reason_pl (#9).
         $("#yield-banner-text").textContent = pickNarration(
           state.latest.shield.reason_pl || "Odczyt live wstrzymany. AI przejęło magistralę.",
@@ -1459,6 +1482,7 @@
         extras: extraScalars,
       });
 
+      state.lastRawReadingRows = null;
       state.lastEdiabasScalars = sc;
       renderEdiabasSampleTable();
     } finally {
@@ -1493,6 +1517,7 @@
     state.pollingGen = (state.pollingGen || 0) + 1;
     state.pollingActive = false;
     state.pollingYielded = false;
+    state.lastYieldReason = null;
     if (state.pollingTimer) {
       clearTimeout(state.pollingTimer);
       state.pollingTimer = null;
@@ -1528,7 +1553,7 @@
     const csvCell = (v) => {
       if (v == null) return "";
       const s = String(v);
-      return (s.includes(",") || s.includes('"') || s.includes("\n")) ? `"${s.replace(/"/g, '""')}"` : s;
+      return (s.includes(",") || s.includes('"') || s.includes("\n") || s.includes("\r")) ? `"${s.replace(/"/g, '""')}"` : s;
     };
     const header = [...baseCols, ...extraKeys].map(csvCell).join(",") + "\n";
     const rows = state.samples.map((p) => {
@@ -1705,10 +1730,10 @@
     if (scope === "exports" && String(rel || "").toLowerCase().endsWith(".svg")) {
       const mediaUrl = "/api/media/" + String(rel).split("/").map(encodeURIComponent).join("/");
       $("#esys-file-viewer").innerHTML = `
-        <div class="media-item" data-media-url="${esc(mediaUrl)}" data-media-cap="${esc(rel)}">
+        <button class="media-item" type="button" style="width:100%;" data-media-url="${esc(mediaUrl)}" data-media-cap="${esc(rel)}">
           <img src="${esc(mediaUrl)}" alt="${esc(rel)}" style="max-height:420px;" />
           <span class="media-label">${esc(L("Kliknij, aby powiększyć grafikę SVG", "Click to enlarge the SVG graphic"))}</span>
-        </div>
+        </button>
       `;
       wireMediaClicks($("#esys-file-viewer"));
       return;
@@ -1944,6 +1969,8 @@
       lbl_ista_model: "Filtr modelu",
       lbl_gauge_preset: "Zestaw parametrów EDIABAS",
       lbl_gauge_interval: "Interwał próbkowania",
+      lbl_cs_query: "Szukaj w Cheat Sheets",
+      lbl_cs_caf: "Filtr CAFD",
       lbl_dict_filter: "Filtruj kody FSC i SFA",
       aria_vehicle_strip: "Bieżący stan pojazdu",
       aria_ui_mode: "Tryb komunikacji UI",
@@ -2071,6 +2098,8 @@
       lbl_ista_model: "Model filter",
       lbl_gauge_preset: "EDIABAS parameter set",
       lbl_gauge_interval: "Sampling interval",
+      lbl_cs_query: "Search Cheat Sheets",
+      lbl_cs_caf: "CAFD filter",
       lbl_dict_filter: "Filter FSC and SFA codes",
       aria_vehicle_strip: "Current vehicle state",
       aria_ui_mode: "UI communication mode",
@@ -2109,12 +2138,13 @@
     if (state.demoTimer != null) {
       $("#btn-gauge-demo").textContent = L("Zatrzymaj symulację", "Stop Simulation");
     }
+    if (state.latest) {
+      applyStateSnapshot(state.latest);
+    }
     if (state.sseState === "error") {
       renderUnknownBusShield(true);
     } else if (state.bootStateFailed) {
       renderUnknownBusShield(false);
-    } else if (state.latest) {
-      applyStateSnapshot(state.latest);
     }
     if (state.pollingYielded && state.lastYieldReason) {
       $("#yield-banner-text").textContent =

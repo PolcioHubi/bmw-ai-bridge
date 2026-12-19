@@ -10075,6 +10075,7 @@ def test_ui_live_road_test_enet_autodiscovery_speed_boost_and_ro_timeout(cfg, tm
     cfg_u.ensure_data_dirs()
 
     arb = VehicleBusArbiter(mutex_name=cfg_u.safety.bus_mutex_name, state_file=Path(cfg_u.safety.bus_state_file))
+    monkeypatch.setattr(arb, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
     eb = McpUiEventBus(cfg_u.paths.audit_dir)
 
     calls: list[dict] = []

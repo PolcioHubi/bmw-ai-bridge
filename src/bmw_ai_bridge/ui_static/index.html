@@ -386,14 +386,14 @@
         </div>
 
         <div class="subnav" role="tablist" data-i18n-aria="aria_esys_subnav" aria-label="Moduły E-Sys Offline">
-          <button class="subnav-btn active" data-sub="svt" type="button" role="tab" aria-selected="true" data-i18n="sub_svt">Drzewo SVT</button>
-          <button class="subnav-btn" data-sub="cheats" type="button" role="tab" aria-selected="false">Cheat Sheets XML</button>
-          <button class="subnav-btn" data-sub="ocm" type="button" role="tab" aria-selected="false" data-i18n="sub_ocm">OpenCAFDMap i RE</button>
-          <button class="subnav-btn" data-sub="files" type="button" role="tab" aria-selected="false" data-i18n="sub_files">Kopie i pliki Diff</button>
-          <button class="subnav-btn" data-sub="dicts" type="button" role="tab" aria-selected="false" data-i18n="sub_dicts">Słownik FSC i SFA</button>
+          <button class="subnav-btn active" data-sub="svt" type="button" role="tab" aria-selected="true" aria-controls="sub-svt" data-i18n="sub_svt">Drzewo SVT</button>
+          <button class="subnav-btn" data-sub="cheats" type="button" role="tab" aria-selected="false" aria-controls="sub-cheats">Cheat Sheets XML</button>
+          <button class="subnav-btn" data-sub="ocm" type="button" role="tab" aria-selected="false" aria-controls="sub-ocm" data-i18n="sub_ocm">OpenCAFDMap i RE</button>
+          <button class="subnav-btn" data-sub="files" type="button" role="tab" aria-selected="false" aria-controls="sub-files" data-i18n="sub_files">Kopie i pliki Diff</button>
+          <button class="subnav-btn" data-sub="dicts" type="button" role="tab" aria-selected="false" aria-controls="sub-dicts" data-i18n="sub_dicts">Słownik FSC i SFA</button>
         </div>
 
-        <div class="subview active" id="sub-svt">
+        <div class="subview active" id="sub-svt" role="tabpanel">
           <div class="pane">
             <div class="pane-head">
               <h2 data-i18n="h2_svt_modules">Moduły w pliku SVT</h2>
@@ -405,12 +405,14 @@
           </div>
         </div>
 
-        <div class="subview" id="sub-cheats">
+        <div class="subview" id="sub-cheats" role="tabpanel">
           <div class="pane">
             <div class="pane-head">
               <h2 data-i18n="h2_cs_catalog">Katalog kodowań FDL (XML)</h2>
               <form class="inline-form" id="cs-search-form" autocomplete="off">
+                <label class="sr-only" for="cs-query" data-i18n="lbl_cs_query">Szukaj w Cheat Sheets</label>
                 <input id="cs-query" class="field" type="search" data-i18n-placeholder="cs_query_ph" placeholder="Szukaj (np. start stop, carplay, mirror)..." />
+                <label class="sr-only" for="cs-caf" data-i18n="lbl_cs_caf">Filtr CAFD</label>
                 <input id="cs-caf" class="field field-sm" type="text" data-i18n-placeholder="cs_caf_ph" placeholder="CAFD (opcjonalnie)" />
                 <button id="btn-cs-search" class="btn btn-primary btn-sm" type="submit" data-i18n="btn_filter">Filtruj</button>
               </form>
@@ -419,7 +421,7 @@
           </div>
         </div>
 
-        <div class="subview" id="sub-ocm">
+        <div class="subview" id="sub-ocm" role="tabpanel">
           <div class="summary-bar" id="ocm-summary-grid"></div>
           <div class="pane">
             <div class="pane-head">
@@ -430,7 +432,7 @@
           </div>
         </div>
 
-        <div class="subview" id="sub-files">
+        <div class="subview" id="sub-files" role="tabpanel">
           <div class="split-master-detail">
             <div class="pane">
               <div class="pane-head">
@@ -450,7 +452,7 @@
           </div>
         </div>
 
-        <div class="subview" id="sub-dicts">
+        <div class="subview" id="sub-dicts" role="tabpanel">
           <div class="query-bar">
             <label class="sr-only" for="dict-filter" data-i18n="lbl_dict_filter">Filtruj kody FSC i SFA</label>
             <input id="dict-filter" class="field field-grow" type="search" data-i18n-placeholder="dict_filter_ph" placeholder="Filtruj kod hex lub opis (np. 0143, CarPlay, 011F, KAFAS)..." />

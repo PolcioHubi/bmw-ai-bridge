@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -56,6 +57,27 @@ HIGH_RISK_MUTATING_TOOLS: frozenset[str] = frozenset({
 
 _MAX_LOG_BYTES = 1_500_000
 _KEEP_TAIL_LINES = 300
+
+
+def _strict_finite_float(val: Any) -> float:
+    """Parses a numeric timestamp/deadline strictly, rejecting booleans, non-numeric strings, and NaN/Inf."""
+    if val is None or val == "":
+        return 0.0
+    if isinstance(val, bool):
+        raise ValueError(f"Expected numeric value, got bool {val!r}")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"Expected finite float, got {val!r}")
+    return f
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _short_val(val: Any, max_len: int = 64) -> str:
@@ -883,14 +905,18 @@ class McpUiEventBus:
             # Merge per-PID active operations so one MCP process finishing never hides another MCP's active op (#53, #186)
             raw_by_pid = existing.get("active_by_pid")
             active_by_pid: dict[str, dict[str, Any]] = dict(raw_by_pid) if isinstance(raw_by_pid, dict) else {}
-            # Prune stale entries (> 10 min old) OR dead OS PIDs from crashed MCP processes
+            # Prune stale/corrupt entries (> 10 min old) OR dead OS PIDs from crashed MCP processes
             for pid_k in list(active_by_pid.keys()):
                 ent = active_by_pid.get(pid_k)
-                if (
-                    not isinstance(ent, dict)
-                    or (now - float(ent.get("ts") or 0.0)) > 600.0
-                    or (pid_k != my_pid and not self._is_pid_alive(pid_k))
-                ):
+                if not isinstance(ent, dict):
+                    active_by_pid.pop(pid_k, None)
+                    continue
+                try:
+                    ent_ts = _strict_finite_float(ent.get("ts"))
+                except (TypeError, ValueError):
+                    active_by_pid.pop(pid_k, None)
+                    continue
+                if (now - ent_ts) > 600.0 or (pid_k != my_pid and not self._is_pid_alive(pid_k)):
                     active_by_pid.pop(pid_k, None)
             if state.get("ai_active"):
                 active_by_pid[my_pid] = {
@@ -929,12 +955,9 @@ class McpUiEventBus:
             except (TypeError, ValueError):
                 cur_plan_until = 0.0
             cleared_existing = bool(
-                clear_pending_plan_prefix
-                and ex_plan_prefix
-                and (
-                    clear_pending_plan_prefix.startswith(ex_plan_prefix)
-                    or ex_plan_prefix.startswith(clear_pending_plan_prefix)
-                )
+                len(clear_pending_plan_prefix) >= 12
+                and len(ex_plan_prefix) >= 12
+                and clear_pending_plan_prefix[:12] == ex_plan_prefix[:12]
             )
             if not cur_plan_prefix and ex_plan_prefix and ex_plan_until > now and not cleared_existing:
                 merged["pending_plan_hash_prefix"] = ex_plan_prefix
@@ -957,17 +980,17 @@ class McpUiEventBus:
             if ex_cooldown > cur_cooldown and ex_cooldown > now:
                 merged["ai_active_until"] = ex_cooldown
 
-            prev_cnt = int(existing.get("tool_call_count") or 0)
-            cur_cnt = int(merged.get("tool_call_count") or 0)
+            prev_cnt = _safe_int(existing.get("tool_call_count"), 0)
+            cur_cnt = _safe_int(merged.get("tool_call_count"), 0)
             if prev_cnt >= cur_cnt:
                 merged["tool_call_count"] = prev_cnt + (1 if increment_count else 0)
             merged["active_by_pid"] = active_by_pid
             if active_by_pid:
                 merged["ai_active"] = True
                 merged["ai_live_bus_active"] = any(bool(v.get("ai_live_bus_active")) for v in active_by_pid.values())
-                merged["inflight_count"] = sum(int(v.get("inflight_count") or 0) for v in active_by_pid.values())
+                merged["inflight_count"] = sum(max(1, _safe_int(v.get("inflight_count"), 1)) for v in active_by_pid.values())
                 if my_pid not in active_by_pid:
-                    other = max(active_by_pid.values(), key=lambda ev: float(ev.get("ts") or 0.0))
+                    other = max(active_by_pid.values(), key=lambda ev: _strict_finite_float(ev.get("ts")))
                     merged["current_tool"] = other.get("current_tool") or merged.get("current_tool") or ""
 
             safe_merged = self._sanitize_json_strict(merged)
@@ -1051,17 +1074,26 @@ class McpUiEventBus:
                 # Track pending plan_hash (engages Coding/Flash Shield in UI; honor full TTL & match plan_hash on clear, #48)
                 clear_plan_prefix = ""
                 if parsed.get("plan_registered") and parsed.get("plan_hash"):
-                    ttl = float(parsed.get("plan_ttl_seconds") or 180.0)
+                    try:
+                        ttl = _strict_finite_float(parsed.get("plan_ttl_seconds") or 180.0)
+                    except (TypeError, ValueError):
+                        ttl = 180.0
                     self._pending_plan_hash_prefix = str(parsed["plan_hash"])[:12]
                     self._pending_plan_until = now + max(ttl, 30.0)
                     self._pending_plan_tool = tool_name
                 elif kwargs.get("dry_run") is False and kwargs.get("confirm_plan_hash"):
                     submitted_h = str(kwargs.get("confirm_plan_hash") or "").strip()
-                    if parsed.get("ok") is True or not parsed.get("blocked_by_safety"):
+                    err_code_u = str(parsed.get("error_code") or "").strip().upper()
+                    plan_rejected = bool(parsed.get("blocked_by_safety")) or err_code_u in (
+                        "ERR_INVALID_PLAN_HASH",
+                        "ERR_PLAN_HASH_MISMATCH",
+                        "ERR_SAFETY_BLOCKED",
+                    )
+                    if len(submitted_h) >= 12 and (parsed.get("ok") is True or not plan_rejected):
                         clear_plan_prefix = submitted_h[:12]
                         matches_pending = bool(
-                            self._pending_plan_hash_prefix
-                            and submitted_h.startswith(self._pending_plan_hash_prefix)
+                            len(self._pending_plan_hash_prefix) >= 12
+                            and clear_plan_prefix == self._pending_plan_hash_prefix[:12]
                         )
                         if matches_pending:
                             self._pending_plan_hash_prefix = ""
@@ -1193,42 +1225,56 @@ class McpUiEventBus:
 
         merged = {**default_state, **data}
         now = time.time()
-        # Expire stale ai_active after 600s OR when all tracked active_by_pid processes are dead (#332)
-        raw_abp = merged.get("active_by_pid")
-        if isinstance(raw_abp, dict) and raw_abp:
-            live_abp = {
-                pk: ev for pk, ev in raw_abp.items()
-                if isinstance(ev, dict)
-                and (now - float(ev.get("ts") or 0.0)) <= 600.0
-                and self._is_pid_alive(str(pk))
-            }
-            merged["active_by_pid"] = live_abp
-            if not live_abp:
+        try:
+            # Validate all shield-relevant timestamps upfront so malformed fields fail closed via state_read_error
+            last_event_ts = _strict_finite_float(merged.get("last_event_ts"))
+            pending_plan_until = _strict_finite_float(merged.get("pending_plan_until"))
+            ai_active_until = _strict_finite_float(merged.get("ai_active_until"))
+            merged["last_event_ts"] = last_event_ts
+            merged["pending_plan_until"] = pending_plan_until
+            merged["ai_active_until"] = ai_active_until
+
+            # Expire stale ai_active after 600s OR when all tracked active_by_pid processes are dead (#332)
+            raw_abp = merged.get("active_by_pid")
+            if raw_abp is not None and not isinstance(raw_abp, dict):
+                raise ValueError("active_by_pid must be an object")
+            if isinstance(raw_abp, dict) and raw_abp:
+                live_abp: dict[str, dict[str, Any]] = {}
+                for pk, ev in raw_abp.items():
+                    if not isinstance(ev, dict):
+                        raise ValueError(f"active_by_pid[{pk!r}] must be an object")
+                    ev_ts = _strict_finite_float(ev.get("ts"))
+                    if (now - ev_ts) <= 600.0 and self._is_pid_alive(str(pk)):
+                        live_abp[pk] = ev
+                merged["active_by_pid"] = live_abp
+                if not live_abp:
+                    merged["ai_active"] = False
+                    merged["ai_live_bus_active"] = False
+                    merged["inflight_count"] = 0
+                    merged["current_tool"] = ""
+                elif len(live_abp) < len(raw_abp):
+                    # Recompute aggregate flags when a subset of tracked PIDs died
+                    merged["ai_active"] = True
+                    merged["ai_live_bus_active"] = any(
+                        bool(ev.get("ai_live_bus_active") or ev.get("is_live_bus")) for ev in live_abp.values()
+                    )
+                    merged["inflight_count"] = sum(
+                        max(1, _safe_int(ev.get("inflight_count"), 1)) for ev in live_abp.values()
+                    )
+                    newest_ev = max(live_abp.values(), key=lambda ev: _strict_finite_float(ev.get("ts")))
+                    merged["current_tool"] = str(
+                        newest_ev.get("current_tool") or newest_ev.get("tool") or merged.get("current_tool") or ""
+                    )
+            elif merged.get("ai_active") and (now - last_event_ts) > 600.0:
                 merged["ai_active"] = False
                 merged["ai_live_bus_active"] = False
                 merged["inflight_count"] = 0
-                merged["current_tool"] = ""
-            elif len(live_abp) < len(raw_abp):
-                # Recompute aggregate flags when a subset of tracked PIDs died
-                merged["ai_active"] = True
-                merged["ai_live_bus_active"] = any(
-                    bool(ev.get("ai_live_bus_active") or ev.get("is_live_bus")) for ev in live_abp.values()
-                )
-                merged["inflight_count"] = sum(
-                    max(1, int(ev.get("inflight_count") or 1)) for ev in live_abp.values()
-                )
-                newest_ev = max(live_abp.values(), key=lambda ev: float(ev.get("ts") or 0.0))
-                merged["current_tool"] = str(
-                    newest_ev.get("current_tool") or newest_ev.get("tool") or merged.get("current_tool") or ""
-                )
-        elif merged.get("ai_active") and (now - float(merged.get("last_event_ts") or 0.0)) > 600.0:
-            merged["ai_active"] = False
-            merged["ai_live_bus_active"] = False
-            merged["inflight_count"] = 0
-        if float(merged.get("pending_plan_until") or 0.0) <= now:
-            merged["pending_plan_hash_prefix"] = ""
-            merged["pending_plan_until"] = 0.0
-            merged["pending_plan_tool"] = ""
+            if pending_plan_until <= now:
+                merged["pending_plan_hash_prefix"] = ""
+                merged["pending_plan_until"] = 0.0
+                merged["pending_plan_tool"] = ""
+        except (TypeError, ValueError) as exc:
+            return {**default_state, "state_read_error": f"Malformed field in {self.state_file.name}: {exc}"}
         return merged
 
     def read_recent_events(self, limit: int = 80) -> list[dict[str, Any]]:
@@ -1236,7 +1282,19 @@ class McpUiEventBus:
         try:
             if not self.events_file.exists():
                 return []
-            lines = self.events_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_text: str | None = None
+            for attempt in range(5):
+                try:
+                    raw_text = self.events_file.read_text(encoding="utf-8", errors="replace")
+                    break
+                except FileNotFoundError:
+                    return []
+                except (PermissionError, OSError):
+                    if attempt < 4:
+                        time.sleep(0.02 * (attempt + 1))
+            if raw_text is None:
+                return []
+            lines = raw_text.splitlines()
             out: list[dict[str, Any]] = []
             for ln in reversed(lines):
                 ln = ln.strip()
@@ -1277,6 +1335,14 @@ def check_ai_priority_shield(
     unres = arb_st.get("unresolved_operation") or arbiter.get_unresolved_operation()
     corrupt_err = str(arb_st.get("state_corrupt_error") or "").strip()
     ai_read_err = str(ai_st.get("state_read_error") or "").strip()
+    pending_plan_until = 0.0
+    ai_active_until = 0.0
+    if not ai_read_err:
+        try:
+            pending_plan_until = _strict_finite_float(ai_st.get("pending_plan_until"))
+            ai_active_until = _strict_finite_float(ai_st.get("ai_active_until"))
+        except (TypeError, ValueError) as exc:
+            ai_read_err = f"Invalid numeric field in live_state: {exc}"
     if (isinstance(unres, dict) and unres.get("active")) or corrupt_err or ai_read_err:
         return {
             "live_polling_allowed": False,
@@ -1310,8 +1376,8 @@ def check_ai_priority_shield(
             "cooldown_remaining_s": 0.0,
         }
 
-    if ai_st.get("pending_plan_hash_prefix") and float(ai_st.get("pending_plan_until") or 0.0) > now:
-        rem = round(float(ai_st["pending_plan_until"]) - now, 1)
+    if ai_st.get("pending_plan_hash_prefix") and pending_plan_until > now:
+        rem = round(pending_plan_until - now, 1)
         return {
             "live_polling_allowed": False,
             "shield_state": "PLAN_PENDING",
@@ -1329,9 +1395,8 @@ def check_ai_priority_shield(
             "cooldown_remaining_s": 0.0,
         }
 
-    until = float(ai_st.get("ai_active_until") or 0.0)
-    if until > now:
-        rem = round(until - now, 1)
+    if ai_active_until > now:
+        rem = round(ai_active_until - now, 1)
         return {
             "live_polling_allowed": False,
             "shield_state": "AI_COOLDOWN",
