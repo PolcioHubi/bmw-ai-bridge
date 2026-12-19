@@ -1,0 +1,721 @@
+"""Environment diagnostics, setup, ENET discovery, and live vehicle connection tools."""
+
+from __future__ import annotations
+
+import re
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+from ..bmw_dictionaries import (
+    _extract_ecu_basevariant,
+    _extract_ecu_diag_from_element,
+)
+from ..clients.ista_client import _DCAN_INTERFACES
+from ..diagnostics import is_ecu_not_fitted_response as _is_ecu_not_fitted_response
+from ..doctor import (
+    run_doctor,
+    run_setup,
+)
+from ..mcp_helpers import (
+    RO_LIVE_ANN,
+    RO_OFFLINE_ANN,
+    WRITE_LOCAL_ANN,
+    err_response,
+    extract_first_value,
+    extract_max_numeric_value,
+    json_dumps as _json,
+)
+from ..presets import resolve_bmw_platform
+from ..safety import is_valid_vin
+from ..server_helpers import (
+    _extract_ecu_vin_from_result,
+    _extract_engine_rpm,
+    _extract_voltage_v,
+    _normalize_ecu_vin,
+    _select_discovered_enet_vehicle,
+)
+from .context import (
+    ServerContext,
+    _UnresolvedExecutionAbort,
+)
+
+
+def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
+    cfg = ctx.cfg
+    arbiter = ctx.arbiter
+    safety = ctx.safety
+    ista_kb = ctx.ista_kb
+    ista_net = ctx.ista_net
+    _ediabas_bus_lease = ctx._ediabas_bus_lease
+    wrap_tool_errors = ctx.wrap_tool_errors
+    _latch_if_unresolved = ctx._latch_if_unresolved
+    _infer_vehicle_architecture = ctx._infer_vehicle_architecture
+    _resolve_transport_target = ctx._resolve_transport_target
+
+    @mcp.tool(annotations=RO_OFFLINE_ANN)
+    @wrap_tool_errors
+    def bridge_doctor(compact: bool = False) -> str:
+        """Run full environment diagnostics for E-Sys 25.10, PSdZData 4.62.12, ISTA+ 4.62.11, EDIABAS, compiled workers, external BMW processes, and bus state. Pass `compact=True` for a low-token startup summary."""
+        report = run_doctor(cfg)
+        bus = arbiter.status(check_external=True)
+        kb_h = ista_kb.health()
+        kb_ok = bool(kb_h.get("ok"))
+        if not kb_ok:
+            report["healthy"] = False
+            report["ready_full"] = False
+            report["error_count"] = int(report.get("error_count") or 0) + 1
+            checks_list = report.get("checks")
+            if isinstance(checks_list, list):
+                checks_list.append({"name": "ista_kb_health", "ok": False, "severity": "error", "detail": kb_h})
+        report["ok"] = bool(report.get("healthy"))
+        if compact:
+            checks_map = {str(c.get("name")): bool(c.get("ok")) for c in report.get("checks") or []}
+            failing = [c for c in (report.get("checks") or []) if not c.get("ok") and c.get("severity") in ("error", "warning")]
+            raw_ocm_det = next((c.get("detail") for c in (report.get("checks") or []) if c.get("name") == "opencafdmap"), None)
+            ocm_det: dict[str, Any] = raw_ocm_det if isinstance(raw_ocm_det, dict) else {}
+            return _json({
+                "ok": report["ok"],
+                "healthy": report.get("healthy"),
+                "ready_full": report.get("ready_full"),
+                "error_count": report.get("error_count"),
+                "warning_count": report.get("warning_count"),
+                "checks_ok": checks_map,
+                "failing_checks": failing,
+                "bus_locked": bool(bus.get("locked")),
+                "unresolved_operation": bus.get("unresolved_operation"),
+                "external_bmw_processes": bus.get("external_bmw_processes") or [],
+                "ista_kb_ok": bool(kb_h.get("ok")),
+                "opencafdmap": {
+                    "available": bool(ocm_det.get("available")),
+                    "bmw_untrimmed_cafds": ocm_det.get("bmw_untrimmed_cafds", 0),
+                    "transferred_cafds": ocm_det.get("transferred_cafds", 0),
+                    "custom_names_count": ocm_det.get("custom_names_count", 0),
+                    "cheatsheet_xml_files": ocm_det.get("cheatsheet_xml_files", 0),
+                    "sa_titles_count": ocm_det.get("sa_titles_count", 0),
+                },
+            })
+        report["bus_arbiter"] = bus
+        report["ista_kb"] = kb_h
+        return _json(report)
+
+    @mcp.tool(annotations=WRITE_LOCAL_ANN)
+    @wrap_tool_errors
+    def bridge_setup(
+        enable_ista_programming: bool | None = None,
+        interface_mode: str | None = None,
+        link_data_swi: bool = False,
+    ) -> str:
+        """Configure ISTA+ programming flags, ENET/ICOM/DCAN interface mode, data_swi NTFS junction, and data directories."""
+        res = run_setup(
+            cfg,
+            enable_ista_programming=enable_ista_programming,
+            interface_mode=interface_mode,
+            link_data_swi=link_data_swi,
+        )
+        safety.write_audit("bridge_setup", res)
+        return _json(res)
+
+    @mcp.tool(annotations=RO_LIVE_ANN)
+    @wrap_tool_errors
+    def vehicle_discover_enet(timeout_ms: int = 1500, probe_com_ports: bool = False) -> str:
+        """Broadcast BMW HSFZ (UDP 6811) + DoIP (UDP 13400) discovery packets to auto-detect ENET gateway IP, VIN, MAC, and protocol, AND inspect Windows USB K+DCAN COM ports (VID/PID, FTDI driver, LatencyTimer, optional non-destructive port open check) + EdiabasLib readiness."""
+        res = ista_net.call("enet_discover", {"timeout_ms": max(300, min(int(timeout_ms), 5000))}, timeout_s=15.0)
+        res["usb_dcan"] = ista_net.dcan_info(probe_open=probe_com_ports)
+        res["external_bmw_processes"] = arbiter.detect_external_bus_holders()
+        return _json(res)
+
+    @mcp.tool(annotations=RO_LIVE_ANN)
+    @wrap_tool_errors
+    def vehicle_connect(
+        interface: str = "",
+        enet_ip: str = "",
+        com_port: str = "",
+        vin_hint: str = "",
+        series_hint: str = "",
+        auto_discover_enet: bool = True,
+    ) -> str:
+        """Universally connect to ANY BMW/MINI/Rolls-Royce/Motorrad vehicle via genuine EDIABAS api64.dll (auto-discovering ENET/DoIP v2/v3 IP or FTDI K+DCAN COM port, decoupled vehicle architecture BN2020/E-series/Motorrad, gateway PRG, VIN, KL30 voltage, and engine/BEV RPM)."""
+        interface = (interface or cfg.vehicle.default_interface or "ENET").strip()
+        if interface.upper() in ("ENET", "ETHERNET", "DOIP") and not (enet_ip or "").strip() and cfg.vehicle.default_enet_ip:
+            enet_ip = cfg.vehicle.default_enet_ip
+        try:
+            eff_ip, resolved_com, transport_notes = _resolve_transport_target(interface, enet_ip=enet_ip, com_port=com_port)
+        except ValueError as ve:
+            return err_response("ERR_INVALID_INPUT", str(ve))
+        req_vin_hint = _normalize_ecu_vin(vin_hint)
+        discovery: dict[str, Any] | None = None
+        discovered_vin = ""
+        if interface.strip().upper() in ("ENET", "ETHERNET", "DOIP") and not eff_ip and auto_discover_enet:
+            discovery = ista_net.call("enet_discover", {"timeout_ms": 1200}, timeout_s=10.0)
+            eff_ip, discovered_vin, sel_err = _select_discovered_enet_vehicle(
+                discovery.get("vehicles") or [], vin_hint=req_vin_hint, discovery=discovery
+            )
+            if sel_err is not None:
+                return sel_err
+
+        ext_state = arbiter.external_bus_state()
+        ext_procs = list(ext_state.get("processes") or [])
+        inferred_hint_arch = _infer_vehicle_architecture(series_hint=series_hint, vin_hint=discovered_vin or vin_hint)
+        plat_hint = resolve_bmw_platform(series_hint) if series_hint else {}
+
+        with _ediabas_bus_lease("ediabas", "vehicle_connect", interface=interface, target_ip=eff_ip, vin=discovered_vin or vin_hint):
+            # Capture previous-vehicle context BEFORE clearing so sticky automatic-transmission detection (prev_known_egs) works (MCP-1)
+            prev_vc_snapshot = arbiter.get_fresh_context()
+            # Invalidate any cached previous-vehicle identity/telemetry BEFORE probing the new target so a failed
+            # ediabas_init or probe can NEVER leave Car A's context fresh for subsequent operations!
+            arbiter.clear_vehicle_context()
+            init_res = ista_net.call("ediabas_init", {"interface": interface, "remote_host": eff_ip})
+            lt_ci = _latch_if_unresolved(init_res, owner="ediabas", operation="vehicle_connect_init", default_proc="BmwIstaBridge.exe")
+            if lt_ci is not None:
+                return err_response(
+                    "ERR_EXECUTION_STATE_UNKNOWN",
+                    "vehicle_connect aborted on UNKNOWN ediabas_init; bus latched safely.",
+                    extra={
+                        "execution_state": "UNKNOWN",
+                        "bus_latched_unresolved": bool(lt_ci.get("persisted")),
+                        "unresolved_operation": lt_ci,
+                        "step": "ediabas_init",
+                        "detail": init_res,
+                    },
+                )
+            if not init_res.get("ok"):
+                return _json({
+                    "ok": False,
+                    "step": "ediabas_init",
+                    "interface": interface,
+                    "enet_ip": eff_ip if not resolved_com else "",
+                    "com_port": resolved_com,
+                    "transport_notes": transport_notes,
+                    "discovery": discovery,
+                    "external_bmw_processes": ext_procs,
+                    "detail": init_res,
+                })
+
+            # 1. Dynamic architecture & functional probe — decoupled from adapter type!
+            # Always probe BN2020 (f01) AND E-series/Motorrad/RR cleanly, prioritizing explicit series/VIN hint first.
+            func_candidates: list[tuple[str, str]] = []
+            if plat_hint.get("functional_prg"):
+                func_candidates.append((plat_hint["functional_prg"], plat_hint["architecture"]))
+            elif inferred_hint_arch == "BN2000_E_SERIES":
+                func_candidates += [
+                    ("e89x", "BN2000_E_SERIES"), ("e60", "BN2000_E_SERIES"), ("e65", "BN2000_E_SERIES"),
+                    ("e70", "BN2000_E_SERIES"), ("r56", "BN2000_E_SERIES"), ("rr1", "BN2000_E_SERIES"),
+                ]
+            elif inferred_hint_arch == "MOTORRAD":
+                func_candidates += [("x_k001", "MOTORRAD"), ("x_ks01", "MOTORRAD"), ("x_x001", "MOTORRAD"), ("mrk24", "MOTORRAD")]
+            func_candidates += [
+                ("f01", "BN2020_F_G_I"),
+                ("e89x", "BN2000_E_SERIES"),
+                ("e60", "BN2000_E_SERIES"),
+                ("e65", "BN2000_E_SERIES"),
+                ("e70", "BN2000_E_SERIES"),
+                ("r56", "BN2000_E_SERIES"),
+                ("rr1", "BN2000_E_SERIES"),
+                ("x_k001", "MOTORRAD"),
+                ("x_ks01", "MOTORRAD"),
+                ("x_x001", "MOTORRAD"),
+                ("mrk24", "MOTORRAD"),
+            ]
+
+            def _vc_job(op_tag: str, params: dict[str, Any]) -> dict[str, Any]:
+                r = ista_net.call("ediabas_job", params)
+                lt = _latch_if_unresolved(
+                    r,
+                    owner="ediabas",
+                    operation=f"vehicle_connect_{op_tag}",
+                    default_proc="BmwIstaBridge.exe",
+                    vin_hint=req_vin_hint if is_valid_vin(req_vin_hint) else "",
+                )
+                if lt is not None:
+                    raise _UnresolvedExecutionAbort(r if isinstance(r, dict) else {"raw": r}, lt, f"vehicle_connect_{op_tag}")
+                return r
+
+            try:
+                func_probe: dict[str, Any] = {"ok": False}
+                detected_arch = inferred_hint_arch or plat_hint.get("architecture") or "BN2020_F_G_I"
+                detected_func_prg = ""
+                seen_fc: set[str] = set()
+                for fprg, arch_name in func_candidates:
+                    if fprg in seen_fc:
+                        continue
+                    seen_fc.add(fprg)
+                    pr = _vc_job(f"ident_{fprg}", {"sgbd": fprg, "job": "IDENT_FUNKTIONAL", "interface": interface, "remote_host": eff_ip})
+                    if pr.get("ok"):
+                        func_probe = pr
+                        detected_arch = arch_name
+                        detected_func_prg = fprg
+                        break
+
+                # 2. Dynamic gateway / body controller resolution via .grp (works across CAS/FEM/BDC/BDC_G05/BCP/ZGW/E-series/Motorrad)
+                gw_candidates = (
+                    ["d_cas", "d_zgm", "d_kombi"] if detected_arch == "BN2000_E_SERIES"
+                    else (["g_mrzgw", "g_mrkomb", "x_kombi"] if detected_arch == "MOTORRAD" else ["g_cas", "g_zgw", "g_kombi"])
+                )
+                gw_ident: dict[str, Any] = {"ok": False}
+                gw_sgbd = ""
+                gw_prg = ""
+                for g in gw_candidates:
+                    gi = _vc_job(f"gw_{g}", {"sgbd": g, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
+                    if gi.get("ok"):
+                        gw_ident = gi
+                        gw_sgbd = g
+                        gw_prg = str(extract_first_value(gi, ("VARIANTE", "ECU_SGBD")) or g).strip().lower()
+                        break
+
+                # 3. Universal VIN extraction (C_FG_LESEN / STATUS_FAHRGESTELLNUMMER / AIF_LESEN / IDENT) — never trust unverified vin_hint as live ECU VIN!
+                gw_vin_res: dict[str, Any] = {"ok": False}
+                raw_vin = _extract_ecu_vin_from_result(gw_ident)
+                if not is_valid_vin(raw_vin):
+                    vin_probe_order = ([gw_sgbd] if gw_sgbd else []) + [g for g in gw_candidates if g != gw_sgbd]
+                    for v_sgbd in vin_probe_order:
+                        for vjob in ("STATUS_FAHRGESTELLNUMMER", "CPS_LESEN", "C_FG_LESEN", "AIF_LESEN"):
+                            vr = _vc_job(f"vin_{v_sgbd}_{vjob}", {"sgbd": v_sgbd, "job": vjob, "interface": interface, "remote_host": eff_ip})
+                            if vr.get("ok"):
+                                gw_vin_res = vr
+                                cand_v = _extract_ecu_vin_from_result(vr)
+                                if is_valid_vin(cand_v):
+                                    raw_vin = cand_v
+                                    break
+                        if is_valid_vin(raw_vin):
+                            break
+                # Compare direct EDIABAS VIN vs ENET discovery VIN whenever BOTH are valid (#157)
+                if is_valid_vin(raw_vin) and is_valid_vin(discovered_vin) and raw_vin != discovered_vin:
+                    return err_response(
+                        "ERR_VIN_MISMATCH",
+                        f"Conflicting vehicle VINs on '{eff_ip}': ENET discovery reported '{discovered_vin}' while direct EDIABAS ECU read returned '{raw_vin}'. Refusing to bind session context.",
+                        extra={
+                            "discovered_vin": discovered_vin,
+                            "ediabas_vin": raw_vin,
+                            "enet_ip": eff_ip if not resolved_com else "",
+                            "com_port": resolved_com,
+                            "discovery": discovery,
+                        },
+                    )
+                vin_source = "live_ediabas" if is_valid_vin(raw_vin) else ("enet_discovery" if is_valid_vin(discovered_vin) else "none")
+                verified_vin = raw_vin if is_valid_vin(raw_vin) else discovered_vin
+                if req_vin_hint and verified_vin:
+                    vin_ok = (
+                        (len(req_vin_hint) == 17 and verified_vin == req_vin_hint)
+                        or (len(req_vin_hint) == 7 and verified_vin.endswith(req_vin_hint))
+                        or (len(req_vin_hint) not in (7, 17) and verified_vin == req_vin_hint)
+                    )
+                    if not vin_ok:
+                        return err_response(
+                            "ERR_VIN_MISMATCH",
+                            f"Connected vehicle VIN '{verified_vin}' (IP '{eff_ip}') does NOT match requested vin_hint '{req_vin_hint}'. Refusing to bind session context to a different vehicle.",
+                            extra={
+                                "requested_vin_hint": req_vin_hint,
+                                "actual_vehicle_vin": verified_vin,
+                                "enet_ip": eff_ip if not resolved_com else "",
+                                "com_port": resolved_com,
+                                "discovery": discovery,
+                            },
+                        )
+                vin = verified_vin or (req_vin_hint if is_valid_vin(req_vin_hint) else "")
+
+                # 4. Universal KL30 battery voltage probe (resolved gateway -> motor IBS -> EV SME -> KOMBI)
+                volt_probe: dict[str, Any] = {"ok": False}
+                voltage_v: float | None = None
+                volt_attempts = []
+                if gw_sgbd:
+                    volt_attempts += [
+                        (gw_sgbd, "STATUS_LESEN", "ARG;SPANNUNG_KLEMME_30L1"),
+                        (gw_sgbd, "STATUS_LESEN", "ARG;SPANNUNG_KLEMMEN"),
+                        (gw_sgbd, "STATUS_UBATT", ""),
+                    ]
+                motor_grp = (
+                    "d_motor" if detected_arch == "BN2000_E_SERIES"
+                    else ("g_mrmot" if detected_arch == "MOTORRAD" else "g_motor")
+                )
+                kombi_grp_conn = (
+                    "d_kombi" if detected_arch == "BN2000_E_SERIES"
+                    else ("g_mrkomb" if detected_arch == "MOTORRAD" else "g_kombi")
+                )
+                volt_attempts += [
+                    (motor_grp, "STATUS_MESSWERTE_IBS", ""),
+                    (motor_grp, "STATUS_UBATT", ""),
+                    ("g_sme", "STATUS_LESEN", "ARG;SPANNUNG_KLEMME_30"),
+                    (kombi_grp_conn, "STATUS_LESEN", "ARG;SPANNUNG_KLEMME_30"),
+                ]
+                if detected_arch == "BN2000_E_SERIES":
+                    volt_attempts += [
+                        (kombi_grp_conn, "STATUS_KLEMMENSPANNUNG", ""),
+                        (kombi_grp_conn, "STATUS_BATTERIESPANNUNG", ""),
+                    ]
+                zero_volt_probe: dict[str, Any] | None = None
+                voltage_measured_mono: float | None = None
+                for v_sgbd, v_job, v_args in volt_attempts:
+                    vp = _vc_job(f"volt_{v_sgbd}", {"sgbd": v_sgbd, "job": v_job, "args": v_args, "interface": interface, "remote_host": eff_ip})
+                    if not vp.get("ok"):
+                        continue
+                    v_volts = _extract_voltage_v(vp)
+                    if v_volts is not None:
+                        if v_volts > 0.0:
+                            volt_probe = vp
+                            voltage_v = v_volts
+                            voltage_measured_mono = time.monotonic()
+                            break
+                        if zero_volt_probe is None:
+                            zero_volt_probe = vp
+                            voltage_measured_mono = time.monotonic()
+                if voltage_v is None and zero_volt_probe is not None:
+                    volt_probe = zero_volt_probe
+                    voltage_v = 0.0
+
+                # 5. Universal Engine RPM / BEV standstill detection (g_motor -> d_motor -> EV g_eme/g_sme)
+                rpm_probe: dict[str, Any] = {"ok": False}
+                rpm: float | None = None
+                rpm_measured_mono: float | None = None
+                drivetrain = "unknown"
+                connect_discovered_ecus: dict[str, str] = {}
+                if gw_sgbd and gw_prg:
+                    connect_discovered_ecus[gw_sgbd.lower()] = gw_prg
+                motor_ident = _vc_job(f"motor_{motor_grp}", {"sgbd": motor_grp, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
+                if motor_ident.get("ok"):
+                    motor_prg = str(extract_first_value(motor_ident, ("VARIANTE", "ECU_SGBD")) or "").lower()
+                    if motor_prg:
+                        connect_discovered_ecus[motor_grp.lower()] = motor_prg
+                    drivetrain = "ice_diesel" if (motor_prg.startswith("dde") or bool(re.match(r"^d[4-9]\d", motor_prg))) else "ice_petrol"
+                    for r_job, r_args in (
+                        ("STATUS_LESEN", "ARG;INMOT"),
+                        ("STATUS_MOTORDREHZAHL", ""),
+                        ("STATUS_DREHZAHL", ""),
+                        ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
+                    ):
+                        rp = _vc_job(f"rpm_{r_job}", {"sgbd": motor_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
+                        if rp.get("ok"):
+                            rv = _extract_engine_rpm(rp)
+                            if rv is not None:
+                                rpm_probe = rp
+                                rpm = rv
+                                rpm_measured_mono = time.monotonic()
+                                break
+                    # Check for V8/V12 Bank 2 DME2 (0x13) and cross-check RPM across both DMEs (#499 [P1])
+                    motor2_grp = "d_motor2" if detected_arch == "BN2000_E_SERIES" else "g_motor2"
+                    m2_ident = _vc_job(f"motor2_{motor2_grp}", {"sgbd": motor2_grp, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
+                    if m2_ident.get("ok"):
+                        drivetrain = "dual_dme"
+                        m2_prg = str(extract_first_value(m2_ident, ("VARIANTE", "ECU_SGBD")) or "").lower()
+                        if m2_prg:
+                            connect_discovered_ecus[motor2_grp.lower()] = m2_prg
+                        rpm2: float | None = None
+                        rpm2_probe: dict[str, Any] = {"ok": False}
+                        for r_job, r_args in (
+                            ("STATUS_LESEN", "ARG;INMOT"),
+                            ("STATUS_MOTORDREHZAHL", ""),
+                            ("STATUS_DREHZAHL", ""),
+                            ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
+                        ):
+                            rp2 = _vc_job(f"rpm2_{r_job}", {"sgbd": motor2_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
+                            if rp2.get("ok"):
+                                rv2 = _extract_engine_rpm(rp2)
+                                if rv2 is not None:
+                                    rpm2_probe = rp2
+                                    rpm2 = rv2
+                                    break
+                        if rpm is not None and rpm2 is not None:
+                            if (rpm <= 0.0 < rpm2) or (rpm2 <= 0.0 < rpm):
+                                # Contradictory 0 vs running RPM across Bank 1 & Bank 2 -> fail closed (unknown)
+                                rpm = None
+                                rpm_measured_mono = None
+                            else:
+                                if rpm2 > rpm:
+                                    rpm_probe = rpm2_probe
+                                rpm = max(rpm, rpm2)
+                                rpm_measured_mono = time.monotonic()
+                        elif rpm is None and rpm2 is not None:
+                            if rpm2 > 0.0:
+                                rpm = rpm2
+                                rpm_probe = rpm2_probe
+                                rpm_measured_mono = time.monotonic()
+                            else:
+                                # Bank 1 RPM unavailable while Bank 2 reads 0 -> cannot confirm both banks stopped
+                                rpm = None
+                                rpm_measured_mono = None
+                        elif rpm is not None and rpm2 is None and rpm <= 0.0:
+                            # Bank 1 reads 0 while Bank 2 RPM unavailable -> fail closed (unknown)
+                            rpm = None
+                            rpm_measured_mono = None
+                elif detected_arch != "BN2000_E_SERIES":
+                    # EV / PHEV check (#007 [P1]): IFH-0009 on g_motor does NOT prove pure BEV or 0 RPM
+                    # (a PHEV with an unresponsive DME can still have a running ICE while wheels are stationary).
+                    # Never synthesize rpm=0.0 or drivetrain='bev' without an independent motor RPM measurement.
+                    eme_id = _vc_job("bev_eme", {"sgbd": "g_eme", "job": "IDENT", "interface": interface, "remote_host": eff_ip})
+                    sme_id = _vc_job("bev_sme", {"sgbd": "g_sme", "job": "IDENT", "interface": interface, "remote_host": eff_ip})
+                    if eme_id.get("ok") or sme_id.get("ok"):
+                        drivetrain = "phev_or_ev_unconfirmed"
+
+                # 5b. Best-effort live vehicle speed (DSC/MRABS) & gear selector (EGS) probes for standstill verification
+                vehicle_speed_kmh: float | None = None
+                speed_measured_mono: float | None = None
+                gear_position: str = ""
+                gear_measured_mono: float | None = None
+                dsc_grp = "d_dsc" if detected_arch == "BN2000_E_SERIES" else ("g_mrabs" if detected_arch == "MOTORRAD" else "g_dsc")
+                spd_jobs = (
+                    (("STATUS_RADGESCHWINDIGKEIT", ""), ("STATUS_LESEN", "ARG;GESCHWINDIGKEIT_RAD"))
+                    if detected_arch == "BN2000_E_SERIES"
+                    else (("STATUS_LESEN", "ARG;GESCHWINDIGKEIT_RAD"),)
+                )
+                spd_probe: dict[str, Any] = {"ok": False}
+                for sj, sa in spd_jobs:
+                    spd_probe = _vc_job(f"speed_{dsc_grp}", {"sgbd": dsc_grp, "job": sj, "args": sa, "interface": interface, "remote_host": eff_ip})
+                    if spd_probe.get("ok"):
+                        sv = extract_max_numeric_value(spd_probe, ("GESCHWINDIGKEIT", "SPEED", "V_RAD", "RAD_GESCHW"))
+                        if sv is not None:
+                            vehicle_speed_kmh = round(float(sv), 2)
+                            speed_measured_mono = time.monotonic()
+                            break
+                def _extract_gear_from_probe(gp: dict[str, Any]) -> tuple[str, list[str]]:
+                    if not isinstance(gp, dict) or not gp.get("ok"):
+                        return "", []
+                    _gear_hints = ("WAEHLHEBEL", "STELLUNG", "GANG", "GEAR", "WH_POSITION", "GETRIEBEPOSITION")
+                    _textual_gear_tokens = {
+                        "P", "N", "D", "R", "S", "M", "L", "B",
+                        "PARK", "PARKEN", "NEUT", "NEUTRAL", "LEERLAUF",
+                        "DRIVE", "FAHREN", "REVERSE", "RUECKWAERTS", "SPORT", "MANUAL",
+                        "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8",
+                        "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8",
+                        "D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8",
+                    }
+
+                    def _norm_gear_label(val: Any, *, is_text: bool) -> tuple[str, bool]:
+                        gv_s = re.sub(r"\s+", " ", str(val).strip().upper())
+                        if not gv_s:
+                            return ("", False)
+                        if gv_s in {"P", "PARK", "PARKEN", "POSITION P", "STELLUNG P"}:
+                            return ("P", True)
+                        if gv_s in {"N", "NEUT", "NEUTRAL", "LEERLAUF", "POSITION N", "STELLUNG N"}:
+                            return ("N", True)
+                        if gv_s in {"D", "DRIVE", "FAHREN", "POSITION D", "STELLUNG D"}:
+                            return ("D", True)
+                        if gv_s in {"R", "REVERSE", "RUECKWAERTS", "POSITION R", "STELLUNG R"}:
+                            return ("R", True)
+                        if is_text or gv_s in _textual_gear_tokens:
+                            return (gv_s, True)
+                        return (f"RAW:{gv_s}", False)
+
+                    text_labels: set[str] = set()
+                    non_text_labels: set[str] = set()
+                    for grow in gp.get("sets") or []:
+                        if not isinstance(grow, dict):
+                            continue
+                        for gk, gv_item in grow.items():
+                            gku = str(gk).upper()
+                            if gv_item in (None, "") or isinstance(gv_item, bool):
+                                continue
+                            if not any(h in gku for h in _gear_hints):
+                                continue
+                            if gku.endswith("_TEXT"):
+                                nl, _ = _norm_gear_label(gv_item, is_text=True)
+                                if nl:
+                                    text_labels.add(nl)
+                            elif not gku.endswith(("_EINH", "_UNIT", "_INFO", "_MIN", "_MAX", "_STATUS", "_NAME", "_BEZ")):
+                                nl, is_textual = _norm_gear_label(gv_item, is_text=False)
+                                if nl:
+                                    if is_textual:
+                                        text_labels.add(nl)
+                                    else:
+                                        non_text_labels.add(nl)
+                    if len(text_labels) == 1:
+                        return next(iter(text_labels)), []
+                    if len(text_labels) > 1:
+                        return "", sorted(text_labels)
+                    if len(non_text_labels) == 1:
+                        return next(iter(non_text_labels)), []
+                    if len(non_text_labels) > 1:
+                        return "", sorted(non_text_labels)
+                    return "", []
+
+                egs_grp = "d_egs" if detected_arch == "BN2000_E_SERIES" else "g_egs"
+                gear_probe: dict[str, Any] = {"ok": False}
+                gear_conflict: list[str] = []
+                egs_ident_probe: dict[str, Any] = {"ok": False}
+                if detected_arch != "MOTORRAD" and drivetrain != "bev":
+                    gear_jobs = (
+                        (("STATUS_WH_POSITION", ""), ("STATUS_GETRIEBEPOSITION", ""), ("STATUS_LESEN", "ARG;WAEHLHEBEL_STELLUNG"))
+                        if detected_arch == "BN2000_E_SERIES"
+                        else (("STATUS_LESEN", "ARG;WAEHLHEBEL_STELLUNG"),)
+                    )
+                    first_ok_gear_probe: dict[str, Any] | None = None
+                    for gj, ga in gear_jobs:
+                        cand_gp = _vc_job(f"gear_{egs_grp}", {"sgbd": egs_grp, "job": gj, "args": ga, "interface": interface, "remote_host": eff_ip})
+                        if cand_gp.get("ok"):
+                            if first_ok_gear_probe is None:
+                                first_ok_gear_probe = cand_gp
+                            g_lbl, g_conf = _extract_gear_from_probe(cand_gp)
+                            if g_lbl or g_conf:
+                                gear_probe = cand_gp
+                                gear_position = g_lbl
+                                gear_conflict = g_conf
+                                gear_measured_mono = time.monotonic() if g_lbl else None
+                                break
+                        elif first_ok_gear_probe is None:
+                            gear_probe = cand_gp
+                    if not gear_probe.get("ok") and first_ok_gear_probe is not None:
+                        gear_probe = first_ok_gear_probe
+                    if not gear_probe.get("ok") and spd_probe.get("ok"):
+                        # Distinguish manual-transmission BMWs (no EGS fitted) from automatics whose gear read failed
+                        egs_ident_probe = _vc_job(f"ident_{egs_grp}", {"sgbd": egs_grp, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
+            except _UnresolvedExecutionAbort as ua:
+                return err_response(
+                    "ERR_EXECUTION_STATE_UNKNOWN",
+                    f"vehicle_connect aborted immediately because '{ua.operation}' returned UNKNOWN/process_left_running; bus latched safely.",
+                    extra={
+                        "execution_state": "UNKNOWN",
+                        "bus_latched_unresolved": bool(ua.latch.get("persisted")),
+                        "unresolved_operation": ua.latch,
+                        "failed_probe": ua.res,
+                    },
+                )
+            prev_vc_ctx = (
+                prev_vc_snapshot
+                if (verified_vin and isinstance(prev_vc_snapshot, dict) and prev_vc_snapshot.get("vin") == verified_vin)
+                else None
+            )
+            prev_known_egs = bool(
+                prev_vc_ctx
+                and (
+                    prev_vc_ctx.get("has_egs") is True
+                    or any(k in (prev_vc_ctx.get("discovered_ecus") or {}) for k in ("g_egs", "d_egs"))
+                )
+            )
+            fa_known_auto_egs = False
+            fa_svt_confirmed_manual = False
+            if verified_vin and not prev_known_egs and not gear_probe.get("ok") and not egs_ident_probe.get("ok"):
+                # Cross-check verified Golden Backup FA.xml & SVT.xml for automatic vs confirmed manual transmission (P1-01)
+                _auto_sa_codes = {"205", "206", "2TB", "2TC", "2TE", "2TF", "2MK"}
+                try:
+                    bkp_fa_dir = safety.find_latest_backup(verified_vin)
+                    if bkp_fa_dir is not None:
+                        bkp_info = safety.verify_backup_dir(bkp_fa_dir, expected_vin=verified_vin)
+                        vpaths = bkp_info.get("verified_file_paths") or {}
+                        fa_p_str = vpaths.get("fa_xml")
+                        svt_p_str = vpaths.get("svt_ist_xml") or vpaths.get("svt_vcm_xml")
+                        if bkp_info.get("ok") and fa_p_str and Path(fa_p_str).is_file():
+                            fa_r = ET.parse(fa_p_str).getroot()
+                            fa_sa_count = 0
+                            for el_sa in fa_r.iter():
+                                if el_sa.tag.split("}")[-1].lower() in ("sacode", "sa", "salapa"):
+                                    tok_sa = (el_sa.text or "").strip().upper()
+                                    if tok_sa:
+                                        fa_sa_count += 1
+                                    if tok_sa in _auto_sa_codes:
+                                        fa_known_auto_egs = True
+                                        break
+                            if not fa_known_auto_egs and fa_sa_count >= 1 and svt_p_str and Path(svt_p_str).is_file():
+                                svt_r = ET.parse(svt_p_str).getroot()
+                                ecu_els = [el for el in svt_r.iter() if el.tag.split("}")[-1].lower() == "ecu"]
+                                distinct_svt_addrs: set[str] = set()
+                                svt_has_egs = False
+                                for ecu_el in ecu_els:
+                                    diag_txt = _extract_ecu_diag_from_element(ecu_el)
+                                    if diag_txt:
+                                        distinct_svt_addrs.add(diag_txt)
+                                    base_txt = _extract_ecu_basevariant(ecu_el).upper()
+                                    if diag_txt == "18" or any(
+                                        base_txt.startswith(p) for p in ("EGS", "DKG", "GSB", "GSA", "GS1", "GS2", "GS3", "GS4", "GS8", "GS9")
+                                    ):
+                                        svt_has_egs = True
+                                        break
+                                if not svt_has_egs and len(distinct_svt_addrs) >= 2:
+                                    fa_svt_confirmed_manual = True
+                except Exception:
+                    pass
+            if detected_arch == "MOTORRAD" or drivetrain == "bev":
+                connect_has_egs: bool | None = False
+            elif gear_probe.get("ok"):
+                connect_has_egs = True
+            elif egs_ident_probe.get("ok"):
+                connect_has_egs = True
+                egs_prg = str(extract_first_value(egs_ident_probe, ("VARIANTE", "ECU_SGBD")) or "").lower()
+                connect_discovered_ecus.setdefault(egs_grp.lower(), egs_prg or egs_grp.lower())
+            elif prev_known_egs or fa_known_auto_egs:
+                # Sticky automatic detection (from prior session OR verified FA SA205/2TB/2TC): never downgrade to manual
+                connect_has_egs = True
+            elif (
+                fa_svt_confirmed_manual
+                and spd_probe.get("ok")
+                and motor_ident.get("ok")
+                and _is_ecu_not_fitted_response(gear_probe)
+                and _is_ecu_not_fitted_response(egs_ident_probe)
+            ):
+                # Verified Golden Backup FA (no auto SA) + SVT (no EGS) AND EGS returned IFH-0009 -> confirmed manual (#001 [P1])
+                connect_has_egs = False
+            else:
+                # Never infer manual transmission from IFH-0009 alone — an unresponsive automatic EGS also returns IFH-0009 (#001 [P1])
+                connect_has_egs = None
+            if gear_probe.get("ok"):
+                connect_has_egs = True
+                connect_discovered_ecus.setdefault(egs_grp.lower(), egs_grp.lower())
+
+            # Infer series & mainseries from VIN decode or series_hint
+            vin_info = ista_kb.decode_vin_offline(vin) if is_valid_vin(vin) else {}
+            chassis_tokens = str((vin_info.get("type_code_info") or {}).get("chassis") or "").split()
+            inferred_series = series_hint.strip().upper() or (chassis_tokens[0].upper() if chassis_tokens else "")
+            plat = resolve_bmw_platform(inferred_series) if inferred_series else {"series": "", "mainseries": "", "architecture": detected_arch}
+
+            comm_ok = bool(func_probe.get("ok") or gw_ident.get("ok") or motor_ident.get("ok"))
+            if comm_ok:
+                arbiter.record_vehicle_context(
+                    vin=verified_vin,
+                    interface=interface,
+                    target_ip=eff_ip,
+                    voltage_v=voltage_v,
+                    rpm=rpm,
+                    vehicle_speed_kmh=vehicle_speed_kmh,
+                    gear_position=gear_position,
+                    voltage_measured_mono=voltage_measured_mono,
+                    rpm_measured_mono=rpm_measured_mono,
+                    speed_measured_mono=speed_measured_mono,
+                    gear_measured_mono=gear_measured_mono,
+                    series=plat.get("series", ""),
+                    mainseries=plat.get("mainseries", ""),
+                    architecture=detected_arch,
+                    drivetrain=drivetrain,
+                    gateway_prg=gw_prg,
+                    discovered_ecus=connect_discovered_ecus or None,
+                    has_egs=connect_has_egs,
+                    telemetry_source="live_ediabas",
+                    reset_if_vin_missing=True,
+                    clear_missing_telemetry=True,
+                )
+
+            res = {
+                "ok": comm_ok,
+                "interface": interface,
+                "enet_ip": eff_ip if not resolved_com else "",
+                "com_port": resolved_com,
+                "transport_notes": transport_notes,
+                "vin": vin,
+                "vin_source": vin_source,
+                "vin_verified_from_vehicle": is_valid_vin(raw_vin),
+                "series": plat.get("series", ""),
+                "mainseries": plat.get("mainseries", ""),
+                "architecture": detected_arch,
+                "drivetrain": drivetrain,
+                "gateway_prg": gw_prg,
+                "voltage_v": voltage_v,
+                "rpm": rpm,
+                "vehicle_speed_kmh": vehicle_speed_kmh,
+                "gear_position": gear_position,
+                "gear_conflict": gear_conflict or None,
+                "has_egs": connect_has_egs,
+                "external_bmw_processes": ext_procs,
+                "usb_dcan": ista_net.dcan_info() if interface.strip().upper() in _DCAN_INTERFACES else None,
+                "discovery": discovery,
+                "init": init_res,
+                "probes": {
+                    "functional_prg": detected_func_prg,
+                    "functional_ok": func_probe.get("ok"),
+                    "gateway_sgbd": gw_sgbd,
+                    "gateway_ident_ok": gw_ident.get("ok"),
+                    "vin_probe": gw_vin_res,
+                    "voltage_probe": volt_probe,
+                    "rpm_probe": rpm_probe,
+                },
+                "arbiter": arbiter.status(),
+            }
+            safety.write_audit("vehicle_connect", {"ok": comm_ok, "vin": vin, "arch": detected_arch, "drivetrain": drivetrain, "enet_ip": eff_ip, "voltage_v": voltage_v, "rpm": rpm})
+            return _json(res)

@@ -4,18 +4,15 @@ import com.bmw.psdz.api.ServiceLocator;
 import com.bmw.psdz.api.data.Baureihe;
 import com.bmw.psdz.api.data.Baureihenverbund;
 import com.bmw.psdz.api.data.FA;
-import com.bmw.psdz.api.data.FP;
 import com.bmw.psdz.api.data.IStufe;
 import com.bmw.psdz.api.data.ProgrammingProtocol;
 import com.bmw.psdz.api.data.SGBMID;
 import com.bmw.psdz.api.data.SVT;
 import com.bmw.psdz.api.data.StandardFA;
-import com.bmw.psdz.api.data.StandardFP;
 import com.bmw.psdz.api.data.StandardSVK;
 import com.bmw.psdz.api.data.StandardSVT;
 import com.bmw.psdz.api.data.TargetSelector;
 import com.bmw.psdz.api.data.VIN;
-import com.bmw.psdz.api.data.caf.NCD;
 import com.bmw.psdz.api.data.ecu.DiagAddress;
 import com.bmw.psdz.api.data.ecu.ECU;
 import com.bmw.psdz.api.data.ecu.ECUDetailInfo;
@@ -52,7 +49,6 @@ import org.w3c.dom.NodeList;
 import org.xml.sax.InputSource;
 import java.io.File;
 import java.io.StringReader;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -66,11 +62,11 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Vehicle Order (FA/FP) decoding and diffing, SVT/TAL calculation and filtering,
- * KIS/brref lookups, ODX inspection, and FA coding diff calculation.
+ * SVT/TAL loading, inspection, diffing, filtering, and calculation, plus KIS/brref
+ * lookups and ODX data inspection.
  */
-final class PsdzFaSvtTalService {
-    private PsdzFaSvtTalService() {}
+final class PsdzSvtTalKisService {
+    private PsdzSvtTalKisService() {}
 
     private static volatile Map<String, String> brrefSeriesToMainseries;
 
@@ -94,19 +90,6 @@ final class PsdzFaSvtTalService {
         return tal;
     }
 
-    static boolean trySetHeaderVin(FA fa, String rawVin) {
-        if (fa == null || rawVin == null) return false;
-        String v = rawVin.trim().toUpperCase(Locale.ROOT);
-        if (!StandardFA.isValidVin(v)) return false;
-        try {
-            fa.setVIN(v);
-            return true;
-        } catch (IllegalArgumentException ignored) {
-            // Header.setVIN enforces US NHTSA mod-11 check digit at position 9; ECE/RoW/test VINs fail check digit
-            return false;
-        }
-    }
-
     static boolean trySetHeaderVin(SVT svt, String rawVin) {
         if (svt == null || rawVin == null) return false;
         String v = rawVin.trim().toUpperCase(Locale.ROOT);
@@ -117,518 +100,6 @@ final class PsdzFaSvtTalService {
         } catch (IllegalArgumentException ignored) {
             return false;
         }
-    }
-
-    static String extractRawHeaderVin(String rawXml) {
-        if (rawXml == null || rawXml.isBlank()) return null;
-        try {
-            Document doc = PsdzPathXmlUtils.parseXmlSafely(PsdzPathXmlUtils.stripBom(rawXml));
-            Element hdr = PsdzPathXmlUtils.findFirstByLocalName(doc.getDocumentElement(), "header");
-            if (hdr == null) return null;
-            String v = hdr.getAttribute("vinLong");
-            if (v == null || v.isBlank()) v = hdr.getAttribute("vin");
-            if (v == null || v.isBlank()) return null;
-            String clean = v.trim().toUpperCase(Locale.ROOT);
-            return PsdzSessionManager.isUsableRealVin(clean) ? clean : null;
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    static FA ensureNonNullVinClone(FA fa) {
-        if (fa == null || (fa.getVIN() != null && !fa.getVIN().isBlank())) {
-            return fa;
-        }
-        // PSdZ internal APIs (generateFP, generateSollverbauung*, generateSVTSoll, generateNoVehicleNCD) require
-        // fa.getVIN() != null, even though Header.setVIN rejects ~91% of real ECE/RoW VINs on US NHTSA mod-11 check.
-        // Cloning with neutral 17-zero VIN satisfies non-null checks without altering FP criteria, KIS matching, or NCD data.
-        FA tmp = new FA(fa);
-        tmp.setVIN("00000000000000000");
-        return tmp;
-    }
-
-    static FP generateFpSafe(FA fa) throws Exception {
-        if (fa == null) {
-            throw new IllegalArgumentException("FA is null");
-        }
-        return PsdzSessionManager.logic.generateFP(ensureNonNullVinClone(fa));
-    }
-
-    static Map<String, Object> handleParseFaStream(String rawHex, String vinHint) throws Exception {
-        byte[] raw = PsdzPathXmlUtils.hexToBytes(rawHex);
-        FA fa = null;
-        Throwable lastErr = null;
-        // BMW VCM 0x3F06 responses sometimes carry a 0, 1, 2, or 4-byte framing prefix before StandardFA stream.
-        for (int off : new int[]{0, 1, 2, 4}) {
-            if (off >= raw.length) break;
-            byte[] slice = (off == 0) ? raw : Arrays.copyOfRange(raw, off, raw.length);
-            try {
-                FA cand = new FA();
-                cand.parseStream(slice);
-                if (cand.isValid()) {
-                    fa = cand;
-                    break;
-                }
-            } catch (Throwable t) {
-                lastErr = t;
-            }
-        }
-        if (fa == null) {
-            // Also try ASCII StandardFA string format if bytes are printable
-            try {
-                String asText = new String(raw, StandardCharsets.UTF_8).trim();
-                FA cand = new FA();
-                cand.parse(asText);
-                if (cand.isValid()) {
-                    fa = cand;
-                }
-            } catch (Throwable t) {
-                if (lastErr == null) lastErr = t;
-            }
-        }
-        if (fa == null) {
-            throw new IllegalArgumentException(
-                "Could not parse binary FA stream (" + raw.length + " bytes)"
-                + (lastErr != null ? ": " + lastErr.getMessage() : "")
-            );
-        }
-        String outVin = fa.getVIN();
-        if ((outVin == null || outVin.isBlank()) && vinHint != null && !vinHint.isBlank()) {
-            String v = vinHint.trim().toUpperCase(Locale.ROOT);
-            trySetHeaderVin(fa, v);
-            outVin = (fa.getVIN() != null && !fa.getVIN().isBlank()) ? fa.getVIN() : v;
-        }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("ok", true);
-        out.put("valid", fa.isValid());
-        out.put("version", fa.getVersion());
-        out.put("series", fa.getEntwicklungsbaureihe());
-        out.put("type_key", fa.getType());
-        out.put("time_criteria", fa.getZeitkriterium());
-        out.put("colour_code", fa.getLackcode());
-        out.put("fabric_code", fa.getPolstercode());
-        out.put("vin", outVin);
-        out.put("sa_codes", fa.getSALAPAs() != null ? fa.getSALAPAs() : List.of());
-        out.put("e_codes", fa.getEWords() != null ? fa.getEWords() : List.of());
-        out.put("ho_codes", fa.getHOWords() != null ? fa.getHOWords() : List.of());
-        out.put("fa_xml", serializeFaXmlWithVin(fa, outVin));
-        return out;
-    }
-
-    private static Map<String, Object> validateFaDetails(FA fa) {
-        Map<String, Object> v = new LinkedHashMap<>();
-        v.put("is_valid", fa.isValid());
-        v.put("is_standard_valid", fa.isStandardValid());
-        v.put("valid_baureihe", StandardFA.isValidBaureihe(fa.getEntwicklungsbaureihe()));
-        v.put("valid_type", StandardFA.isValidType(fa.getType()));
-        v.put("valid_zeitkriterium", StandardFA.isValidZeitkriterium(fa.getZeitkriterium()));
-        v.put("valid_lackcode", StandardFA.isValidLackcode(fa.getLackcode()));
-        v.put("valid_polstercode", StandardFA.isValidPolstercode(fa.getPolstercode()));
-        v.put("valid_vin", fa.getVIN() != null && StandardFA.isValidVin(fa.getVIN()));
-
-        List<String> invalidSalapa = new ArrayList<>();
-        if (fa.getSALAPAs() != null) {
-            for (String code : fa.getSALAPAs()) {
-                if (!StandardFA.isValidSALAPA(code)) invalidSalapa.add(code);
-            }
-        }
-        v.put("valid_salapa", invalidSalapa.isEmpty());
-        if (!invalidSalapa.isEmpty()) v.put("invalid_salapa", invalidSalapa);
-
-        List<String> invalidE = new ArrayList<>();
-        if (fa.getEWords() != null) {
-            for (String code : fa.getEWords()) {
-                if (!StandardFA.isValidEWord(code)) invalidE.add(code);
-            }
-        }
-        v.put("valid_ewords", invalidE.isEmpty());
-        if (!invalidE.isEmpty()) v.put("invalid_ewords", invalidE);
-
-        List<String> invalidHo = new ArrayList<>();
-        if (fa.getHOWords() != null) {
-            for (String code : fa.getHOWords()) {
-                if (!StandardFA.isValidHOWord(code)) invalidHo.add(code);
-            }
-        }
-        v.put("valid_howords", invalidHo.isEmpty());
-        if (!invalidHo.isEmpty()) v.put("invalid_howords", invalidHo);
-        return v;
-    }
-
-    private static final class FpDecodeResult {
-        Map<String, List<Map<String, Object>>> criteriaByCategory = new LinkedHashMap<>();
-        List<Map<String, Object>> salapaDecoded = new ArrayList<>();
-        Map<String, Map<String, String>> descByCode = new LinkedHashMap<>();
-        String fpError;
-    }
-
-    private static FpDecodeResult decodeFpForFa(FA fa) {
-        FpDecodeResult res = new FpDecodeResult();
-        try {
-            FP fp = generateFpSafe(fa);
-            FP interpreted = fp;
-            try {
-                if (fa.getEntwicklungsbaureihe() != null && !fa.getEntwicklungsbaureihe().isBlank()) {
-                    FP interp = PsdzSessionManager.logic.generateFPInterpretation(fa.getEntwicklungsbaureihe(), fp);
-                    if (interp != null) interpreted = interp;
-                }
-            } catch (Throwable ignored) {
-            }
-
-            Map<Integer, String> catNames = interpreted.getCategoryId2CategoryName();
-            Map<Integer, List<StandardFP.Criterion>> catMap = interpreted.getCategory2CriteriaSorted();
-            if (catMap == null) catMap = interpreted.getCategory2Criteria();
-
-            List<Map<String, Object>> allCriteria = new ArrayList<>();
-            if (catMap != null) {
-                for (Map.Entry<Integer, List<StandardFP.Criterion>> e : catMap.entrySet()) {
-                    Integer catId = e.getKey();
-                    String rawCatName = (catNames != null) ? catNames.get(catId) : null;
-                    String catName = (rawCatName != null && !rawCatName.isBlank())
-                        ? rawCatName.trim()
-                        : ("CATEGORY_" + catId);
-                    List<Map<String, Object>> list = new ArrayList<>();
-                    if (e.getValue() != null) {
-                        for (StandardFP.Criterion c : e.getValue()) {
-                            Map<String, Object> cm = new LinkedHashMap<>();
-                            cm.put("value", c.getValue());
-                            String de = c.getName();
-                            String en = c.getNameEN();
-                            cm.put("name_de", (de != null && !de.isBlank()) ? de.trim() : null);
-                            cm.put("name_en", (en != null && !en.isBlank()) ? en.trim() : null);
-                            cm.put("category_id", catId);
-                            cm.put("category", catName);
-                            list.add(cm);
-                            allCriteria.add(cm);
-                        }
-                    }
-                    res.criteriaByCategory.put(catName, list);
-                }
-            }
-
-            // Decode SALAPA codes against FP criteria (by isolating exact FA2FP criterion delta per SA code)
-            List<String> saCodes = fa.getSALAPAs() != null ? fa.getSALAPAs() : List.of();
-            for (String code : saCodes) {
-                String norm = normalizeSalapaCode(code);
-                String nameEn = null;
-                String nameDe = null;
-                String category = null;
-                List<Integer> matchedValues = new ArrayList<>();
-
-                try {
-                    FA minusOne = new FA(fa);
-                    List<String> reduced = new ArrayList<>();
-                    for (String s : saCodes) {
-                        if (!normalizeSalapaCode(s).equalsIgnoreCase(norm)) reduced.add(s);
-                    }
-                    minusOne.setSALAPAs(reduced);
-                    FP fpMinus = generateFpSafe(minusOne);
-                    Set<Integer> minusValues = new LinkedHashSet<>();
-                    Map<Integer, List<StandardFP.Criterion>> mm = fpMinus.getCategory2Criteria();
-                    if (mm != null) {
-                        for (List<StandardFP.Criterion> cl : mm.values()) {
-                            if (cl != null) {
-                                for (StandardFP.Criterion c : cl) {
-                                    if (c.getValue() != null) minusValues.add(c.getValue());
-                                }
-                            }
-                        }
-                    }
-                    for (Map<String, Object> cm : allCriteria) {
-                        Object valObj = cm.get("value");
-                        if (valObj instanceof Integer && !minusValues.contains((Integer) valObj)) {
-                            matchedValues.add((Integer) valObj);
-                            String en = (String) cm.get("name_en");
-                            String de = (String) cm.get("name_de");
-                            if (nameEn == null && en != null && !en.isBlank()) nameEn = en;
-                            if (nameDe == null && de != null && !de.isBlank()) nameDe = de;
-                            if (category == null) category = (String) cm.get("category");
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
-
-                // Fallback: match criterion whose name/value mentions the SA code
-                if (nameEn == null && nameDe == null && matchedValues.isEmpty()) {
-                    for (Map<String, Object> cm : allCriteria) {
-                        String en = (String) cm.get("name_en");
-                        String de = (String) cm.get("name_de");
-                        Object valObj = cm.get("value");
-                        boolean hit = (en != null && en.toUpperCase(Locale.ROOT).contains(norm))
-                            || (de != null && de.toUpperCase(Locale.ROOT).contains(norm))
-                            || (valObj != null && norm.equalsIgnoreCase(String.valueOf(valObj)));
-                        if (hit) {
-                            nameEn = en;
-                            nameDe = de;
-                            category = (String) cm.get("category");
-                            if (valObj instanceof Integer) matchedValues.add((Integer) valObj);
-                            break;
-                        }
-                    }
-                }
-
-                Map<String, Object> row = new LinkedHashMap<>();
-                row.put("code", norm);
-                row.put("name_en", nameEn);
-                row.put("name_de", nameDe);
-                row.put("category", category);
-                row.put("fp_criteria", matchedValues);
-                res.salapaDecoded.add(row);
-
-                Map<String, String> d = new LinkedHashMap<>();
-                d.put("name_en", nameEn);
-                d.put("name_de", nameDe);
-                d.put("category", category);
-                res.descByCode.put(norm, d);
-            }
-        } catch (Throwable t) {
-            res.fpError = t.getClass().getSimpleName() + ": " + t.getMessage();
-        }
-        return res;
-    }
-
-    private static List<String> extractAllXmlVins(String rawXml) {
-        Set<String> found = new LinkedHashSet<>();
-        if (rawXml == null || rawXml.isBlank()) return new ArrayList<>();
-        try {
-            Document doc = PsdzPathXmlUtils.parseXmlSafely(PsdzPathXmlUtils.stripBom(rawXml));
-            NodeList all = doc.getElementsByTagName("*");
-            for (int i = 0; i < all.getLength(); i++) {
-                Node nd = all.item(i);
-                if (!(nd instanceof Element)) continue;
-                Element el = (Element) nd;
-                String ln = el.getLocalName() != null ? el.getLocalName() : el.getNodeName();
-                if (ln != null) {
-                    int colon = ln.indexOf(':');
-                    if (colon >= 0) ln = ln.substring(colon + 1);
-                }
-                if (ln != null && (ln.equalsIgnoreCase("vin") || ln.equalsIgnoreCase("vinLong") || ln.equalsIgnoreCase("vin17"))) {
-                    String txt = el.getTextContent() != null ? el.getTextContent().trim().toUpperCase(Locale.ROOT) : "";
-                    if (StandardFA.isValidVin(txt)) found.add(txt);
-                }
-                org.w3c.dom.NamedNodeMap attrs = el.getAttributes();
-                if (attrs != null) {
-                    for (int j = 0; j < attrs.getLength(); j++) {
-                        Node a = attrs.item(j);
-                        String an = a.getLocalName() != null ? a.getLocalName() : a.getNodeName();
-                        if (an != null) {
-                            int c = an.indexOf(':');
-                            if (c >= 0) an = an.substring(c + 1);
-                        }
-                        if (an != null && (an.equalsIgnoreCase("vin") || an.equalsIgnoreCase("vinLong") || an.equalsIgnoreCase("vin17"))) {
-                            String av = a.getNodeValue() != null ? a.getNodeValue().trim().toUpperCase(Locale.ROOT) : "";
-                            if (StandardFA.isValidVin(av)) found.add(av);
-                        }
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return new ArrayList<>(found);
-    }
-
-    private static String extractRawHeaderCreated(String rawXml) {
-        if (rawXml == null || rawXml.isBlank()) return null;
-        try {
-            Document doc = PsdzPathXmlUtils.parseXmlSafely(PsdzPathXmlUtils.stripBom(rawXml));
-            Element hdr = PsdzPathXmlUtils.findFirstByLocalName(doc.getDocumentElement(), "header");
-            if (hdr == null) return null;
-            String d = hdr.getAttribute("date");
-            String t = hdr.getAttribute("time");
-            if (d != null && !d.isBlank()) {
-                d = d.trim();
-                if (t != null && !t.isBlank()) {
-                    return d + "T" + t.trim();
-                }
-                return d;
-            }
-        } catch (Throwable ignored) {
-        }
-        return null;
-    }
-
-    static Map<String, Object> handleDecodeFaFp(JsonObject req) throws Exception {
-        String faFile = PsdzPathXmlUtils.reqString(req, "fa_file");
-        String faXml = PsdzPathXmlUtils.readXmlFileSafely(faFile);
-        FA fa = loadFaFromXml(faXml, false);
-        List<String> allVinsA = extractAllXmlVins(faXml);
-        boolean vinConflictA = allVinsA.size() > 1;
-        String rawVin = extractRawHeaderVin(faXml);
-        String effVin = vinConflictA ? "" : ((fa.getVIN() != null && !fa.getVIN().isBlank()) ? fa.getVIN() : rawVin);
-        Map<String, Object> validation = validateFaDetails(fa);
-        if (vinConflictA) {
-            validation.put("valid_vin", false);
-            validation.put("vin_conflict", true);
-            validation.put("embedded_vins", allVinsA);
-        } else if (effVin != null && StandardFA.isValidVin(effVin)) {
-            validation.put("valid_vin", true);
-        }
-        FpDecodeResult fpRes = decodeFpForFa(fa);
-
-        String rawCreatedA = extractRawHeaderCreated(faXml);
-        String effCreatedA = rawCreatedA != null ? rawCreatedA : PsdzPathXmlUtils.formatDateIso(fa.getCreated());
-        Map<String, Object> header = new LinkedHashMap<>();
-        header.put("vin", effVin);
-        if (vinConflictA) {
-            header.put("vin_conflict", true);
-            header.put("embedded_vins", allVinsA);
-        }
-        header.put("created_by", fa.getCreatedBy());
-        header.put("created", effCreatedA);
-        header.put("version", fa.getVersion());
-
-        Map<String, Object> stdFa = new LinkedHashMap<>();
-        stdFa.put("version", fa.getVersion());
-        stdFa.put("series", fa.getEntwicklungsbaureihe());
-        stdFa.put("baureihenverbund", mapSeriesToVerbund(fa.getEntwicklungsbaureihe()));
-        stdFa.put("type_key", fa.getType());
-        stdFa.put("time_criteria", fa.getZeitkriterium());
-        stdFa.put("colour_code", fa.getLackcode());
-        stdFa.put("fabric_code", fa.getPolstercode());
-        stdFa.put("sa_codes", fa.getSALAPAs() != null ? new ArrayList<>(fa.getSALAPAs()) : List.of());
-        stdFa.put("e_codes", fa.getEWords() != null ? new ArrayList<>(fa.getEWords()) : List.of());
-        stdFa.put("ho_codes", fa.getHOWords() != null ? new ArrayList<>(fa.getHOWords()) : List.of());
-
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("ok", true);
-        out.put("valid", fa.isValid() && !vinConflictA);
-        out.put("validation", validation);
-        out.put("header", header);
-        out.put("standard_fa", stdFa);
-        out.put("criteria_by_category", fpRes.criteriaByCategory);
-        out.put("salapa_decoded", fpRes.salapaDecoded);
-        if (fpRes.fpError != null) {
-            out.put("fp_error", fpRes.fpError);
-        }
-
-        String faFileB = PsdzPathXmlUtils.optString(req, "fa_file_b");
-        if (faFileB != null && !faFileB.isBlank()) {
-            String faXmlB = PsdzPathXmlUtils.readXmlFileSafely(faFileB);
-            FA faB = loadFaFromXml(faXmlB, false);
-            List<String> allVinsB = extractAllXmlVins(faXmlB);
-            boolean vinConflictB = allVinsB.size() > 1;
-            String rawVinB = extractRawHeaderVin(faXmlB);
-            String effVinB = vinConflictB ? "" : ((faB.getVIN() != null && !faB.getVIN().isBlank()) ? faB.getVIN() : rawVinB);
-            Map<String, Object> valB = validateFaDetails(faB);
-            if (vinConflictB) {
-                valB.put("valid_vin", false);
-                valB.put("vin_conflict", true);
-                valB.put("embedded_vins", allVinsB);
-            } else if (effVinB != null && StandardFA.isValidVin(effVinB)) {
-                valB.put("valid_vin", true);
-            }
-            out.put("valid_b", faB.isValid() && !vinConflictB);
-            out.put("validation_b", valB);
-            String rawCreatedB = extractRawHeaderCreated(faXmlB);
-            String effCreatedB = rawCreatedB != null ? rawCreatedB : PsdzPathXmlUtils.formatDateIso(faB.getCreated());
-            Map<String, Object> headerB = new LinkedHashMap<>();
-            headerB.put("vin", effVinB);
-            if (vinConflictB) {
-                headerB.put("vin_conflict", true);
-                headerB.put("embedded_vins", allVinsB);
-            }
-            headerB.put("created_by", faB.getCreatedBy());
-            headerB.put("created", effCreatedB);
-            headerB.put("version", faB.getVersion());
-            Map<String, Object> stdFaB = new LinkedHashMap<>();
-            stdFaB.put("version", faB.getVersion());
-            stdFaB.put("series", faB.getEntwicklungsbaureihe());
-            stdFaB.put("baureihenverbund", mapSeriesToVerbund(faB.getEntwicklungsbaureihe()));
-            stdFaB.put("type_key", faB.getType());
-            stdFaB.put("time_criteria", faB.getZeitkriterium());
-            stdFaB.put("colour_code", faB.getLackcode());
-            stdFaB.put("fabric_code", faB.getPolstercode());
-            stdFaB.put("sa_codes", faB.getSALAPAs() != null ? new ArrayList<>(faB.getSALAPAs()) : List.of());
-            stdFaB.put("e_codes", faB.getEWords() != null ? new ArrayList<>(faB.getEWords()) : List.of());
-            stdFaB.put("ho_codes", faB.getHOWords() != null ? new ArrayList<>(faB.getHOWords()) : List.of());
-            out.put("header_b", headerB);
-            out.put("standard_fa_b", stdFaB);
-            FpDecodeResult fpResB = decodeFpForFa(faB);
-            if (fpResB.fpError != null) {
-                out.put("fp_error_b", fpResB.fpError);
-            }
-
-            Map<String, Object> headerChanges = new LinkedHashMap<>();
-            addDiffField(headerChanges, "version", String.valueOf(fa.getVersion()), String.valueOf(faB.getVersion()));
-            addDiffField(headerChanges, "series", fa.getEntwicklungsbaureihe(), faB.getEntwicklungsbaureihe());
-            addDiffField(headerChanges, "type_key", fa.getType(), faB.getType());
-            addDiffField(headerChanges, "time_criteria", fa.getZeitkriterium(), faB.getZeitkriterium());
-            addDiffField(headerChanges, "colour_code", fa.getLackcode(), faB.getLackcode());
-            addDiffField(headerChanges, "fabric_code", fa.getPolstercode(), faB.getPolstercode());
-            addDiffField(headerChanges, "vin", vinConflictA ? String.join(",", allVinsA) : effVin, vinConflictB ? String.join(",", allVinsB) : effVinB);
-            addDiffField(headerChanges, "created_by", fa.getCreatedBy(), faB.getCreatedBy());
-            addDiffField(headerChanges, "created", effCreatedA, effCreatedB);
-
-            Set<String> saA = new LinkedHashSet<>();
-            if (fa.getSALAPAs() != null) for (String s : fa.getSALAPAs()) saA.add(normalizeSalapaCode(s));
-            Set<String> saB = new LinkedHashSet<>();
-            if (faB.getSALAPAs() != null) for (String s : faB.getSALAPAs()) saB.add(normalizeSalapaCode(s));
-
-            List<Map<String, Object>> addedSa = new ArrayList<>();
-            for (String s : saB) {
-                if (!saA.contains(s)) addedSa.add(formatCodeWithDesc(s, fpResB.descByCode.get(s)));
-            }
-            List<Map<String, Object>> removedSa = new ArrayList<>();
-            for (String s : saA) {
-                if (!saB.contains(s)) removedSa.add(formatCodeWithDesc(s, fpRes.descByCode.get(s)));
-            }
-
-            Set<String> eA = normalizeWordSet(fa.getEWords());
-            Set<String> eB = normalizeWordSet(faB.getEWords());
-            List<String> addedE = new ArrayList<>();
-            for (String w : eB) if (!eA.contains(w)) addedE.add(w);
-            List<String> removedE = new ArrayList<>();
-            for (String w : eA) if (!eB.contains(w)) removedE.add(w);
-
-            Set<String> hoA = normalizeWordSet(fa.getHOWords());
-            Set<String> hoB = normalizeWordSet(faB.getHOWords());
-            List<String> addedHo = new ArrayList<>();
-            for (String w : hoB) if (!hoA.contains(w)) addedHo.add(w);
-            List<String> removedHo = new ArrayList<>();
-            for (String w : hoA) if (!hoB.contains(w)) removedHo.add(w);
-
-            Map<String, Object> faDiff = new LinkedHashMap<>();
-            faDiff.put("header_changes", headerChanges);
-            faDiff.put("added_sa", addedSa);
-            faDiff.put("removed_sa", removedSa);
-            faDiff.put("added_e", addedE);
-            faDiff.put("removed_e", removedE);
-            faDiff.put("added_ho", addedHo);
-            faDiff.put("removed_ho", removedHo);
-            out.put("fa_diff", faDiff);
-        }
-
-        return out;
-    }
-
-    private static void addDiffField(Map<String, Object> map, String key, String a, String b) {
-        String va = a == null ? "" : a.trim();
-        String vb = b == null ? "" : b.trim();
-        if (!va.equals(vb)) {
-            Map<String, Object> ch = new LinkedHashMap<>();
-            ch.put("before", a);
-            ch.put("after", b);
-            map.put(key, ch);
-        }
-    }
-
-    private static Map<String, Object> formatCodeWithDesc(String code, Map<String, String> desc) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("code", code);
-        m.put("name_en", desc != null ? desc.get("name_en") : null);
-        m.put("name_de", desc != null ? desc.get("name_de") : null);
-        m.put("category", desc != null ? desc.get("category") : null);
-        return m;
-    }
-
-    private static Set<String> normalizeWordSet(List<String> words) {
-        Set<String> out = new LinkedHashSet<>();
-        if (words != null) {
-            for (String w : words) {
-                if (w != null && !w.isBlank()) out.add(w.trim().toUpperCase(Locale.ROOT));
-            }
-        }
-        return out;
     }
 
     static SVT loadSvtFromFile(String svtFile) throws Exception {
@@ -981,8 +452,8 @@ final class PsdzFaSvtTalService {
         SVT svtA = loadSvtFromFile(svtFileA);
         SVT svtB = loadSvtFromFile(svtFileB);
 
-        List<String> vinsA = extractAllXmlVins(PsdzPathXmlUtils.readXmlFileSafely(svtFileA));
-        List<String> vinsB = extractAllXmlVins(PsdzPathXmlUtils.readXmlFileSafely(svtFileB));
+        List<String> vinsA = PsdzFaService.extractAllXmlVins(PsdzPathXmlUtils.readXmlFileSafely(svtFileA));
+        List<String> vinsB = PsdzFaService.extractAllXmlVins(PsdzPathXmlUtils.readXmlFileSafely(svtFileB));
         String vinA = vinsA.size() == 1 ? vinsA.get(0) : (vinsA.isEmpty() ? "" : String.join(",", vinsA));
         String vinB = vinsB.size() == 1 ? vinsB.get(0) : (vinsB.isEmpty() ? "" : String.join(",", vinsB));
         boolean vinChanged = !Objects.equals(vinA, vinB);
@@ -1123,8 +594,8 @@ final class PsdzFaSvtTalService {
         String faRawVin;
         try {
             String faXml = PsdzPathXmlUtils.readXmlFileSafely(faFile);
-            faRawVin = extractRawHeaderVin(faXml);
-            faIst = loadFaFromXml(faXml);
+            faRawVin = PsdzFaService.extractRawHeaderVin(faXml);
+            faIst = PsdzFaService.loadFaFromXml(faXml);
         } catch (Exception e) {
             throw new IllegalArgumentException(
                 "Failed to parse FA XML (fa_xml_path='" + faFile + "'): "
@@ -1137,9 +608,9 @@ final class PsdzFaSvtTalService {
         if (faSollFile != null && !faSollFile.isBlank()) {
             try {
                 String faSollXml = PsdzPathXmlUtils.readXmlFileSafely(faSollFile);
-                String sollRawVin = extractRawHeaderVin(faSollXml);
+                String sollRawVin = PsdzFaService.extractRawHeaderVin(faSollXml);
                 if (sollRawVin != null) faRawVin = sollRawVin;
-                fa = loadFaFromXml(faSollXml);
+                fa = PsdzFaService.loadFaFromXml(faSollXml);
             } catch (Exception e) {
                 throw new IllegalArgumentException(
                     "Failed to parse FA_soll XML (fa_soll_file='" + faSollFile + "'): "
@@ -1150,13 +621,13 @@ final class PsdzFaSvtTalService {
         } else {
             fa = new FA(faIst);
         }
-        applyFaMutations(fa, req);
+        PsdzFaService.applyFaMutations(fa, req);
 
         String[] possibleIsteps = null;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         try {
-            possibleIsteps = PsdzSessionManager.logic.getPossibleIStufe(ensureNonNullVinClone(fa));
+            possibleIsteps = PsdzSessionManager.logic.getPossibleIStufe(PsdzFaService.ensureNonNullVinClone(fa));
         } catch (Throwable t) {
             out.put("possible_isteps_note", t.getClass().getSimpleName() + ": " + t.getMessage());
         }
@@ -1237,8 +708,8 @@ final class PsdzFaSvtTalService {
 
         Sollverbauung svbResult = null;
         SVT svtSoll = null;
-        FA faForSvb = ensureNonNullVinClone(fa);
-        FA faIstForSvb = ensureNonNullVinClone(faIst);
+        FA faForSvb = PsdzFaService.ensureNonNullVinClone(fa);
+        FA faIstForSvb = PsdzFaService.ensureNonNullVinClone(faIst);
         try {
             SollverbauungGenerateConfig svbCfg = new SollverbauungGenerateConfig();
             if (ship != null && IStufe.isValid(ship)) {
@@ -1513,8 +984,8 @@ final class PsdzFaSvtTalService {
 
                 String faFile = PsdzPathXmlUtils.optString(req, "fa_file");
                 if (faFile != null && !faFile.isBlank()) {
-                    FA fa = loadFaFromXml(PsdzPathXmlUtils.readXmlFileSafely(faFile));
-                    applyFaMutations(fa, req);
+                    FA fa = PsdzFaService.loadFaFromXml(PsdzPathXmlUtils.readXmlFileSafely(faFile));
+                    PsdzFaService.applyFaMutations(fa, req);
                     if (series != null && !series.isBlank()) {
                         String faSer = fa.getEntwicklungsbaureihe();
                         String faVerb = (faSer != null && !faSer.isBlank()) ? mapSeriesToVerbund(faSer) : null;
@@ -1527,7 +998,7 @@ final class PsdzFaSvtTalService {
                         }
                     }
                     try {
-                        String[] possible = PsdzSessionManager.logic.getPossibleIStufe(ensureNonNullVinClone(fa));
+                        String[] possible = PsdzSessionManager.logic.getPossibleIStufe(PsdzFaService.ensureNonNullVinClone(fa));
                         int possTotal = possible != null ? possible.length : 0;
                         if (limit > 0 && possTotal > limit) anyTrunc = true;
                         out.put("fa_possible_isteps", possible != null ? PsdzPathXmlUtils.applyLimit(Arrays.asList(possible), limit) : List.of());
@@ -1537,7 +1008,7 @@ final class PsdzFaSvtTalService {
                         out.put("fa_possible_isteps_error", t.getClass().getSimpleName() + ": " + t.getMessage());
                     }
                     try {
-                        Set<IStufe> faRecog = PsdzSessionManager.logic.getErkennbareIStufen(ensureNonNullVinClone(fa));
+                        Set<IStufe> faRecog = PsdzSessionManager.logic.getErkennbareIStufen(PsdzFaService.ensureNonNullVinClone(fa));
                         List<String> faRecogList = new ArrayList<>();
                         if (faRecog != null) for (IStufe s : faRecog) faRecogList.add(s.toString());
                         if (limit > 0 && faRecogList.size() > limit) anyTrunc = true;
@@ -1712,8 +1183,8 @@ final class PsdzFaSvtTalService {
             }
             case "potential_cafds": {
                 String faFile = PsdzPathXmlUtils.reqString(req, "fa_file");
-                FA fa = loadFaFromXml(PsdzPathXmlUtils.readXmlFileSafely(faFile));
-                applyFaMutations(fa, req);
+                FA fa = PsdzFaService.loadFaFromXml(PsdzPathXmlUtils.readXmlFileSafely(faFile));
+                PsdzFaService.applyFaMutations(fa, req);
                 String istep = PsdzPathXmlUtils.optString(req, "istep");
                 if (istep == null || istep.isBlank()) {
                     istep = inferLatestIstepFromTargets(null, fa.getEntwicklungsbaureihe());
@@ -1721,7 +1192,7 @@ final class PsdzFaSvtTalService {
                 if (istep == null || istep.isBlank()) {
                     throw new IllegalArgumentException("Could not infer istep; pass istep explicitly");
                 }
-                PotentialCafdsResultCto res = PsdzSessionManager.logic.calculatePotentialCAFDs(istep.trim(), new FA[]{ensureNonNullVinClone(fa)});
+                PotentialCafdsResultCto res = PsdzSessionManager.logic.calculatePotentialCAFDs(istep.trim(), new FA[]{PsdzFaService.ensureNonNullVinClone(fa)});
                 List<Map<String, Object>> mappings = new ArrayList<>();
                 List<Map<String, Object>> errors = new ArrayList<>();
                 int totalCafds = 0;
@@ -1773,8 +1244,8 @@ final class PsdzFaSvtTalService {
             }
             case "potential_swes": {
                 String faFile = PsdzPathXmlUtils.reqString(req, "fa_file");
-                FA fa = loadFaFromXml(PsdzPathXmlUtils.readXmlFileSafely(faFile));
-                applyFaMutations(fa, req);
+                FA fa = PsdzFaService.loadFaFromXml(PsdzPathXmlUtils.readXmlFileSafely(faFile));
+                PsdzFaService.applyFaMutations(fa, req);
                 String istep = PsdzPathXmlUtils.optString(req, "istep");
                 if (istep == null || istep.isBlank()) {
                     istep = inferLatestIstepFromTargets(null, fa.getEntwicklungsbaureihe());
@@ -1786,9 +1257,9 @@ final class PsdzFaSvtTalService {
                 PotentialSoftwareUnitsResultCto res;
                 if (!diagAddrsRaw.isEmpty()) {
                     Set<DiagAddress> addrSet = new LinkedHashSet<>(Arrays.asList(parseDiagAddressArray(diagAddrsRaw)));
-                    res = PsdzSessionManager.logic.calculatePotentialSoftwareUnits(istep.trim(), ensureNonNullVinClone(fa), addrSet);
+                    res = PsdzSessionManager.logic.calculatePotentialSoftwareUnits(istep.trim(), PsdzFaService.ensureNonNullVinClone(fa), addrSet);
                 } else {
-                    res = PsdzSessionManager.logic.calculatePotentialSoftwareUnits(istep.trim(), ensureNonNullVinClone(fa));
+                    res = PsdzSessionManager.logic.calculatePotentialSoftwareUnits(istep.trim(), PsdzFaService.ensureNonNullVinClone(fa));
                 }
 
                 List<Map<String, Object>> ecusOut = new ArrayList<>();
@@ -2177,297 +1648,6 @@ final class PsdzFaSvtTalService {
         return best;
     }
 
-    static String serializeFaXmlWithVin(FA fa, String fallbackRawVin) {
-        if (fa == null) return null;
-        String xml = fa.getAsXML();
-        String existingVin = fa.getVIN();
-        if (existingVin != null && !existingVin.isBlank()) {
-            return xml;
-        }
-        if (fallbackRawVin == null || fallbackRawVin.isBlank() || xml == null || xml.isBlank()) {
-            return xml;
-        }
-        String cleanVin = fallbackRawVin.trim().toUpperCase(Locale.ROOT);
-        if (!StandardFA.isValidVin(cleanVin)) {
-            return xml;
-        }
-        try {
-            Document doc = PsdzPathXmlUtils.parseXmlSafely(PsdzPathXmlUtils.stripBom(xml));
-            Element hdr = PsdzPathXmlUtils.findFirstByLocalName(doc.getDocumentElement(), "header");
-            if (hdr != null) {
-                String cur = hdr.getAttribute("vinLong");
-                if (cur == null || cur.isBlank()) {
-                    hdr.setAttribute("vinLong", cleanVin);
-                    return PsdzPathXmlUtils.documentToString(doc);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return xml;
-    }
-
-    static Map<String, Object> summarizeFa(FA fa) {
-        return summarizeFa(fa, null);
-    }
-
-    static Map<String, Object> summarizeFa(FA fa, String fallbackRawVin) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("valid", fa.isValid());
-        m.put("version", fa.getVersion());
-        m.put("series", fa.getEntwicklungsbaureihe());
-        m.put("type_key", fa.getType());
-        m.put("time_criteria", fa.getZeitkriterium());
-        m.put("colour_code", fa.getLackcode());
-        m.put("fabric_code", fa.getPolstercode());
-        String effVin = fa.getVIN();
-        if ((effVin == null || effVin.isBlank()) && fallbackRawVin != null && !fallbackRawVin.isBlank()) {
-            String cv = fallbackRawVin.trim().toUpperCase(Locale.ROOT);
-            if (StandardFA.isValidVin(cv)) {
-                effVin = cv;
-            }
-        }
-        m.put("vin", effVin);
-        m.put("sa_codes", fa.getSALAPAs() != null ? new ArrayList<>(fa.getSALAPAs()) : List.of());
-        m.put("e_codes", fa.getEWords() != null ? new ArrayList<>(fa.getEWords()) : List.of());
-        m.put("ho_codes", fa.getHOWords() != null ? new ArrayList<>(fa.getHOWords()) : List.of());
-        return m;
-    }
-
-    static void applyFaMutations(FA fa, JsonObject req) {
-        String ovSeries = PsdzPathXmlUtils.optString(req, "override_series");
-        if (ovSeries != null && !ovSeries.isBlank()) fa.setEntwicklungsbaureihe(ovSeries.trim().toUpperCase(Locale.ROOT));
-        String ovType = PsdzPathXmlUtils.optString(req, "override_type_key");
-        if (ovType != null && !ovType.isBlank()) fa.setType(ovType.trim().toUpperCase(Locale.ROOT));
-        String ovTime = PsdzPathXmlUtils.optString(req, "override_time_criteria");
-        if (ovTime != null && !ovTime.isBlank()) fa.setZeitkriterium(ovTime.trim());
-
-        List<String> addSa = PsdzPathXmlUtils.optStringList(req, "add_sa");
-        List<String> remSa = PsdzPathXmlUtils.optStringList(req, "remove_sa");
-        if (!addSa.isEmpty() || !remSa.isEmpty()) {
-            List<String> sas = fa.getSALAPAs() != null ? new ArrayList<>(fa.getSALAPAs()) : new ArrayList<>();
-            for (String r : remSa) {
-                String nr = normalizeSalapaCode(r);
-                sas.removeIf(x -> normalizeSalapaCode(x).equalsIgnoreCase(nr));
-            }
-            for (String a : addSa) {
-                String na = normalizeSalapaCode(a);
-                if (!na.isEmpty() && sas.stream().noneMatch(x -> normalizeSalapaCode(x).equalsIgnoreCase(na))) {
-                    sas.add(na);
-                }
-            }
-            fa.setSALAPAs(sas);
-        }
-
-        List<String> addE = PsdzPathXmlUtils.optStringList(req, "add_e_words");
-        List<String> remE = PsdzPathXmlUtils.optStringList(req, "remove_e_words");
-        if (!addE.isEmpty() || !remE.isEmpty()) {
-            List<String> ew = fa.getEWords() != null ? new ArrayList<>(fa.getEWords()) : new ArrayList<>();
-            for (String r : remE) ew.removeIf(x -> x.equalsIgnoreCase(r.trim()));
-            for (String a : addE) {
-                String na = a.trim().toUpperCase(Locale.ROOT);
-                if (!na.isEmpty() && ew.stream().noneMatch(x -> x.equalsIgnoreCase(na))) ew.add(na);
-            }
-            fa.setEWords(ew);
-        }
-
-        List<String> addHo = PsdzPathXmlUtils.optStringList(req, "add_ho_words");
-        List<String> remHo = PsdzPathXmlUtils.optStringList(req, "remove_ho_words");
-        if (!addHo.isEmpty() || !remHo.isEmpty()) {
-            List<String> hw = fa.getHOWords() != null ? new ArrayList<>(fa.getHOWords()) : new ArrayList<>();
-            for (String r : remHo) hw.removeIf(x -> x.equalsIgnoreCase(r.trim()));
-            for (String a : addHo) {
-                String na = a.trim().toUpperCase(Locale.ROOT);
-                if (!na.isEmpty() && hw.stream().noneMatch(x -> x.equalsIgnoreCase(na))) hw.add(na);
-            }
-            fa.setHOWords(hw);
-        }
-    }
-
-    private static String normalizeSalapaCode(String code) {
-        String c = code.trim().toUpperCase(Locale.ROOT);
-        if (c.startsWith("$") || c.startsWith("+") || c.startsWith("-")) c = c.substring(1);
-        if (c.length() == 4 && (c.startsWith("S") || c.startsWith("0"))) c = c.substring(1);
-        return c;
-    }
-
-    static Map<String, Object> handleDiffFaCoding(JsonObject req) throws Exception {
-        String faFileA = PsdzPathXmlUtils.reqString(req, "fa_file_a");
-        String cafTarget = PsdzPathXmlUtils.reqString(req, "caf");
-        String faFileB = PsdzPathXmlUtils.optString(req, "fa_file_b");
-        String didFilter = PsdzPathXmlUtils.optString(req, "did_filter");
-        String normFilter = (didFilter != null && !didFilter.isBlank()) ? PsdzPathXmlUtils.normalizeDidHex(didFilter) : null;
-
-        String faXmlA = PsdzPathXmlUtils.readXmlFileSafely(faFileA);
-        String rawVinA = extractRawHeaderVin(faXmlA);
-        FA faA = loadFaFromXml(faXmlA);
-        String rawVinB = rawVinA;
-        FA faB;
-        if (faFileB != null && !faFileB.isBlank()) {
-            String faXmlB = PsdzPathXmlUtils.readXmlFileSafely(faFileB);
-            rawVinB = extractRawHeaderVin(faXmlB);
-            faB = loadFaFromXml(faXmlB);
-        } else {
-            faB = new FA(faA);
-        }
-
-        applyFaMutations(faB, req);
-
-        SGBMID sgbmId = PsdzSessionManager.resolveSgbmId(cafTarget);
-        FP fpA = generateFpSafe(faA);
-        FP fpB = generateFpSafe(faB);
-        NCD[] ncdsA = PsdzCafdNcdService.generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, faA, fpA);
-        NCD[] ncdsB = PsdzCafdNcdService.generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, faB, fpB);
-        if (ncdsA == null || ncdsA.length == 0 || ncdsA[0] == null || ncdsB == null || ncdsB.length == 0 || ncdsB[0] == null) {
-            throw new IllegalStateException("PSdZ generateNoVehicleNCD returned empty result for " + sgbmId);
-        }
-
-        if (PsdzCafdNcdService.isAdvancedCodingNcd(ncdsA[0]) || PsdzCafdNcdService.isAdvancedCodingNcd(ncdsB[0])) {
-            Map<String, Object> fdlDiff = PsdzCafdNcdService.tryDiffAdvancedCodingViaFdl(ncdsA[0], ncdsB[0], sgbmId, didFilter);
-            Map<String, Object> advOut = new LinkedHashMap<>();
-            boolean hasDidFilter = didFilter != null && !didFilter.isBlank();
-            boolean filterMatched = (fdlDiff == null)
-                ? !hasDidFilter
-                : !Boolean.FALSE.equals(fdlDiff.get("filter_matched"));
-            advOut.put("ok", filterMatched);
-            if (!filterMatched) {
-                advOut.put("filter_matched", false);
-                advOut.put("error", (fdlDiff != null && fdlDiff.get("error") != null)
-                    ? fdlDiff.get("error")
-                    : (fdlDiff == null
-                        ? ("did_filter '" + didFilter + "' could not be applied because advanced coding FDL decoding failed.")
-                        : ("did_filter '" + didFilter + "' matched 0 groups in advanced coding diff.")));
-            }
-            advOut.put("caf", sgbmId.toString());
-            advOut.put("coding_mode", fdlDiff != null ? fdlDiff.get("coding_mode") : "advanced");
-            advOut.put("fa_a", summarizeFa(faA, rawVinA));
-            advOut.put("fa_b", summarizeFa(faB, rawVinB));
-            if (fdlDiff != null) {
-                advOut.put("changed_function_count", fdlDiff.get("diff_count"));
-                advOut.put("diffs", fdlDiff.get("diffs"));
-            } else {
-                byte[] advA = ncdsA[0].getUserDataAdvancedCoding() != null ? ncdsA[0].getUserDataAdvancedCoding() : new byte[0];
-                byte[] advB = ncdsB[0].getUserDataAdvancedCoding() != null ? ncdsB[0].getUserDataAdvancedCoding() : new byte[0];
-                advOut.put("len_a", advA.length);
-                advOut.put("len_b", advB.length);
-                advOut.put("bytes_equal", Arrays.equals(advA, advB));
-                advOut.put("changed_function_count", Arrays.equals(advA, advB) ? 0 : -1);
-            }
-            return advOut;
-        }
-
-        Map<String, byte[]> blocksA = PsdzCafdNcdService.ncdToBlockMap(ncdsA[0]);
-        Map<String, byte[]> blocksB = PsdzCafdNcdService.ncdToBlockMap(ncdsB[0]);
-
-        Document cafDoc = PsdzCafdNcdService.loadCafDoc(cafTarget);
-        Map<String, Object> parsedCaf = PsdzCafdNcdService.extractCafStructure(cafDoc, normFilter);
-        String faDiffMemLayout = (String) parsedCaf.get("memory_layout");
-        if (PsdzCafdNcdService.isWordMemoryLayout(faDiffMemLayout)) {
-            Map<String, Object> fdlDiff = PsdzCafdNcdService.tryDiffAdvancedCodingViaFdl(ncdsA[0], ncdsB[0], sgbmId, didFilter);
-            if (fdlDiff != null) {
-                Map<String, Object> wordOut = new LinkedHashMap<>();
-                boolean filterMatched = !Boolean.FALSE.equals(fdlDiff.get("filter_matched"));
-                wordOut.put("ok", filterMatched);
-                if (!filterMatched) {
-                    wordOut.put("filter_matched", false);
-                    wordOut.put("error", fdlDiff.get("error") != null ? fdlDiff.get("error") : ("DID filter '" + didFilter + "' matched 0 groups in word-layout FA coding diff."));
-                }
-                wordOut.put("caf", sgbmId.toString());
-                wordOut.put("caf_id", parsedCaf.get("caf_id"));
-                wordOut.put("caf_version", parsedCaf.get("caf_version"));
-                wordOut.put("memory_layout", faDiffMemLayout);
-                wordOut.put("coding_mode", fdlDiff.get("coding_mode"));
-                wordOut.put("fa_a", summarizeFa(faA, rawVinA));
-                wordOut.put("fa_b", summarizeFa(faB, rawVinB));
-                wordOut.put("changed_function_count", fdlDiff.get("diff_count"));
-                wordOut.put("diffs", fdlDiff.get("diffs"));
-                return wordOut;
-            }
-            throw new UnsupportedOperationException("Byte-block FA diff for word-layout CAF (" + faDiffMemLayout + ") failed FDL fallback");
-        }
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> cafGroups = (List<Map<String, Object>>) parsedCaf.get("datagroups");
-
-        List<Map<String, Object>> diffGroups = new ArrayList<>();
-        int totalBlocksCompared = 0;
-        int totalDiffFunctions = 0;
-
-        for (Map<String, Object> g : cafGroups) {
-            String didHex = (String) g.get("did_hex");
-            byte[] rawA = blocksA.get(didHex);
-            byte[] rawB = blocksB.get(didHex);
-            if (rawA == null && rawB == null) continue;
-            totalBlocksCompared++;
-            if (Arrays.equals(rawA, rawB)) continue;
-
-            Map<String, Object> dg = new LinkedHashMap<>();
-            dg.put("did_hex", didHex);
-            dg.put("group_name", g.get("name"));
-            dg.put("datagroup_class", g.get("datagroup_class"));
-            dg.put("units", g.get("units"));
-            dg.put("len_a", rawA != null ? rawA.length : 0);
-            dg.put("len_b", rawB != null ? rawB.length : 0);
-            dg.put("hex_a", PsdzPathXmlUtils.bytesToHex(rawA));
-            dg.put("hex_b", PsdzPathXmlUtils.bytesToHex(rawB));
-
-            List<Map<String, Object>> diffFns = new ArrayList<>();
-            @SuppressWarnings("unchecked")
-            List<Map<String, Object>> fns = (List<Map<String, Object>>) g.get("functions");
-            if (fns != null && rawA != null && rawB != null) {
-                for (Map<String, Object> fn : fns) {
-                    if (!(fn.get("start") instanceof Number) || !(fn.get("end") instanceof Number) || !(fn.get("mask") instanceof Number)) {
-                        continue;
-                    }
-                    int start = ((Number) fn.get("start")).intValue();
-                    int end = ((Number) fn.get("end")).intValue();
-                    int mask = ((Number) fn.get("mask")).intValue();
-                    String maskBin = (String) fn.get("mask_bin");
-                    if (start < 0 || end < start || end >= rawA.length || end >= rawB.length || Boolean.TRUE.equals(fn.get("mask_invalid"))) continue;
-
-                    String valA = PsdzCafdNcdService.extractFunctionValueHex(rawA, start, end, mask, maskBin);
-                    String valB = PsdzCafdNcdService.extractFunctionValueHex(rawB, start, end, mask, maskBin);
-                    if (valA != null && valB != null && !valA.equalsIgnoreCase(valB)) {
-                        Map<String, Object> df = new LinkedHashMap<>(fn);
-                        df.put("value_a_hex", valA);
-                        df.put("option_a", PsdzCafdNcdService.matchOptionName(fn, valA));
-                        df.put("value_b_hex", valB);
-                        df.put("option_b", PsdzCafdNcdService.matchOptionName(fn, valB));
-                        diffFns.add(df);
-                        totalDiffFunctions++;
-                    }
-                }
-            }
-            dg.put("diff_function_count", diffFns.size());
-            dg.put("diff_functions", diffFns);
-            diffGroups.add(dg);
-        }
-
-        if (didFilter != null && !didFilter.isBlank() && totalBlocksCompared == 0) {
-            Map<String, Object> errOut = new LinkedHashMap<>();
-            errOut.put("ok", false);
-            errOut.put("error", "DID filter '" + didFilter + "' matched 0 data blocks in CAFD " + sgbmId + ".");
-            errOut.put("caf", sgbmId.toString());
-            errOut.put("total_blocks_compared", 0);
-            errOut.put("changed_block_count", 0);
-            errOut.put("changed_function_count", 0);
-            errOut.put("diff_groups", List.of());
-            return errOut;
-        }
-
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("ok", true);
-        out.put("caf", sgbmId.toString());
-        out.put("caf_id", parsedCaf.get("caf_id"));
-        out.put("caf_version", parsedCaf.get("caf_version"));
-        out.put("is_trimmed", parsedCaf.get("is_trimmed"));
-        out.put("fa_a", summarizeFa(faA, rawVinA));
-        out.put("fa_b", summarizeFa(faB, rawVinB));
-        out.put("total_blocks_compared", totalBlocksCompared);
-        out.put("changed_block_count", diffGroups.size());
-        out.put("changed_function_count", totalDiffFunctions);
-        out.put("diff_groups", diffGroups);
-        return out;
-    }
-
     static Map<String, Object> handleOdxInspect(JsonObject req) throws Exception {
         String project = PsdzPathXmlUtils.optString(req, "project");
         String vehicleInfo = PsdzPathXmlUtils.optString(req, "vehicle_info");
@@ -2556,24 +1736,6 @@ final class PsdzFaSvtTalService {
         return out;
     }
 
-    static FA standardFaToFa(StandardFA sfa, String vin) {
-        FA fa = new FA();
-        fa.setVersion(sfa.getVersion());
-        if (sfa.getEntwicklungsbaureihe() != null) fa.setEntwicklungsbaureihe(sfa.getEntwicklungsbaureihe());
-        if (sfa.getType() != null) fa.setType(sfa.getType());
-        if (sfa.getZeitkriterium() != null) fa.setZeitkriterium(sfa.getZeitkriterium());
-        if (sfa.getLackcode() != null) fa.setLackcode(sfa.getLackcode());
-        if (sfa.getPolstercode() != null) fa.setPolstercode(sfa.getPolstercode());
-        if (sfa.getSALAPAs() != null) fa.setSALAPAs(sfa.getSALAPAs());
-        if (sfa.getEWords() != null) fa.setEWords(sfa.getEWords());
-        if (sfa.getHOWords() != null) fa.setHOWords(sfa.getHOWords());
-        String cleanVin = vin != null ? vin.trim().toUpperCase(Locale.ROOT) : "";
-        if (!trySetHeaderVin(fa, cleanVin) && sfa.getVIN() != null) {
-            trySetHeaderVin(fa, sfa.getVIN());
-        }
-        return fa;
-    }
-
     static List<Map<String, Object>> summarizeSvt(SVT svt) {
         List<Map<String, Object>> list = new ArrayList<>();
         for (ECU ecu : getSvtEcuList(svt)) {
@@ -2590,146 +1752,5 @@ final class PsdzFaSvtTalService {
             list.add(row);
         }
         return list;
-    }
-
-    static FA loadFaFromXml(String rawXml) throws Exception {
-        return loadFaFromXml(rawXml, true);
-    }
-
-    static FA loadFaFromXml(String rawXml, boolean requireValid) throws Exception {
-        String faXml = PsdzPathXmlUtils.stripBom(rawXml);
-        // XXE defense FIRST — before any PSdZ direct.parseXML call!
-        Document doc = PsdzPathXmlUtils.parseXmlSafely(faXml);
-
-        // Enforce BMW FA root element (reject foreign wrappers like <envelope>, #566)
-        Element rootEl = doc.getDocumentElement();
-        String rootLocal = rootEl != null ? (rootEl.getLocalName() != null ? rootEl.getLocalName() : rootEl.getNodeName()) : "";
-        if (rootLocal != null) {
-            int rColon = rootLocal.indexOf(':');
-            if (rColon >= 0) rootLocal = rootLocal.substring(rColon + 1);
-        }
-        if (rootLocal == null || !(rootLocal.equalsIgnoreCase("faList") || rootLocal.equalsIgnoreCase("fa") || rootLocal.equalsIgnoreCase("standardFA"))) {
-            throw new IllegalArgumentException("Invalid BMW FA XML: unexpected root element <" + rootLocal + ">");
-        }
-
-        // Reject ambiguous multi-entry FAList files instead of silently ignoring 2nd+ <fa> entries (#232)
-        int faCount = 0;
-        NodeList allNodes = doc.getElementsByTagName("*");
-        for (int i = 0; i < allNodes.getLength(); i++) {
-            Node nd = allNodes.item(i);
-            String ln = nd.getLocalName() != null ? nd.getLocalName() : nd.getNodeName();
-            if (ln != null) {
-                int colon = ln.indexOf(':');
-                if (colon >= 0) ln = ln.substring(colon + 1);
-                if ("fa".equalsIgnoreCase(ln)) {
-                    faCount++;
-                }
-            }
-        }
-        if (faCount > 1) {
-            throw new IllegalArgumentException(
-                "Ambiguous FAList XML contains " + faCount + " <fa> entries; provide a single-entry FA XML."
-            );
-        }
-
-        try {
-            FA direct = new FA();
-            direct.parseXML(faXml);
-            if (direct.isValid() || !requireValid) {
-                if (direct.getEntwicklungsbaureihe() != null || direct.isValid()) {
-                    return direct;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-
-        // Header.setVIN rejects ~91% of real ECE/RoW VINs on US NHTSA mod-11 check digit.
-        // Strip vinLong/vin from <header> and retry official FA.parseXML so <vpc>, <created>, and extended FA metadata are preserved!
-        Element hdrStrip = PsdzPathXmlUtils.findFirstByLocalName(doc.getDocumentElement(), "header");
-        if (hdrStrip != null && (hdrStrip.hasAttribute("vinLong") || hdrStrip.hasAttribute("vin"))) {
-            boolean hadVinLong = hdrStrip.hasAttribute("vinLong");
-            String savedVinLong = hadVinLong ? hdrStrip.getAttribute("vinLong") : null;
-            boolean hadVin = hdrStrip.hasAttribute("vin");
-            String savedVin = hadVin ? hdrStrip.getAttribute("vin") : null;
-            try {
-                hdrStrip.removeAttribute("vinLong");
-                hdrStrip.removeAttribute("vin");
-                String sanitizedFaXml = PsdzPathXmlUtils.documentToString(doc);
-                FA sanitized = new FA();
-                sanitized.parseXML(sanitizedFaXml);
-                if (sanitized.isValid() || !requireValid) {
-                    if (sanitized.getEntwicklungsbaureihe() != null || sanitized.isValid()) {
-                        return sanitized;
-                    }
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                if (hadVinLong) hdrStrip.setAttribute("vinLong", savedVinLong);
-                if (hadVin) hdrStrip.setAttribute("vin", savedVin);
-            }
-        }
-
-        Element faEl = PsdzPathXmlUtils.findFirstByLocalName(doc.getDocumentElement(), "fa");
-        Element stdEl = null;
-        if (faEl != null) {
-            try {
-                FA fromEl = new FA();
-                fromEl.parseXML(faEl);
-                if (fromEl.isValid()) {
-                    return fromEl;
-                }
-            } catch (Throwable ignored) {
-            }
-            stdEl = PsdzPathXmlUtils.findFirstByLocalName(faEl, "standardFA");
-        } else if ("standardFA".equalsIgnoreCase(rootLocal)) {
-            stdEl = doc.getDocumentElement();
-        }
-        if (stdEl == null) {
-            throw new IllegalArgumentException("No <fa> or <standardFA> element found in FA XML");
-        }
-        FA fa = new FA();
-        fa.setVersion(PsdzPathXmlUtils.parseIntSafe(stdEl.getAttribute("faVersion"), 3));
-        String series = stdEl.getAttribute("series");
-        if (series != null && !series.isBlank()) fa.setEntwicklungsbaureihe(series.trim());
-        String typeKey = stdEl.getAttribute("typeKey");
-        if (typeKey != null && !typeKey.isBlank()) fa.setType(typeKey.trim());
-        String timeCrit = stdEl.getAttribute("timeCriteria");
-        if (timeCrit != null && !timeCrit.isBlank()) fa.setZeitkriterium(timeCrit.trim());
-        String lack = stdEl.getAttribute("colourCode");
-        if (lack != null && !lack.isBlank()) fa.setLackcode(lack.trim());
-        String polster = stdEl.getAttribute("fabricCode");
-        if (polster != null && !polster.isBlank()) fa.setPolstercode(polster.trim());
-
-        Element hdrEl = PsdzPathXmlUtils.findFirstByLocalName(faEl, "header");
-        if (hdrEl != null) {
-            String vin = hdrEl.getAttribute("vinLong");
-            if (vin == null || vin.isBlank()) vin = hdrEl.getAttribute("vin");
-            if (vin != null && !vin.isBlank()) {
-                trySetHeaderVin(fa, vin);
-            }
-            String createdBy = hdrEl.getAttribute("createdBy");
-            if (createdBy != null && !createdBy.isBlank()) {
-                fa.setCreatedBy(createdBy.trim());
-            }
-        }
-
-        List<String> saCodes = PsdzPathXmlUtils.collectTextsByLocalName(stdEl, "saCode");
-        if (!saCodes.isEmpty()) fa.setSALAPAs(saCodes);
-        List<String> eCodes = PsdzPathXmlUtils.collectTextsByLocalName(stdEl, "eCode");
-        if (!eCodes.isEmpty()) fa.setEWords(eCodes);
-        List<String> hoCodes = PsdzPathXmlUtils.collectTextsByLocalName(stdEl, "hoCode");
-        if (!hoCodes.isEmpty()) fa.setHOWords(hoCodes);
-
-        if (requireValid && !fa.isValid()) {
-            throw new IllegalArgumentException(
-                "Parsed FA is invalid (series=" + fa.getEntwicklungsbaureihe()
-                + ", type=" + fa.getType()
-                + ", timeCriteria=" + fa.getZeitkriterium()
-                + ", colour=" + fa.getLackcode()
-                + ", fabric=" + fa.getPolstercode()
-                + ", version=" + fa.getVersion() + ")"
-            );
-        }
-        return fa;
     }
 }

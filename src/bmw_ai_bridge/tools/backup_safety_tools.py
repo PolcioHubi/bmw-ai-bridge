@@ -1,0 +1,1099 @@
+"""Golden vehicle snapshot backup, backup management, and safety preflight tools."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import xml.etree.ElementTree as ET
+from datetime import (
+    datetime,
+    timezone,
+)
+from pathlib import Path
+from typing import Any
+
+from ..arbiter import UnresolvedExecutionError
+from ..bmw_dictionaries import enrich_fsc_output
+from ..mcp_helpers import (
+    RO_LIVE_ANN,
+    RO_OFFLINE_ANN,
+    WRITE_LOCAL_ANN,
+    err_response,
+    json_dumps as _json,
+    unique_tag,
+)
+from ..orchestrator import extract_series_from_fa as _extract_series_from_fa
+from ..presets import UNIVERSAL_SCAN_GROUPS
+from ..safety import (
+    OperationRisk,
+    _extract_sgbd_stem,
+    extract_fa_xml_vins,
+    extract_svt_xml_vins,
+    is_valid_vin,
+    normalize_ecu_hex,
+    sha256_file,
+    svt_vins_match_target,
+    validate_fa_xml_restore_content,
+    validate_svt_xml_restore_content,
+)
+from ..server_helpers import (
+    _ENGINE_GROUP_KEYS,
+    _build_psdz_live_params,
+    _extract_ecu_vin_from_result,
+    _extract_ecus_from_svt,
+    _fresh_vehicle_ctx,
+    _protected_dme_addrs,
+    _resolve_esys_target,
+    _resolve_live_ctx,
+)
+from .context import ServerContext
+
+
+def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
+    cfg = ctx.cfg
+    orch = ctx.orch
+    arbiter = ctx.arbiter
+    safety = ctx.safety
+    ista_kb = ctx.ista_kb
+    ista_net = ctx.ista_net
+    esys_java = ctx.esys_java
+    ocm_store = ctx.ocm_store
+    wrap_tool_errors = ctx.wrap_tool_errors
+    _latch_if_unresolved = ctx._latch_if_unresolved
+    _infer_vehicle_architecture = ctx._infer_vehicle_architecture
+    _is_confirmed_non_hybrid_single_dme_ice = ctx._is_confirmed_non_hybrid_single_dme_ice
+    _is_usable_svt_xml = ctx._is_usable_svt_xml
+
+    @mcp.tool(annotations=RO_LIVE_ANN)
+    @wrap_tool_errors
+    def vehicle_snapshot_backup(
+        vin: str,
+        project: str = "",
+        vehicle_info: str = "",
+        interface: str = "ENET",
+        enet_ip: str = "",
+        include_ncds: bool = False,
+        full_backup: bool = False,
+        include_fp: bool = False,
+        include_fsc: bool = False,
+        include_dtc: bool = False,
+        include_isteps: bool = False,
+        offline_fa_xml: str = "",
+        offline_svt_xml: str = "",
+    ) -> str:
+        """Create a SHA-256 verified Golden Backup (FA.xml + SVT_ist.xml + optional live `.ncd` coding files + manifest) OR a complete Full Backup (`full_backup=True` adds decoded FP, FSC status with descriptions, live DTC snapshot, and I-Steps) for ANY BMW VIN before coding or flashing. Auto-detects target project and verifies live VIN match."""
+        eff_inc_ncds = bool(include_ncds or full_backup)
+        eff_inc_fp = bool(include_fp or full_backup)
+        eff_inc_fsc = bool(include_fsc or full_backup)
+        eff_inc_dtc = bool(include_dtc or full_backup)
+        eff_inc_isteps = bool(include_isteps or full_backup)
+        vin_clean = vin.strip().upper()
+        if not is_valid_vin(vin_clean):
+            return err_response("ERR_INVALID_INPUT", f"Invalid VIN '{vin}' (must be 17 alphanumeric characters)")
+
+        if offline_fa_xml:
+            if not Path(offline_fa_xml).exists():
+                return err_response("ERR_FILE_NOT_FOUND", f"offline_fa_xml not found: {offline_fa_xml}")
+            try:
+                fa_root = ET.parse(offline_fa_xml).getroot()
+            except Exception as e:
+                return err_response("ERR_INVALID_INPUT", f"offline_fa_xml is not valid XML: {e}")
+            fa_root_local = fa_root.tag.split("}")[-1].lower()
+            if fa_root_local not in ("falist", "fa", "standardfa"):
+                return err_response("ERR_INVALID_INPUT", f"offline_fa_xml has unexpected root tag '{fa_root_local}'")
+            fa_content_err = validate_fa_xml_restore_content(fa_root)
+            if fa_content_err:
+                return err_response("ERR_INVALID_INPUT", f"offline_fa_xml rejected: {fa_content_err}")
+            fa_vins = extract_fa_xml_vins(fa_root)
+            if len(fa_vins) > 1:
+                return err_response(
+                    "ERR_VIN_MISMATCH",
+                    f"offline_fa_xml contains conflicting VINs {fa_vins} — aborted to prevent cross-vehicle backup corruption.",
+                    extra={"fa_vins": fa_vins, "target_vin": vin_clean},
+                )
+            fa_vin = fa_vins[0] if fa_vins else ""
+            if not fa_vin or len(fa_vin) != 17:
+                return err_response(
+                    "ERR_VIN_UNVERIFIED",
+                    f"offline_fa_xml does not contain a valid 17-character vinLong (found '{fa_vin}'); refusing to save Golden Backup under '{vin_clean}'.",
+                )
+            if fa_vin != vin_clean:
+                return err_response(
+                    "ERR_VIN_MISMATCH",
+                    f"offline_fa_xml vinLong '{fa_vin}' does NOT match requested backup VIN '{vin_clean}' — aborted to prevent cross-vehicle backup corruption.",
+                )
+        if offline_svt_xml:
+            if not Path(offline_svt_xml).exists():
+                return err_response("ERR_FILE_NOT_FOUND", f"offline_svt_xml not found: {offline_svt_xml}")
+            try:
+                svt_root = ET.parse(offline_svt_xml).getroot()
+            except Exception as e:
+                return err_response("ERR_INVALID_INPUT", f"offline_svt_xml is not valid XML: {e}")
+            svt_root_local = svt_root.tag.split("}")[-1].lower()
+            if svt_root_local not in ("svt", "standardsvt"):
+                return err_response("ERR_INVALID_INPUT", f"offline_svt_xml has unexpected root tag '{svt_root_local}'")
+            svt_content_err = validate_svt_xml_restore_content(svt_root)
+            if svt_content_err:
+                return err_response("ERR_INVALID_INPUT", f"offline_svt_xml rejected: {svt_content_err}")
+            svt_vins = extract_svt_xml_vins(svt_root)
+            svt_err = svt_vins_match_target(svt_vins, vin_clean)
+            if svt_err:
+                return err_response(
+                    "ERR_VIN_MISMATCH",
+                    f"{svt_err} — aborted to prevent mixing FA/SVT from different vehicles in Golden Backup.",
+                    extra={"svt_vins": svt_vins, "target_vin": vin_clean},
+                )
+            if eff_inc_ncds and not svt_vins:
+                return err_response(
+                    "ERR_VIN_UNVERIFIED",
+                    "offline_svt_xml contains NO embedded VIN; refusing to use an unattributed offline SVT as the ECU list for live NCD backup "
+                    "(omit offline_svt_xml so live SVT is read directly from the connected vehicle, or pass an SVT with embedded target VIN).",
+                    extra={"svt_vins": svt_vins, "target_vin": vin_clean},
+                )
+
+        eff_proj, eff_vinfo = _resolve_esys_target(arbiter, project=project, vehicle_info=vehicle_info, fa_xml_path=offline_fa_xml, vin=vin_clean, psdzdata_dir=cfg.paths.psdzdata_dir, backups_dir=cfg.paths.backups_dir, safety=safety)
+        vin_dir = cfg.paths.backups_dir / vin_clean
+        vin_dir.mkdir(parents=True, exist_ok=True)
+        ts = f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')}_{unique_tag().rsplit('_', 1)[-1]}"
+        out_dir = vin_dir / ts
+        out_dir.mkdir(parents=False, exist_ok=False)
+        try:
+            manifest: dict[str, Any] = {
+                "ok": False,
+                "vin": vin_clean,
+                "created_utc": datetime.now(timezone.utc).isoformat(),
+                "project": eff_proj,
+                "vehicle_info": eff_vinfo,
+                "backup_dir": str(out_dir),
+                "files": {},
+                "sha256": {},
+                "ncd_count": 0,
+            }
+
+            if offline_fa_xml:
+                dst = out_dir / "FA.xml"
+                dst.write_bytes(Path(offline_fa_xml).read_bytes())
+                manifest["files"]["fa_xml"] = str(dst)
+                manifest["sha256"]["fa_xml"] = sha256_file(dst)
+            if offline_svt_xml:
+                dst = out_dir / "SVT_ist.xml"
+                dst.write_bytes(Path(offline_svt_xml).read_bytes())
+                manifest["files"]["svt_ist_xml"] = str(dst)
+                manifest["sha256"]["svt_ist_xml"] = sha256_file(dst)
+
+            needs_live_vcm = (not offline_fa_xml or not offline_svt_xml) or eff_inc_fsc or eff_inc_isteps or eff_inc_ncds
+            needs_live = needs_live_vcm or eff_inc_ncds or eff_inc_dtc
+            live_vcm_data: dict[str, Any] | None = None
+
+            def _write_vcm_backup_extras() -> None:
+                if eff_inc_fp and "fa_xml" in manifest["files"] and "fp_decoded_json" not in manifest["files"]:
+                    try:
+                        fp_res = esys_java.call("decode_fa_fp", {"fa_file": manifest["files"]["fa_xml"]}, timeout_s=60.0)
+                        if isinstance(fp_res, dict) and fp_res.get("ok") is True and not fp_res.get("fp_error"):
+                            if ocm_store.available:
+                                std_fa = fp_res.get("standard_fa") or {}
+                                ocm_store.enrich_fa_decode(
+                                    fp_res,
+                                    sa_codes_hint=list(std_fa.get("sa_codes") or []),
+                                    typekey_hint=str(std_fa.get("type_key") or ""),
+                                    series_hint=str(std_fa.get("series") or ""),
+                                )
+                            fp_p = out_dir / "FP_decoded.json"
+                            fp_p.write_text(_json(fp_res), encoding="utf-8")
+                            manifest["files"]["fp_decoded_json"] = str(fp_p)
+                            manifest["sha256"]["fp_decoded_json"] = sha256_file(fp_p)
+                        else:
+                            fp_err = (fp_res.get("fp_error") or fp_res.get("error")) if isinstance(fp_res, dict) else "invalid FP response"
+                            manifest["fp_decode_ok"] = False
+                            manifest["partial"] = True
+                            manifest.setdefault("backup_warnings", []).append(f"FP decode failed (not saved to manifest): {fp_err}")
+                    except Exception as exc:
+                        manifest["fp_decode_ok"] = False
+                        manifest.setdefault("backup_warnings", []).append(f"FP decode skipped: {exc}")
+
+                if eff_inc_isteps and isinstance(live_vcm_data, dict) and "isteps_json" not in manifest["files"]:
+                    raw_ist_trip = live_vcm_data.get("istep_triple")
+                    ist_trip: dict[str, Any] = raw_ist_trip if isinstance(raw_ist_trip, dict) else {}
+                    ist_ship_raw = str(ist_trip.get("shipment") or live_vcm_data.get("istep_shipment") or "").strip()
+                    ist_last_raw = str(ist_trip.get("last") or live_vcm_data.get("istep_last") or "").strip()
+                    ist_curr_raw = str(ist_trip.get("current") or live_vcm_data.get("istep_current") or "").strip()
+                    _istep_re = re.compile(r"^[A-Z0-9]{4}-\d{2}-\d{2}-\d{3}$", re.IGNORECASE)
+
+                    def _valid_istep(val: str) -> str:
+                        return val.upper() if (val and _istep_re.match(val)) else ""
+
+                    ist_ship = _valid_istep(ist_ship_raw)
+                    ist_last = _valid_istep(ist_last_raw)
+                    ist_curr = _valid_istep(ist_curr_raw)
+                    invalid_istep_fields = [
+                        name
+                        for name, raw_v, valid_v in (
+                            ("istep_shipment", ist_ship_raw, ist_ship),
+                            ("istep_last", ist_last_raw, ist_last),
+                            ("istep_current", ist_curr_raw, ist_curr),
+                        )
+                        if raw_v and not valid_v
+                    ]
+                    missing_istep_fields = [
+                        name
+                        for name, valid_v in (
+                            ("istep_shipment", ist_ship),
+                            ("istep_last", ist_last),
+                            ("istep_current", ist_curr),
+                        )
+                        if not valid_v
+                    ]
+                    if any((ist_ship, ist_last, ist_curr)):
+                        isteps_complete = not invalid_istep_fields and bool(ist_ship and ist_curr)
+                        isteps_obj = {
+                            "vin": vin_clean,
+                            "istep_shipment": ist_ship or None,
+                            "istep_last": ist_last or None,
+                            "istep_current": ist_curr or None,
+                            "complete": isteps_complete,
+                            "invalid_fields": invalid_istep_fields,
+                            "missing_fields": missing_istep_fields,
+                        }
+                        ist_p = out_dir / "ISteps.json"
+                        ist_p.write_text(_json(isteps_obj), encoding="utf-8")
+                        manifest["files"]["isteps_json"] = str(ist_p)
+                        manifest["sha256"]["isteps_json"] = sha256_file(ist_p)
+                        manifest["isteps_status"] = {
+                            "complete": isteps_complete,
+                            "shipment_valid": bool(ist_ship),
+                            "last_valid": bool(ist_last),
+                            "current_valid": bool(ist_curr),
+                            "invalid_fields": invalid_istep_fields,
+                            "missing_fields": missing_istep_fields,
+                        }
+                        if not isteps_complete:
+                            manifest["isteps_partial"] = True
+                            manifest["partial"] = True
+                            manifest.setdefault("backup_warnings", []).append(
+                                f"ISteps.json is incomplete or had invalid I-Step values (invalid={invalid_istep_fields}, missing={missing_istep_fields})."
+                            )
+                    else:
+                        manifest["isteps_backup_ok"] = False
+                        manifest.setdefault("backup_warnings", []).append(
+                            f"I-Step data was empty or invalid in live VCM response (invalid={invalid_istep_fields}; ISteps.json not written)."
+                        )
+
+                if eff_inc_fsc and isinstance(live_vcm_data, dict) and "fsc_status_json" not in manifest["files"]:
+                    swt_entries = live_vcm_data.get("swt_entries")
+                    swt_st = live_vcm_data.get("swt_status") if live_vcm_data.get("swt_status") is not None else swt_entries
+                    fsc_st = live_vcm_data.get("fsc_status") if live_vcm_data.get("fsc_status") is not None else swt_entries
+                    swt_ecu_cnt = live_vcm_data.get("swt_ecu_count")
+                    swt_ent_cnt = live_vcm_data.get("swt_entry_count")
+                    swt_xml_v = live_vcm_data.get("swt_xml")
+                    if any(v is not None for v in (swt_st, fsc_st, swt_ecu_cnt, swt_ent_cnt, swt_xml_v)):
+                        fsc_obj: dict[str, Any] = {
+                            "vin": vin_clean,
+                            "swt_status": swt_st,
+                            "fsc_status": fsc_st,
+                            "swt_ecu_count": swt_ecu_cnt,
+                            "swt_entry_count": swt_ent_cnt,
+                        }
+                        if swt_xml_v:
+                            fsc_obj["swt_xml"] = swt_xml_v
+                        enrich_fsc_output(fsc_obj)
+                        fsc_p = out_dir / "FSC_status.json"
+                        fsc_p.write_text(_json(fsc_obj), encoding="utf-8")
+                        manifest["files"]["fsc_status_json"] = str(fsc_p)
+                        manifest["sha256"]["fsc_status_json"] = sha256_file(fsc_p)
+                    else:
+                        manifest["fsc_backup_ok"] = False
+                        manifest.setdefault("backup_warnings", []).append("FSC/SWT data was empty/null in live VCM response (FSC_status.json not written).")
+
+            eff_ip_bkp = ""
+            if needs_live:
+                # Fail-closed external bus guard (#72): never capture/certify a Golden Backup while an external E-Sys/ISTA tool holds the bus!
+                if getattr(cfg.safety, "block_writes_on_external_bus_holders", True):
+                    ext_bkp = arbiter.external_bus_state()
+                    ext_bkp_state = str(ext_bkp.get("state") or "unknown")
+                    ext_bkp_procs = list(ext_bkp.get("processes") or [])
+                    if ext_bkp_state == "present" or (
+                        ext_bkp_state != "clear" and not getattr(cfg.safety, "allow_unknown_external_bus_state", False)
+                    ):
+                        shutil.rmtree(out_dir, ignore_errors=True)
+                        return err_response(
+                            "ERR_BUS_CONFLICT_EXTERNAL",
+                            (
+                                f"External BMW tool(s) {ext_bkp_procs} may hold the vehicle bus (state={ext_bkp_state}); "
+                                "refusing to capture/certify a Golden Backup during concurrent external access."
+                                if ext_bkp_state == "present"
+                                else f"External bus-holder detection failed (state=unknown: {ext_bkp.get('error')}); refusing live Golden Backup."
+                            ),
+                            extra={"blocked_by_safety": True, "external_bus": ext_bkp},
+                        )
+                _, _, _, eff_ip_bkp = _resolve_live_ctx(arbiter, vin=vin_clean, enet_ip=enet_ip, interface=interface)
+                if needs_live_vcm or eff_inc_ncds:
+                    with arbiter.acquire("esys", "vehicle_snapshot_backup", interface=interface, target_ip=eff_ip_bkp, vin=vin_clean, use_esys_server=False):
+                        if hasattr(ista_net, "release_enet_session"):
+                            try:
+                                ista_net.release_enet_session()
+                            except Exception:
+                                pass
+                        if needs_live_vcm:
+                            live = esys_java.call(
+                                "live_read_vcm",
+                                _build_psdz_live_params(
+                                    interface=interface,
+                                    enet_ip=eff_ip_bkp,
+                                    project=eff_proj,
+                                    vehicle_info=eff_vinfo,
+                                    vin=vin_clean,
+                                    read_ecu_svt=True,
+                                    include_swt=True,
+                                    include_xml=True,
+                                ),
+                                timeout_s=120.0,
+                            )
+                            lt_vcm_bkp = _latch_if_unresolved(live, owner="esys", operation="snapshot_backup_live_read_vcm", default_proc="java.exe")
+                            if lt_vcm_bkp is not None:
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                return err_response(
+                                    "ERR_EXECUTION_STATE_UNKNOWN",
+                                    "vehicle_snapshot_backup aborted on UNKNOWN live_read_vcm state; bus latched safely.",
+                                    extra={"execution_state": "UNKNOWN", "bus_latched_unresolved": bool(lt_vcm_bkp.get("persisted")), "unresolved_operation": lt_vcm_bkp},
+                                )
+                            live_vcm_data = live if isinstance(live, dict) else None
+                            need_fa_from_live = "fa_xml" not in manifest["files"]
+                            # When include_ncds=True, ALWAYS require a freshly read live SVT from the connected vehicle
+                            # so a stale offline SVT can NEVER drive live NCD backup or be certified as current topology (#71)!
+                            need_svt_from_live = ("svt_ist_xml" not in manifest["files"]) or eff_inc_ncds
+                            ecu_svt_usable = (
+                                live.get("ecu_svt_xml")
+                                if _is_usable_svt_xml(live.get("ecu_svt_xml"), live.get("ecu_svt_ecus") if "ecu_svt_ecus" in live else None)
+                                else None
+                            )
+                            vcm_svt_usable = (
+                                live.get("vcm_svt_xml")
+                                if _is_usable_svt_xml(live.get("vcm_svt_xml"), live.get("vcm_svt_ecus") if "vcm_svt_ecus" in live else None)
+                                else None
+                            )
+                            has_vcm_data = bool(
+                                (not need_fa_from_live or live.get("fa_xml"))
+                                and (not need_svt_from_live or ecu_svt_usable or vcm_svt_usable)
+                                and (
+                                    live.get("fa_xml")
+                                    or ecu_svt_usable
+                                    or vcm_svt_usable
+                                    or live.get("swt_status") is not None
+                                    or live.get("fsc_status") is not None
+                                    or live.get("swt_entries") is not None
+                                    or live.get("istep_triple")
+                                    or live.get("istep_current")
+                                    or live.get("istep_shipment")
+                                )
+                            )
+                            if not live.get("ok"):
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                return err_response(
+                                    "ERR_BACKUP_FAILED",
+                                    "Live VCM backup failed — incomplete backup directory discarded.",
+                                    extra={"live_vcm": live},
+                                )
+
+                            # CRITICAL: Verify live connected car's VIN BEFORE checking SVT/FA completeness
+                            # so wrong-vehicle / missing-VIN connections always report ERR_VIN_MISMATCH / ERR_VIN_UNVERIFIED!
+                            live_vin = str(live.get("vin") or "").strip().upper()
+                            if not live_vin:
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                return err_response(
+                                    "ERR_VIN_UNVERIFIED",
+                                    f"Live VCM did not return a verifiable vehicle VIN (vin_error={live.get('vin_error')}); "
+                                    f"refusing to save backup under requested VIN '{vin_clean}' to prevent cross-vehicle backup corruption.",
+                                    extra={"live_vcm": live},
+                                )
+                            # CRITICAL: Require full 17-char exact live VIN match (never accept a 7-char serial suffix as the same car!)
+                            if len(live_vin) != 17:
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                return err_response(
+                                    "ERR_VIN_UNVERIFIED",
+                                    f"Connected vehicle returned non-17-char VIN '{live_vin}'; full 17-char live VIN is required to save Golden Backup under '{vin_clean}'.",
+                                )
+                            if live_vin != vin_clean:
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                return err_response(
+                                    "ERR_VIN_MISMATCH",
+                                    f"Connected vehicle VIN '{live_vin}' does NOT match requested backup VIN '{vin_clean}' — aborted to prevent cross-vehicle backup corruption.",
+                                )
+
+                            if not has_vcm_data:
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                return err_response(
+                                    "ERR_BACKUP_FAILED",
+                                    "Live VCM backup omitted required FA.xml / non-empty SVT_ist.xml — incomplete backup directory discarded.",
+                                    extra={"live_vcm": live},
+                                )
+
+                            if live.get("fa_xml") and "fa_xml" not in manifest["files"]:
+                                fa_p = out_dir / "FA.xml"
+                                fa_p.write_text(str(live["fa_xml"]), encoding="utf-8")
+                                manifest["files"]["fa_xml"] = str(fa_p)
+                                manifest["sha256"]["fa_xml"] = sha256_file(fa_p)
+                            if vcm_svt_usable:
+                                svt_vcm = out_dir / "SVT_vcm.xml"
+                                svt_vcm.write_text(str(vcm_svt_usable), encoding="utf-8")
+                                manifest["files"]["svt_vcm_xml"] = str(svt_vcm)
+                                manifest["sha256"]["svt_vcm_xml"] = sha256_file(svt_vcm)
+                            ecu_svt_raw = ecu_svt_usable or vcm_svt_usable
+                            svt_ist_source = "ecu_direct" if ecu_svt_usable else ("vcm_fallback" if ecu_svt_raw else "")
+                            if ecu_svt_raw and (("svt_ist_xml" not in manifest["files"]) or eff_inc_ncds):
+                                svt_ist = out_dir / "SVT_ist.xml"
+                                svt_ist.write_text(str(ecu_svt_raw), encoding="utf-8")
+                                manifest["files"]["svt_ist_xml"] = str(svt_ist)
+                                manifest["sha256"]["svt_ist_xml"] = sha256_file(svt_ist)
+                                manifest["svt_ist_source"] = svt_ist_source
+                                if svt_ist_source == "vcm_fallback":
+                                    manifest["svt_direct_read_failed"] = True
+                                    manifest["partial"] = True
+                                    manifest.setdefault("backup_warnings", []).append(
+                                        "Direct ECU SVT read failed; SVT_ist.xml was populated from VCM fallback (topology unconfirmed from live ECUs)."
+                                    )
+
+                            vcm_json_p = out_dir / "live_vcm.json"
+                            vcm_json_p.write_text(_json(live), encoding="utf-8")
+                            manifest["files"]["live_vcm_json"] = str(vcm_json_p)
+                            manifest["sha256"]["live_vcm_json"] = sha256_file(vcm_json_p)
+
+                        if eff_inc_ncds:
+                            ncds_dir = out_dir / "ncds"
+                            ncds_dir.mkdir(parents=True, exist_ok=True)
+                            ncd_res = esys_java.call(
+                                "live_read_ncds",
+                                _build_psdz_live_params(
+                                    interface=interface,
+                                    enet_ip=eff_ip_bkp,
+                                    project=eff_proj,
+                                    vehicle_info=eff_vinfo,
+                                    vin=vin_clean,
+                                    svt_file=manifest["files"].get("svt_ist_xml", ""),
+                                    out_dir=str(ncds_dir),
+                                ),
+                                timeout_s=240.0,
+                            )
+                            lt_ncd_bkp = _latch_if_unresolved(ncd_res, owner="esys", operation="snapshot_backup_live_read_ncds", default_proc="java.exe")
+                            if lt_ncd_bkp is not None:
+                                shutil.rmtree(out_dir, ignore_errors=True)
+                                return err_response(
+                                    "ERR_EXECUTION_STATE_UNKNOWN",
+                                    "vehicle_snapshot_backup aborted on UNKNOWN live_read_ncds state; bus latched safely.",
+                                    extra={"execution_state": "UNKNOWN", "bus_latched_unresolved": bool(lt_ncd_bkp.get("persisted")), "unresolved_operation": lt_ncd_bkp},
+                                )
+                            saved_ncd_verified = 0
+                            missing_ncd_paths: list[str] = []
+                            for item in ncd_res.get("saved_ncds") or []:
+                                p_str = item.get("path")
+                                if p_str and Path(p_str).is_file():
+                                    base_key = f"ncd_{item.get('diag_addr', 'xx')}_{item.get('cafd', 'caf')}"
+                                    key = base_key
+                                    dup_i = 2
+                                    while key in manifest["files"]:
+                                        key = f"{base_key}_{dup_i}"
+                                        dup_i += 1
+                                    manifest["files"][key] = str(Path(p_str))
+                                    manifest["sha256"][key] = sha256_file(Path(p_str))
+                                    saved_ncd_verified += 1
+                                else:
+                                    missing_ncd_paths.append(str(p_str or "<empty>"))
+                            reported_ncd_count = int(ncd_res.get("count") or 0)
+                            ncd_count_mismatch = (reported_ncd_count != saved_ncd_verified) or bool(missing_ncd_paths)
+                            ncd_errors_all = list(ncd_res.get("errors") or [])
+                            if missing_ncd_paths:
+                                ncd_errors_all.append(f"Worker reported missing/non-existent NCD file(s): {missing_ncd_paths}")
+                            if reported_ncd_count != saved_ncd_verified:
+                                ncd_errors_all.append(
+                                    f"NCD count mismatch: worker reported {reported_ncd_count}, verified on disk={saved_ncd_verified}."
+                                )
+                            manifest["ncd_backup"] = {
+                                "ok": bool(ncd_res.get("ok")) and not ncd_count_mismatch and saved_ncd_verified > 0,
+                                "count": saved_ncd_verified,
+                                "worker_reported_count": reported_ncd_count,
+                                "errors": ncd_errors_all,
+                                **({"svt_source": manifest["svt_ist_source"]} if manifest.get("svt_ist_source") else {}),
+                                **({"topology_unconfirmed": True} if manifest.get("svt_direct_read_failed") else {}),
+                            }
+                            manifest["ncd_count"] = saved_ncd_verified
+                            if saved_ncd_verified == 0 or not ncd_res.get("ok") or ncd_count_mismatch:
+                                has_fa_svt = "fa_xml" in manifest["files"] and "svt_ist_xml" in manifest["files"]
+                                if manifest["ncd_count"] == 0 and not has_fa_svt:
+                                    shutil.rmtree(out_dir, ignore_errors=True)
+                                    try:
+                                        safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "ok": False, "error": "ERR_BACKUP_FAILED", "ncd_count": 0})
+                                    except OSError:
+                                        pass
+                                    return err_response(
+                                        "ERR_BACKUP_FAILED",
+                                        "Live NCD backup failed (0 NCDs saved) — incomplete backup discarded.",
+                                        extra={"ncd_backup": manifest["ncd_backup"]},
+                                    )
+                                manifest["ok"] = True
+                                manifest["ncd_partial_failure"] = manifest["ncd_count"] > 0
+                                manifest["partial"] = True
+                                _write_vcm_backup_extras()
+                                safety.sign_backup_manifest(manifest)
+                                manifest_path = out_dir / "golden_manifest.json"
+                                manifest_path.write_text(_json(manifest), encoding="utf-8")
+                                ver_part = safety.verify_backup_dir(out_dir, expected_vin=vin_clean)
+                                if not ver_part.get("ok"):
+                                    shutil.rmtree(out_dir, ignore_errors=True)
+                                    try:
+                                        safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "ok": False, "verification": ver_part})
+                                    except OSError:
+                                        pass
+                                    return err_response("ERR_BACKUP_CORRUPT", "Preserved backup failed verification and was discarded.", extra={"verification": ver_part})
+                                err_code = "ERR_NCD_BACKUP_PARTIAL" if manifest["ncd_count"] > 0 else "ERR_NCD_BACKUP_FAILED"
+                                err_msg = (
+                                    f"Live NCD backup partially failed ({manifest['ncd_count']} NCD(s) saved with errors); verified files were preserved in backup_dir."
+                                    if manifest["ncd_count"] > 0
+                                    else "Live NCD backup saved 0 NCDs (coding preflight will still require NCDs), but verified FA.xml & SVT_ist.xml were preserved in backup_dir."
+                                )
+                                audit_warn: str | None = None
+                                try:
+                                    safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "backup_dir": str(out_dir), "ok": False, "error_code": err_code, "ncd_count": manifest["ncd_count"]})
+                                except OSError as audit_exc:
+                                    audit_warn = f"Audit log write failed (verified backup preserved): {audit_exc}"
+                                    manifest.setdefault("backup_warnings", []).append(audit_warn)
+                                return err_response(
+                                    err_code,
+                                    err_msg,
+                                    extra={
+                                        "backup_dir": str(out_dir),
+                                        "fa_svt_preserved": has_fa_svt,
+                                        "ncd_count": manifest["ncd_count"],
+                                        "ncd_backup": manifest["ncd_backup"],
+                                        "verification": ver_part,
+                                        **({"audit_warning": audit_warn, "backup_warnings": manifest["backup_warnings"]} if audit_warn else {}),
+                                    },
+                                )
+
+            # Optional Full Backup extras (FP, FSC with descriptions, I-Steps, live DTC snapshot) — all SHA-256 hashed in manifest!
+            _write_vcm_backup_extras()
+
+            dtc_backup_failed_err = ""
+            if eff_inc_dtc and needs_live:
+                try:
+                    fa_bkp_series = _extract_series_from_fa(str(manifest["files"].get("fa_xml") or ""))
+                    bkp_arch = _infer_vehicle_architecture(
+                        series_hint=fa_bkp_series or eff_proj,
+                        vin_hint=vin_clean,
+                        ctx_prev=_fresh_vehicle_ctx(arbiter, vin_clean),
+                    ) or "BN2020"
+                    dtc_targets = list(UNIVERSAL_SCAN_GROUPS.get(bkp_arch, UNIVERSAL_SCAN_GROUPS["BN2020"]))
+                    if is_valid_vin(vin_clean) and bkp_arch not in ("BN2000_E_SERIES", "MOTORRAD"):
+                        tci_bkp = (ista_kb.decode_vin_offline(vin_clean).get("type_code_info") or {})
+                        if _is_confirmed_non_hybrid_single_dme_ice(vin_clean, tci_bkp):
+                            dtc_targets = [
+                                t for t in dtc_targets
+                                if t.lower() not in ("g_motor2", "g_eme", "g_eme2", "g_sme", "g_ccu", "g_kle")
+                            ]
+                    dtc_scanner = orch.make_scanner(owner="ediabas", vin_hint=vin_clean)
+
+                    def _scan_dtc_with_vin_check() -> Any:
+                        # If live_read_vcm did NOT run (offline FA + offline SVT + include_dtc=True), verify live 17-char VIN via EDIABAS first!
+                        if not (needs_live_vcm or eff_inc_ncds):
+                            init_v = ista_net.call("ediabas_init", {"interface": interface, "remote_host": eff_ip_bkp})
+                            lt_iv = _latch_if_unresolved(init_v, owner="ediabas", operation="backup_dtc_init", default_proc="BmwIstaBridge.exe")
+                            if lt_iv is not None:
+                                raise UnresolvedExecutionError(
+                                    "DTC backup EDIABAS init ended in UNKNOWN/timeout state; bus latched safely.",
+                                    latch=lt_iv,
+                                    result=init_v,
+                                    operation="backup_dtc_init",
+                                )
+                            if not init_v.get("ok"):
+                                return init_v
+                            live_edi_vin = ""
+                            probe_grps = (
+                                ["g_mrzgw", "g_mrkomb", "g_mrmot"]
+                                if bkp_arch == "MOTORRAD"
+                                else (["d_cas", "d_zgm", "d_motor"] if bkp_arch == "BN2000_E_SERIES" else ["g_cas", "g_zgw", "g_motor"])
+                            )
+                            for pg in probe_grps:
+                                for vjob in ("STATUS_FAHRGESTELLNUMMER", "CPS_LESEN", "C_FG_LESEN", "IDENT"):
+                                    vr = ista_net.call("ediabas_job", {"sgbd": pg, "job": vjob, "interface": interface, "remote_host": eff_ip_bkp})
+                                    lt_vr = _latch_if_unresolved(vr, owner="ediabas", operation=f"backup_vin_{pg}_{vjob}", default_proc="BmwIstaBridge.exe")
+                                    if lt_vr is not None:
+                                        raise UnresolvedExecutionError(
+                                            f"DTC backup VIN probe '{pg}.{vjob}' ended in UNKNOWN state; bus latched safely.",
+                                            latch=lt_vr,
+                                            result=vr,
+                                        )
+                                    if vr.get("ok"):
+                                        cand_v = _extract_ecu_vin_from_result(vr)
+                                        if is_valid_vin(cand_v):
+                                            live_edi_vin = cand_v
+                                            break
+                                if live_edi_vin:
+                                    break
+                            if not live_edi_vin:
+                                return {"__vin_error__": ("ERR_VIN_UNVERIFIED", f"Could not verify live 17-char VIN via EDIABAS before DTC snapshot for '{vin_clean}'.")}
+                            if live_edi_vin != vin_clean:
+                                return {"__vin_error__": ("ERR_VIN_MISMATCH", f"Live EDIABAS VIN '{live_edi_vin}' does NOT match backup VIN '{vin_clean}'.")}
+                        return dtc_scanner.scan_ecus(
+                            dtc_targets,
+                            interface=interface,
+                            remote_host=eff_ip_bkp,
+                            op_prefix="backup_dtc",
+                            init_first=True,
+                            run_ident=True,
+                            read_dtcs=True,
+                        )
+
+                    dtc_summary = orch.execute_readonly(
+                        owner="ediabas",
+                        operation="vehicle_snapshot_backup_dtc",
+                        interface=interface,
+                        target_ip=eff_ip_bkp,
+                        vin=vin_clean,
+                        fn=_scan_dtc_with_vin_check,
+                    )
+                    if isinstance(dtc_summary, dict) and "__vin_error__" in dtc_summary:
+                        ve_code, ve_msg = dtc_summary["__vin_error__"]
+                        shutil.rmtree(out_dir, ignore_errors=True)
+                        return err_response(ve_code, ve_msg)
+                    if isinstance(dtc_summary, dict):
+                        dtc_backup_failed_err = f"EDIABAS init failed during DTC snapshot: {dtc_summary.get('error_text') or dtc_summary.get('error') or 'init_failed'}"
+                        manifest["dtc_backup"] = {"ok": False, "error": dtc_backup_failed_err}
+                        manifest.setdefault("backup_warnings", []).append(dtc_backup_failed_err)
+                    elif not dtc_summary.init_ok:
+                        init_dtc = dtc_summary.init_result or {}
+                        dtc_backup_failed_err = f"EDIABAS init failed during DTC snapshot: {init_dtc.get('error_text') or init_dtc.get('error') or 'init_failed'}"
+                        manifest["dtc_backup"] = {"ok": False, "error": dtc_backup_failed_err}
+                        manifest.setdefault("backup_warnings", []).append(dtc_backup_failed_err)
+                    else:
+                        dtc_snap = [
+                            {
+                                "sgbd": e.sgbd or e.group,
+                                "group": e.group,
+                                "dtc_read_ok": bool(e.dtc_read_ok),
+                                **({"dtc_read_error": e.dtc_read_error} if not e.dtc_read_ok and e.dtc_read_error else {}),
+                                "fault_count": len(e.faults) if e.dtc_read_ok else None,
+                                **({"partial_fault_count": len(e.faults)} if not e.dtc_read_ok and e.faults else {}),
+                                "faults": [
+                                    {
+                                        "fault_hex": f["fault_hex"],
+                                        "text": f.get("ecu_text", ""),
+                                        "status": f.get("status", ""),
+                                        **({"raw_code": f["raw_code"]} if f.get("raw_code") is not None else {}),
+                                        **({"unparsed_dtc": True} if f.get("unparsed_dtc") else {}),
+                                    }
+                                    for f in e.faults
+                                ],
+                            }
+                            for e in dtc_summary.ecus
+                            if e.responding and (e.dtc_read_ok or bool(e.faults))
+                        ]
+                        has_dtc_errors = (
+                            (dtc_summary.dtc_reads_failed > 0)
+                            or dtc_summary.budget_exceeded
+                            or (not dtc_summary.ok)
+                            or (dtc_summary.scan_status != "complete")
+                        )
+                        if dtc_snap:
+                            dtc_p = out_dir / "DTC_snapshot.json"
+                            dtc_p.write_text(
+                                _json({
+                                    "vin": vin_clean,
+                                    "architecture": bkp_arch,
+                                    "scan_status": dtc_summary.scan_status,
+                                    "coverage_ratio": dtc_summary.coverage_ratio,
+                                    "probed_ecus": dtc_summary.probed_ecus,
+                                    "responding_ecus": dtc_summary.responding_ecus,
+                                    "dtc_reads_ok": dtc_summary.dtc_reads_ok,
+                                    "dtc_reads_failed": dtc_summary.dtc_reads_failed,
+                                    "dtc_failed_ecus": dtc_summary.dtc_failed_ecus,
+                                    "ecus": dtc_snap,
+                                }),
+                                encoding="utf-8",
+                            )
+                            manifest["files"]["dtc_snapshot_json"] = str(dtc_p)
+                            manifest["sha256"]["dtc_snapshot_json"] = sha256_file(dtc_p)
+                            if has_dtc_errors:
+                                dtc_backup_failed_err = (
+                                    f"DTC snapshot incomplete (scan_status={dtc_summary.scan_status}, "
+                                    f"ecus_read={len(dtc_snap)}/{dtc_summary.probed_ecus}, "
+                                    f"dtc_reads_failed={dtc_summary.dtc_reads_failed}, failed_ecus={dtc_summary.dtc_failed_ecus})."
+                                )
+                                manifest["dtc_backup"] = {
+                                    "ok": False,
+                                    "partial_failure": True,
+                                    "ecus_read": len(dtc_snap),
+                                    "probed_ecus": dtc_summary.probed_ecus,
+                                    "responding_ecus": dtc_summary.responding_ecus,
+                                    "dtc_reads_failed": dtc_summary.dtc_reads_failed,
+                                    "dtc_failed_ecus": dtc_summary.dtc_failed_ecus,
+                                    "scan_status": dtc_summary.scan_status,
+                                    "coverage_ratio": dtc_summary.coverage_ratio,
+                                    "error": dtc_backup_failed_err,
+                                }
+                                manifest.setdefault("backup_warnings", []).extend(dtc_summary.warnings or [dtc_backup_failed_err])
+                            else:
+                                manifest["dtc_backup"] = {
+                                    "ok": True,
+                                    "ecus_read": len(dtc_snap),
+                                    "probed_ecus": dtc_summary.probed_ecus,
+                                    "responding_ecus": dtc_summary.responding_ecus,
+                                    "dtc_reads_failed": 0,
+                                    "scan_status": dtc_summary.scan_status,
+                                    "coverage_ratio": dtc_summary.coverage_ratio,
+                                }
+                                if dtc_summary.warnings:
+                                    manifest.setdefault("backup_warnings", []).extend(dtc_summary.warnings)
+                        else:
+                            dtc_backup_failed_err = "DTC snapshot read 0 responding ECUs; refusing to record empty DTC_snapshot.json as valid."
+                            manifest["dtc_backup"] = {"ok": False, "ecus_read": 0, "error": dtc_backup_failed_err}
+                            manifest.setdefault("backup_warnings", []).append(dtc_backup_failed_err)
+                except UnresolvedExecutionError:
+                    raise
+                except Exception as exc:
+                    dtc_backup_failed_err = f"DTC snapshot failed: {exc}"
+                    manifest["dtc_backup"] = {"ok": False, "error": dtc_backup_failed_err}
+                    manifest.setdefault("backup_warnings", []).append(dtc_backup_failed_err)
+
+            manifest["ok"] = True
+            manifest["dtc_partial_failure"] = bool(dtc_backup_failed_err)
+            if (
+                manifest.get("fp_decode_ok") is False
+                or manifest.get("isteps_backup_ok") is False
+                or manifest.get("fsc_backup_ok") is False
+                or manifest.get("isteps_partial") is True
+                or manifest.get("svt_direct_read_failed") is True
+                or manifest.get("dtc_partial_failure") is True
+            ):
+                if manifest.get("dtc_partial_failure") is not True or any(
+                    manifest.get(k) is v
+                    for k, v in (
+                        ("fp_decode_ok", False),
+                        ("isteps_backup_ok", False),
+                        ("fsc_backup_ok", False),
+                        ("isteps_partial", True),
+                        ("svt_direct_read_failed", True),
+                    )
+                ):
+                    manifest["extras_partial_failure"] = True
+                manifest["partial"] = True
+            safety.sign_backup_manifest(manifest)
+            manifest_path = out_dir / "golden_manifest.json"
+            manifest_path.write_text(_json(manifest), encoding="utf-8")
+            verification = safety.verify_backup_dir(out_dir, expected_vin=vin_clean)
+            if not verification.get("ok"):
+                shutil.rmtree(out_dir, ignore_errors=True)
+                safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "ok": False, "verification": verification})
+                err_detail = (
+                    verification.get("error")
+                    or "; ".join(verification.get("hash_errors") or [])
+                    or "; ".join(verification.get("xml_errors") or [])
+                    or "unknown verification failure"
+                )
+                return err_response(
+                    "ERR_BACKUP_CORRUPT",
+                    f"Golden Backup failed post-write verification and was discarded: {err_detail}",
+                    extra={"verification": verification},
+                )
+            if dtc_backup_failed_err:
+                try:
+                    safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "backup_dir": str(out_dir), "ok": False, "error": dtc_backup_failed_err})
+                except OSError as audit_exc:
+                    manifest.setdefault("backup_warnings", []).append(f"Audit log write failed (backup preserved): {audit_exc}")
+                return err_response(
+                    "ERR_DTC_BACKUP_FAILED",
+                    f"{dtc_backup_failed_err} (verified FA/SVT/NCD files were preserved in backup_dir without empty DTC_snapshot.json).",
+                    extra={"manifest_path": str(manifest_path), "verification": verification, **manifest},
+                )
+            try:
+                safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "backup_dir": str(out_dir), "ok": verification.get("ok"), "ncd_count": manifest["ncd_count"]})
+            except OSError as audit_exc:
+                manifest.setdefault("backup_warnings", []).append(f"Audit log write failed (verified backup preserved): {audit_exc}")
+            return _json({"manifest_path": str(manifest_path), "verification": verification, **manifest})
+        except Exception:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            raise
+
+    @mcp.tool(annotations=RO_OFFLINE_ANN)
+    @wrap_tool_errors
+    def vehicle_backups_manage(
+        vin: str,
+        action: str = "list",
+        backup_dir: str = "",
+        target_ecus_hex: list[str] | None = None,
+    ) -> str:
+        """Manage & verify Golden Backups for a VIN: `list` (with SHA-256 + XML integrity checks), `verify` (specific backup_dir), or `rollback_plan` (step-by-step FA + NCD restore plan)."""
+        act = action.strip().lower()
+        vin_clean = vin.strip().upper()
+        if not is_valid_vin(vin_clean):
+            return err_response("ERR_INVALID_INPUT", f"Invalid VIN '{vin}' (must be 17 alphanumeric characters)")
+
+        if act == "list":
+            try:
+                items = safety.list_backups(vin_clean, raise_on_dir_error=True)
+            except OSError as exc:
+                return err_response(
+                    "ERR_BACKUP_DIR_UNREADABLE",
+                    f"Cannot read backup directory for VIN {vin_clean}: {exc}",
+                    extra={"vin": vin_clean},
+                )
+            return _json({"ok": True, "vin": vin_clean, "count": len(items), "backups": items})
+
+        if act == "verify":
+            bdir = Path(backup_dir) if backup_dir else safety.find_latest_backup(vin_clean)
+            if (not bdir or not bdir.exists()) and not backup_dir:
+                listed = safety.list_backups(vin_clean)
+                if listed:
+                    cand_dir = listed[0].get("path") or listed[0].get("backup_dir")
+                    if cand_dir:
+                        bdir = Path(str(cand_dir))
+            if not bdir or not bdir.exists():
+                return err_response("ERR_BACKUP_MISSING", f"No backup directory found for VIN {vin_clean}")
+            res = safety.verify_backup_dir(bdir, expected_vin=vin_clean)
+            return _json(res)
+
+        if act == "rollback_plan":
+            bdir = Path(backup_dir) if backup_dir else safety.find_latest_backup(vin_clean)
+            if not bdir or not bdir.exists():
+                return err_response("ERR_BACKUP_MISSING", f"No verified Golden Backup found for VIN {vin_clean}")
+            ver = safety.verify_backup_dir(bdir, expected_vin=vin_clean)
+            if not ver.get("ok"):
+                return err_response("ERR_BACKUP_CORRUPT", f"Backup integrity failed: {ver}", extra={"verification": ver})
+            # Always resolve FA/SVT strictly from SHA-256-verified manifest entries (NEVER raw unverified files on disk!)
+            v_paths = ver.get("verified_file_paths") or {}
+            fa_p = Path(str(v_paths["fa_xml"])) if v_paths.get("fa_xml") else None
+            svt_raw_p = v_paths.get("svt_ist_xml") or v_paths.get("svt_vcm_xml") or ""
+            svt_p = Path(str(svt_raw_p)) if svt_raw_p else None
+            protected_dme = set(_protected_dme_addrs(cfg))
+            explicit_mode = target_ecus_hex is not None
+            explicit_req: list[str] = []
+            if explicit_mode:
+                if len(target_ecus_hex or []) == 0:
+                    return err_response(
+                        "ERR_INVALID_INPUT",
+                        "target_ecus_hex was explicitly provided as an empty list; omit target_ecus_hex to auto-discover ECUs from verified SVT, or provide valid 2-digit hex ECU addresses.",
+                    )
+                seen_norm_req: set[str] = set()
+                invalid_req: list[str] = []
+                for raw_e in (target_ecus_hex or []):
+                    s_e = str(raw_e or "").strip()
+                    n_e = normalize_ecu_hex(s_e)
+                    if not s_e or not n_e:
+                        invalid_req.append(str(raw_e))
+                        continue
+                    if n_e not in seen_norm_req:
+                        seen_norm_req.add(n_e)
+                        explicit_req.append(f"0x{n_e.upper()}")
+                if invalid_req:
+                    return err_response(
+                        "ERR_INVALID_INPUT",
+                        f"Invalid ECU hex address(es) in target_ecus_hex: {invalid_req}. Provide valid 2-digit hex ECU addresses (e.g. '0x40').",
+                    )
+            rollback_warnings: list[str] = []
+            svt_ecus: list[str] = []
+            if svt_p is not None and svt_p.exists():
+                try:
+                    ET.parse(svt_p)
+                except ET.ParseError as exc:
+                    return err_response(
+                        "ERR_BACKUP_CORRUPT",
+                        f"Verified SVT XML '{svt_p.name}' could not be parsed for rollback ECU discovery: {exc}",
+                        extra={"verification": ver},
+                    )
+                svt_ecus = _extract_ecus_from_svt(svt_p)
+            svt_ecus_norm = {normalize_ecu_hex(a) for a in svt_ecus if normalize_ecu_hex(a)}
+            raw_ecus = explicit_req if explicit_mode else svt_ecus
+            ecus = [e for e in raw_ecus if normalize_ecu_hex(e) not in protected_dme]
+            if explicit_mode and not ecus:
+                return err_response(
+                    "ERR_DME_PROTECTED",
+                    f"All requested rollback target ECU(s) ({explicit_req}) are protected DME/DDE addresses ({sorted(protected_dme)}) and excluded from automatic rollback.",
+                    extra={"blocked_by_safety": True, "protected_dme_excluded": [f"0x{a.upper()}" for a in sorted(protected_dme)]},
+                )
+            if not explicit_mode and raw_ecus and not ecus:
+                rollback_warnings.append(
+                    f"Verified SVT contains only protected DME/DDE address(es) ({raw_ecus}), which are excluded from automatic rollback; no VO-coding step generated."
+                )
+            elif not explicit_mode and not raw_ecus:
+                rollback_warnings.append(
+                    "No ECU diagnostic addresses found in verified SVT; pass explicit target_ecus_hex to generate per-ECU VO-coding steps (refusing to invent a default 0x40 target)."
+                )
+            requested_norm = {normalize_ecu_hex(e) for e in ecus if normalize_ecu_hex(e)}
+            # Always resolve NCDs from the SHA-256-verified golden_manifest.json ncd_<diag_addr>_<cafd> map
+            # (NEVER guess ECU addresses from raw filesystem names like ECU_40_BASE_CAFD.ncd!).
+            ncd_files: list[str] = []
+            ncd_covered_norm: set[str] = set()
+            for entry in ver.get("verified_ncds") or []:
+                if not isinstance(entry, dict):
+                    continue
+                ecu_norm = normalize_ecu_hex(str(entry.get("ecu_norm") or entry.get("ecu_hex") or ""))
+                p_str = str(entry.get("path") or "")
+                if not p_str or not ecu_norm:
+                    continue  # fail-closed: skip unmapped NCDs
+                if ecu_norm in protected_dme:
+                    continue
+                if requested_norm and ecu_norm not in requested_norm:
+                    continue
+                ncd_files.append(p_str)
+                ncd_covered_norm.add(ecu_norm)
+            ncd_files = sorted(dict.fromkeys(ncd_files))
+            ncd_target_ecus = [e for e in ecus if normalize_ecu_hex(e) in ncd_covered_norm]
+            missing_ncd_ecus = [e for e in ecus if normalize_ecu_hex(e) not in ncd_covered_norm]
+            ecus_not_in_svt = [
+                e for e in missing_ncd_ecus
+                if svt_ecus_norm and normalize_ecu_hex(e) not in svt_ecus_norm
+            ]
+            vo_eligible_ecus = [
+                e for e in missing_ncd_ecus
+                if not svt_ecus_norm or normalize_ecu_hex(e) in svt_ecus_norm
+            ]
+            if ecus_not_in_svt:
+                rollback_warnings.append(
+                    f"Requested ECU(s) {ecus_not_in_svt} are NOT present in verified SVT ({svt_p.name if svt_p else 'SVT'}); skipping VO-coding fallback for unverified ECU(s) (#147)."
+                )
+            steps: list[dict[str, Any]] = []
+            if fa_p is not None and fa_p.exists():
+                steps.append({
+                    "step": 1,
+                    "action": "restore_vcm_fa",
+                    "tool": "esys_read_vcm",
+                    "params_preview": {"mode": "batch", "vcm_target": "WRITE_MASTER_FA", "write_file_path": str(fa_p), "vin": vin_clean, "dry_run": True},
+                })
+            if ncd_files:
+                steps.append({
+                    "step": len(steps) + 1,
+                    "action": "restore_ncd_fdl",
+                    "tool": "esys_coding_execute",
+                    "target_ecus_hex": ncd_target_ecus or [f"0x{a.upper()}" for a in sorted(ncd_covered_norm)],
+                    "available_ncds": ncd_files,
+                    "note": "Use coding_type='ncd' with the exact ECU's backed-up .ncd file (protected DME addresses excluded by default).",
+                })
+            if vo_eligible_ecus:
+                if ncd_files:
+                    rollback_warnings.append(
+                        f"Backup has verified NCD files only for {ncd_target_ecus}; missing NCDs for {vo_eligible_ecus} — "
+                        + ("added VO coding fallback step(s) from verified FA/SVT." if (fa_p and fa_p.exists() and svt_p and svt_p.exists()) else "FA/SVT unavailable for VO fallback!")
+                    )
+                if fa_p is not None and fa_p.exists() and svt_p is not None and svt_p.exists():
+                    for ecu_addr in vo_eligible_ecus:
+                        steps.append({
+                            "step": len(steps) + 1,
+                            "action": f"restore_vo_coding_{ecu_addr}",
+                            "tool": "esys_coding_execute",
+                            "params_preview": {"vin": vin_clean, "fa_xml_path": str(fa_p), "svt_xml_path": str(svt_p), "ecu_diag_hex": ecu_addr, "coding_type": "fa", "dry_run": True},
+                        })
+            steps.append({"step": len(steps) + 1, "action": "clear_transient_faults", "tool": "ediabas_clear_faults"})
+            return _json({
+                "ok": True,
+                "vin": vin_clean,
+                "backup_dir": str(bdir),
+                "verification": ver,
+                "dme_0x12_excluded": "12" in protected_dme,
+                "protected_dme_excluded": [f"0x{a.upper()}" for a in sorted(protected_dme)],
+                "ncd_covered_ecus": ncd_target_ecus,
+                "missing_ncd_ecus": missing_ncd_ecus,
+                **({"ecus_not_in_svt": ecus_not_in_svt} if ecus_not_in_svt else {}),
+                "warnings": rollback_warnings,
+                "rollback_steps": steps,
+            })
+
+        return err_response("ERR_INVALID_INPUT", f"Unknown action '{action}'. Use 'list', 'verify', or 'rollback_plan'.")
+
+    @mcp.tool(annotations=WRITE_LOCAL_ANN)
+    @wrap_tool_errors
+    def vehicle_safety_preflight(
+        risk: str = "read",
+        vin: str = "",
+        voltage_v: float | None = None,
+        rpm: float | None = None,
+        target_ecus_hex: list[str] | None = None,
+        target_sgbd: str = "",
+        target_job: str = "",
+        allow_dme_flash: bool = False,
+        allow_engine_running: bool = False,
+        vehicle_speed_kmh: float | None = None,
+        gear_position: str = "",
+        confirm_vehicle_stationary_pn_brake: bool = False,
+        action: str = "evaluate",
+        plan_hash: str = "",
+        include_finished: bool = False,
+        operator_verified_ecu_state: bool = False,
+    ) -> str:
+        """Evaluate fail-closed safety checks (voltage window, RPM==0, standstill, VIN, DME 0x12/0x13 lock, verified Golden Backup) OR inspect/manage plans & bus state (`action='list_plans'|'revoke_plan'|'bus_status'|'clear_unresolved_bus_state'`)."""
+        act = (action or "evaluate").strip().lower()
+        if act == "list_plans":
+            return _json(orch.list_execution_plans(include_finished=include_finished))
+        if act == "revoke_plan":
+            if not plan_hash.strip():
+                return err_response("ERR_INVALID_INPUT", "plan_hash (or 'all') is required for action='revoke_plan'")
+            return _json(orch.revoke_execution_plan(plan_hash))
+        if act == "bus_status":
+            return _json({"ok": True, "bus": arbiter.status(check_external=True), "unresolved_operation": arbiter.get_unresolved_operation()})
+        if act == "clear_unresolved_bus_state":
+            clr = arbiter.clear_unresolved_operation(operator_verified_ecu_state=operator_verified_ecu_state)
+            safety.write_audit("bus_unresolved_clear", {"ok": clr.get("ok"), "cleared": clr.get("cleared"), "operator_verified_ecu_state": operator_verified_ecu_state})
+            return _json(clr)
+        if act != "evaluate":
+            return err_response("ERR_INVALID_INPUT", f"Unknown action '{action}'. Valid: 'evaluate', 'list_plans', 'revoke_plan', 'bus_status', 'clear_unresolved_bus_state'.")
+
+        allowed_risks = ("read", "clear_faults", "service_actuation", "coding", "flash", "fsc", "security_lifecycle")
+        r_norm = risk.strip().lower()
+        if r_norm not in allowed_risks:
+            return err_response("ERR_INVALID_INPUT", f"Unknown risk '{risk}'. Allowed: {list(allowed_risks)}")
+        r: OperationRisk = r_norm  # type: ignore[assignment]
+        t_max_age = orch._effective_telemetry_max_age(r)
+        fresh_pf = _fresh_vehicle_ctx(arbiter, vin, voltage_max_age_s=t_max_age, rpm_max_age_s=t_max_age)
+        raw_disc_pf = fresh_pf.get("discovered_ecus")
+        disc_pf: dict[str, Any] = raw_disc_pf if isinstance(raw_disc_pf, dict) else {}
+        dyn_eng_pf = {
+            _extract_sgbd_stem(str(disc_pf.get(k) or ""))
+            for k in _ENGINE_GROUP_KEYS
+            if str(disc_pf.get(k) or "").strip()
+        }
+        tgt_stem_pf = _extract_sgbd_stem(target_sgbd) if target_sgbd else ""
+        is_disc_dme_pf = bool(tgt_stem_pf and tgt_stem_pf in dyn_eng_pf)
+        req_rpm_pf = True
+
+        eff_vin, eff_v, eff_rpm, _, tel_verified, tel_source = orch.resolve_trusted_live_ctx(
+            vin=vin,
+            voltage_v=voltage_v,
+            rpm=rpm,
+            for_live_write=(r != "read"),
+            require_rpm=req_rpm_pf,
+            require_measured=(r != "read"),
+            risk=r,
+        )
+        live_spd = fresh_pf.get("vehicle_speed_kmh") if fresh_pf.get("speed_source") == "live_ediabas" else None
+        live_gear = str(fresh_pf.get("gear_position") or "") if fresh_pf.get("gear_source") == "live_ediabas" else ""
+        enforce_live = (r != "read") and bool(getattr(cfg.safety, "require_measured_telemetry_for_live_writes", True))
+        eff_speed = live_spd if enforce_live else (vehicle_speed_kmh if vehicle_speed_kmh is not None else live_spd)
+        eff_gear = live_gear if enforce_live else (gear_position or live_gear)
+        pf_disc_ecus = fresh_pf.get("discovered_ecus") or {}
+        pf_raw_has_egs = fresh_pf.get("has_egs")
+        pf_dt = str(fresh_pf.get("drivetrain") or "").strip().lower()
+        if isinstance(pf_raw_has_egs, bool):
+            pf_has_egs: bool | None = pf_raw_has_egs
+        elif isinstance(pf_disc_ecus, dict) and any(k in pf_disc_ecus for k in ("g_egs", "d_egs")):
+            pf_has_egs = True
+        elif str(fresh_pf.get("architecture") or "").strip().upper() == "MOTORRAD" or pf_dt == "bev":
+            pf_has_egs = False
+        else:
+            pf_has_egs = None
+        res = safety.evaluate_preflight(
+            risk=r,
+            vin=eff_vin or vin,
+            voltage_v=eff_v,
+            rpm=eff_rpm,
+            target_ecus_hex=target_ecus_hex,
+            target_sgbd=target_sgbd,
+            target_job=target_job,
+            allow_dme_flash=allow_dme_flash,
+            allow_engine_running=allow_engine_running,
+            vehicle_speed_kmh=eff_speed,
+            gear_position=eff_gear,
+            has_egs=pf_has_egs,
+            confirm_vehicle_stationary_pn_brake=confirm_vehicle_stationary_pn_brake,
+            drivetrain=pf_dt,
+            discovered_dme_sgbd=is_disc_dme_pf,
+            telemetry_verified=tel_verified,
+            telemetry_source=tel_source,
+            register_plan=False,
+        )
+        return _json({"ok": res.passed, "note": "Diagnostic preflight only; run target tool with dry_run=True to obtain its execution confirm_plan_hash.", **res.to_dict()})

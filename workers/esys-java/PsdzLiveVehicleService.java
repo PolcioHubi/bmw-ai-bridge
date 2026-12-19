@@ -142,10 +142,10 @@ final class PsdzLiveVehicleService {
                             vin = effLiveVin;
                             out.put("vin", vin);
                         }
-                        FA fa = PsdzFaSvtTalService.standardFaToFa(sfaObj, effLiveVin);
-                        out.put("fa", PsdzFaSvtTalService.summarizeFa(fa, effLiveVin));
+                        FA fa = PsdzFaService.standardFaToFa(sfaObj, effLiveVin);
+                        out.put("fa", PsdzFaService.summarizeFa(fa, effLiveVin));
                         if (includeXml) {
-                            out.put("fa_xml", PsdzFaSvtTalService.serializeFaXmlWithVin(fa, effLiveVin));
+                            out.put("fa_xml", PsdzFaService.serializeFaXmlWithVin(fa, effLiveVin));
                         }
                     }
                 }
@@ -162,7 +162,7 @@ final class PsdzLiveVehicleService {
                     if (svtRes.getResultObject().getResultObject() != null) {
                         StandardSVT stdSvt = svtRes.getResultObject().getResultObject();
                         SVT svtObj = new SVT(stdSvt);
-                        out.put("vcm_svt_ecus", PsdzFaSvtTalService.summarizeSvt(svtObj));
+                        out.put("vcm_svt_ecus", PsdzSvtTalKisService.summarizeSvt(svtObj));
                         if (includeXml) {
                             out.put("vcm_svt_xml", svtObj.getAsXML());
                         }
@@ -178,7 +178,7 @@ final class PsdzLiveVehicleService {
                     StandardSVT ecuStdSvt = ecuSvc.requestSVT(conn);
                     if (ecuStdSvt != null) {
                         SVT ecuSvt = new SVT(ecuStdSvt);
-                        out.put("ecu_svt_ecus", PsdzFaSvtTalService.summarizeSvt(ecuSvt));
+                        out.put("ecu_svt_ecus", PsdzSvtTalKisService.summarizeSvt(ecuSvt));
                         if (includeXml) {
                             out.put("ecu_svt_xml", ecuSvt.getAsXML());
                         }
@@ -255,7 +255,7 @@ final class PsdzLiveVehicleService {
             String liveVin = PsdzSessionManager.verifyLiveVinMatches(conn, requestedVin, true);
 
             SVT svt = (svtFile != null && !svtFile.isBlank())
-                ? PsdzFaSvtTalService.loadSvtFromFile(svtFile)
+                ? PsdzSvtTalKisService.loadSvtFromFile(svtFile)
                 : PsdzSessionManager.fetchLiveSvtWithFallback(conn, ecuSvc, vcm, null);
             if (svt == null) {
                 throw new IllegalStateException("Could not obtain SVT from vehicle or svt_file");
@@ -264,7 +264,7 @@ final class PsdzLiveVehicleService {
             List<Map<String, Object>> savedNcds = new ArrayList<>();
             List<Map<String, Object>> errors = new ArrayList<>();
 
-            for (ECU ecu : PsdzFaSvtTalService.getSvtEcuList(svt)) {
+            for (ECU ecu : PsdzSvtTalKisService.getSvtEcuList(svt)) {
                 ECUIdentifier ecuId = ecu.getPrimaryKey();
                 if (ecuId == null || ecuId.getDiagAddress() == null) continue;
                 String daHex = PsdzPathXmlUtils.normalizeEcuHex(ecuId.getDiagAddress().getOffsetAsHex());
@@ -272,7 +272,7 @@ final class PsdzLiveVehicleService {
                 String baseVariant = ecuId.getBaseVariant() != null ? ecuId.getBaseVariant() : "UNKNOWN";
                 String safeBv = baseVariant.replaceAll("[^A-Za-z0-9_.-]", "_");
 
-                for (SGBMID s : PsdzFaSvtTalService.getEcuSgbms(svt, ecu)) {
+                for (SGBMID s : PsdzSvtTalKisService.getEcuSgbms(svt, ecu)) {
                     if (s == null || s.getProcessClass() != ProcessClass.PC_CAFD) continue;
                     try {
                         NCD ncd = ecuSvc.requestNCD(conn, ecuId, s);
@@ -288,7 +288,7 @@ final class PsdzLiveVehicleService {
                         String fileName = String.format("ECU_%02X_%s_%s.ncd",
                             ecuId.getDiagAddress().getOffsetAsInt(), safeBv, s.toFileName("caf"));
                         File outFile = new File(outDir, fileName);
-                        PsdzCafdNcdService.writeNcdToFile(ncd, outFile.getAbsolutePath());
+                        PsdzCafdInspector.writeNcdToFile(ncd, outFile.getAbsolutePath());
 
                         Map<String, Object> saved = new LinkedHashMap<>();
                         saved.put("diag_addr", daHex);
@@ -368,7 +368,7 @@ final class PsdzLiveVehicleService {
             List<ECUIdentifier> ecuIds = new ArrayList<>();
             Set<ECUIdentifierCto> ecuIdCtos = new LinkedHashSet<>();
             if (svtObj != null) {
-                for (ECU ecu : PsdzFaSvtTalService.getSvtEcuList(svtObj)) {
+                for (ECU ecu : PsdzSvtTalKisService.getSvtEcuList(svtObj)) {
                     if (ecu.getPrimaryKey() != null) {
                         ECUIdentifier eid = ecu.getPrimaryKey();
                         ecuIds.add(eid);
@@ -509,8 +509,8 @@ final class PsdzLiveVehicleService {
                         StandardFA bSfa = bFa.getResultObject().getResultObject();
                         String bVin = (String) vcmBackup.get("vin");
                         if (bVin == null || bVin.isBlank()) bVin = bSfa.getVIN();
-                        FA fa = PsdzFaSvtTalService.standardFaToFa(bSfa, bVin);
-                        vcmBackup.put("fa", PsdzFaSvtTalService.summarizeFa(fa, bVin));
+                        FA fa = PsdzFaService.standardFaToFa(bSfa, bVin);
+                        vcmBackup.put("fa", PsdzFaService.summarizeFa(fa, bVin));
                     }
                 }
             } catch (Throwable t) {
@@ -720,8 +720,8 @@ final class PsdzLiveVehicleService {
             throw new IllegalArgumentException("Could not create backup_dir: " + backupDirStr);
         }
 
-        TAL baseTal = PsdzFaSvtTalService.loadTalFromFile(talFile);
-        TALFilter filter = PsdzFaSvtTalService.buildTalFilter(req);
+        TAL baseTal = PsdzSvtTalKisService.loadTalFromFile(talFile);
+        TALFilter filter = PsdzSvtTalKisService.buildTalFilter(req);
         Idr idr = ServiceLocator.locate(Idr.class);
 
         TAL outTal;
@@ -842,7 +842,7 @@ final class PsdzLiveVehicleService {
         out.put("mode", m);
         out.put("backup_dir", backupDir.getAbsolutePath());
         if (outTalFile != null && !outTalFile.isBlank()) out.put("out_tal_file", outTalFile);
-        out.putAll(PsdzFaSvtTalService.inspectTalObject(outTal));
+        out.putAll(PsdzSvtTalKisService.inspectTalObject(outTal));
         if (PsdzPathXmlUtils.optBool(req, "include_xml", false) && xml != null) {
             out.put("tal_xml", xml);
         }

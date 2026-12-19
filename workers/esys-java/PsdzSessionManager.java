@@ -66,7 +66,7 @@ final class PsdzSessionManager {
         } catch (Throwable t) {
             if (errors != null) errors.put("svt_ecu", PsdzPathXmlUtils.compactErrorMessage(t));
         }
-        if (svtObj == null || PsdzFaSvtTalService.getSvtEcuList(svtObj).isEmpty()) {
+        if (svtObj == null || PsdzSvtTalKisService.getSvtEcuList(svtObj).isEmpty()) {
             try {
                 VCM effVcm = vcm != null ? vcm : ServiceLocator.locate(VCM.class);
                 GenericPsdzResult<GenericFailureResponse<StandardSVT>> vcmSvt = effVcm.requestSVT(conn, SVTVersion.SVT_IST);
@@ -74,11 +74,11 @@ final class PsdzSessionManager {
                     StandardSVT vcmStd = vcmSvt.getResultObject().getResultObject();
                     if (vcmStd != null) {
                         SVT vcmCandidate = new SVT(vcmStd);
-                        if (svtObj == null || !PsdzFaSvtTalService.getSvtEcuList(vcmCandidate).isEmpty()) {
+                        if (svtObj == null || !PsdzSvtTalKisService.getSvtEcuList(vcmCandidate).isEmpty()) {
                             svtObj = vcmCandidate;
                         }
                     }
-                    if ((svtObj == null || PsdzFaSvtTalService.getSvtEcuList(svtObj).isEmpty()) && errors != null) {
+                    if ((svtObj == null || PsdzSvtTalKisService.getSvtEcuList(svtObj).isEmpty()) && errors != null) {
                         List<Map<String, Object>> fails = formatEcuFailures(vcmSvt.getResultObject().getFailures(), tryLocateLocalizer());
                         if (!fails.isEmpty()) {
                             errors.put("svt_vcm", PsdzPathXmlUtils.GSON.toJson(fails));
@@ -599,7 +599,7 @@ final class PsdzSessionManager {
                 if (bestHintAny != null) return bestHintAny;
             }
             String rawPrefix = !p.isEmpty() ? p : (!v.isEmpty() ? v.replaceAll("(?i)_DIRECT$", "") : (hint.contains("-") ? hint.substring(0, hint.indexOf('-')) : hint));
-            String[] candidates = new String[] { rawPrefix, PsdzFaSvtTalService.mapSeriesToVerbund(rawPrefix) };
+            String[] candidates = new String[] { rawPrefix, PsdzSvtTalKisService.mapSeriesToVerbund(rawPrefix) };
             for (String cand : candidates) {
                 if (cand == null || cand.isBlank()) continue;
                 String candUp = cand.trim().toUpperCase(Locale.ROOT);

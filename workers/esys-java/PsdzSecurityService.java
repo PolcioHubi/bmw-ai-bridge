@@ -225,7 +225,7 @@ final class PsdzSecurityService {
             SVT svtObj = PsdzSessionManager.fetchLiveSvtWithFallback(conn, null, null, errors);
             Set<ECUIdentifierCto> ecuIdCtos = new LinkedHashSet<>();
             if (svtObj != null) {
-                for (ECU ecu : PsdzFaSvtTalService.getSvtEcuList(svtObj)) {
+                for (ECU ecu : PsdzSvtTalKisService.getSvtEcuList(svtObj)) {
                     ECUIdentifier pk = ecu.getPrimaryKey();
                     if (pk == null || pk.getDiagAddress() == null) continue;
                     String da = PsdzPathXmlUtils.normalizeEcuHex(pk.getDiagAddress().getOffsetAsHex());
@@ -857,9 +857,9 @@ final class PsdzSecurityService {
         String svtIstFile = PsdzPathXmlUtils.reqString(req, "svt_ist_file");
         String svtSollFile = PsdzPathXmlUtils.reqString(req, "svt_soll_file");
 
-        TAL tal = PsdzFaSvtTalService.loadTalFromFile(talFile);
-        SVT svtIst = PsdzFaSvtTalService.loadSvtFromFile(svtIstFile);
-        SVT svtSoll = PsdzFaSvtTalService.loadSvtFromFile(svtSollFile);
+        TAL tal = PsdzSvtTalKisService.loadTalFromFile(talFile);
+        SVT svtIst = PsdzSvtTalKisService.loadSvtFromFile(svtIstFile);
+        SVT svtSoll = PsdzSvtTalKisService.loadSvtFromFile(svtSollFile);
         if (parentDir != null && !parentDir.exists() && !parentDir.mkdirs() && !parentDir.isDirectory()) {
             throw new IOException("Failed to create parent directory: " + parentDir.getAbsolutePath());
         }

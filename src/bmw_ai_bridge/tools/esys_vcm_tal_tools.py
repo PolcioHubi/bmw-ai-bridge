@@ -1,0 +1,888 @@
+"""E-Sys live VCM read/write and SVT/TAL calculation tools."""
+
+from __future__ import annotations
+
+import json
+import re
+import xml.etree.ElementTree as ET
+from datetime import (
+    datetime,
+    timezone,
+)
+from pathlib import Path
+from typing import Any
+
+from ..bmw_dictionaries import (
+    describe_svt_xml,
+    edit_svt_xml,
+)
+from ..clients.esys_client import normalize_gateway_url
+from ..mcp_helpers import (
+    MUTATING_VEHICLE_ANN,
+    err_response,
+    json_dumps as _json,
+    safe_filename_slug,
+    unique_tag,
+)
+from ..orchestrator import (
+    GuardedPlanSpec,
+    LiveExecutionGrant,
+    ResolvedExecutionContext,
+)
+from ..safety import (
+    OperationRisk,
+    extract_fa_xml_vin,
+    extract_svt_xml_vins,
+    is_valid_vin,
+    normalize_ecu_hex,
+    svt_vins_match_target,
+)
+from ..server_helpers import (
+    _build_psdz_live_params,
+    _default_psdz_port,
+    _extract_ecus_from_svt,
+    _extract_ecus_from_tal,
+    _protected_dme_addrs,
+    _resolve_esys_target,
+    _resolve_live_ctx,
+    _resolve_safe_export_path,
+    _stage_nhtsa_safe_fa_for_vcm_write,
+    _validate_idr_backup_vin_shared,
+)
+from .context import ServerContext
+
+
+def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
+    cfg = ctx.cfg
+    orch = ctx.orch
+    arbiter = ctx.arbiter
+    safety = ctx.safety
+    esys_cli = ctx.esys_cli
+    esys_java = ctx.esys_java
+    wrap_tool_errors = ctx.wrap_tool_errors
+    _bounded = ctx._bounded
+
+    @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
+    @wrap_tool_errors
+    def esys_read_vcm(
+        project: str = "",
+        vehicle_info: str = "",
+        interface: str = "ENET",
+        enet_ip: str = "",
+        vin: str = "",
+        mode: str = "java_psdz",
+        vcm_target: str = "FA",
+        write_file_path: str = "",
+        istep_shipment: str = "",
+        istep_last: str = "",
+        istep_current: str = "",
+        read_ecu_svt: bool = True,
+        include_swt: bool = False,
+        include_xml: bool = False,
+        voltage_v: float | None = None,
+        rpm: float | None = None,
+        confirm_vehicle_stationary_pn_brake: bool = False,
+        confirm_plan_hash: str = "",
+        use_server: bool = False,
+        dry_run: bool = True,
+    ) -> str:
+        """Full VCM Master & Backup manager (universal across all BMW series): read FA/SVT/SVT_REF/SVT_SMAC/FP/ISTUFEN/SVTSOLL/VIN/STATUS/VERSIONS/VCP/BACKUP_* or write FA/ISTUFEN/SVTSOLL (write requires mode='batch' + SafetyGate preflight)."""
+        vt = vcm_target.upper().strip()
+        m_mode = mode.strip().lower()
+        if m_mode not in ("java_psdz", "psdz_live", "batch"):
+            return err_response("ERR_INVALID_INPUT", f"Unknown mode '{mode}'. Valid: 'java_psdz', 'psdz_live', 'batch'.")
+        is_write = vt.startswith("WRITE_")
+        if is_write and m_mode != "batch":
+            return err_response("ERR_INVALID_INPUT", f"vcm_target='{vt}' is a write operation and requires mode='batch'.")
+        if is_write and write_file_path and not Path(write_file_path).exists():
+            return err_response("ERR_FILE_NOT_FOUND", f"write_file_path not found: {write_file_path}")
+
+        if is_write:
+            if vt in ("WRITE_MASTER_FA", "WRITE_MASTER_SVTSOLL", "WRITE_BACKUP_FA") and not write_file_path:
+                return err_response("ERR_INVALID_INPUT", f"write_file_path required for {vt}")
+            if vt in ("WRITE_MASTER_ISTUFEN", "WRITE_BACKUP_ISTUFEN") and not write_file_path and not (istep_shipment and istep_last and istep_current):
+                return err_response("ERR_INVALID_INPUT", "Provide write_file_path or istep_shipment + istep_last + istep_current")
+            if vt not in ("WRITE_MASTER_FA", "WRITE_MASTER_SVTSOLL", "WRITE_BACKUP_FA", "WRITE_MASTER_ISTUFEN", "WRITE_BACKUP_ISTUFEN"):
+                return err_response("ERR_INVALID_INPUT", f"Unknown write vcm_target '{vcm_target}'.")
+
+            def _validate_svtsoll_for_vin(svt_path: Path, target_vin: str) -> dict[str, Any] | None:
+                try:
+                    svt_root = ET.parse(svt_path).getroot()
+                except (ET.ParseError, OSError, UnicodeError) as exc:
+                    return {
+                        "ok": False,
+                        "blocked_by_safety": True,
+                        "error_code": "ERR_INVALID_XML",
+                        "error": f"SVT_soll XML '{svt_path}' is not valid XML: {exc}",
+                    }
+                svt_local = svt_root.tag.split("}")[-1].lower()
+                if svt_local not in ("svt", "standardsvt"):
+                    return {
+                        "ok": False,
+                        "blocked_by_safety": True,
+                        "error_code": "ERR_INVALID_XML",
+                        "error": f"SVT_soll XML '{svt_path}' has unexpected root tag '{svt_local}' (expected <svt>/<standardSVT>).",
+                    }
+                svt_ecus = _extract_ecus_from_svt(svt_path)
+                if not svt_ecus:
+                    return {
+                        "ok": False,
+                        "blocked_by_safety": True,
+                        "error_code": "ERR_INVALID_XML",
+                        "error": f"SVT_soll XML '{svt_path}' contains no recognizable ECU diagnostic addresses; refusing VCM write.",
+                    }
+                svt_vins = extract_svt_xml_vins(svt_root)
+                if target_vin and is_valid_vin(target_vin):
+                    if svt_vins:
+                        svt_err = svt_vins_match_target(svt_vins, target_vin)
+                        if svt_err:
+                            return {
+                                "ok": False,
+                                "blocked_by_safety": True,
+                                "error_code": "ERR_VIN_MISMATCH",
+                                "error": f"{svt_err}; refusing to write foreign SVT_soll to VCM.",
+                                "svt_vins": svt_vins,
+                                "target_vin": target_vin.strip().upper(),
+                            }
+                    else:
+                        # No VIN embedded in SVT_soll -> strictly cross-check ECU topology against verified Golden Backup SVT_ist!
+                        vin_clean = target_vin.strip().upper()
+                        bkp_dir = safety.find_latest_backup(vin_clean)
+                        bkp_info = safety.verify_backup_dir(bkp_dir, expected_vin=vin_clean) if bkp_dir is not None else None
+                        bkp_svt_path_str = (
+                            (bkp_info.get("verified_file_paths") or {}).get("svt_ist_xml")
+                            or (bkp_info.get("verified_file_paths") or {}).get("svt_vcm_xml")
+                            if (bkp_info and bkp_info.get("ok"))
+                            else ""
+                        )
+                        if not bkp_svt_path_str:
+                            return {
+                                "ok": False,
+                                "blocked_by_safety": True,
+                                "error_code": "ERR_SVT_UNVERIFIED",
+                                "error": (
+                                    f"SVT_soll '{svt_path.name}' contains no embedded VIN and no verified Golden Backup SVT_ist "
+                                    f"exists for VIN '{vin_clean}' to confirm ECU topology; refusing VCM write."
+                                ),
+                            }
+                        bkp_svt_ecus = set(_extract_ecus_from_svt(Path(bkp_svt_path_str)))
+                        svt_ecu_set = set(svt_ecus)
+                        if not bkp_svt_ecus:
+                            return {
+                                "ok": False,
+                                "blocked_by_safety": True,
+                                "error_code": "ERR_SVT_UNVERIFIED",
+                                "error": f"Golden Backup SVT_ist for VIN '{vin_clean}' contains no ECU addresses; cannot verify VIN-less SVT_soll.",
+                            }
+                        common_ecus = bkp_svt_ecus & svt_ecu_set
+                        bkp_cov = len(common_ecus) / len(bkp_svt_ecus)
+                        svt_cov = len(common_ecus) / len(svt_ecu_set)
+                        if bkp_cov < 0.75 or svt_cov < 0.75:
+                            return {
+                                "ok": False,
+                                "blocked_by_safety": True,
+                                "error_code": "ERR_SVT_MISMATCH",
+                                "error": (
+                                    f"VIN-less SVT_soll '{svt_path.name}' ECU topology does NOT match verified Golden Backup SVT_ist "
+                                    f"for VIN '{vin_clean}' (common={sorted(common_ecus)[:8]}, foreign_in_svt={sorted(svt_ecu_set - bkp_svt_ecus)[:8]}, "
+                                    f"missing_from_svt={sorted(bkp_svt_ecus - svt_ecu_set)[:8]}; overlap {bkp_cov:.0%}/{svt_cov:.0%} < 75%); refusing VCM write."
+                                ),
+                            }
+                return None
+
+            fa_file_vin = ""
+            if vt in ("WRITE_MASTER_FA", "WRITE_BACKUP_FA"):
+                fa_file_vin = extract_fa_xml_vin(Path(write_file_path))
+                if not is_valid_vin(fa_file_vin):
+                    return err_response(
+                        "ERR_INVALID_XML",
+                        f"FA XML '{write_file_path}' is missing a valid 17-character header vinLong (got {fa_file_vin!r}); refusing to write unverified FA to VCM.",
+                        extra={"blocked_by_safety": True},
+                    )
+                if vin and is_valid_vin(vin) and fa_file_vin != vin.strip().upper():
+                    return err_response(
+                        "ERR_VIN_MISMATCH",
+                        f"FA XML vinLong '{fa_file_vin}' does NOT match requested vehicle VIN '{vin.strip().upper()}'; refusing to write foreign FA to VCM.",
+                        extra={"blocked_by_safety": True, "fa_xml_vin": fa_file_vin, "target_vin": vin.strip().upper()},
+                    )
+            elif vt == "WRITE_MASTER_SVTSOLL":
+                svt_early_err = _validate_svtsoll_for_vin(Path(write_file_path), vin)
+                if svt_early_err is not None:
+                    return _json(svt_early_err)
+
+            def _check_vcm_fa_vin(ctx: ResolvedExecutionContext, *, file_override: str | None = None) -> dict[str, Any] | None:
+                eff_p = Path(file_override or write_file_path)
+                if vt in ("WRITE_MASTER_FA", "WRITE_BACKUP_FA"):
+                    cur_fa_vin = extract_fa_xml_vin(eff_p)
+                    if not is_valid_vin(cur_fa_vin):
+                        return {
+                            "ok": False,
+                            "blocked_by_safety": True,
+                            "error_code": "ERR_INVALID_XML",
+                            "error": f"FA XML '{eff_p}' lacks a valid 17-character vinLong.",
+                        }
+                    if ctx.vin and cur_fa_vin != ctx.vin.strip().upper():
+                        return {
+                            "ok": False,
+                            "blocked_by_safety": True,
+                            "error_code": "ERR_VIN_MISMATCH",
+                            "error": f"FA XML vinLong '{cur_fa_vin}' does NOT match verified target vehicle VIN '{ctx.vin}'; refusing VCM write.",
+                        }
+                    # Validate FA via PSdZ decode_fa_fp before VCM write (RT-4)
+                    try:
+                        v_fa = esys_java.call("decode_fa_fp", {"fa_file": str(eff_p)}, timeout_s=60.0)
+                    except Exception as fa_exc:
+                        v_fa = {"ok": False, "error": f"PSdZ FA validation failed: {fa_exc}"}
+                    if isinstance(v_fa, dict):
+                        v_ok = bool(v_fa.get("ok"))
+                        v_valid = v_fa.get("valid")
+                        v_fp_err = v_fa.get("fp_error")
+                        if (not v_ok) or (v_valid is False) or bool(v_fp_err):
+                            return {
+                                "ok": False,
+                                "blocked_by_safety": True,
+                                "error_code": "ERR_INVALID_FA",
+                                "error": (
+                                    f"PSdZ FA validation failed for '{eff_p.name}' "
+                                    f"({v_fp_err or v_fa.get('error') or 'invalid FA'}); refusing VCM write."
+                                ),
+                                "psdz_validation": v_fa,
+                            }
+                elif vt in ("WRITE_MASTER_ISTUFEN", "WRITE_BACKUP_ISTUFEN"):
+                    # Validate strict BMW I-Step format & consistent mainseries prefix (RT-4)
+                    istep_re = re.compile(r"^[A-Z0-9]{4}-\d{2}-\d{2}-\d{3}$")
+                    if file_override or write_file_path:
+                        try:
+                            raw_lines = [ln.strip().upper() for ln in eff_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                        except OSError as exc:
+                            return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_FILE_NOT_FOUND", "error": f"Unreadable I-Step file '{eff_p}': {exc}"}
+                        if len(raw_lines) != 3:
+                            return {
+                                "ok": False,
+                                "blocked_by_safety": True,
+                                "error_code": "ERR_INVALID_INPUT",
+                                "error": f"I-Step file '{eff_p.name}' must contain exactly 3 non-empty BMW I-Step lines (shipment, last, current); found {len(raw_lines)}.",
+                            }
+                        istep_vals = raw_lines
+                    else:
+                        istep_vals = [s.strip().upper() for s in (istep_shipment, istep_last, istep_current)]
+                    bad_isteps = [s for s in istep_vals if not istep_re.fullmatch(s)]
+                    if bad_isteps:
+                        return {
+                            "ok": False,
+                            "blocked_by_safety": True,
+                            "error_code": "ERR_INVALID_INPUT",
+                            "error": f"Invalid BMW I-Step format {bad_isteps}; expected 'XXXX-YY-MM-NNN' (e.g. 'F056-24-03-530').",
+                        }
+                    prefixes = {s.split("-", 1)[0] for s in istep_vals}
+                    if len(prefixes) > 1:
+                        return {
+                            "ok": False,
+                            "blocked_by_safety": True,
+                            "error_code": "ERR_INVALID_INPUT",
+                            "error": f"Inconsistent I-Step mainseries prefixes {sorted(prefixes)} across shipment/last/current; refusing VCM write.",
+                        }
+                elif vt == "WRITE_MASTER_SVTSOLL":
+                    return _validate_svtsoll_for_vin(eff_p, ctx.vin)
+                return None
+
+            def _build_vcm_write(
+                ctx: ResolvedExecutionContext,
+                *,
+                explicit_target: bool = False,
+                write_file_override: str | None = None,
+            ) -> tuple[list[str], Path | None, Path]:
+                eff_wf = write_file_override or write_file_path
+                out_d = cfg.paths.exports_dir / f"vcm_{unique_tag()}"
+                out_d.mkdir(parents=True, exist_ok=True)
+                c_cfg: Path | None = None
+                conn_args: list[str] = []
+                if not use_server:
+                    c_cfg = esys_cli.write_connection_config(
+                        project=ctx.project, vehicle_info=ctx.vehicle_info, interface=ctx.interface,
+                        enet_ip=ctx.enet_ip, vin=ctx.vin, out_path=out_d / "connection.properties",
+                        require_explicit_target=explicit_target,
+                    )
+                    conn_args = ["-connection", str(c_cfg)]
+                cmd_name = "-writeVcmBackup" if "BACKUP" in vt else "-writeVcmMaster"
+                if "ISTUFEN" in vt:
+                    in_file = eff_wf or str(
+                        esys_cli.write_istufen_file(
+                            istep_shipment=istep_shipment, istep_last=istep_last, istep_current=istep_current,
+                            out_path=out_d / "istufen.txt",
+                        )
+                    )
+                    return [cmd_name, "ISTUFEN", *conn_args, "-in", in_file], c_cfg, out_d
+                obj_name = "SVTSOLL" if "SVTSOLL" in vt else "FA"
+                vcm_in_file = eff_wf
+                if obj_name == "FA" and eff_wf:
+                    vcm_in_file, _ = _stage_nhtsa_safe_fa_for_vcm_write(eff_wf, out_d)
+                return [cmd_name, obj_name, *conn_args, "-in", vcm_in_file], c_cfg, out_d
+
+            def _vcm_dry(ctx: ResolvedExecutionContext, _pf: Any) -> dict[str, Any]:
+                fa_err = _check_vcm_fa_vin(ctx)
+                if fa_err is not None:
+                    return fa_err
+                try:
+                    w_args, c_cfg, out_d = _build_vcm_write(ctx, explicit_target=bool(getattr(_pf, "passed", False)))
+                except ValueError as ve:
+                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_INPUT", "error": str(ve)}
+                r = esys_cli.run_batch(w_args, use_server=use_server, dry_run=True, log_prefix="vcm")
+                if c_cfg is not None:
+                    r["connection_config"] = str(c_cfg)
+                r["out_dir"] = str(out_d)
+                return r
+
+            def _vcm_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+                snap_wf = grant.verified_snapshots.get("write_file", write_file_path)
+                fa_err = _check_vcm_fa_vin(ctx, file_override=snap_wf)
+                if fa_err is not None:
+                    return fa_err
+                try:
+                    w_args, c_cfg, out_d = _build_vcm_write(ctx, explicit_target=True, write_file_override=snap_wf)
+                except ValueError as ve:
+                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_INPUT", "error": str(ve)}
+                r = esys_cli.run_batch(w_args, use_server=use_server, dry_run=False, log_prefix="vcm")
+                if c_cfg is not None:
+                    r["connection_config"] = str(c_cfg)
+                r["out_dir"] = str(out_d)
+                return r
+
+            spec = GuardedPlanSpec(
+                audit_event="esys_read_vcm",
+                op=f"vcm_{vt}",
+                risk="security_lifecycle",
+                bus_owner="esys",
+                bus_operation=f"esys_vcm_{vt}",
+                vin=vin,
+                interface=interface,
+                enet_ip=enet_ip,
+                project=project,
+                vehicle_info=vehicle_info,
+                fa_xml_for_target=write_file_path if "FA" in vt else "",
+                use_server=use_server,
+                confirm_vehicle_stationary_pn_brake=bool(confirm_vehicle_stationary_pn_brake),
+                artifact_paths={"write_file": write_file_path} if write_file_path else {},
+                extra_plan_fields={"vcm_target": vt, "istep": [istep_shipment, istep_last, istep_current]},
+                blocked_message=f"SafetyGate blocked VCM write '{vt}'.",
+            )
+            return _json(
+                orch.execute_guarded(
+                    spec,
+                    dry_run=dry_run,
+                    confirm_plan_hash=confirm_plan_hash,
+                    voltage_v=voltage_v,
+                    rpm=rpm,
+                    dry_run_fn=_vcm_dry,
+                    live_fn=_vcm_live,
+                )
+            )
+
+        eff_vin, eff_v, eff_rpm, eff_ip = _resolve_live_ctx(arbiter, vin=vin, voltage_v=voltage_v, rpm=rpm, enet_ip=enet_ip, interface=interface)
+        eff_proj, eff_vinfo = _resolve_esys_target(arbiter, project=project, vehicle_info=vehicle_info, vin=eff_vin, psdzdata_dir=cfg.paths.psdzdata_dir, backups_dir=cfg.paths.backups_dir, safety=safety)
+
+        if m_mode == "batch":
+            out_dir = cfg.paths.exports_dir / f"vcm_{unique_tag()}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            conn_cfg: Path | None = None
+            conn_args: list[str] = []
+            if not use_server:
+                conn_cfg = esys_cli.write_connection_config(
+                    project=eff_proj, vehicle_info=eff_vinfo, interface=interface, enet_ip=eff_ip, vin=eff_vin,
+                    out_path=out_dir / "connection.properties",
+                )
+                conn_args = ["-connection", str(conn_cfg)]
+            if vt == "FA":
+                args = ["-readfa", *conn_args, "-out", str(out_dir)]
+            elif vt == "SVT":
+                args = ["-readsvt", *conn_args, "-out", str(out_dir)]
+            elif vt == "SVT_REF":
+                args = ["-readSvtReference", *conn_args, "-out", str(out_dir)]
+            elif vt == "SVT_SMAC":
+                args = ["-readsvtsmac", *conn_args, "-out", str(out_dir)]
+            elif vt == "VCP":
+                args = ["-readVcmVcp", *conn_args, "-out", str(out_dir)]
+            elif vt in ("FP", "ISTUFEN", "SVTSOLL"):
+                args = ["-readVcmMaster", vt, *conn_args, "-out", str(out_dir)]
+            elif vt in ("BACKUP_FA", "BACKUP_ISTUFEN"):
+                args = ["-readVcmBackup", vt.removeprefix("BACKUP_"), *conn_args, "-out", str(out_dir)]
+            elif vt == "VIN":
+                args = ["-readVinFromMaster", *conn_args]
+            elif vt == "BACKUP_VIN":
+                args = ["-readVinFromBackup", *conn_args]
+            elif vt == "STATUS":
+                args = ["-readVcmStatusMaster", *conn_args]
+            elif vt == "BACKUP_STATUS":
+                args = ["-readVcmStatusBackup", *conn_args]
+            elif vt == "VERSIONS":
+                args = ["-readVcmVersionsinfoMaster", *conn_args]
+            elif vt == "BACKUP_VERSIONS":
+                args = ["-readVcmVersionsinfoBackup", *conn_args]
+            else:
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    f"Unknown vcm_target '{vcm_target}'. Valid: FA, SVT, SVT_REF, SVT_SMAC, VCP, FP, ISTUFEN, SVTSOLL, VIN, STATUS, VERSIONS, BACKUP_FA, BACKUP_ISTUFEN, BACKUP_VIN, BACKUP_STATUS, BACKUP_VERSIONS, WRITE_MASTER_FA, WRITE_MASTER_ISTUFEN, WRITE_MASTER_SVTSOLL, WRITE_BACKUP_FA, WRITE_BACKUP_ISTUFEN, DISCOVER.",
+                )
+
+            res = orch.execute_readonly(
+                owner="esys",
+                operation=f"esys_vcm_{vt}",
+                interface=interface,
+                target_ip=eff_ip,
+                vin=eff_vin,
+                use_esys_server=use_server,
+                fn=lambda: esys_cli.run_batch(args, use_server=use_server, dry_run=False, log_prefix="vcm"),
+            )
+            if conn_cfg is not None:
+                res["connection_config"] = str(conn_cfg)
+            res["out_dir"] = str(out_dir)
+            safety.write_audit("esys_read_vcm", {"target": vt, "ok": res.get("ok"), "dry_run": False})
+            return _json(res)
+
+        if vt == "DISCOVER":
+            return _json(esys_java.call("live_discover_vehicles", timeout_s=30.0))
+
+        res = orch.execute_readonly(
+            owner="esys",
+            operation=f"esys_vcm_{vt}",
+            interface=interface,
+            target_ip=eff_ip,
+            vin=eff_vin,
+            use_esys_server=False,
+            fn=lambda: esys_java.call(
+                "live_read_vcm",
+                _build_psdz_live_params(
+                    interface=interface,
+                    enet_ip=eff_ip,
+                    project=eff_proj,
+                    vehicle_info=eff_vinfo,
+                    vin=eff_vin,
+                    istep_hint=istep_shipment or istep_current,
+                    read_ecu_svt=read_ecu_svt,
+                    include_swt=include_swt,
+                    include_xml=include_xml,
+                ),
+                timeout_s=120.0,
+            ),
+        )
+        return _bounded(res, prefix="vcm_live")
+
+    @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
+    @wrap_tool_errors
+    def esys_svt_tal_calculate(
+        fa_xml_path: str = "",
+        svt_ist_xml_path: str = "",
+        target_selector: str = "",
+        vehicle_info: str = "",
+        istep_shipment: str = "",
+        istep_target: str = "",
+        svt_soll_xml_path: str = "",
+        exclude_ecus_hex: list[str] | None = None,
+        include_ecus_hex: list[str] | None = None,
+        kis_exclude_ecus_hex: list[str] | None = None,
+        svt_action: str = "",
+        remove_ecus_hex: list[str] | None = None,
+        keep_ecus_hex: list[str] | None = None,
+        remove_process_classes: list[str] | None = None,
+        set_vin: str = "",
+        out_svt_file: str = "",
+        allow_dme_flash: bool = False,
+        coding_only: bool = False,
+        tal_type: str = "normal",
+        idr_backup_path: str = "",
+        idr_mode: str = "",
+        tal_xml_path: str = "",
+        include_xml: bool = False,
+        use_batch_talcalc: bool = False,
+        interface: str = "ENET",
+        enet_ip: str = "",
+        vin: str = "",
+        voltage_v: float | None = None,
+        rpm: float | None = None,
+        confirm_vehicle_stationary_pn_brake: bool = False,
+        confirm_plan_hash: str = "",
+        use_server: bool = False,
+        dry_run: bool | None = None,
+    ) -> str:
+        """Calculate SVT_soll and TAL offline via Java PSdZ 4.62 (with real TALFilter, KIS Exclusion `kis_exclude_ecus_hex`, per-ECU TAL breakdown, DME 0x12 alert, human-readable SVT descriptions, offline SVT-Editor `svt_action='describe'|'edit'`, and native PSdZ Idr backup/restore TAL via `idr_mode='restore_offline'|'backup_live'|'restore_live'`) OR official E-Sys `-talcalculation`."""
+        svt_act = (svt_action or "").strip().lower()
+        if svt_act and svt_act not in ("describe", "edit"):
+            return err_response("ERR_INVALID_INPUT", f"Invalid svt_action '{svt_action}'. Allowed: '', 'describe', 'edit'.")
+        if svt_act in ("describe", "edit"):
+            target_svt = svt_ist_xml_path or svt_soll_xml_path
+            if not target_svt:
+                return err_response("ERR_INVALID_INPUT", f"svt_ist_xml_path (or svt_soll_xml_path) is required for svt_action='{svt_act}'.")
+            if not Path(target_svt).is_file():
+                return err_response("ERR_FILE_NOT_FOUND", f"SVT XML file not found: {target_svt}")
+            if svt_act == "describe":
+                try:
+                    return _bounded(describe_svt_xml(target_svt, include_swes=True), prefix="svt_describe")
+                except Exception as exc:
+                    return err_response("ERR_INVALID_XML", f"Failed to parse SVT XML '{target_svt}': {exc}")
+            # svt_act == "edit" (offline SVT-Editor — always writes to exports_dir, never mutates backups in-place!)
+            if out_svt_file:
+                try:
+                    out_svt_p = _resolve_safe_export_path(out_svt_file, cfg.paths.exports_dir, allowed_exts={".xml"})
+                except ValueError as ve:
+                    return err_response("ERR_INVALID_INPUT", str(ve))
+            else:
+                out_svt_p = cfg.paths.exports_dir / f"SVT_edited_{unique_tag()}.xml"
+            try:
+                ed_res = edit_svt_xml(
+                    target_svt,
+                    out_svt_p,
+                    remove_ecus_hex=remove_ecus_hex,
+                    keep_ecus_hex=keep_ecus_hex,
+                    remove_process_classes=remove_process_classes,
+                    set_vin=set_vin,
+                )
+            except (ValueError, FileNotFoundError) as exc:
+                return err_response("ERR_INVALID_INPUT", str(exc))
+            except Exception as exc:
+                return err_response("ERR_INVALID_XML", f"SVT edit failed: {exc}")
+            try:
+                safety.write_audit(
+                    "esys_svt_edit",
+                    {
+                        "source_svt": target_svt,
+                        "out_svt": str(out_svt_p),
+                        "removed_count": len(ed_res.get("ecus_removed") or []),
+                        "swes_removed": ed_res.get("swes_removed_count", 0),
+                        "ok": True,
+                    },
+                )
+            except OSError as audit_exc:
+                ed_res["audit_warning"] = f"Audit log write failed (edited SVT preserved at {out_svt_p}): {audit_exc}"
+            return _bounded(ed_res, prefix="svt_edit")
+
+        if idr_mode.strip():
+            im = idr_mode.strip().lower()
+            if not tal_xml_path or not idr_backup_path:
+                return err_response("ERR_INVALID_INPUT", "tal_xml_path and idr_backup_path are required when idr_mode is set.")
+            if not Path(tal_xml_path).is_file():
+                return err_response("ERR_FILE_NOT_FOUND", f"tal_xml_path not found: {tal_xml_path}")
+            if im == "backup_live":
+                idr_resolved = ""
+                idr_root_err = ""
+                for root_c in (cfg.paths.backups_dir, cfg.paths.exports_dir):
+                    try:
+                        idr_resolved = str(_resolve_safe_export_path(idr_backup_path, root_c, allow_dir=True))
+                        break
+                    except ValueError as ve:
+                        idr_root_err = str(ve)
+                if not idr_resolved:
+                    return err_response(
+                        "ERR_INVALID_INPUT",
+                        f"idr_backup_path '{idr_backup_path}' for idr_mode='backup_live' must reside under backups_dir or exports_dir: {idr_root_err}",
+                        extra={"blocked_by_safety": True},
+                    )
+                idr_backup_path = idr_resolved
+            out_idr_tal = cfg.paths.exports_dir / f"TAL_IDR_{safe_filename_slug(im)}_{unique_tag()}.xml"
+            out_idr_tal.parent.mkdir(parents=True, exist_ok=True)
+            eff_idr_excl: list[str] = []
+            excl_norm_set: set[str] = set()
+            for raw_ex in (exclude_ecus_hex or []):
+                s_ex = str(raw_ex or "").strip()
+                if not s_ex:
+                    continue
+                n_ex = normalize_ecu_hex(s_ex)
+                if not n_ex:
+                    return err_response("ERR_INVALID_INPUT", f"Invalid ECU hex address in exclude_ecus_hex: {raw_ex!r}")
+                if n_ex not in excl_norm_set:
+                    excl_norm_set.add(n_ex)
+                    eff_idr_excl.append(f"0x{n_ex.upper()}")
+            tal_ecus = _extract_ecus_from_tal(Path(tal_xml_path))
+            clean_idr_incl: list[str] = []
+            if include_ecus_hex is not None:
+                for raw_inc in include_ecus_hex:
+                    s_inc = str(raw_inc or "").strip()
+                    if not s_inc:
+                        continue
+                    n_inc = normalize_ecu_hex(s_inc)
+                    if not n_inc:
+                        return err_response("ERR_INVALID_INPUT", f"Invalid ECU hex address in include_ecus_hex: {raw_inc!r}")
+                    clean_idr_incl.append(n_inc)
+                if not clean_idr_incl:
+                    return err_response("ERR_INVALID_INPUT", "include_ecus_hex cannot be empty or whitespace-only; omit include_ecus_hex to target all non-excluded TAL ECUs.")
+            if clean_idr_incl:
+                idr_targets = [e for e in clean_idr_incl if e not in excl_norm_set]
+                if not idr_targets:
+                    return err_response("ERR_INVALID_INPUT", "All requested include_ecus_hex targets were excluded by exclude_ecus_hex.")
+            else:
+                if im in ("backup_live", "restore_live") and not allow_dme_flash:
+                    # Auto-exclude protected DME addrs when not explicitly requested
+                    for dme_a in _protected_dme_addrs(cfg):
+                        if dme_a not in excl_norm_set:
+                            eff_idr_excl.append(dme_a)
+                            excl_norm_set.add(dme_a)
+                idr_targets = [e for e in tal_ecus if normalize_ecu_hex(e) not in excl_norm_set]
+                if im in ("backup_live", "restore_live") and not idr_targets:
+                    return err_response(
+                        "ERR_INVALID_INPUT",
+                        f"TAL '{Path(tal_xml_path).name}' contains 0 eligible non-excluded target ECU(s) for idr_mode='{im}' "
+                        f"(extracted={tal_ecus}, excluded={eff_idr_excl}); refusing to run unguarded live IDR with empty target_ecus_hex.",
+                        extra={"blocked_by_safety": True},
+                    )
+            idr_p: dict[str, Any] = {
+                "mode": im,
+                "tal_file": tal_xml_path,
+                "backup_dir": idr_backup_path,
+                "out_tal_file": str(out_idr_tal),
+                "coding_only": coding_only,
+                "include_xml": include_xml,
+            }
+            if eff_idr_excl:
+                idr_p["exclude_ecus_hex"] = eff_idr_excl
+            if clean_idr_incl:
+                idr_p["include_ecus_hex"] = clean_idr_incl
+            if im in ("backup_live", "restore_live"):
+                # Live PSdZ IDR sessions default to dry_run=True and go through full ExecutionOrchestrator (voltage, RPM, VIN, plan_hash)!
+                eff_idr_dry = True if dry_run is None else bool(dry_run)
+                idr_risk: OperationRisk = "coding" if im == "restore_live" else "service_actuation"
+
+                def _validate_idr_backup_vin(backup_dir_str: str, target_vin: str) -> dict[str, Any] | None:
+                    return _validate_idr_backup_vin_shared(backup_dir_str, target_vin, op_label="idr_mode='restore_live'")
+
+                def _idr_build(ctx: ResolvedExecutionContext) -> dict[str, Any]:
+                    p_live = dict(idr_p)
+                    p_live["gateway_uri"] = normalize_gateway_url(ctx.enet_ip, _default_psdz_port(ctx.interface)) if ctx.enet_ip else ""
+                    p_live["interface"] = ctx.interface
+                    p_live["project"] = ctx.project
+                    p_live["vehicle_info"] = ctx.vehicle_info
+                    p_live["vin"] = ctx.vin
+                    return p_live
+
+                def _idr_dry(ctx: ResolvedExecutionContext, _pf: Any) -> dict[str, Any]:
+                    if im == "restore_live":
+                        vin_err = _validate_idr_backup_vin(idr_backup_path, ctx.vin)
+                        if vin_err is not None:
+                            return vin_err
+                    return {
+                        "ok": True,
+                        "idr_mode": im,
+                        "target_ecus_hex": idr_targets,
+                        "excluded_ecus_hex": eff_idr_excl,
+                        "note": f"Dry-run preview for live PSdZ IDR '{im}'. Pass dry_run=False with confirm_plan_hash to execute.",
+                        "params_preview": _idr_build(ctx),
+                    }
+
+                def _idr_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+                    p_call = _idr_build(ctx)
+                    if "tal_xml" in grant.verified_snapshots:
+                        p_call["tal_file"] = grant.verified_snapshots["tal_xml"]
+                    if im == "restore_live":
+                        # Validate original path (for foreign-VIN path check) AND immutable snapshot directory directly — NEVER synthesize a manifest!
+                        vin_err = _validate_idr_backup_vin(idr_backup_path, ctx.vin)
+                        if vin_err is not None:
+                            return vin_err
+                        snap_idr = grant.verified_snapshots.get("idr_backup")
+                        if snap_idr:
+                            snap_vin_err = _validate_idr_backup_vin(snap_idr, ctx.vin)
+                            if snap_vin_err is not None:
+                                return snap_vin_err
+                            p_call["backup_dir"] = snap_idr
+                    r_idr = esys_java.call("idr_tal", p_call, timeout_s=120.0, mutating=(im == "restore_live"))
+                    if im == "backup_live" and isinstance(r_idr, dict) and r_idr.get("ok") and is_valid_vin(ctx.vin):
+                        try:
+                            bdir_p = Path(idr_backup_path)
+                            bdir_p.mkdir(parents=True, exist_ok=True)
+                            (bdir_p / "idr_manifest.json").write_text(
+                                json.dumps(
+                                    {
+                                        "vin": ctx.vin,
+                                        "created_utc": datetime.now(timezone.utc).isoformat(),
+                                        "source": "bmw-ai-bridge",
+                                        "mode": "backup_live",
+                                    },
+                                    indent=2,
+                                ),
+                                encoding="utf-8",
+                            )
+                        except OSError:
+                            pass
+                    return r_idr
+
+                idr_spec = GuardedPlanSpec(
+                    audit_event=f"esys_idr_{im}",
+                    op=f"idr_{im}",
+                    risk=idr_risk,
+                    bus_owner="esys",
+                    bus_operation=f"esys_idr_{im}",
+                    vin=vin,
+                    interface=interface,
+                    enet_ip=enet_ip,
+                    project=target_selector,
+                    vehicle_info=vehicle_info,
+                    fa_xml_for_target=fa_xml_path,
+                    target_ecus_hex=idr_targets,
+                    allow_dme_flash=allow_dme_flash,
+                    confirm_vehicle_stationary_pn_brake=bool(confirm_vehicle_stationary_pn_brake),
+                    artifact_paths={
+                        "tal_xml": tal_xml_path,
+                        **({"idr_backup": idr_backup_path} if (im == "restore_live" and idr_backup_path) else {}),
+                    },
+                    extra_plan_fields={
+                        "idr_mode": im,
+                        "coding_only": coding_only,
+                        "exclude": eff_idr_excl,
+                        **({"idr_backup_path": str(Path(idr_backup_path).resolve())} if idr_backup_path else {}),
+                    },
+                    blocked_message=f"SafetyGate blocked live IDR operation '{im}'.",
+                )
+                return _bounded(
+                    orch.execute_guarded(
+                        idr_spec,
+                        dry_run=eff_idr_dry,
+                        confirm_plan_hash=confirm_plan_hash,
+                        voltage_v=voltage_v,
+                        rpm=rpm,
+                        dry_run_fn=_idr_dry,
+                        live_fn=_idr_live,
+                    ),
+                    prefix="idr_tal",
+                )
+            return _bounded(esys_java.call("idr_tal", idr_p, timeout_s=120.0), prefix="idr_tal")
+
+        # Live E-Sys batch -talcalculation defaults to dry_run=True; offline PSdZ Java calc defaults to dry_run=False
+        dry_run = bool(use_batch_talcalc) if dry_run is None else bool(dry_run)
+
+        if not fa_xml_path or not svt_ist_xml_path:
+            return err_response("ERR_INVALID_INPUT", "fa_xml_path and svt_ist_xml_path are required unless idr_mode is set.")
+        if use_batch_talcalc:
+            if kis_exclude_ecus_hex:
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    "kis_exclude_ecus_hex is not supported with use_batch_talcalc=True; use offline PSdZ Java mode (use_batch_talcalc=False) or pass exclude_ecus_hex.",
+                )
+            if tal_type.strip().lower() != "normal":
+                return err_response(
+                    "ERR_SAFETY_BLOCKED",
+                    f"use_batch_talcalc=True only supports offline/normal TAL calculation (got tal_type='{tal_type}'). "
+                    "For live vehicle IDR backup/restore, use guarded idr_mode='backup_live' or idr_mode='restore_live' with SafetyGate preflight & confirm_plan_hash.",
+                    extra={"blocked_by_safety": True},
+                )
+            if not svt_soll_xml_path:
+                return err_response("ERR_INVALID_INPUT", "svt_soll_xml_path is required when use_batch_talcalc=True")
+            eff_vin, _, _, eff_ip = _resolve_live_ctx(arbiter, vin=vin, enet_ip=enet_ip, interface=interface)
+            out_tal = cfg.paths.exports_dir / f"TAL_{safe_filename_slug(tal_type)}_{unique_tag()}.xml"
+            filt = (
+                esys_cli.build_tal_filter_xml(exclude_ecus_hex=exclude_ecus_hex, include_ecus_hex=include_ecus_hex, coding_only=coding_only)
+                if (exclude_ecus_hex or include_ecus_hex or coding_only)
+                else None
+            )
+            eff_proj, eff_vinfo = _resolve_esys_target(arbiter, project=target_selector, vehicle_info=vehicle_info, fa_xml_path=fa_xml_path, vin=eff_vin, psdzdata_dir=cfg.paths.psdzdata_dir, backups_dir=cfg.paths.backups_dir, safety=safety)
+            tcfg = esys_cli.write_tal_calculation_config(
+                svt_ist_path=svt_ist_xml_path,
+                svt_soll_path=svt_soll_xml_path,
+                generated_tal_path=out_tal,
+                tal_filter_path=filt,
+                tal_type=tal_type,
+                idr_backup_path=idr_backup_path or None,
+                include_connection=not use_server,
+                project=eff_proj,
+                vehicle_info=eff_vinfo,
+                interface=interface,
+                enet_ip=eff_ip,
+                vin=eff_vin,
+            )
+            if dry_run:
+                res = esys_cli.run_batch(["-talcalculation", str(tcfg)], use_server=use_server, dry_run=True, log_prefix="talcalc")
+            else:
+                res = orch.execute_readonly(
+                    owner="esys",
+                    operation="esys_tal_calculation",
+                    interface=interface,
+                    target_ip=eff_ip,
+                    vin=eff_vin,
+                    use_esys_server=use_server,
+                    fn=lambda: esys_cli.run_batch(["-talcalculation", str(tcfg)], use_server=use_server, dry_run=False, log_prefix="talcalc"),
+                )
+            res["tal_calculation_config"] = str(tcfg)
+            res["generated_tal"] = str(out_tal)
+            if filt:
+                res["tal_filter_xml"] = str(filt)
+            return _json(res)
+
+        eff_svt_ist_for_kis = svt_ist_xml_path
+        kis_tmp_svt: Path | None = None
+        kis_excluded_info: list[dict[str, Any]] = []
+        eff_exclude_ecus = list(exclude_ecus_hex or [])
+        if kis_exclude_ecus_hex:
+            kis_clean: list[str] = []
+            for raw_k in kis_exclude_ecus_hex:
+                sk = str(raw_k or "").strip()
+                if not sk:
+                    continue
+                nk = normalize_ecu_hex(sk)
+                if not nk:
+                    return err_response(
+                        "ERR_INVALID_INPUT",
+                        f"Invalid ECU hex address in kis_exclude_ecus_hex: {raw_k!r} (expected 0x00..0xFF).",
+                    )
+                hx = f"0x{nk.upper()}"
+                if hx not in kis_clean:
+                    kis_clean.append(hx)
+            if kis_clean:
+                kis_tmp_svt = cfg.paths.exports_dir / f"_kis_excl_svt_{unique_tag()}.xml"
+                try:
+                    kis_ed = edit_svt_xml(svt_ist_xml_path, kis_tmp_svt, remove_ecus_hex=kis_clean)
+                    eff_svt_ist_for_kis = str(kis_tmp_svt)
+                    kis_excluded_info = kis_ed.get("ecus_removed") or []
+                    for kc in kis_clean:
+                        if kc not in eff_exclude_ecus:
+                            eff_exclude_ecus.append(kc)
+                except Exception as exc:
+                    if kis_tmp_svt.exists():
+                        kis_tmp_svt.unlink(missing_ok=True)
+                    return err_response("ERR_INVALID_XML", f"KIS Exclusion SVT preprocessing failed: {exc}")
+
+        params: dict[str, Any] = {
+            "fa_file": fa_xml_path,
+            "svt_ist_file": eff_svt_ist_for_kis,
+            "include_xml": True,
+            "coding_only": coding_only,
+        }
+        if istep_shipment:
+            params["istep_shipment"] = istep_shipment
+        if istep_target:
+            params["istep_target"] = istep_target
+        if target_selector:
+            params["project"] = target_selector
+        if vehicle_info:
+            params["vehicle_info"] = vehicle_info
+        if vin:
+            params["vin"] = vin
+        if eff_exclude_ecus:
+            params["exclude_ecus_hex"] = eff_exclude_ecus
+        if include_ecus_hex:
+            params["include_ecus_hex"] = include_ecus_hex
+
+        try:
+            res = esys_java.call("calculate_svt_tal", params, timeout_s=180.0)
+        finally:
+            if kis_tmp_svt is not None and kis_tmp_svt.exists():
+                kis_tmp_svt.unlink(missing_ok=True)
+        tag = unique_tag()
+        saved: dict[str, str] = {}
+        for xml_key, fname in (("svt_soll_xml", f"SVT_soll_{tag}.xml"), ("tal_xml", f"TAL_{tag}.xml")):
+            if res.get(xml_key):
+                out_p = cfg.paths.exports_dir / fname
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(str(res[xml_key]), encoding="utf-8")
+                saved[xml_key + "_path"] = str(out_p)
+                if not include_xml:
+                    res.pop(xml_key, None)
+        if not include_xml:
+            res.pop("svt_ist_xml", None)
+        if saved:
+            res["saved_files"] = saved
+            if saved.get("svt_soll_xml_path"):
+                try:
+                    res["svt_soll_description"] = describe_svt_xml(saved["svt_soll_xml_path"], include_swes=False)
+                except Exception:
+                    pass
+        if kis_excluded_info:
+            res["kis_excluded_ecus"] = kis_excluded_info
+        if res.get("has_dme_0x12") or res.get("has_dme2_0x13"):
+            res["dme_warning"] = "ALERT: Engine ECU 0x12 (DME/DDE) and/or 0x13 (V8/V12 DME2) is present in this TAL! Protected ECUs are automatically excluded by esys_tal_execute unless allow_dme_flash=True."
+        return _bounded(res, prefix="svt_tal_calc")

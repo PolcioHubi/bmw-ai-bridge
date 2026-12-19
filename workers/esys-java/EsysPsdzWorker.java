@@ -17,8 +17,11 @@ import java.util.Map;
  * and clean PSdZ shutdown. Domain logic is modularized across:
  *   - PsdzPathXmlUtils
  *   - PsdzSessionManager
- *   - PsdzCafdNcdService
- *   - PsdzFaSvtTalService
+ *   - PsdzCafdInspector
+ *   - PsdzNcdPatcher
+ *   - PsdzNcdDiffService
+ *   - PsdzFaService
+ *   - PsdzSvtTalKisService
  *   - PsdzLiveVehicleService
  *   - PsdzSecurityService
  */
@@ -372,26 +375,26 @@ public final class EsysPsdzWorker {
                 break;
             case "decrypt_caf":
             case "inspect_caf":
-                res = PsdzCafdNcdService.handleCaf(
+                res = PsdzCafdInspector.handleCaf(
                     PsdzPathXmlUtils.reqString(req, "target"),
                     PsdzPathXmlUtils.optBool(req, "include_xml", "decrypt_caf".equals(cmd)),
                     PsdzPathXmlUtils.optString(req, "did_filter")
                 );
                 break;
             case "decode_blocks":
-                res = PsdzCafdNcdService.handleDecodeBlocks(req);
+                res = PsdzCafdInspector.handleDecodeBlocks(req);
                 break;
             case "generate_ncd":
-                res = PsdzCafdNcdService.handleGenerateNcd(req);
+                res = PsdzNcdPatcher.handleGenerateNcd(req);
                 break;
             case "fwl_to_ncd":
-                res = PsdzCafdNcdService.handleFwlToNcd(req);
+                res = PsdzNcdPatcher.handleFwlToNcd(req);
                 break;
             case "ncd_to_fdl":
-                res = PsdzCafdNcdService.handleNcdToFdl(req);
+                res = PsdzNcdPatcher.handleNcdToFdl(req);
                 break;
             case "detect_caf_for_swe":
-                res = PsdzCafdNcdService.handleDetectCafForSwe(
+                res = PsdzCafdInspector.handleDetectCafForSwe(
                     PsdzPathXmlUtils.reqString(req, "swe"),
                     PsdzPathXmlUtils.optString(req, "ecu_addr"),
                     PsdzPathXmlUtils.optString(req, "istep"),
@@ -399,25 +402,25 @@ public final class EsysPsdzWorker {
                 );
                 break;
             case "verify_ncd":
-                res = PsdzCafdNcdService.handleVerifyNcd(req);
+                res = PsdzCafdInspector.handleVerifyNcd(req);
                 break;
             case "calculate_svt_tal":
-                res = PsdzFaSvtTalService.handleCalculateSvtTal(req);
+                res = PsdzSvtTalKisService.handleCalculateSvtTal(req);
                 break;
             case "sign_ncd":
-                res = PsdzCafdNcdService.handleSignNcd(req);
+                res = PsdzNcdPatcher.handleSignNcd(req);
                 break;
             case "patch_ncd":
-                res = PsdzCafdNcdService.handlePatchNcd(req);
+                res = PsdzNcdPatcher.handlePatchNcd(req);
                 break;
             case "patch_fdl":
-                res = PsdzCafdNcdService.handlePatchFdl(req);
+                res = PsdzNcdPatcher.handlePatchFdl(req);
                 break;
             case "diff_ncd":
-                res = PsdzCafdNcdService.handleDiffNcd(req);
+                res = PsdzNcdDiffService.handleDiffNcd(req);
                 break;
             case "odx_inspect":
-                res = PsdzFaSvtTalService.handleOdxInspect(req);
+                res = PsdzSvtTalKisService.handleOdxInspect(req);
                 break;
             case "idr_tal":
                 res = PsdzLiveVehicleService.handleIdrTal(req);
@@ -429,25 +432,25 @@ public final class EsysPsdzWorker {
                 res = PsdzSecurityService.handleLiveProgrammingTokenRequest(req);
                 break;
             case "parse_fa_stream":
-                res = PsdzFaSvtTalService.handleParseFaStream(
+                res = PsdzFaService.handleParseFaStream(
                     PsdzPathXmlUtils.reqString(req, "raw_hex"),
                     PsdzPathXmlUtils.optString(req, "vin")
                 );
                 break;
             case "decode_fa_fp":
-                res = PsdzFaSvtTalService.handleDecodeFaFp(req);
+                res = PsdzFaService.handleDecodeFaFp(req);
                 break;
             case "diff_fa_coding":
-                res = PsdzFaSvtTalService.handleDiffFaCoding(req);
+                res = PsdzFaService.handleDiffFaCoding(req);
                 break;
             case "inspect_tal":
-                res = PsdzFaSvtTalService.handleInspectTal(req);
+                res = PsdzSvtTalKisService.handleInspectTal(req);
                 break;
             case "diff_svt":
-                res = PsdzFaSvtTalService.handleDiffSvt(req);
+                res = PsdzSvtTalKisService.handleDiffSvt(req);
                 break;
             case "kis_lookup":
-                res = PsdzFaSvtTalService.handleKisLookup(req);
+                res = PsdzSvtTalKisService.handleKisLookup(req);
                 break;
             case "live_discover_vehicles":
                 res = PsdzSessionManager.handleLiveDiscoverVehicles();
@@ -475,14 +478,14 @@ public final class EsysPsdzWorker {
     }
 
     private static BigInteger parseMaskHexStrict(String maskStr) {
-        return PsdzCafdNcdService.parseMaskHexStrict(maskStr);
+        return PsdzNcdDiffService.parseMaskHexStrict(maskStr);
     }
 
     private static boolean isPlaceholderZeroCps(int[] cps) {
-        return PsdzCafdNcdService.isPlaceholderZeroCps(cps);
+        return PsdzNcdPatcher.isPlaceholderZeroCps(cps);
     }
 
     private static boolean cpsMatchesVin(int[] cps, String rawVin, boolean isAdvanced) {
-        return PsdzCafdNcdService.cpsMatchesVin(cps, rawVin, isAdvanced);
+        return PsdzNcdPatcher.cpsMatchesVin(cps, rawVin, isAdvanced);
     }
 }
