@@ -10265,7 +10265,11 @@ def create_server(
             idx_e = 0
             while idx_e < len(extras):
                 flag_low = str(extras[idx_e] or "").strip().lower()
-                if flag_low == "-diagaddress" and idx_e + 1 < len(extras):
+                if flag_low == "-diagaddress":
+                    if idx_e + 1 >= len(extras):
+                        has_unparseable_diag_tok = True
+                        idx_e += 1
+                        continue
                     raw_da_val = str(extras[idx_e + 1] or "").strip()
                     sub_toks = [t for t in re.split(r"[,;=:\s]+", raw_da_val) if t]
                     if not sub_toks:
@@ -10868,7 +10872,11 @@ def create_server(
             life_has_unparseable_diag = False
             idx_l = 0
             while idx_l < len(extras):
-                if str(extras[idx_l] or "").strip().lower() == "-diagaddress" and idx_l + 1 < len(extras):
+                if str(extras[idx_l] or "").strip().lower() == "-diagaddress":
+                    if idx_l + 1 >= len(extras):
+                        life_has_unparseable_diag = True
+                        idx_l += 1
+                        continue
                     raw_da_l = str(extras[idx_l + 1] or "").strip()
                     sub_toks_l = [t for t in re.split(r"[,;=:\s]+", raw_da_l) if t]
                     if not sub_toks_l:

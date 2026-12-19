@@ -1427,6 +1427,7 @@ def _extract_torques_from_xml(
                 "replace_bolt": replace_bolt,
                 "notes": op_step[:240],
                 "validity": validities[:200],
+                "_full_validity": validities,
                 "_score": score,
             }
             entries.append(entry)
