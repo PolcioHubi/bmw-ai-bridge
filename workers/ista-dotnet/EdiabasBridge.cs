@@ -972,6 +972,7 @@ namespace BmwIstaBridge
                                 unreadFieldsCount++;
                                 continue;
                             }
+                            nameBuf[nameBuf.Length - 1] = 0;
                             string rName = DecodeCp1252Z(nameBuf);
                             if (string.IsNullOrEmpty(rName))
                             {
@@ -1345,7 +1346,7 @@ namespace BmwIstaBridge
                     {
                         try
                         {
-                            byte[] hdr = new byte[Math.Min(128, (int)fi.Length)];
+                            byte[] hdr = new byte[(int)Math.Min(128L, fi.Length)];
                             using (var fs = new FileStream(prgPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                             {
                                 fs.Read(hdr, 0, hdr.Length);

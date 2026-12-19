@@ -692,14 +692,16 @@ namespace BmwIstaBridge
                 ? Path.Combine(resolvedResultDir, "simulation_config.json")
                 : outConfigPath.Trim();
 
-            if (resolvedConfigPath.IndexOfAny(new[] { '"', '\r', '\n', '\0' }) >= 0 ||
+            if ((outConfigPath ?? "").IndexOfAny(new[] { '"', '\r', '\n', '\0' }) >= 0 ||
+                (resultDir ?? "").IndexOfAny(new[] { '"', '\r', '\n', '\0' }) >= 0 ||
+                resolvedConfigPath.IndexOfAny(new[] { '"', '\r', '\n', '\0' }) >= 0 ||
                 resolvedResultDir.IndexOfAny(new[] { '"', '\r', '\n', '\0' }) >= 0)
             {
                 return new Dictionary<string, object> { ["ok"] = false, ["error"] = "Invalid control characters or quotes in output paths." };
             }
             if (HasUnsafePathSyntax(resolvedConfigPath) || HasUnsafePathSyntax(resolvedResultDir))
             {
-                return new Dictionary<string, object> { ["ok"] = false, ["error"] = "Unsafe path syntax (UNC, device path, drive-relative, '..', or NTFS ADS ':') is not allowed in output paths." };
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = "Unsafe path syntax (UNC, device path, reserved Windows device name, drive-relative, '..', or NTFS ADS ':') is not allowed in output paths." };
             }
             if (!resolvedConfigPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
             {
@@ -1115,12 +1117,30 @@ namespace BmwIstaBridge
             return p.Length >= 3 && char.IsLetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/');
         }
 
+        private static bool IsReservedWindowsDeviceStem(string seg)
+        {
+            if (string.IsNullOrEmpty(seg)) return false;
+            string cleanSeg = seg.TrimEnd(' ', '.').ToUpperInvariant();
+            if (cleanSeg.Length == 0) return false;
+            int dot = cleanSeg.IndexOf('.');
+            string stem = dot >= 0 ? cleanSeg.Substring(0, dot) : cleanSeg;
+            if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL")
+                return true;
+            if (stem.Length == 4 &&
+                (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal)) &&
+                stem[3] >= '1' && stem[3] <= '9')
+                return true;
+            return false;
+        }
+
         internal static bool HasUnsafePathSyntax(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return true;
-            string p = path.Trim();
-            if (p.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+            // Reject control characters and invalid path chars BEFORE Trim() so leading/trailing \r, \n, \t, \0 are never silently stripped
+            if (path.IndexOfAny(Path.GetInvalidPathChars()) >= 0 ||
+                path.IndexOfAny(new[] { '"', '\r', '\n', '\0' }) >= 0)
                 return true;
+            string p = path.Trim();
             // Normalize slashes FIRST so mixed-slash UNC/device paths like `/\host\share` or `/\.\NUL` cannot bypass checks!
             string norm = p.Replace('/', '\\');
             // Reject UNC (\\server\share) and Win32 device prefixes (\\?\, \\.\) to prevent NTLMv2 SMB leaks
@@ -1135,10 +1155,11 @@ namespace BmwIstaBridge
             // Reject NTFS ADS colons anywhere after the optional drive-letter prefix (index 1, e.g. C:\...)
             int searchStart = (norm.Length >= 2 && char.IsLetter(norm[0]) && norm[1] == ':') ? 2 : 0;
             if (norm.IndexOf(':', searchStart) >= 0) return true;
-            // Reject explicit '..' traversal segments
-            foreach (var seg in norm.Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+            // Reject explicit '..' traversal segments AND Windows reserved device names (CON/PRN/AUX/NUL/COM1-9/LPT1-9)
+            string tail = searchStart > 0 ? norm.Substring(searchStart) : norm;
+            foreach (var seg in tail.Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
             {
-                if (seg == "..") return true;
+                if (seg == ".." || IsReservedWindowsDeviceStem(seg)) return true;
             }
             return false;
         }
@@ -1331,26 +1352,71 @@ namespace BmwIstaBridge
             return false;
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+        private static string ExpandLongPathPreserveReparse(string rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath)) return "";
+            string norm = Path.GetFullPath(rawPath.Trim()).TrimEnd('\\', '/');
+            if (norm.Length == 2 && norm[1] == ':') return norm;
+            var tailSegments = new Stack<string>();
+            string cur = norm;
+            while (!string.IsNullOrEmpty(cur))
+            {
+                bool exists = false;
+                try { exists = File.Exists(cur) || Directory.Exists(cur); } catch { break; }
+                if (exists)
+                {
+                    try
+                    {
+                        var sb = new StringBuilder(Math.Max(260, cur.Length + 64));
+                        uint req = GetLongPathNameW(cur, sb, (uint)sb.Capacity);
+                        if (req > sb.Capacity)
+                        {
+                            sb = new StringBuilder((int)req + 1);
+                            req = GetLongPathNameW(cur, sb, (uint)sb.Capacity);
+                        }
+                        if (req > 0 && req < sb.Capacity)
+                            cur = sb.ToString().TrimEnd('\\', '/');
+                    }
+                    catch { }
+                    break;
+                }
+                string parent = Path.GetDirectoryName(cur);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase))
+                    break;
+                tailSegments.Push(Path.GetFileName(cur));
+                cur = parent.TrimEnd('\\', '/');
+            }
+            while (tailSegments.Count > 0)
+            {
+                string baseCur = (cur.Length == 2 && cur[1] == ':') ? (cur + "\\") : cur;
+                cur = Path.Combine(baseCur, tailSegments.Pop());
+            }
+            return cur.TrimEnd('\\', '/');
+        }
+
         private List<string> GetAllowedWriteRoots()
         {
             var roots = new List<string>
             {
-                Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/'),
-                Path.GetFullPath(Path.Combine(GetIspiDataDir(), "BMW", "ISPI", "data", "protocols", "ISTA")).TrimEnd('\\', '/'),
-                Path.GetFullPath(Path.Combine(_releaseDir, "TestAutomationResult")).TrimEnd('\\', '/')
+                ExpandLongPathPreserveReparse(Path.GetTempPath()),
+                ExpandLongPathPreserveReparse(Path.Combine(GetIspiDataDir(), "BMW", "ISPI", "data", "protocols", "ISTA")),
+                ExpandLongPathPreserveReparse(Path.Combine(_releaseDir, "TestAutomationResult"))
             };
             if (!string.IsNullOrWhiteSpace(_istaHome))
             {
-                roots.Add(Path.GetFullPath(Path.Combine(_istaHome, "Temp")).TrimEnd('\\', '/'));
-                roots.Add(Path.GetFullPath(Path.Combine(_istaHome, "Logs")).TrimEnd('\\', '/'));
+                roots.Add(ExpandLongPathPreserveReparse(Path.Combine(_istaHome, "Temp")));
+                roots.Add(ExpandLongPathPreserveReparse(Path.Combine(_istaHome, "Logs")));
             }
             if (!string.IsNullOrWhiteSpace(_exportsDir))
             {
-                string trimmedExports = _exportsDir.TrimEnd('\\', '/');
+                string trimmedExports = ExpandLongPathPreserveReparse(_exportsDir);
                 roots.Add(trimmedExports);
                 string dataParent = Path.GetDirectoryName(trimmedExports);
                 if (!string.IsNullOrWhiteSpace(dataParent))
-                    roots.Add(Path.GetFullPath(Path.Combine(dataParent, "ista_results")).TrimEnd('\\', '/'));
+                    roots.Add(ExpandLongPathPreserveReparse(Path.Combine(dataParent, "ista_results")));
             }
             return roots;
         }
@@ -1360,7 +1426,7 @@ namespace BmwIstaBridge
             if (string.IsNullOrWhiteSpace(rawPath)) return false;
             try
             {
-                string full = Path.GetFullPath(rawPath.Trim()).TrimEnd('\\', '/');
+                string full = ExpandLongPathPreserveReparse(rawPath);
                 foreach (var root in GetAllowedWriteRoots())
                 {
                     if (string.IsNullOrWhiteSpace(root)) continue;
@@ -1384,7 +1450,7 @@ namespace BmwIstaBridge
             {
                 if (!IsDriveRootedPath(rawPath) || HasUnsafePathSyntax(rawPath))
                     return false;
-                string full = Path.GetFullPath(rawPath.Trim()).TrimEnd('\\', '/');
+                string full = ExpandLongPathPreserveReparse(rawPath);
                 foreach (var root in GetAllowedWriteRoots())
                 {
                     if (string.IsNullOrWhiteSpace(root)) continue;
@@ -1838,11 +1904,16 @@ namespace BmwIstaBridge
             try
             {
                 string clean = jsonText.Length > 0 && jsonText[0] == '\uFEFF' ? jsonText.Substring(1) : jsonText;
+                if (!WorkerSafetyGuard.ValidateStrictNoDupJson(clean, out string strictErr))
+                {
+                    error = "strict JSON validation failed: " + strictErr;
+                    return false;
+                }
                 var ser = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
                 object parsed = ser.DeserializeObject(clean);
                 if (!CollectConfigOutputDirs(parsed, outDirs, 0))
                 {
-                    error = "JSON nesting depth exceeds limit (16)";
+                    error = "invalid output directory declaration or JSON nesting depth exceeds limit (16)";
                     return false;
                 }
                 return true;
@@ -1860,31 +1931,62 @@ namespace BmwIstaBridge
             if (node == null || node is string) return true;
             if (node is IDictionary dict)
             {
-                string keyField = null;
-                string valField = null;
+                var keyFields = new List<string>();
+                var valFields = new List<string>();
+                bool hasNonStringValField = false;
                 foreach (DictionaryEntry kv in dict)
                 {
                     string k = (kv.Key?.ToString() ?? "").Trim();
                     string kl = k.ToLowerInvariant();
-                    if (kl == "key" && kv.Value is string ks) keyField = ks.Trim().ToLowerInvariant();
-                    if (kl == "value" && kv.Value is string vs) valField = vs.Trim();
-                    if ((kl == "testautomationresult" ||
-                         kl == "destinationdirectory" || kl == "defaultdirectoryforsavingfiles" ||
-                         kl.EndsWith(".destinationdirectory", StringComparison.Ordinal) ||
-                         kl.EndsWith(".defaultdirectoryforsavingfiles", StringComparison.Ordinal)) &&
-                        kv.Value is string dirVal && !string.IsNullOrWhiteSpace(dirVal))
+                    if (kl == "key" && kv.Value is string ks)
+                        keyFields.Add(ks.Trim().ToLowerInvariant());
+                    if (kl == "value")
                     {
-                        outDirs.Add(dirVal.Trim());
+                        if (kv.Value is string vs)
+                            valFields.Add(vs);
+                        else if (kv.Value != null)
+                            hasNonStringValField = true;
+                    }
+                    bool isDirKey = kl == "testautomationresult" ||
+                         kl == "destinationdirectory" || kl == "defaultdirectoryforsavingfiles" ||
+                         kl == "vehiclesavepath" ||
+                         kl.EndsWith(".destinationdirectory", StringComparison.Ordinal) ||
+                         kl.EndsWith(".defaultdirectoryforsavingfiles", StringComparison.Ordinal) ||
+                         kl.EndsWith(".vehiclesavepath", StringComparison.Ordinal);
+                    if (isDirKey)
+                    {
+                        if (kv.Value is string dirVal)
+                        {
+                            if (!string.IsNullOrWhiteSpace(dirVal))
+                                outDirs.Add(dirVal);
+                        }
+                        else if (kv.Value != null)
+                        {
+                            return false; // fail-closed on non-string output directory value
+                        }
                     }
                     else if (kv.Value != null && !(kv.Value is string))
                     {
                         if (!CollectConfigOutputDirs(kv.Value, outDirs, depth + 1)) return false;
                     }
                 }
-                if (!string.IsNullOrEmpty(keyField) && !string.IsNullOrEmpty(valField) &&
-                    (keyField.Contains("defaultdirectoryforsavingfiles") || keyField.Contains("destinationdirectory")))
+                bool anyDirKeyField = false;
+                foreach (var kf in keyFields)
                 {
-                    outDirs.Add(valField);
+                    if (kf.Contains("defaultdirectoryforsavingfiles") || kf.Contains("destinationdirectory") || kf.Contains("vehiclesavepath"))
+                    {
+                        anyDirKeyField = true;
+                        break;
+                    }
+                }
+                if (anyDirKeyField)
+                {
+                    if (hasNonStringValField) return false;
+                    foreach (var vf in valFields)
+                    {
+                        if (!string.IsNullOrWhiteSpace(vf))
+                            outDirs.Add(vf);
+                    }
                 }
             }
             else if (node is IEnumerable seq)
@@ -2035,7 +2137,7 @@ namespace BmwIstaBridge
         {
             string targetDir = (resultDir ?? "").Trim();
             bool explicitDir = !string.IsNullOrWhiteSpace(targetDir);
-            if (explicitDir && HasUnsafePathSyntax(targetDir))
+            if (explicitDir && HasUnsafePathSyntax(resultDir))
             {
                 return new Dictionary<string, object>
                 {

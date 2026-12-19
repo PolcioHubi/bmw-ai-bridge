@@ -535,7 +535,9 @@ namespace BmwIstaBridge
             foreach (DictionaryEntry kv in dict)
             {
                 string rk = kv.Key?.ToString() ?? "";
-                string kl = rk.Trim().ToLowerInvariant();
+                string rkTrim = rk.Trim();
+                if (!string.Equals(rk, rkTrim, StringComparison.Ordinal)) return false;
+                string kl = rkTrim.ToLowerInvariant();
                 if (kl == "parameters" || kl == "actionparameters")
                 {
                     if (kv.Value == null) continue;
@@ -558,16 +560,23 @@ namespace BmwIstaBridge
                 string singleKey = null;
                 object singleVal = null;
                 bool hasKeyField = false;
+                bool hasValField = false;
                 foreach (DictionaryEntry kv in pDict)
                 {
-                    string pk = (kv.Key?.ToString() ?? "").Trim().ToLowerInvariant();
+                    string rawPk = kv.Key?.ToString() ?? "";
+                    string trimPk = rawPk.Trim();
+                    if (!string.Equals(rawPk, trimPk, StringComparison.Ordinal)) return false;
+                    string pk = trimPk.ToLowerInvariant();
                     if (pk == "key")
                     {
+                        if (hasKeyField) return false;
                         hasKeyField = true;
                         singleKey = kv.Value?.ToString() ?? "";
                     }
                     else if (pk == "value")
                     {
+                        if (hasValField) return false;
+                        hasValField = true;
                         singleVal = kv.Value;
                     }
                 }
@@ -602,7 +611,11 @@ namespace BmwIstaBridge
                         if (kv.Value is IDictionary cfgDict)
                         {
                             foreach (DictionaryEntry ckv in cfgDict)
-                                keyValuePairs.Add(new KeyValuePair<string, object>(ckv.Key?.ToString() ?? "", ckv.Value));
+                            {
+                                string rawCk = ckv.Key?.ToString() ?? "";
+                                if (!string.Equals(rawCk, rawCk.Trim(), StringComparison.Ordinal)) return false;
+                                keyValuePairs.Add(new KeyValuePair<string, object>(rawCk, ckv.Value));
+                            }
                         }
                         else if (!(kv.Value is string) && kv.Value is IEnumerable seq)
                         {
@@ -612,17 +625,23 @@ namespace BmwIstaBridge
                                 string entryKey = null;
                                 object entryVal = null;
                                 bool foundEntryKey = false;
+                                bool foundEntryVal = false;
                                 foreach (DictionaryEntry ekv in entry)
                                 {
-                                    string ek = (ekv.Key?.ToString() ?? "").Trim();
+                                    string rawEk = ekv.Key?.ToString() ?? "";
+                                    string ek = rawEk.Trim();
+                                    if (!string.Equals(rawEk, ek, StringComparison.Ordinal)) return false;
                                     if (string.Equals(ek, "key", StringComparison.OrdinalIgnoreCase))
                                     {
+                                        if (foundEntryKey) return false;
                                         entryKey = ekv.Value?.ToString() ?? "";
                                         foundEntryKey = true;
                                     }
                                     else if (string.Equals(ek, "value", StringComparison.OrdinalIgnoreCase))
                                     {
+                                        if (foundEntryVal) return false;
                                         entryVal = ekv.Value;
+                                        foundEntryVal = true;
                                     }
                                     else
                                     {
@@ -676,8 +695,9 @@ namespace BmwIstaBridge
                     kl.EndsWith(".defaultdirectoryforsavingfiles", StringComparison.Ordinal))
                 {
                     if (!(pair.Value is string dirStr) || string.IsNullOrWhiteSpace(dirStr)) return false;
+                    if (IstaOperationBridge.HasUnsafePathSyntax(dirStr)) return false;
                     string cleanDir = dirStr.Trim();
-                    if (!IstaOperationBridge.IsDriveRootedPath(cleanDir) || IstaOperationBridge.HasUnsafePathSyntax(cleanDir)) return false;
+                    if (!IstaOperationBridge.IsDriveRootedPath(cleanDir)) return false;
                     if (isAllowedWriteRoot != null && !isAllowedWriteRoot(cleanDir)) return false;
                 }
                 else if (kl == "testergui.xvm_vci_enetip" || kl.EndsWith("enetip", StringComparison.Ordinal) ||
@@ -698,10 +718,11 @@ namespace BmwIstaBridge
             if (node is IDictionary dict)
             {
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var seenTrimmed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (DictionaryEntry kv in dict)
                 {
                     string k = kv.Key?.ToString() ?? "";
-                    if (!seen.Add(k)) return true;
+                    if (!seen.Add(k) || !seenTrimmed.Add(k.Trim())) return true;
                     if (HasCaseCollidingDuplicateKeys(kv.Value, depth + 1)) return true;
                 }
                 return false;
@@ -758,7 +779,7 @@ namespace BmwIstaBridge
         /// after \uXXXX unescaping), comments, single-quoted strings, unquoted keys, trailing commas, and nesting &gt; 16.
         /// Eliminates JavaScriptSerializer vs Newtonsoft.Json ObservableCollection append-on-duplicate-key mismatch!
         /// </summary>
-        private static bool ValidateStrictNoDupJson(string json, out string error)
+        internal static bool ValidateStrictNoDupJson(string json, out string error)
         {
             error = "";
             if (string.IsNullOrEmpty(json)) { error = "empty JSON"; return false; }
@@ -842,13 +863,14 @@ namespace BmwIstaBridge
                     SkipWs();
                     if (pos < len && json[pos] == '}') { pos++; return true; }
                     var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var seenTrimmedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     while (true)
                     {
                         SkipWs();
                         if (!ReadString(out string key, out err)) return false;
-                        if (!seenKeys.Add(key))
+                        if (!seenKeys.Add(key) || !seenTrimmedKeys.Add(key.Trim()))
                         {
-                            err = $"duplicate or case-colliding JSON key '{key}'";
+                            err = $"duplicate, case-colliding, or whitespace-colliding JSON key '{key}'";
                             return false;
                         }
                         SkipWs();

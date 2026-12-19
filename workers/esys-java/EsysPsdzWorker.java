@@ -872,6 +872,9 @@ public final class EsysPsdzWorker {
                 }
                 PROTO_OUT.println(GSON.toJson(fallbackErr));
             }
+            if (PROTO_OUT.checkError()) {
+                break;
+            }
         }
     }
 
@@ -1239,13 +1242,14 @@ public final class EsysPsdzWorker {
     }
 
     private static Document loadCafDoc(String target) throws Exception {
+        String safeTarget = target;
         if (target != null && (target.contains("/") || target.contains("\\") || target.contains(":"))) {
-            validateSafePath(target, false);
+            safeTarget = validateSafePath(target, false);
         }
-        File f = new File(target);
+        File f = new File(safeTarget);
         return (f.exists() && f.isFile())
             ? logic.decryptVerifyCAF(f)
-            : logic.decryptVerifyCAF(resolveSgbmId(target));
+            : logic.decryptVerifyCAF(resolveSgbmId(safeTarget));
     }
 
     // -------------------------------------------------------------------------
@@ -2134,8 +2138,8 @@ public final class EsysPsdzWorker {
         if (explicitMulti) {
             BigInteger rawBig = new BigInteger(1, slice);
             BigInteger maskBig = parseMaskBigInt(maskBin, mask, span);
-            if (maskBig.signum() == 0 || maskBig.bitLength() > span * 8) {
-                return bytesToHex(slice);
+            if (maskBig.signum() <= 0 || maskBig.bitLength() > span * 8) {
+                return null;
             }
             int shift = maskBig.getLowestSetBit();
             BigInteger valBig = rawBig.and(maskBig).shiftRight(shift);
@@ -5889,6 +5893,11 @@ public final class EsysPsdzWorker {
             rawUri = optString(req, "enet_ip");
         }
         String requestedVin = optString(req, "vin");
+        if (enableAuth29 && !isUsableRealVin(requestedVin)) {
+            throw new IllegalArgumentException(
+                "perform_auth_service29=true / unlock_gateway=true requires an explicit valid 17-character vin before opening a live PSdZ connection."
+            );
+        }
         if (rawUri == null || rawUri.isBlank()) {
             String discoveryError = null;
             try {
@@ -6235,11 +6244,13 @@ public final class EsysPsdzWorker {
                 }
             }
 
+            boolean hasVcmSvt = out.get("vcm_svt_ecus") instanceof List && !((List<?>) out.get("vcm_svt_ecus")).isEmpty();
+            boolean hasEcuSvt = out.get("ecu_svt_ecus") instanceof List && !((List<?>) out.get("ecu_svt_ecus")).isEmpty();
             boolean anySuccess = isUsableRealVin(vin)
                 || out.containsKey("istep_triple")
                 || out.containsKey("fa")
-                || out.containsKey("vcm_svt_ecus")
-                || out.containsKey("ecu_svt_ecus");
+                || hasVcmSvt
+                || hasEcuSvt;
             out.put("ok", anySuccess);
             if (!anySuccess) {
                 out.put("error", "All VCM/ECU read requests failed or returned empty data");
@@ -6260,7 +6271,7 @@ public final class EsysPsdzWorker {
         String svtFile = optString(req, "svt_file");
         Set<String> ecuFilter = normalizeHexFilterSet(optStringList(req, "ecu_addrs"));
 
-        validateSafePath(outDirPath, true);
+        outDirPath = validateSafePath(outDirPath, true);
         File outDir = new File(outDirPath);
         if (outDir.exists()) {
             if (!outDir.isDirectory()) {
@@ -6697,7 +6708,7 @@ public final class EsysPsdzWorker {
                 || hasSecocData
                 || hasBatHafData
                 || out.containsKey("swt_status");
-            boolean svtOk = svtObj != null;
+            boolean svtOk = svtObj != null && !ecuIds.isEmpty();
             boolean healthOk = svtOk && anyData;
             out.put("svt_ok", svtOk);
             out.put("partial_errors", !errors.isEmpty());
@@ -6746,7 +6757,7 @@ public final class EsysPsdzWorker {
         }
 
         // Optional official PSdZ Service 29 / Gateway unlock check (uses only installed legal certificates)
-        boolean performAuth29 = optBool(req, "perform_auth_service29", true);
+        boolean performAuth29 = optBool(req, "perform_auth_service29", optBool(req, "perform_auth29", true));
         boolean doUnlockGw = optBool(req, "unlock_gateway", false);
         // Verify explicit 17-char VIN is provided BEFORE opening any live vehicle connection for Auth29 / gateway unlock!
         String reqVin = optString(req, "vin");
@@ -7411,7 +7422,7 @@ public final class EsysPsdzWorker {
     }
 
     private static String validateFdlValueAgainstStorage(Element fnEl, Element interpEl, String resolvedHex, boolean isWordLayout, boolean isCoding23) {
-        String cleanHex = resolvedHex.trim().replace("0x", "").replace("0X", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
+        String cleanHex = resolvedHex.trim().replaceFirst("(?i)^0x", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
         if (cleanHex.isEmpty() || !cleanHex.matches("^[0-9A-F]+$")) {
             throw new IllegalArgumentException("Invalid hex value for FDL patch: " + resolvedHex);
         }
@@ -7785,10 +7796,24 @@ public final class EsysPsdzWorker {
             Integer wantStart = optInt(po, "start");
             Integer wantEnd = optInt(po, "end");
             JsonElement fdlMaskEl = po.get("mask");
+            if (fdlMaskEl != null && fdlMaskEl.isJsonPrimitive() && fdlMaskEl.getAsJsonPrimitive().isString()
+                && fdlMaskEl.getAsString().trim().isEmpty()) {
+                fdlMaskEl = null;
+            }
             boolean fdlMaskFromHexField = false;
-            if (fdlMaskEl == null || fdlMaskEl.isJsonNull()) fdlMaskEl = po.get("mask_bin");
+            if (fdlMaskEl == null || fdlMaskEl.isJsonNull()) {
+                fdlMaskEl = po.get("mask_bin");
+                if (fdlMaskEl != null && fdlMaskEl.isJsonPrimitive() && fdlMaskEl.getAsJsonPrimitive().isString()
+                    && fdlMaskEl.getAsString().trim().isEmpty()) {
+                    fdlMaskEl = null;
+                }
+            }
             if (fdlMaskEl == null || fdlMaskEl.isJsonNull()) {
                 fdlMaskEl = po.get("mask_hex");
+                if (fdlMaskEl != null && fdlMaskEl.isJsonPrimitive() && fdlMaskEl.getAsJsonPrimitive().isString()
+                    && fdlMaskEl.getAsString().trim().isEmpty()) {
+                    fdlMaskEl = null;
+                }
                 fdlMaskFromHexField = (fdlMaskEl != null && !fdlMaskEl.isJsonNull());
             }
             BigInteger wantMask = parseMaskSpecBigInt(fdlMaskEl, fdlMaskFromHexField);
@@ -7840,6 +7865,7 @@ public final class EsysPsdzWorker {
                 }
                 if (wantStart != null || wantEnd != null || wantMask != null) {
                     Element si = firstChildElement(ref.fnEl, "storageInfo");
+                    if (si == null) continue;
                     if (wantStart != null) {
                         int st = parseIntSafe(childText(si, "start"), -1);
                         if (st != wantStart) continue;
@@ -7969,7 +7995,7 @@ public final class EsysPsdzWorker {
                 }
                 resolvedHex = matchedOptHexes.iterator().next();
             } else {
-                String cleanH = wantHex.trim().replace("0x", "").replace("0X", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
+                String cleanH = wantHex.trim().replaceFirst("(?i)^0x", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
                 if (cleanH.isEmpty() || !cleanH.matches("^[0-9A-F]+$")) {
                     throw new IllegalArgumentException("FDL patch[" + pIdx + "] invalid hex value: '" + wantHex + "'");
                 }
@@ -8304,7 +8330,11 @@ public final class EsysPsdzWorker {
                             throw new SecurityException("IDR manifest file exceeds 1 MiB safety limit: " + mf.getName());
                         }
                         String txt = Files.readString(mf.toPath(), StandardCharsets.UTF_8);
-                        JsonObject mo = JsonParser.parseString(txt).getAsJsonObject();
+                        JsonElement mel = parseJsonCompat(txt);
+                        if (mel == null || !mel.isJsonObject()) {
+                            throw new SecurityException("IDR manifest '" + mf.getName() + "' must be a JSON object.");
+                        }
+                        JsonObject mo = mel.getAsJsonObject();
                         if (mo == null || !mo.has("vin") || mo.get("vin").isJsonNull() || !mo.get("vin").isJsonPrimitive() || !mo.get("vin").getAsJsonPrimitive().isString()) {
                             throw new SecurityException("IDR manifest '" + mf.getName() + "' has missing or malformed 'vin' field.");
                         }
@@ -8551,8 +8581,7 @@ public final class EsysPsdzWorker {
         if (!"protection_token_offline".equals(m) && !"programming_tokens".equals(m)) {
             throw new IllegalArgumentException("Unknown mode '" + mode + "'. Valid: programming_tokens, protection_token_offline");
         }
-        String outFileStr = reqString(req, "out_file");
-        validateSafePath(outFileStr, true);
+        String outFileStr = validateSafePath(reqString(req, "out_file"), true);
         assertPathUnderAllowedWriteRoots(outFileStr, true);
         File outFile = new File(outFileStr).getAbsoluteFile();
         File parentDir = outFile.getParentFile();
@@ -9598,10 +9627,9 @@ public final class EsysPsdzWorker {
     }
 
     private static Map<String, Object> handleFwlToNcd(JsonObject req) throws Exception {
-        String fwlFile = reqString(req, "fwl_file");
+        String fwlFile = validateSafePath(reqString(req, "fwl_file"), false);
         String faFile = optString(req, "fa_file");
         String outNcdFile = optString(req, "out_ncd_file");
-        validateSafePath(fwlFile, false);
 
         // Uses readXmlFileSafely for validateSafePath, 64MB cap, and Windows-1252/ISO-8859-1/UTF-16 tolerance
         // (PSdZ Fwl2BAImpl parses plain-text .fwl in platform Cp1252; XML FWL inputs still get strict XXE check!)
@@ -9756,7 +9784,31 @@ public final class EsysPsdzWorker {
     }
 
     private static boolean optBool(JsonObject obj, String key, boolean fallback) {
-        return obj != null && obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsBoolean() : fallback;
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) {
+            return fallback;
+        }
+        JsonElement el = obj.get(key);
+        if (!el.isJsonPrimitive()) {
+            throw new IllegalArgumentException("Expected boolean parameter for '" + key + "', got non-primitive JSON value.");
+        }
+        com.google.gson.JsonPrimitive prim = el.getAsJsonPrimitive();
+        if (prim.isBoolean()) {
+            return prim.getAsBoolean();
+        }
+        if (prim.isNumber()) {
+            return prim.getAsBigDecimal().signum() != 0;
+        }
+        String s = prim.getAsString().trim().toLowerCase(Locale.ROOT);
+        if (s.isEmpty()) {
+            return fallback;
+        }
+        if ("true".equals(s) || "1".equals(s) || "yes".equals(s)) {
+            return true;
+        }
+        if ("false".equals(s) || "0".equals(s) || "no".equals(s)) {
+            return false;
+        }
+        throw new IllegalArgumentException("Invalid boolean value for '" + key + "': '" + prim.getAsString() + "'");
     }
 
     private static String compactErrorMessage(Throwable t) {
