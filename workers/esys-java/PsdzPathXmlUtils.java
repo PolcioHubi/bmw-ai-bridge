@@ -1,0 +1,615 @@
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
+import org.xml.sax.InputSource;
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.transform.OutputKeys;
+import javax.xml.transform.Transformer;
+import javax.xml.transform.TransformerFactory;
+import javax.xml.transform.dom.DOMSource;
+import javax.xml.transform.stream.StreamResult;
+import java.io.File;
+import java.io.IOException;
+import java.io.StringReader;
+import java.io.StringWriter;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.UUID;
+
+/**
+ * Path canonicalization (NTFS junction/reparse-point defense and write-root confinement),
+ * XXE-hardened XML DOM helpers, atomic file writes, strict Gson/JSON helpers, and low-level
+ * hex/formatting utilities for {@link EsysPsdzWorker}.
+ */
+final class PsdzPathXmlUtils {
+    private PsdzPathXmlUtils() {}
+
+    static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+
+    static final List<java.nio.file.Path> ALLOWED_WRITE_ROOTS = buildDefaultWriteRoots();
+
+    private static List<java.nio.file.Path> buildDefaultWriteRoots() {
+        List<java.nio.file.Path> roots = new ArrayList<>();
+        addWriteRoot(roots, System.getProperty("java.io.tmpdir"));
+        return roots;
+    }
+
+    private static java.nio.file.Path canonicalizeNonReparsePath(java.nio.file.Path p) {
+        if (p == null) return null;
+        java.nio.file.Path norm = p.toAbsolutePath().normalize();
+        java.nio.file.Path rootComp = norm.getRoot();
+        if (rootComp == null) return norm;
+        // Walk TOP-DOWN so we never resolve through an NTFS junction/symlink ancestor,
+        // while still expanding Windows 8.3 short names AND benign non-redirecting OneDrive placeholders.
+        java.nio.file.Path cur = rootComp;
+        int nameCount = norm.getNameCount();
+        for (int i = 0; i < nameCount; i++) {
+            java.nio.file.Path seg = norm.getName(i);
+            java.nio.file.Path candidate = cur.resolve(seg);
+            try {
+                java.nio.file.attribute.BasicFileAttributes attrs = java.nio.file.Files.readAttributes(
+                    candidate,
+                    java.nio.file.attribute.BasicFileAttributes.class,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS
+                );
+                if (attrs.isSymbolicLink()) {
+                    return norm;
+                }
+                if (attrs.isOther()) {
+                    // Benign OneDrive/Cloud Files placeholder resolves to the exact same path as NOFOLLOW_LINKS;
+                    // redirecting NTFS junctions/mount points (even to a sibling dir!) resolve to a different target.
+                    java.nio.file.Path noFollowCand = candidate.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                    java.nio.file.Path realCand = candidate.toRealPath();
+                    if (!realCand.toString().equalsIgnoreCase(noFollowCand.toString())) {
+                        return norm;
+                    }
+                    cur = realCand;
+                } else {
+                    cur = candidate.toRealPath();
+                }
+            } catch (java.nio.file.NoSuchFileException nsfe) {
+                for (int j = i; j < nameCount; j++) {
+                    cur = cur.resolve(norm.getName(j));
+                }
+                return cur.normalize();
+            } catch (Throwable ignored) {
+                return norm;
+            }
+        }
+        return cur.normalize();
+    }
+
+    static void addWriteRoot(List<java.nio.file.Path> roots, String rawDir) {
+        if (rawDir == null || rawDir.isBlank()) return;
+        try {
+            java.nio.file.Path p = canonicalizeNonReparsePath(java.nio.file.Paths.get(rawDir.trim()));
+            String pStr = p.toString().replace('/', '\\').replaceAll("\\\\+$", "");
+            if (pStr.isEmpty()) return;
+            for (java.nio.file.Path existing : roots) {
+                String eStr = existing.toString().replace('/', '\\').replaceAll("\\\\+$", "");
+                if (eStr.equalsIgnoreCase(pStr)) return;
+            }
+            roots.add(p);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static boolean isRedirectingReparsePoint(
+        java.nio.file.Path path,
+        java.nio.file.Path expectedRealPath,
+        java.nio.file.attribute.BasicFileAttributes attrs
+    ) {
+        if (attrs == null) return true;
+        if (attrs.isSymbolicLink()) return true;
+        if (!attrs.isOther()) return false;
+        try {
+            // Windows Cloud Files / OneDrive placeholders set FILE_ATTRIBUTE_REPARSE_POINT (isOther()==true)
+            // without redirecting the filesystem target: toRealPath() (GetFinalPathNameByHandleW) resolves to the
+            // exact same path, whereas NTFS junctions / mount points resolve to a different target (or fail).
+            java.nio.file.Path real = path.toRealPath();
+            return !real.toString().equalsIgnoreCase(expectedRealPath.toString());
+        } catch (Throwable t) {
+            return true; // fail-closed on dangling junction, APPEXECLINK, device, or access error
+        }
+    }
+
+    private static boolean hasReparseOrSymlinkUnderRoot(java.nio.file.Path root, java.nio.file.Path target) {
+        try {
+            java.nio.file.Path expectedRootReal = root.toAbsolutePath().normalize();
+            java.nio.file.Path realRoot = expectedRootReal;
+            // Check the root itself first (reject symlink/NTFS junction write-roots; allow benign OneDrive placeholders)
+            try {
+                java.nio.file.attribute.BasicFileAttributes rootAttrs = java.nio.file.Files.readAttributes(
+                    root,
+                    java.nio.file.attribute.BasicFileAttributes.class,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS
+                );
+                if (isRedirectingReparsePoint(root, expectedRootReal, rootAttrs)) {
+                    return true;
+                }
+                realRoot = root.toRealPath();
+            } catch (java.nio.file.NoSuchFileException ignored) {
+                // Root not created yet; segments below will be checked once created
+            }
+            if (root.toString().equalsIgnoreCase(target.toString())) {
+                return false;
+            }
+            java.nio.file.Path rel = root.relativize(target);
+            java.nio.file.Path cur = root;
+            java.nio.file.Path curExpectedReal = realRoot;
+            for (java.nio.file.Path seg : rel) {
+                cur = cur.resolve(seg);
+                curExpectedReal = curExpectedReal.resolve(seg).normalize();
+                try {
+                    java.nio.file.attribute.BasicFileAttributes attrs = java.nio.file.Files.readAttributes(
+                        cur,
+                        java.nio.file.attribute.BasicFileAttributes.class,
+                        java.nio.file.LinkOption.NOFOLLOW_LINKS
+                    );
+                    if (isRedirectingReparsePoint(cur, curExpectedReal, attrs)) {
+                        return true;
+                    }
+                } catch (java.nio.file.NoSuchFileException nsfe) {
+                    break;
+                }
+            }
+            return false;
+        } catch (Throwable t) {
+            return true; // fail-closed (e.g. AccessDeniedException or invalid path)
+        }
+    }
+
+    static void assertPathUnderAllowedWriteRoots(String rawPath) {
+        assertPathUnderAllowedWriteRoots(rawPath, false);
+    }
+
+    static void assertPathUnderAllowedWriteRoots(String rawPath, boolean requireStrictDescendant) {
+        java.nio.file.Path target;
+        try {
+            target = canonicalizeNonReparsePath(java.nio.file.Paths.get(rawPath.trim()));
+        } catch (Throwable t) {
+            throw new IllegalArgumentException("Invalid write path: " + rawPath, t);
+        }
+        String tStr = target.toString().replace('/', '\\').replaceAll("\\\\+$", "");
+        for (java.nio.file.Path root : ALLOWED_WRITE_ROOTS) {
+            String rStr = root.toString().replace('/', '\\').replaceAll("\\\\+$", "");
+            if (rStr.isEmpty()) continue;
+            boolean isExact = tStr.equalsIgnoreCase(rStr);
+            boolean isStrictChild = tStr.length() > rStr.length()
+                && tStr.regionMatches(true, 0, rStr, 0, rStr.length())
+                && tStr.charAt(rStr.length()) == '\\';
+            if ((isExact && !requireStrictDescendant) || isStrictChild) {
+                if (hasReparseOrSymlinkUnderRoot(root, target)) {
+                    throw new IllegalArgumentException(
+                        "Write path traverses a symlink/junction or unreadable directory under allowed root: " + rawPath
+                    );
+                }
+                return;
+            }
+        }
+        throw new IllegalArgumentException(
+            "Write path is outside allowed write roots (exports/backups/temp): " + rawPath
+        );
+    }
+
+    static String validateSafePath(String rawPath, boolean forWrite) {
+        if (rawPath == null || rawPath.isBlank()) {
+            throw new IllegalArgumentException("File path is empty");
+        }
+        if (rawPath.indexOf('\0') >= 0 || rawPath.indexOf('\r') >= 0 || rawPath.indexOf('\n') >= 0) {
+            throw new IllegalArgumentException("Illegal control character in path: " + rawPath);
+        }
+        String p = rawPath.trim();
+        // Normalize '/' -> '\' FIRST so mixed-slash UNC/device paths like `/\host\share` or `/\.\NUL` are caught!
+        String norm = p.replace('/', '\\');
+        if (norm.startsWith("\\\\")) {
+            throw new IllegalArgumentException("UNC or Win32 device paths are not allowed: " + rawPath);
+        }
+        int searchStart = 0;
+        if (norm.length() >= 2 && Character.isLetter(norm.charAt(0)) && norm.charAt(1) == ':') {
+            if (norm.length() < 3 || norm.charAt(2) != '\\') {
+                throw new IllegalArgumentException("Drive-relative path is not allowed: " + rawPath);
+            }
+            searchStart = 2;
+        }
+        if (norm.indexOf(':', searchStart) >= 0) {
+            throw new IllegalArgumentException("NTFS Alternate Data Stream (':') is not allowed in path: " + rawPath);
+        }
+        // Block reserved Windows device names in ANY path segment on BOTH read and write (reading CON/NUL can hang forever!)
+        String tail = searchStart > 0 ? norm.substring(searchStart) : norm;
+        for (String seg : tail.split("\\\\")) {
+            if (seg.isEmpty()) continue;
+            if (forWrite && "..".equals(seg)) {
+                throw new IllegalArgumentException("Path traversal ('..') is not allowed in write path: " + rawPath);
+            }
+            String cleanSeg = seg.replaceAll("[ .]+$", "").toUpperCase(Locale.ROOT);
+            int dot = cleanSeg.indexOf('.');
+            String stem = dot >= 0 ? cleanSeg.substring(0, dot) : cleanSeg;
+            if (stem.equals("CON") || stem.equals("PRN") || stem.equals("AUX") || stem.equals("NUL")
+                || stem.matches("^COM[1-9]$") || stem.matches("^LPT[1-9]$")) {
+                throw new IllegalArgumentException("Reserved Windows device name is not allowed: " + rawPath);
+            }
+        }
+        // Second-line write-root confinement (mirrors C# IstaOperationBridge.IsPathUnderAllowedWriteRoots)
+        if (forWrite) {
+            assertPathUnderAllowedWriteRoots(p);
+        }
+        return p;
+    }
+
+    static String readXmlFileSafely(String filePath) throws Exception {
+        String safePath = validateSafePath(filePath, false);
+        File f = new File(safePath);
+        if (!f.exists() || !f.isFile()) {
+            throw new IllegalArgumentException("XML file does not exist: " + filePath);
+        }
+        long len = f.length();
+        if (len > 64L * 1024L * 1024L) {
+            throw new IllegalArgumentException("XML file exceeds 64MB safety limit: " + filePath);
+        }
+        byte[] raw = Files.readAllBytes(f.toPath());
+        Charset cs = StandardCharsets.UTF_8;
+        if (raw.length >= 2 && ((raw[0] == (byte) 0xFE && raw[1] == (byte) 0xFF) || (raw[0] == (byte) 0xFF && raw[1] == (byte) 0xFE))) {
+            cs = StandardCharsets.UTF_16;
+        } else {
+            int headLen = Math.min(raw.length, 256);
+            String head = new String(raw, 0, headLen, StandardCharsets.ISO_8859_1);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("encoding\\s*=\\s*[\"']([^\"']+)[\"']", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(head);
+            if (m.find()) {
+                try {
+                    cs = Charset.forName(m.group(1).trim());
+                } catch (Throwable ignored) {
+                    cs = StandardCharsets.UTF_8;
+                }
+            }
+        }
+        String text;
+        if (StandardCharsets.UTF_8.equals(cs)) {
+            try {
+                text = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(raw))
+                    .toString();
+            } catch (java.nio.charset.CharacterCodingException cce) {
+                text = new String(raw, StandardCharsets.ISO_8859_1);
+            }
+        } else {
+            text = new String(raw, cs);
+        }
+        return stripBom(text);
+    }
+
+    static Document parseXmlSafely(String rawXml) throws Exception {
+        String xml = stripBom(rawXml);
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setNamespaceAware(true);
+        dbf.setXIncludeAware(false);
+        dbf.setExpandEntityReferences(false);
+        dbf.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true);
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+        try { dbf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, ""); } catch (Throwable ignored) {}
+        try { dbf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_SCHEMA, ""); } catch (Throwable ignored) {}
+        return dbf.newDocumentBuilder().parse(new InputSource(new StringReader(xml)));
+    }
+
+    static void moveFileAtomically(File src, File dst) throws IOException {
+        try {
+            Files.move(src.toPath(), dst.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException amnse) {
+            Files.move(src.toPath(), dst.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    static void writeStringAtomically(File target, String content) throws Exception {
+        String safePath = validateSafePath(target.getPath(), true);
+        assertPathUnderAllowedWriteRoots(safePath, true); // file writes must stay strictly INSIDE an allowed write root!
+        File abs = new File(safePath).getAbsoluteFile();
+        File parent = abs.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
+            throw new IOException("Failed to create parent directory: " + parent.getAbsolutePath());
+        }
+        File tmp = new File(parent, "." + abs.getName() + "." + UUID.randomUUID().toString().replace("-", "").substring(0, 8) + ".tmp");
+        try {
+            Files.writeString(tmp.toPath(), content, StandardCharsets.UTF_8);
+            moveFileAtomically(tmp, abs);
+        } catch (Throwable t) {
+            try { Files.deleteIfExists(tmp.toPath()); } catch (Throwable ignored) {}
+            throw t;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    static JsonElement parseJsonCompat(String raw) {
+        try {
+            return JsonParser.parseString(raw);
+        } catch (NoSuchMethodError oldGson) {
+            return new JsonParser().parse(raw);
+        }
+    }
+
+    static int parseHexOrInt(String s, int fallback) {
+        if (s == null || s.isBlank()) return fallback;
+        String clean = s.trim();
+        try {
+            if (clean.startsWith("0x") || clean.startsWith("0X")) {
+                return Integer.parseInt(clean.substring(2), 16);
+            }
+            if (clean.matches("^[0-9A-Fa-f]+$")) {
+                return Integer.parseInt(clean, 16);
+            }
+            return Integer.parseInt(clean);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    static NodeList elementsByLocalName(Document doc, String localName) {
+        if (doc == null || localName == null) return null;
+        NodeList nl = doc.getElementsByTagNameNS("*", localName);
+        if (nl == null || nl.getLength() == 0) {
+            nl = doc.getElementsByTagName(localName);
+        }
+        return nl;
+    }
+
+    static int[] byteArrayToIntArray(byte[] bytes) {
+        if (bytes == null) return new int[0];
+        int[] out = new int[bytes.length];
+        for (int i = 0; i < bytes.length; i++) {
+            out[i] = bytes[i] & 0xFF;
+        }
+        return out;
+    }
+
+    static List<String> applyLimit(List<String> list, int limit) {
+        if (limit > 0 && list.size() > limit) {
+            return new ArrayList<>(list.subList(0, limit));
+        }
+        return list;
+    }
+
+    static List<String> optStringList(JsonObject obj, String key) {
+        List<String> out = new ArrayList<>();
+        if (obj != null && obj.has(key) && obj.get(key).isJsonArray()) {
+            for (JsonElement el : obj.getAsJsonArray(key)) {
+                if (el.isJsonPrimitive()) {
+                    String s = el.getAsString().trim();
+                    if (!s.isEmpty()) out.add(s);
+                }
+            }
+        }
+        return out;
+    }
+
+    static boolean hasChildElements(Element el) {
+        if (el == null) return false;
+        NodeList kids = el.getChildNodes();
+        for (int i = 0; i < kids.getLength(); i++) {
+            if (kids.item(i).getNodeType() == Node.ELEMENT_NODE) return true;
+        }
+        return false;
+    }
+
+    static String enumName(Object e) {
+        return e != null ? e.toString() : null;
+    }
+
+    static String formatDateIso(Date d) {
+        if (d == null) return null;
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.ROOT);
+        sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return sdf.format(d);
+    }
+
+    static Element findFirstByLocalName(Element root, String targetLocal) {
+        if (root == null) return null;
+        if (targetLocal.equalsIgnoreCase(localName(root))) {
+            return root;
+        }
+        NodeList kids = root.getChildNodes();
+        for (int i = 0; i < kids.getLength(); i++) {
+            if (kids.item(i).getNodeType() == Node.ELEMENT_NODE) {
+                Element found = findFirstByLocalName((Element) kids.item(i), targetLocal);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    static List<String> collectTextsByLocalName(Element root, String targetLocal) {
+        List<String> out = new ArrayList<>();
+        if (root == null) return out;
+        NodeList all = root.getElementsByTagName("*");
+        for (int i = 0; i < all.getLength(); i++) {
+            if (all.item(i).getNodeType() != Node.ELEMENT_NODE) continue;
+            Element el = (Element) all.item(i);
+            if (targetLocal.equalsIgnoreCase(localName(el))) {
+                String txt = el.getTextContent();
+                if (txt != null && !txt.trim().isEmpty()) {
+                    out.add(txt.trim());
+                }
+            }
+        }
+        return out;
+    }
+
+    static String reqString(JsonObject req, String key) {
+        if (req == null || !req.has(key) || req.get(key).isJsonNull()) {
+            throw new IllegalArgumentException("Missing required parameter: " + key);
+        }
+        String val = req.get(key).getAsString();
+        if (val == null || val.isBlank()) {
+            throw new IllegalArgumentException("Missing required parameter: " + key);
+        }
+        return val;
+    }
+
+    static String optString(JsonObject obj, String key) {
+        return obj != null && obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsString() : null;
+    }
+
+    static Integer optInt(JsonObject obj, String key) {
+        return obj != null && obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsInt() : null;
+    }
+
+    static boolean optBool(JsonObject obj, String key, boolean fallback) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) {
+            return fallback;
+        }
+        JsonElement el = obj.get(key);
+        if (!el.isJsonPrimitive()) {
+            throw new IllegalArgumentException("Expected boolean parameter for '" + key + "', got non-primitive JSON value.");
+        }
+        com.google.gson.JsonPrimitive prim = el.getAsJsonPrimitive();
+        if (prim.isBoolean()) {
+            return prim.getAsBoolean();
+        }
+        if (prim.isNumber()) {
+            return prim.getAsBigDecimal().signum() != 0;
+        }
+        String s = prim.getAsString().trim().toLowerCase(Locale.ROOT);
+        if (s.isEmpty()) {
+            return fallback;
+        }
+        if ("true".equals(s) || "1".equals(s) || "yes".equals(s)) {
+            return true;
+        }
+        if ("false".equals(s) || "0".equals(s) || "no".equals(s)) {
+            return false;
+        }
+        throw new IllegalArgumentException("Invalid boolean value for '" + key + "': '" + prim.getAsString() + "'");
+    }
+
+    static String compactErrorMessage(Throwable t) {
+        if (t == null) return "Unknown error";
+        String msg = t.getMessage();
+        if (msg == null) return t.getClass().getSimpleName();
+        int ncdDump = msg.indexOf(" :NCD [");
+        if (ncdDump < 0) ncdDump = msg.indexOf(":NCD [");
+        if (ncdDump > 0) {
+            msg = msg.substring(0, ncdDump).trim();
+        }
+        if (msg.length() > 280) {
+            msg = msg.substring(0, 280) + "...";
+        }
+        return t.getClass().getSimpleName() + ": " + msg;
+    }
+
+    static String stripBom(String s) {
+        if (s == null) return "";
+        return s.startsWith("\uFEFF") ? s.substring(1) : s;
+    }
+
+    static String normalizeEcuHex(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String clean = raw.trim().replace("0x", "").replace("0X", "");
+        try {
+            int v = Integer.parseInt(clean, 16);
+            return String.format("0x%02X", v);
+        } catch (NumberFormatException e) {
+            return raw.trim().toUpperCase(Locale.ROOT);
+        }
+    }
+
+    static Set<String> normalizeHexFilterSet(List<String> hexList) {
+        Set<String> out = new LinkedHashSet<>();
+        if (hexList != null) {
+            for (String h : hexList) {
+                String n = normalizeEcuHex(h);
+                if (n != null) out.add(n);
+            }
+        }
+        return out;
+    }
+
+    static String localName(Element el) {
+        return el.getLocalName() != null ? el.getLocalName() : el.getTagName();
+    }
+
+    static Element firstChildElement(Element parent, String tag) {
+        if (parent == null) return null;
+        NodeList kids = parent.getChildNodes();
+        for (int i = 0; i < kids.getLength(); i++) {
+            if (kids.item(i).getNodeType() == Node.ELEMENT_NODE) {
+                Element e = (Element) kids.item(i);
+                if (tag.equalsIgnoreCase(localName(e))) return e;
+            }
+        }
+        return null;
+    }
+
+    static String childText(Element parent, String tag) {
+        Element c = firstChildElement(parent, tag);
+        return c != null && c.getTextContent() != null ? c.getTextContent().trim() : null;
+    }
+
+    static int parseIntSafe(String s, int fallback) {
+        if (s == null || s.isBlank()) return fallback;
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    static String normalizeDidHex(String raw) {
+        if (raw == null) return "0x0000";
+        String clean = raw.trim().replace("0x", "").replace("0X", "");
+        try {
+            int v = Integer.parseInt(clean, 16);
+            return String.format("0x%04X", v);
+        } catch (NumberFormatException e) {
+            return raw.trim().toUpperCase(Locale.ROOT);
+        }
+    }
+
+    static String documentToString(Document doc) throws Exception {
+        TransformerFactory tf = TransformerFactory.newInstance();
+        try { tf.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true); } catch (Throwable ignored) {}
+        try { tf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, ""); } catch (Throwable ignored) {}
+        try { tf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_STYLESHEET, ""); } catch (Throwable ignored) {}
+        Transformer t = tf.newTransformer();
+        t.setOutputProperty(OutputKeys.INDENT, "yes");
+        t.setOutputProperty(OutputKeys.ENCODING, "UTF-8");
+        StringWriter sw = new StringWriter();
+        t.transform(new DOMSource(doc), new StreamResult(sw));
+        return sw.toString();
+    }
+
+    static String bytesToHex(byte[] b) {
+        if (b == null) return null;
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte v : b) sb.append(String.format("%02X", v & 0xFF));
+        return sb.toString();
+    }
+
+    static byte[] hexToBytes(String hex) {
+        String s = hex.replaceAll("\\s+", "");
+        if (s.startsWith("0x") || s.startsWith("0X")) s = s.substring(2);
+        if ((s.length() & 1) != 0) throw new IllegalArgumentException("Odd hex length");
+        byte[] out = new byte[s.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+}

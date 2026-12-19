@@ -1,0 +1,251 @@
+/* ==========================================================================
+   TOP INSTRUMENT CHROME BAR, WORKBENCH SHELL & NAVIGATION RAIL
+   ========================================================================== */
+
+.chrome-bar {
+  height: var(--bar-h);
+  flex-shrink: 0;
+  padding: 0 14px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.brand-lockup {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.brand-mark {
+  color: var(--accent-hi);
+  flex-shrink: 0;
+}
+
+.brand-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brand-name {
+  font-weight: 600;
+  font-size: 14px;
+  letter-spacing: -0.01em;
+  color: var(--fg-primary);
+}
+
+.readonly-tag {
+  font-size: 12px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--ok-tint);
+  border: 1px solid var(--ok-border);
+  color: var(--ok);
+}
+
+.vehicle-strip {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.v-cell {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 10px;
+  border-right: 1px solid var(--border);
+}
+.v-cell:last-child { border-right: none; }
+
+.v-label {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.v-value {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg-primary);
+  white-space: nowrap;
+}
+
+.chrome-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* YIELD BANNER */
+.yield-bar {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 7px 16px;
+  background: var(--warn-tint);
+  border-bottom: 1px solid var(--warn-border);
+  color: var(--warn);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* WORKBENCH SHELL & NAVIGATION RAIL */
+.workbench {
+  display: grid;
+  grid-template-columns: var(--rail-w) 1fr;
+  flex: 1;
+  min-height: 0;
+}
+
+.rail {
+  background: var(--bg-chrome);
+  border-right: 1px solid var(--border);
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.rail-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rail-btn {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 18px 1fr auto;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-secondary);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.rail-btn:hover {
+  background: var(--bg-elevated);
+  color: var(--fg-primary);
+}
+
+.rail-btn.active {
+  background: var(--accent-tint);
+  border-color: var(--accent-border);
+  color: var(--fg-primary);
+}
+
+.rail-btn.active svg {
+  color: var(--accent-hi);
+}
+
+.rail-btn kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 5px;
+  line-height: 1.5;
+}
+
+.rail-footer {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.conn-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+}
+.conn-line .status-dot { background: var(--warn); }
+.conn-line.connected { color: var(--ok); }
+.conn-line.connected .status-dot { background: var(--ok); }
+
+.rail-caption {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg-muted);
+}
+
+/* MAIN STAGE & TYPOGRAPHY HIERARCHY */
+.stage {
+  overflow-y: auto;
+  padding: 16px 20px 28px;
+}
+
+.view { display: none; }
+.view.active { display: flex; flex-direction: column; gap: 14px; }
+
+.view-bar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+h1 {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--fg-primary);
+}
+
+.view-lead {
+  margin-top: 3px;
+  font-size: 13.5px;
+  color: var(--fg-secondary);
+  max-width: 74ch;
+}
+
+h2 {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--fg-primary);
+}
+
+h3 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+  margin: 14px 0 6px;
+}
+
+.view-bar-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}

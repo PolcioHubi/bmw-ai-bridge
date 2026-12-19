@@ -1,10 +1,8 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Net;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -12,65 +10,14 @@ using System.Web.Script.Serialization;
 namespace BmwIstaBridge
 {
     /// <summary>
-    /// Defense-in-depth safety policy enforced directly inside the native C# worker process.
-    /// Ensures that even direct invocation of BmwIstaBridge.exe (bypassing Python SafetyGate)
-    /// cannot execute unauthorized mutating EDIABAS jobs, DME/DDE/broadcast writes, or
-    /// mutating/flashing ISTA TestAutomation configs.
+    /// Strict RFC-8259 duplicate/shadow-key JSON validator and read-only action classifier
+    /// for ISTA+ TestAutomation SimulationConfig payloads.
     /// </summary>
-    internal sealed class WorkerSafetyGuard
+    internal static class TestAutomationClassifier
     {
-        // Hard upper bound on non-evicting single-use HMAC reqId replay cache (fail-closed if ever exceeded)
-        private const int MaxReplayCacheEntries = 250000;
-
-        private readonly string _authToken;
-        private readonly bool _allowDirectWrites;
-        private readonly object _replayLock = new object();
-        private readonly HashSet<string> _usedReqIds = new HashSet<string>(StringComparer.Ordinal);
-
-        private static readonly Regex DieselDdeSgbdRegex = new Regex(@"^d[4-9]\d", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        // Strict exact allowlist of verified read-only BMW EDIABAS jobs (100% synchronized with Python mcp_helpers._READ_ONLY_EXACT_JOBS).
-        // NO prefix/suffix heuristics: ANY job not explicitly listed here is classified as MUTATING (fail-closed).
-        private static readonly HashSet<string> ReadOnlyExactJobs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "IDENT", "INFO", "IDENT_FUNKTIONAL", "IDENT_IBS",
-            "DIAGNOSE_AUFRECHT", "DIAGNOSE_AUFRECHT_FUNKTIONAL",
-            "FS_LESEN", "FS_LESEN_DETAIL", "FS_LESEN_FUNKTIONAL",
-            "IS_LESEN", "IS_LESEN_DETAIL", "IS_LESEN_FUNKTIONAL",
-            "SVK_LESEN", "SVK_LESEN_FUNKTIONAL", "SVK_AKTUELL",
-            "AIF_LESEN", "C_FG_LESEN", "CPS_LESEN", "CALID_CVN_LESEN",
-            "SERIENNUMMER_LESEN", "PRUEFSTEMPEL_LESEN",
-            "CBS_INFO", "CBS_DATEN_LESEN",
-            "ABGLEICHWERTE_LESEN", "ABGLEICH_KRAFTSTOFFQUALITAET_LESEN",
-            "FASTA_SCR_STATISTIK_LESEN", "LESEN_ABGLEICHDATEN",
-            "STATUS_LESEN", "STATUS_BLOCK_LESEN", "STATUS_CODIERDATEN_TMS_BLOCK_LESEN",
-            "STATUS_UBATT", "STATUS_MOTORDREHZAHL", "STATUS_FAHRGESTELLNUMMER",
-            "STATUS_MESSWERTE_IBS", "STATUS_AEP_I12_ZYKLISCHES_NACHLADEN_INFO",
-            "STATUS_AEP_I12_ZYKLISCHES_NACHLADEN_HISTOGRAMM",
-            "STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE", "STATUS_ENERGIESPARMODE",
-            "STATUS_REGENERATION_CSF", "STATUS_DIFFERENZDRUCK_CSF", "STATUS_ABGASTEMPERATUR_CSF",
-            "STATUS_BETRIEBSSTUNDENZAEHLER", "STATUS_INJEKTORTAUSCH", "STATUS_GLUEHSTEUERGERAET",
-            "STATUS_EDR_READ_PUBLIC_DATA_1", "STATUS_EDR_READ_PUBLIC_DATA_2",
-            // Verified E-series (BN2000) & universal KOMBI/CAS PRG read-only measurement jobs
-            "STATUS_KLEMMENSPANNUNG", "STATUS_BATTERIESPANNUNG",
-            "STATUS_RADGESCHWINDIGKEIT", "STATUS_WH_POSITION", "STATUS_GETRIEBEPOSITION",
-            "STATUS_DREHZAHL", "STATUS_KUEHLMITTELTEMPERATUR", "STATUS_OELTEMPERATUR",
-            "STATUS_GWSZ_ANZEIGE", "STATUS_ABSOLUTER_GWSZ", "STATUS_KILOMETERSTAND"
-        };
-
-        private static readonly Regex JobNameRegex = new Regex(@"^[A-Z0-9_]+$", RegexOptions.Compiled);
-        private static readonly Regex SgbdNameRegex = new Regex(@"^[A-Za-z0-9_.-]{1,63}$", RegexOptions.Compiled);
         private static readonly Regex EnetHostRegex = new Regex(@"^[A-Za-z0-9._-]{1,128}$", RegexOptions.Compiled);
         private static readonly Regex ActionIdentRegex = new Regex(@"^[A-Za-z][A-Za-z0-9_]*$", RegexOptions.Compiled);
         private static readonly Regex DotNetTypeRegex = new Regex(@"^[A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)?$", RegexOptions.Compiled);
-
-        internal static bool IsValidSgbdIdentifier(string sgbd)
-        {
-            if (string.IsNullOrWhiteSpace(sgbd)) return false;
-            string t = sgbd.Trim();
-            if (t.Contains("..") || t.EndsWith(".", StringComparison.Ordinal)) return false;
-            return SgbdNameRegex.IsMatch(t);
-        }
 
         private static readonly string[] AllowedRoConfigPrefixes =
         {
@@ -88,36 +35,6 @@ namespace BmwIstaBridge
             "remotehost", "ipaddress"
         };
 
-        // 100% synchronized with Python safety.py
-        private static readonly string[] DmeSgbdPrefixes =
-        {
-            "dme", "dde", "mevd", "mev", "med", "me7", "me9", "me17",
-            "msv", "msd", "mss", "ms4", "ms_", "md1", "mg1", "bms", "x_bms",
-            "edme", "x_edme", "rdme", "mrbms", "ems2",
-            "s55", "s63", "n63", "n55", "n62", "n73", "mv17", "mvd17",
-            "dm1", "dm3", "dm5", "mrkm", "mrma", "fccu", "h2cu"
-        };
-
-        private static readonly HashSet<string> DmeSgbdExact = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "g_motor", "g_motor2", "g_re_dme", "d_motor", "d_motor2", "d_0012", "d_0013",
-            "g_mrmot", "d_mrmot", "d_mrma22", "d_mrma24", "x_ae", "x_zes",
-            "dme_bx8", "dme8ff_r", "dme8ff_l", "dme861h", "dme840h", "dme841h"
-        };
-
-        private static readonly HashSet<string> FunctionalBroadcastSgbds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "f01", "f01bn2k", "g_fxx", "d_exx", "e60", "e65", "e70", "e81", "e87", "e89x", "e90", "r56",
-            "rr1", "rr1_2020", "x_k001", "x_ks01", "x_x001", "mrk24", "mrkh2", "messemod",
-            "g_obd", "obd", "obdoneds", "obdonuds",
-            "security", "01swt", "00swtkwp"
-        };
-
-        private static readonly HashSet<string> SafeDmeMaintenanceJobs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "STEUERN_BATTERIETAUSCH_REGISTRIEREN"
-        };
-
         // 100% synchronized with Python mcp_helpers._TA_READ_ONLY_ACTIONS (SearchAction is NOT read-only!)
         private static readonly HashSet<string> ReadOnlyTestAutomationActions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -126,343 +43,6 @@ namespace BmwIstaBridge
             "CalculateTestPlanAction", "CalculateMeasurePlanAction",
             "GenerateReportAction", "FinalizeTestAction", "CompareAction", "ZipResultAction", "WaitAction"
         };
-
-        public WorkerSafetyGuard(string authToken, bool allowDirectWrites = false)
-        {
-            _authToken = (authToken ?? "").Trim();
-            _allowDirectWrites = allowDirectWrites;
-        }
-
-        public static bool IsJobMutating(string job)
-        {
-            string j = (job ?? "").Trim().ToUpperInvariant();
-            if (string.IsNullOrEmpty(j) || !JobNameRegex.IsMatch(j)) return true; // fail-closed
-            return !ReadOnlyExactJobs.Contains(j);
-        }
-
-        public static bool IsFunctionalBroadcastSgbd(string sgbd)
-        {
-            string stem = ExtractSgbdStem(sgbd);
-            return !string.IsNullOrEmpty(stem) && FunctionalBroadcastSgbds.Contains(stem);
-        }
-
-        public static bool IsDmeSgbd(string sgbd)
-        {
-            string stem = ExtractSgbdStem(sgbd);
-            if (string.IsNullOrEmpty(stem)) return false;
-            if (DmeSgbdExact.Contains(stem) || FunctionalBroadcastSgbds.Contains(stem)) return true;
-            foreach (var pref in DmeSgbdPrefixes)
-            {
-                if (stem.StartsWith(pref, StringComparison.OrdinalIgnoreCase)) return true;
-            }
-            if (DieselDdeSgbdRegex.IsMatch(stem)) return true;
-            return false;
-        }
-
-        public static bool HasNonAscii(string value)
-        {
-            if (string.IsNullOrEmpty(value)) return false;
-            for (int i = 0; i < value.Length; i++)
-            {
-                if (value[i] > 0x7F) return true;
-            }
-            return false;
-        }
-
-        public static string ExtractSgbdStem(string sgbd)
-        {
-            // NFKC-normalize BEFORE stripping/matching so fullwidth Unicode (e.g. U+FF44 U+FF4D U+FF45 = "dme")
-            // cannot bypass DME guards prior to ANSI P/Invoke marshalling!
-            string raw = (sgbd ?? "").Normalize(NormalizationForm.FormKC).Trim().TrimEnd('\\', '/', ' ');
-            if (string.IsNullOrEmpty(raw)) return "";
-            raw = raw.Replace('\\', '/');
-            int slash = raw.LastIndexOf('/');
-            if (slash >= 0) raw = raw.Substring(slash + 1);
-            // Strip drive-relative prefix (e.g. `C:g_motor.prg` -> `g_motor.prg`) BEFORE stripping ADS ':'
-            if (raw.Length >= 2 && char.IsLetter(raw[0]) && raw[1] == ':')
-                raw = raw.Substring(2);
-            int colon = raw.IndexOf(':');
-            if (colon >= 0) raw = raw.Substring(0, colon);
-            raw = raw.Trim().TrimEnd('.', ' ').ToLowerInvariant();
-            bool stripped = true;
-            while (stripped)
-            {
-                stripped = false;
-                foreach (var ext in new[] { ".prg", ".grp", ".ipo" })
-                {
-                    if (raw.EndsWith(ext, StringComparison.Ordinal))
-                    {
-                        raw = raw.Substring(0, raw.Length - ext.Length).TrimEnd('.', ' ');
-                        stripped = true;
-                    }
-                }
-            }
-            return raw;
-        }
-
-        private bool IsWriteAuthorized(string reqId, string scope, string planHash, string suppliedSig, string legacyToken)
-        {
-            if (string.IsNullOrEmpty(_authToken))
-            {
-                // Standalone launch without bridge session token: strict read-only unless explicitly opted in
-                return _allowDirectWrites;
-            }
-            string rid = (reqId ?? "").Trim();
-            string ph = (planHash ?? "").Trim().ToLowerInvariant();
-            string sig = (suppliedSig ?? "").Trim().ToLowerInvariant();
-            if (string.IsNullOrEmpty(rid) || string.IsNullOrEmpty(sig))
-                return false;
-            // Reject delimiter smuggling in HMAC canonical fields
-            if (rid.IndexOf('|') >= 0 || ph.IndexOf('|') >= 0)
-                return false;
-
-            string expectedSig = ComputeHmacSha256Hex(_authToken, $"{rid}|{scope ?? ""}|{ph}");
-            if (!FixedTimeEquals(expectedSig, sig))
-                return false;
-
-            // Reject replayed reqIds permanently (non-evicting cache; fail-closed if hard cap is ever reached)
-            lock (_replayLock)
-            {
-                if (_usedReqIds.Count >= MaxReplayCacheEntries)
-                    return false;
-                if (!_usedReqIds.Add(rid))
-                    return false;
-            }
-            return true;
-        }
-
-        private static string ComputeHmacSha256Hex(string secret, string message)
-        {
-            using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret)))
-            {
-                byte[] hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(message));
-                var sb = new StringBuilder(hash.Length * 2);
-                for (int i = 0; i < hash.Length; i++)
-                    sb.Append(hash[i].ToString("x2"));
-                return sb.ToString();
-            }
-        }
-
-        private static string ComputeSha256Hex(byte[] bytes)
-        {
-            using (var sha = SHA256.Create())
-            {
-                byte[] hash = sha.ComputeHash(bytes ?? new byte[0]);
-                var sb = new StringBuilder(hash.Length * 2);
-                for (int i = 0; i < hash.Length; i++)
-                    sb.Append(hash[i].ToString("x2"));
-                return sb.ToString();
-            }
-        }
-
-        private static string ComputeSha256Hex(string text)
-        {
-            return ComputeSha256Hex(Encoding.UTF8.GetBytes(text ?? ""));
-        }
-
-        private static bool FixedTimeEquals(string a, string b)
-        {
-            if (a == null || b == null || a.Length != b.Length) return false;
-            int diff = 0;
-            for (int i = 0; i < a.Length; i++)
-                diff |= a[i] ^ b[i];
-            return diff == 0;
-        }
-
-        public Dictionary<string, object> ValidateEdiabasJob(
-            string reqId,
-            string sgbd,
-            string job,
-            string args,
-            string iface,
-            string remoteHost,
-            string suppliedSig,
-            string legacyToken,
-            string planHash,
-            bool allowDmeWrite,
-            string activeIface = "",
-            string activeRemoteHost = "")
-        {
-            // Reject non-ASCII SGBD/job names and enforce strict ASCII [A-Za-z0-9_.-]{1,63} on SGBD (blocks 8.3 '~' bypass & APIMAXNAME overflow)
-            if (HasNonAscii(sgbd) || HasNonAscii(job))
-            {
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    $"WorkerSafetyGuard blocked EDIABAS job with non-ASCII SGBD or job name ('{sgbd}.{job}').");
-            }
-            if ((sgbd ?? "").IndexOf('|') >= 0 || (job ?? "").IndexOf('|') >= 0)
-            {
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    $"WorkerSafetyGuard blocked EDIABAS job with illegal delimiter '|' in SGBD or job ('{sgbd}.{job}').");
-            }
-            if (!IsValidSgbdIdentifier(sgbd))
-            {
-                if (IsJobMutating(job) && IsDmeSgbd(sgbd) && !allowDmeWrite)
-                {
-                    return Blocked(
-                        "ERR_WORKER_DME_BLOCKED",
-                        $"WorkerSafetyGuard blocked mutating EDIABAS job '{sgbd}.{job}' targeting protected DME/DDE SGBD with invalid syntax.");
-                }
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    $"WorkerSafetyGuard blocked EDIABAS job with invalid SGBD identifier '{sgbd}' (must match ^[A-Za-z0-9_.-]{{1,63}}$ without '..' or trailing '.').");
-            }
-            if (!IsJobMutating(job))
-                return null; // Read-only job allowed
-
-            // Prevent unauthenticated ediabas_init from silently redirecting a signed mutating job with empty transport
-            // Only enforce when iface is empty or matches the active interface (EdiabasBridge only inherits _activeRemoteHost on same iface)
-            string normReqIface = NormalizeGuardIface(iface);
-            string normActIface = NormalizeGuardIface(activeIface);
-            bool sameOrEmptyIface = string.IsNullOrEmpty(normReqIface) ||
-                string.Equals(normReqIface, normActIface, StringComparison.OrdinalIgnoreCase);
-            if (sameOrEmptyIface && string.IsNullOrWhiteSpace(remoteHost) && !string.IsNullOrWhiteSpace(activeRemoteHost))
-            {
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    $"WorkerSafetyGuard blocked mutating EDIABAS job '{sgbd}.{job}' with empty remote_host while an active session targets '{activeRemoteHost}'. " +
-                    "Mutating jobs must explicitly bind interface/remote_host in their HMAC grant.");
-            }
-            if (string.IsNullOrWhiteSpace(iface) && !string.IsNullOrWhiteSpace(activeIface))
-            {
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    $"WorkerSafetyGuard blocked mutating EDIABAS job '{sgbd}.{job}' with empty interface while an active session uses '{activeIface}'.");
-            }
-
-            if (args != null && args.IndexOf('\0') >= 0)
-            {
-                return Blocked(
-                    "ERR_INVALID_INPUT",
-                    $"WorkerSafetyGuard rejected EDIABAS job '{sgbd}.{job}' with embedded NUL (\\0) byte in args.");
-            }
-            string argsSha = ComputeSha256Hex(args ?? "");
-            string transportSha = ComputeSha256Hex($"{(iface ?? "").Trim().ToUpperInvariant()}|{(remoteHost ?? "").Trim().ToLowerInvariant()}");
-            string scope = $"ediabas_job|{(sgbd ?? "").Trim().ToLowerInvariant()}|{(job ?? "").Trim().ToUpperInvariant()}|{argsSha}|{transportSha}|{(allowDmeWrite ? "1" : "0")}";
-            if (!IsWriteAuthorized(reqId, scope, planHash, suppliedSig, legacyToken))
-            {
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    $"WorkerSafetyGuard blocked unauthorized mutating EDIABAS job '{sgbd}.{job}'. " +
-                    "Mutating jobs require a unique, operation-scoped HMAC grant from ExecutionOrchestrator.");
-            }
-
-            string jobUp = (job ?? "").Trim().ToUpperInvariant();
-            bool isBroadcast = IsFunctionalBroadcastSgbd(sgbd);
-            bool isDme = IsDmeSgbd(sgbd);
-            bool isSafeDmeMaint = !isBroadcast && SafeDmeMaintenanceJobs.Contains(jobUp);
-
-            if (isDme && !isSafeDmeMaint && !allowDmeWrite)
-            {
-                return Blocked(
-                    "ERR_WORKER_DME_BLOCKED",
-                    $"WorkerSafetyGuard blocked mutating EDIABAS job '{sgbd}.{job}' targeting protected DME/DDE or functional broadcast SGBD. " +
-                    "Explicit allow_dme_write=true authorization required.");
-            }
-
-            return null;
-        }
-
-        private static string NormalizeGuardIface(string raw)
-        {
-            string s = (raw ?? "").Trim().ToUpperInvariant();
-            if (s == "ETHERNET" || s == "DOIP" || s == "ENET_LOCAL" || s == "ENET_DIRECT") return "ENET";
-            if (s == "ICOM_ENET" || s == "ICOM_DIRECT" || s == "ICOM_P") return "ICOM";
-            if (s == "ICOM_D") return "ICOM_DCAN";
-            if (s == "KDCAN" || s == "K+DCAN" || s == "KCAN" || s == "STD:OBD" || s == "OBD" || s == "SERIAL") return "DCAN";
-            return s;
-        }
-
-        public Dictionary<string, object> ValidateTestAutomation(
-            string reqId,
-            string configJsonPath,
-            bool dryRun,
-            string suppliedSig,
-            string legacyToken,
-            string planHash,
-            bool allowMutatingTa,
-            out byte[] verifiedConfigBytes,
-            out bool isReadOnlyConfig,
-            string expectedConfigSha256 = "",
-            Func<string, bool> isAllowedWriteRoot = null,
-            Func<string, bool> isUnsafeReparsePath = null)
-        {
-            verifiedConfigBytes = null;
-            isReadOnlyConfig = false;
-            if (dryRun) return null; // Dry-run never spawns TestAutomation.exe
-
-            bool hasUnsafeReparse = isUnsafeReparsePath != null
-                ? isUnsafeReparsePath(configJsonPath)
-                : IstaOperationBridge.HasReparsePointOnPath(configJsonPath);
-            if (string.IsNullOrWhiteSpace(configJsonPath) ||
-                configJsonPath.IndexOfAny(new[] { '"', '\r', '\n', '\0' }) >= 0 ||
-                IstaOperationBridge.HasUnsafePathSyntax(configJsonPath) ||
-                hasUnsafeReparse)
-            {
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    "WorkerSafetyGuard blocked live TestAutomation execution (unsafe, reparse-point, or invalid config path).");
-            }
-            if (!File.Exists(configJsonPath))
-            {
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    "WorkerSafetyGuard blocked live TestAutomation execution (config file not found).");
-            }
-
-            byte[] cfgBytes;
-            try
-            {
-                var fi = new FileInfo(configJsonPath);
-                if (fi.Length > 16 * 1024 * 1024)
-                {
-                    return Blocked(
-                        "ERR_WORKER_SAFETY_BLOCKED",
-                        $"WorkerSafetyGuard blocked live TestAutomation execution (config file exceeds 16 MiB cap: {fi.Length} bytes).");
-                }
-                cfgBytes = File.ReadAllBytes(configJsonPath);
-            }
-            catch (Exception ex)
-            {
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    $"WorkerSafetyGuard blocked live TestAutomation execution (unreadable config: {ex.Message}).");
-            }
-
-            string cfgSha = ComputeSha256Hex(cfgBytes);
-            string expShaClean = (expectedConfigSha256 ?? "").Trim().ToLowerInvariant();
-            if (!string.IsNullOrEmpty(expShaClean) && !string.Equals(cfgSha, expShaClean, StringComparison.OrdinalIgnoreCase))
-            {
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    "WorkerSafetyGuard blocked live TestAutomation execution (config SHA-256 changed on disk after approval — TOCTOU guard).");
-            }
-
-            bool isReadOnly = ClassifyTestAutomationReadOnly(cfgBytes, out List<string> nonReadActions, out string parseError, isAllowedWriteRoot);
-            if (isReadOnly)
-            {
-                verifiedConfigBytes = cfgBytes;
-                isReadOnlyConfig = true;
-                return null;
-            }
-
-            string scope = $"ista_test_automation|{cfgSha}|{(allowMutatingTa ? "1" : "0")}";
-            if (!IsWriteAuthorized(reqId, scope, planHash, suppliedSig, legacyToken) || !allowMutatingTa)
-            {
-                string detail = !string.IsNullOrEmpty(parseError)
-                    ? $"unparseable config ({parseError})"
-                    : $"non-read actions: [{string.Join(", ", nonReadActions)}]";
-                return Blocked(
-                    "ERR_WORKER_SAFETY_BLOCKED",
-                    $"WorkerSafetyGuard blocked live mutating/flashing TestAutomation execution ({detail}). " +
-                    "Requires unique, content-hashed HMAC grant from ExecutionOrchestrator and allow_mutating_ta=true.");
-            }
-
-            verifiedConfigBytes = cfgBytes;
-            isReadOnlyConfig = false;
-            return null;
-        }
 
         private static readonly HashSet<string> BenignMetadataKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -939,7 +519,7 @@ namespace BmwIstaBridge
             return true;
         }
 
-        private static bool ClassifyTestAutomationReadOnly(
+        internal static bool ClassifyTestAutomationReadOnly(
             byte[] cfgBytes,
             out List<string> nonReadActions,
             out string parseError,
@@ -1122,18 +702,6 @@ namespace BmwIstaBridge
                 }
             }
             return true;
-        }
-
-        private static Dictionary<string, object> Blocked(string code, string message)
-        {
-            return new Dictionary<string, object>
-            {
-                ["ok"] = false,
-                ["blocked_by_safety"] = true,
-                ["blocked_by_worker_guard"] = true,
-                ["error_code"] = code,
-                ["error"] = message
-            };
         }
     }
 }

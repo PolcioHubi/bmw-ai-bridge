@@ -676,8 +676,8 @@ def test_matrix_08_static_source_and_java11_bytecode_invariants():
                 or "_build_guarded_esys_batch_callbacks" in window
             ), f"File-backed GuardedPlanSpec at server.py:{line} does NOT consume immutable verified snapshots or SHA-256!"
 
-    # 8b. Java EsysPsdzWorker.java handleLiveSecureDiagnostics MUST NOT have unconditional `anyData = true;`
-    java_src = (repo_root / "workers" / "esys-java" / "EsysPsdzWorker.java").read_text(encoding="utf-8")
+    # 8b. Java PsdzSecurityService.java handleLiveSecureDiagnostics MUST NOT have unconditional `anyData = true;`
+    java_src = (repo_root / "workers" / "esys-java" / "PsdzSecurityService.java").read_text(encoding="utf-8")
     sec_start = java_src.index("handleLiveSecureDiagnostics(")
     sec_end = java_src.index("boolean overallOk =", sec_start)
     sec_body = java_src[sec_start:sec_end]
@@ -704,9 +704,16 @@ def test_matrix_08_static_source_and_java11_bytecode_invariants():
 
     node_bin = shutil.which("node")
     if node_bin:
-        app_js = repo_root / "src" / "bmw_ai_bridge" / "ui_static" / "app.js"
-        chk = subprocess.run([node_bin, "--check", str(app_js)], capture_output=True, text=True, timeout=15)
-        assert chk.returncode == 0, f"node --check failed on {app_js}:\n{chk.stderr}"
+        ui_static = repo_root / "src" / "bmw_ai_bridge" / "ui_static"
+        js_files = [
+            *sorted((ui_static / "js").glob("*.js")),
+            ui_static / "boot-lang.js",
+            ui_static / "app.js",
+        ]
+        assert len(js_files) >= 11, f"Expected modular ui_static JS files, found {len(js_files)}"
+        for js_file in js_files:
+            chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=15)
+            assert chk.returncode == 0, f"node --check failed on {js_file}:\n{chk.stderr}"
 
 
 # =============================================================================
@@ -1767,8 +1774,9 @@ def test_wave25_all_fixes_regression(tmp_path: Path, monkeypatch):
             mp.setattr(os, "lstat", lambda _p: _FakeStat(0x400, 0))
             assert _is_reparse_point_path(probe_file) is True
 
-        # 3. W25-04: Web UI app.js reads nested r.payload.* for audit log table
-        app_js = (Path(__file__).resolve().parent.parent / "src" / "bmw_ai_bridge" / "ui_static" / "app.js").read_text(encoding="utf-8")
+        # 3. W25-04: Web UI JS reads nested r.payload.* for audit log table
+        js_dir = Path(__file__).resolve().parent.parent / "src" / "bmw_ai_bridge" / "ui_static" / "js"
+        app_js = "\n".join(p.read_text(encoding="utf-8") for p in sorted(js_dir.glob("*.js")))
         assert "r.payload" in app_js and "p.phase || p.risk" in app_js and "p.vin || r.vin" in app_js
 
         # 4. W25-05: Shared SAFE_AUX_PARAM_FLAGS includes the 7 previously desynced read-only flags
@@ -2047,8 +2055,9 @@ def test_wave26_all_fixes_regression(tmp_path: Path, monkeypatch):
         sh = check_ai_priority_shield(orch.cfg, arb, ev_bus, arbiter_status={"owner": "none", "locked": False, "external_bus_state": {"state": "clear", "processes": []}})
         assert sh["live_polling_allowed"] is False and sh["shield_state"] == "AI_COOLDOWN", sh
 
-        # 10. W26-12 & W26-05 (JS): verify app.js torques length check & boost hPa conversion without generic 'pressure'
-        app_js = (Path(__file__).resolve().parent.parent / "src" / "bmw_ai_bridge" / "ui_static" / "app.js").read_text(encoding="utf-8")
+        # 10. W26-12 & W26-05 (JS): verify UI JS torques length check & boost hPa conversion without generic 'pressure'
+        js_dir = Path(__file__).resolve().parent.parent / "src" / "bmw_ai_bridge" / "ui_static" / "js"
+        app_js = "\n".join(p.read_text(encoding="utf-8") for p in sorted(js_dir.glob("*.js")))
         assert '["boost_actual", "boost", "lade"]' in app_js and 'findVal("boost", "lade", "pressure")' not in app_js
         assert "data.torques.torques.length" in app_js and "data.fluids_and_specs.specs.length" in app_js
 
@@ -3369,8 +3378,9 @@ def test_wave30_113_to_164_audit_fixes(tmp_path: Path, monkeypatch: pytest.Monke
     assert eb._last_health_snapshot["historical"] is True
     assert eb._last_health_attempt is not None and eb._last_health_attempt["ok"] is False
 
-    # 6. #136, #137, #139, #144, #145: Web UI app.js static invariants
-    app_js = (Path(__file__).resolve().parents[1] / "src" / "bmw_ai_bridge" / "ui_static" / "app.js").read_text(encoding="utf-8")
+    # 6. #136, #137, #139, #144, #145: Web UI JS static invariants
+    js_dir = Path(__file__).resolve().parents[1] / "src" / "bmw_ai_bridge" / "ui_static" / "js"
+    app_js = "\n".join(p.read_text(encoding="utf-8") for p in sorted(js_dir.glob("*.js")))
     assert 'updateInstrument("inst-temp", pt.oil, 40, 140, 0)' in app_js
     assert "|| rawB > 400" not in app_js
     assert "zero100Armed" in app_js

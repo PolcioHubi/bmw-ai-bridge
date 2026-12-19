@@ -416,39 +416,49 @@ if (-not $SkipBuild) {
         Write-Warn "Skipping Java 11 PSdZ worker build (requires E-Sys 22.x-25.x / Java 11+). All ISTA+, EDIABAS, Live Telemetry, Health Report, Pre-Purchase Audit & Web UI Cockpit features work normally!"
     } else {
         $cp = ($jars -join ";")
-        $javaBuildDir = Join-Path $RepoRoot "workers\esys-java\build"
-        $javaSrc = Join-Path $RepoRoot "workers\esys-java\EsysPsdzWorker.java"
-        New-Item -ItemType Directory -Force -Path $javaBuildDir | Out-Null
-        # Use @argfile to avoid Windows 32KB command-line length limit on large E-Sys classpaths (#517)
-        $javacArgFile = Join-Path $javaBuildDir "javac_setup.args"
-        $cpEsc = ($cp -replace '\\', '\\') -replace '"', '\"'
-        $outEsc = ($javaBuildDir -replace '\\', '\\') -replace '"', '\"'
-        $srcEsc = ($javaSrc -replace '\\', '\\') -replace '"', '\"'
-        $argLines = @(
-            "--release", "11",
-            "-proc:none",
-            "-encoding", "UTF-8",
-            "-cp", "`"$cpEsc`"",
-            "-d", "`"$outEsc`"",
-            "`"$srcEsc`""
-        )
-        [System.IO.File]::WriteAllLines($javacArgFile, $argLines, (New-Object System.Text.UTF8Encoding($false)))
-        $javacRc = 1
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            & $javac "-J-Dfile.encoding=UTF-8" "@$javacArgFile"
-            $javacRc = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEap
-            Remove-Item -LiteralPath $javacArgFile -Force -ErrorAction SilentlyContinue
-        }
-        if ($javacRc -ne 0) {
-            Write-Warn "Java 11 worker build failed (exit $javacRc) — continuing setup to write config/bridge.toml..."
-            $buildErrors += "Java 11 worker build failed (exit $javacRc)"
+        $javaSrcDir = Join-Path $RepoRoot "workers\esys-java"
+        $javaBuildDir = Join-Path $javaSrcDir "build"
+        $javaSrcFiles = @(Get-ChildItem -LiteralPath $javaSrcDir -File -Filter "*.java" | Sort-Object Name | ForEach-Object { $_.FullName })
+        if ($javaSrcFiles.Count -eq 0) {
+            Write-Warn "No Java source files found under '$javaSrcDir' — skipping Java PSdZ worker build."
+            $buildErrors += "No Java source files found under $javaSrcDir"
         } else {
-            Get-ChildItem -LiteralPath $javaBuildDir -File -Filter "EsysPsdzWorker*.class" | Copy-Item -Destination (Join-Path $RepoRoot "workers\esys-java\") -Force
-            Write-Ok "Built EsysPsdzWorker.class (Java 11 bytecode)"
+            New-Item -ItemType Directory -Force -Path $javaBuildDir | Out-Null
+            Get-ChildItem -LiteralPath $javaBuildDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force
+            # Use @argfile to avoid Windows 32KB command-line length limit on large E-Sys classpaths (#517)
+            $javacArgFile = Join-Path $javaBuildDir "javac_setup.args"
+            $cpEsc = ($cp -replace '\\', '\\') -replace '"', '\"'
+            $outEsc = ($javaBuildDir -replace '\\', '\\') -replace '"', '\"'
+            $argLines = @(
+                "--release", "11",
+                "-proc:none",
+                "-encoding", "UTF-8",
+                "-cp", "`"$cpEsc`"",
+                "-d", "`"$outEsc`""
+            )
+            foreach ($srcPath in $javaSrcFiles) {
+                $srcEsc = ($srcPath -replace '\\', '\\') -replace '"', '\"'
+                $argLines += "`"$srcEsc`""
+            }
+            [System.IO.File]::WriteAllLines($javacArgFile, $argLines, (New-Object System.Text.UTF8Encoding($false)))
+            $javacRc = 1
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & $javac "-J-Dfile.encoding=UTF-8" "@$javacArgFile"
+                $javacRc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+                Remove-Item -LiteralPath $javacArgFile -Force -ErrorAction SilentlyContinue
+            }
+            if ($javacRc -ne 0) {
+                Write-Warn "Java 11 worker build failed (exit $javacRc) — continuing setup to write config/bridge.toml..."
+                $buildErrors += "Java 11 worker build failed (exit $javacRc)"
+            } else {
+                Get-ChildItem -LiteralPath $javaSrcDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force
+                Get-ChildItem -LiteralPath $javaBuildDir -File -Filter "*.class" | Copy-Item -Destination $javaSrcDir -Force
+                Write-Ok "Built Java 11 PSdZ worker classes ($($javaSrcFiles.Count) source files, Java 11 bytecode)"
+            }
         }
     }
 } else {

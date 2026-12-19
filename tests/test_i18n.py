@@ -24,7 +24,28 @@ from bmw_ai_bridge.ui_events import narrate_mcp_event  # noqa: E402
 
 UI_STATIC = SRC / "bmw_ai_bridge" / "ui_static"
 INDEX_HTML = UI_STATIC / "index.html"
-APP_JS = UI_STATIC / "app.js"
+JS_DIR = UI_STATIC / "js"
+UI_PKG_DIR = SRC / "bmw_ai_bridge" / "ui"
+
+
+def _all_js_files() -> list[Path]:
+    files = sorted(JS_DIR.glob("*.js"))
+    assert files, f"no split JS modules found under {JS_DIR}"
+    return files
+
+
+def _all_js_text() -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in _all_js_files())
+
+
+def _all_ui_backend_files() -> list[Path]:
+    files = sorted(UI_PKG_DIR.glob("*.py"))
+    assert files, f"no backend UI modules found under {UI_PKG_DIR}"
+    return files
+
+
+def _all_ui_backend_text() -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in _all_ui_backend_files())
 
 POLISH_CHARS = re.compile(r"[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]")
 
@@ -109,12 +130,12 @@ RESULT_SHAPES = [
 
 
 def _load_ui_i18n() -> dict[str, dict[str, str]]:
-    """Parses the UI_I18N object literal out of app.js without a JS engine.
+    """Parses the UI_I18N object literal out of ui_static/js/i18n.js without a JS engine.
 
     The dictionary is plain `key: "value",` lines inside `pl: { ... }` / `en: { ... }`, so a line
     scanner is sufficient and avoids making the test suite depend on node being installed.
     """
-    text = APP_JS.read_text(encoding="utf-8")
+    text = (JS_DIR / "i18n.js").read_text(encoding="utf-8")
     start = text.index("const UI_I18N = {")
     body = text[start:]
     out: dict[str, dict[str, str]] = {}
@@ -215,7 +236,7 @@ def test_shield_reasons_are_bilingual() -> None:
     arms — so the English branch was dead code and the yield banner rendered Polish."""
     from bmw_ai_bridge.ui_events import check_ai_priority_shield  # local import: keeps module light
 
-    src = Path(__file__).resolve().parents[1] / "src" / "bmw_ai_bridge" / "ui_events.py"
+    src = UI_PKG_DIR / "shield.py"
     text = src.read_text(encoding="utf-8")
     pl_count = text.count('"reason_pl"')
     en_count = text.count('"reason_en"')
@@ -228,7 +249,7 @@ def test_shield_reasons_are_bilingual() -> None:
 
 def test_live_state_default_is_bilingual() -> None:
     """The idle default is what every operator sees before the first tool call."""
-    text = (SRC / "bmw_ai_bridge" / "ui_events.py").read_text(encoding="utf-8")
+    text = (UI_PKG_DIR / "events.py").read_text(encoding="utf-8")
     assert '"narration_en"' in text, "read_live_state default is missing narration_en"
     assert '"detail_en"' in text, "read_live_state default is missing detail_en"
 
@@ -271,7 +292,7 @@ def test_ui_config_default_is_polish() -> None:
 
 
 def test_api_state_exposes_ui_language() -> None:
-    text = (SRC / "bmw_ai_bridge" / "ui_server.py").read_text(encoding="utf-8")
+    text = _all_ui_backend_text()
     assert '"ui_language"' in text, "/api/state must expose ui_language so the client can honour it"
 
 
@@ -329,11 +350,11 @@ def test_english_dictionary_has_no_polish() -> None:
 def test_dom_attribute_i18n_hooks_are_handled() -> None:
     """index.html carries data-i18n-title and data-i18n-aria; applyUiLang() must have a loop for each,
     or those attributes are tagged but never translated (the pre-fix state for all 20 of them)."""
-    js = APP_JS.read_text(encoding="utf-8")
+    js = _all_js_text()
     dom = _dom_i18n_keys()
     for attr in ("data-i18n-title", "data-i18n-aria"):
         if dom[attr]:
-            assert f'$$("[{attr}]")' in js, f"index.html uses {attr} but app.js never queries it"
+            assert f'$$("[{attr}]")' in js, f"index.html uses {attr} but ui_static/js/*.js never queries it"
 
 
 # --------------------------------------------------------------------------------------------------
@@ -378,21 +399,25 @@ def test_app_js_has_no_polish_outside_l_calls() -> None:
     Two lines are legitimately exempt: the Polish fallback arms inside `pickNarration(pl, en)`, which
     are the PL side of a server payload rather than UI copy.
     """
-    lines = APP_JS.read_text(encoding="utf-8").splitlines()
-    start = next(i for i, line in enumerate(lines, 1) if "const UI_I18N" in line)
-    end = next(i for i, line in enumerate(lines, 1) if i > start and line.rstrip() == "  };")
-
     allowed_fragments = ("shield.reason_pl ||", "ai.detail_pl ||", "ai.narration_pl ||")
     offenders: list[str] = []
-    for num, line in enumerate(lines, 1):
-        if start <= num <= end:
-            continue
-        if "labelEn" in line or any(frag in line for frag in allowed_fragments):
-            continue
-        if POLISH_CHARS.search(_strip_l_calls(line)):
-            offenders.append(f"app.js:{num}: {line.strip()[:140]}")
+    for js_file in _all_js_files():
+        lines = js_file.read_text(encoding="utf-8").splitlines()
+        start = next((i for i, line in enumerate(lines, 1) if "const UI_I18N" in line), None)
+        end = (
+            next(i for i, line in enumerate(lines, 1) if i > start and line.rstrip() == "  };")
+            if start is not None
+            else None
+        )
+        for num, line in enumerate(lines, 1):
+            if start is not None and end is not None and start <= num <= end:
+                continue
+            if "labelEn" in line or any(frag in line for frag in allowed_fragments):
+                continue
+            if POLISH_CHARS.search(_strip_l_calls(line)):
+                offenders.append(f"{js_file.name}:{num}: {line.strip()[:140]}")
     assert not offenders, (
-        f"{len(offenders)} Polish literal(s) in app.js bypass L() and UI_I18N:\n  "
+        f"{len(offenders)} Polish literal(s) in ui_static/js/*.js bypass L() and UI_I18N:\n  "
         + "\n  ".join(offenders)
     )
 
@@ -418,7 +443,7 @@ def test_index_html_has_no_untagged_polish() -> None:
 
 def test_fmt_time_locale_follows_selected_language() -> None:
     """fmtTime() hardcoded pl-PL for every user, including in the audit log a workshop would export."""
-    js = APP_JS.read_text(encoding="utf-8")
+    js = _all_js_text()
     block = js[js.index("function fmtTime("):]
     block = block[: block.index("\n  }") + 4]
     assert "state.lang" in block, "fmtTime() does not consult state.lang"
@@ -428,7 +453,7 @@ def test_fmt_time_locale_follows_selected_language() -> None:
 def test_localize_narration_heuristic_is_gone() -> None:
     """The 7-entry Polish substring table and its `MCP tool: <name>` discard path must not come back;
     they are what capped narration coverage at ~12%."""
-    js = APP_JS.read_text(encoding="utf-8")
+    js = _all_js_text()
     assert "localizeNarration" not in js, "the Polish substring-matching narration shim is back"
     assert "MCP tool: ${toolName}" not in js, "the narration discard fallback is back"
     assert "function pickNarration(" in js, "pickNarration() (the server-field picker) is missing"
@@ -468,10 +493,12 @@ def test_resolver_asset_is_servable() -> None:
     from bmw_ai_bridge.ui_server import _ALLOWED_STATIC_FILES
 
     html = INDEX_HTML.read_text(encoding="utf-8")
-    referenced = set(re.findall(r'(?:src|href)="([A-Za-z0-9._-]+\.(?:js|css))"', html))
+    referenced = set(re.findall(r'(?:src|href)="([A-Za-z0-9._/-]+\.(?:js|css))"', html))
+    styles_text = (UI_STATIC / "styles.css").read_text(encoding="utf-8")
+    referenced |= set(re.findall(r'@import\s+url\("([A-Za-z0-9._/-]+\.css)"\)', styles_text))
     assert referenced, "no local js/css assets referenced from index.html"
     missing = sorted(referenced - set(_ALLOWED_STATIC_FILES))
-    assert not missing, f"index.html references assets the UI server will not serve: {missing}"
+    assert not missing, f"index.html/styles.css references assets the UI server will not serve: {missing}"
     for name in referenced:
         assert (UI_STATIC / name).is_file(), f"{name} is referenced but does not exist on disk"
 
@@ -479,7 +506,7 @@ def test_resolver_asset_is_servable() -> None:
 def test_applyuilang_rerenders_every_cached_panel() -> None:
     """applyUiLang() re-rendered only 4 of 14 render paths. Each of these must be reachable from the
     language switch, or the corresponding panel keeps the previous language until it is refetched."""
-    js = APP_JS.read_text(encoding="utf-8")
+    js = (JS_DIR / "boot.js").read_text(encoding="utf-8")
     block = js[js.index("function rerenderLocalizedPanels()"):]
     block = block[: block.index("\n  function applyUiLang")]
     for fn in (
@@ -528,15 +555,15 @@ POLISH_WORDS_NO_DIACRITICS = re.compile(
 
 
 def test_ui_server_forwards_both_shield_arms() -> None:
-    """ui_events.check_ai_priority_shield returns reason_pl AND reason_en on all 7 branches, but
+    """ui.shield.check_ai_priority_shield returns reason_pl AND reason_en on all 7 branches, but
     ui_server.py read reason_en zero times -- it piped reason_pl straight into the operator-facing
     `error` field. The English text already existed and was simply never read."""
-    text = UI_SERVER_PY.read_text(encoding="utf-8")
+    text = (UI_PKG_DIR / "routes_live.py").read_text(encoding="utf-8")
     pl_uses = text.count('reason_pl"]')
     en_uses = text.count('reason_en"]')
     assert pl_uses > 0, "no shield reason is forwarded at all; this test targets the wrong module"
     assert en_uses == pl_uses, (
-        f"ui_server.py forwards reason_pl {pl_uses}x but reason_en {en_uses}x -- "
+        f"routes_live.py forwards reason_pl {pl_uses}x but reason_en {en_uses}x -- "
         f"{pl_uses - en_uses} yield payload(s) are Polish-only (#9)"
     )
 
@@ -544,18 +571,17 @@ def test_ui_server_forwards_both_shield_arms() -> None:
 def test_every_ai_priority_yield_payload_is_bilingual() -> None:
     """ERR_AI_PRIORITY_YIELD rendered English on one code path and Polish on three others, into the
     same DOM node (#yield-banner-text). Same error code, same banner, different language."""
-    text = UI_SERVER_PY.read_text(encoding="utf-8")
-    lines = text.splitlines()
     offenders: list[str] = []
-    for idx, line in enumerate(lines):
-        if "ERR_AI_PRIORITY_YIELD" not in line:
-            continue
-        # The payload is either a single-line dict literal or a few lines of one; look at the window.
-        window = "\n".join(lines[max(0, idx - 4): idx + 8])
-        if '"error"' not in window:
-            continue  # error_code constant only, no operator-facing text here
-        if '"error_en"' not in window:
-            offenders.append(f"{UI_SERVER_PY.name}:{idx + 1}")
+    for py_file in _all_ui_backend_files():
+        lines = py_file.read_text(encoding="utf-8").splitlines()
+        for idx, line in enumerate(lines):
+            if "ERR_AI_PRIORITY_YIELD" not in line:
+                continue
+            window = "\n".join(lines[max(0, idx - 4): idx + 8])
+            if '"error"' not in window:
+                continue
+            if '"error_en"' not in window:
+                offenders.append(f"{py_file.name}:{idx + 1}")
     assert not offenders, (
         "ERR_AI_PRIORITY_YIELD payloads with no error_en arm: " + ", ".join(offenders)
     )
@@ -565,25 +591,26 @@ def test_no_polish_error_payload_lacks_an_english_arm() -> None:
     """Catches a Polish `error` string shipped without error_en, using both detectors -- diacritics
     and the diacritic-free word list. A diacritics-only scan passes while ERR_AMBIGUOUS_VEHICLE is
     still Polish-only, which is exactly how #9 survived the #3-#7 pass."""
-    lines = UI_SERVER_PY.read_text(encoding="utf-8").splitlines()
     offenders: list[str] = []
-    for idx, line in enumerate(lines):
-        if '"error":' not in line and '"error_en":' in line:
-            continue
-        if '"error":' not in line:
-            continue
-        if not (POLISH_CHARS.search(line) or POLISH_WORDS_NO_DIACRITICS.search(line)):
-            continue
-        window = "\n".join(lines[idx: idx + 3])
-        if '"error_en"' not in window:
-            offenders.append(f"{UI_SERVER_PY.name}:{idx + 1}: {line.strip()[:110]}")
+    for py_file in _all_ui_backend_files():
+        lines = py_file.read_text(encoding="utf-8").splitlines()
+        for idx, line in enumerate(lines):
+            if '"error":' not in line and '"error_en":' in line:
+                continue
+            if '"error":' not in line:
+                continue
+            if not (POLISH_CHARS.search(line) or POLISH_WORDS_NO_DIACRITICS.search(line)):
+                continue
+            window = "\n".join(lines[idx: idx + 3])
+            if '"error_en"' not in window:
+                offenders.append(f"{py_file.name}:{idx + 1}: {line.strip()[:110]}")
     assert not offenders, "Polish error payload(s) with no error_en arm (#9):\n" + "\n".join(offenders)
 
 
 def test_client_picks_error_arm_through_the_shared_helper() -> None:
     """The client was correct but duplicated: two copies of `state.lang === "en" ? (x_en || x) : x`,
     which is precisely what pickNarration() already does. One code path, not three."""
-    js = APP_JS.read_text(encoding="utf-8")
+    js = _all_js_text()
     assert 'pickNarration(data.error, data.error_en)' in js, (
         "the yield banner / raw-readings pane no longer route the error arms through pickNarration()"
     )

@@ -1004,9 +1004,12 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path, request)
         with pytest.raises(ValueError):
             PsdzIdentityConfig(**bad_kwargs)
 
-    # Confirm EsysPsdzWorker.java no longer hardcodes DealerID/PlantID defaults
+    # Confirm Java worker sources no longer hardcode DealerID/PlantID defaults
     root = Path(__file__).resolve().parents[1]
-    java_src = (root / "workers" / "esys-java" / "EsysPsdzWorker.java").read_text(encoding="utf-8")
+    java_src = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((root / "workers" / "esys-java").glob("*.java"))
+    )
     assert 'setProperty("DealerID", "0")' not in java_src
     assert 'setProperty("PlantID", "1234")' not in java_src
 
@@ -2086,7 +2089,7 @@ def test_external_audit_findings_regressions(cfg, tmp_path, monkeypatch):
 
     # 8. Live mutating TestAutomation timeout never hard-kills a possibly active ECU procedure (KillProcessTree is strictly read-only!)
     root = Path(__file__).resolve().parents[1]
-    ta_src = (root / "workers" / "ista-dotnet" / "IstaOperationBridge.cs").read_text(encoding="utf-8")
+    ta_src = (root / "workers" / "ista-dotnet" / "Ista" / "IstaOperationBridge.TaRunner.cs").read_text(encoding="utf-8")
     run_ta = ta_src[ta_src.index("public Dictionary<string, object> RunTestAutomation"):ta_src.index("private static string TryExtractResultDirFromConfig")]
     assert "if (isReadOnlyConfig)" in run_ta and "ERR_EXECUTION_STATE_UNKNOWN" in run_ta and '["detach_worker"] = true' in run_ta
 
@@ -3751,8 +3754,8 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
         pr_r56 = resolve_bmw_platform("R56")
         assert pr_r56["architecture"] == "BN2000_E_SERIES" and pr_r56["functional_prg"] == "r56", pr_r56
 
-        # 8. EdiabasBridge.cs fails closed on missing JOB_STATUS for read-only ECU jobs (except built-in INFO)
-        cs_src = (Path(__file__).resolve().parents[1] / "workers" / "ista-dotnet" / "EdiabasBridge.cs").read_text(encoding="utf-8")
+        # 8. EdiabasBridge.Jobs.cs fails closed on missing JOB_STATUS for read-only ECU jobs (except built-in INFO)
+        cs_src = (Path(__file__).resolve().parents[1] / "workers" / "ista-dotnet" / "Ediabas" / "EdiabasBridge.Jobs.cs").read_text(encoding="utf-8")
         assert "isBuiltInInfoJob" in cs_src and "MISSING_JOB_STATUS" in cs_src
 
         # --- External Audit Wave 5 (telemetry KL30/RPM, .properties short VIN, rollback 0x40 fallback, diesel 'm' unit) ---
@@ -5934,12 +5937,12 @@ def test_wave11_security_audit_ten_findings(cfg, tmp_path, monkeypatch):
     finally:
         orch.close()
 
-    # --- Finding #9: Verify C# EdiabasBridge.cs enforces missing JOB_STATUS failure on mutating broadcast sets ---
-    ed_src = (Path(__file__).resolve().parents[1] / "workers" / "ista-dotnet" / "EdiabasBridge.cs").read_text(encoding="utf-8")
+    # --- Finding #9: Verify C# EdiabasBridge.Jobs.cs enforces missing JOB_STATUS failure on mutating broadcast sets ---
+    ed_src = (Path(__file__).resolve().parents[1] / "workers" / "ista-dotnet" / "Ediabas" / "EdiabasBridge.Jobs.cs").read_text(encoding="utf-8")
     assert "ecuSetsWithoutJobStatus" in ed_src
     assert "broadcastMutatingMissingStatus = isBroadcast && isMutatingJob && ecuSetsWithoutJobStatus > 0" in ed_src
     assert "!broadcastMutatingMissingStatus" in ed_src
-    wsg_src = (Path(__file__).resolve().parents[1] / "workers" / "ista-dotnet" / "WorkerSafetyGuard.cs").read_text(encoding="utf-8")
+    wsg_src = (Path(__file__).resolve().parents[1] / "workers" / "ista-dotnet" / "Safety" / "WorkerSafetyGuard.cs").read_text(encoding="utf-8")
     assert "expectedConfigSha256" in wsg_src
 
 
@@ -8791,7 +8794,10 @@ def test_wave21_findings_39_to_59_regressions(cfg, tmp_path, monkeypatch):
         assert r59_anon["ok"] is False and r59_anon["error_code"] == "ERR_VIN_MISMATCH", r59_anon
 
         # #45 & #46: Verify Java worker source enforces non-empty SecOC/SecureDiag success maps & strict KDS quick-check predicates
-        java_src = (Path(__file__).resolve().parent.parent / "workers" / "esys-java" / "EsysPsdzWorker.java").read_text(encoding="utf-8")
+        java_src = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted((Path(__file__).resolve().parent.parent / "workers" / "esys-java").glob("*.java"))
+        )
         assert "boolean hasSecocData = false;" in java_src
         assert 'errors.put("secoc_state_failures"' in java_src
         assert 'Object qcrObj = qm.get("quick_check_results");' in java_src

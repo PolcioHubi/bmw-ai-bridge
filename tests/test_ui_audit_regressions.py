@@ -400,7 +400,9 @@ def test_short_or_rejected_plan_hash_cannot_clear_active_pending_plan(tmp_path: 
 
 
 def test_frontend_accessibility_and_state_sync_invariants() -> None:
-    app_js = (UI_STATIC / "app.js").read_text(encoding="utf-8")
+    js_files = sorted((UI_STATIC / "js").glob("*.js"))
+    assert js_files, "expected modular JS files under ui_static/js/"
+    app_js = "\n".join(p.read_text(encoding="utf-8") for p in js_files)
     index_html = (UI_STATIC / "index.html").read_text(encoding="utf-8")
 
     # All clickable media-item containers must be semantic <button>, never <div>
