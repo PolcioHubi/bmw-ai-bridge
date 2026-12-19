@@ -1,10 +1,12 @@
 import com.bmw.psdz.api.Connection;
+import com.bmw.psdz.api.ConnectionFactory;
 import com.bmw.psdz.api.Idr;
 import com.bmw.psdz.api.MessageLocalizer;
 import com.bmw.psdz.api.Programming;
 import com.bmw.psdz.api.SecurityManagement;
 import com.bmw.psdz.api.ServiceLocator;
 import com.bmw.psdz.api.VCM;
+import com.bmw.psdz.api.VehicleId;
 import com.bmw.psdz.api.data.BatHafSwitch1StatusCto;
 import com.bmw.psdz.api.data.FA;
 import com.bmw.psdz.api.data.GWSZ;
@@ -51,21 +53,169 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Read-only live vehicle diagnostic handlers ({@code live_read_vcm}, {@code live_read_ncds},
- * {@code live_ecu_health}) and IDR individual data backup/restore TAL generation ({@code idr_tal}).
+ * Read-only live vehicle diagnostic handlers ({@code live_discover_vehicles}, {@code live_read_vcm},
+ * {@code live_read_ncds}, {@code live_ecu_health}) and IDR individual data backup/restore TAL generation
+ * ({@code idr_tal}).
  */
 final class PsdzLiveVehicleService {
     private PsdzLiveVehicleService() {}
 
     /**
+     * Read-only discovery of BMW vehicles reachable via E-Sys PSdZ ConnectionFactory (ENET/ICOM).
+     * When {@code smart_vehicle_finder} is explicitly provided in {@code req}, reflects
+     * {@code ConnectionFactory.requestAvailableVehicles(boolean)} (PSdZ 25.10 / 26.10+) with clean
+     * fallback to 0-arg {@code requestAvailableVehicles()} on PSdZ 23.10.
+     */
+    static Map<String, Object> handleLiveDiscoverVehicles() throws Exception {
+        return handleLiveDiscoverVehicles(null);
+    }
+
+    static Map<String, Object> handleLiveDiscoverVehicles(JsonObject req) throws Exception {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        boolean hasSmartFinder = req != null
+            && req.has("smart_vehicle_finder")
+            && !req.get("smart_vehicle_finder").isJsonNull();
+        Boolean smartFinder = hasSmartFinder
+            ? Boolean.valueOf(PsdzPathXmlUtils.optBool(req, "smart_vehicle_finder", false))
+            : null;
+        if (smartFinder != null) {
+            out.put("smart_vehicle_finder", smartFinder);
+        }
+
+        List<Map<String, Object>> found = new ArrayList<>();
+        ConnectionFactory cf = PsdzSessionManager.connFactory;
+        if (cf != null) {
+            VehicleId[] vids;
+            if (smartFinder != null) {
+                if (PsdzPathXmlUtils.hasMethod(cf, "requestAvailableVehicles", boolean.class)) {
+                    try {
+                        Object resObj = PsdzPathXmlUtils.invokeMethod(
+                            cf, "requestAvailableVehicles", new Class<?>[] { boolean.class }, smartFinder.booleanValue()
+                        );
+                        vids = (resObj instanceof VehicleId[]) ? (VehicleId[]) resObj : null;
+                    } catch (Exception e) {
+                        throw e;
+                    } catch (Error e) {
+                        throw e;
+                    } catch (Throwable t) {
+                        throw new IllegalStateException(
+                            "Failed to invoke ConnectionFactory.requestAvailableVehicles(boolean): " + t.getMessage(), t
+                        );
+                    }
+                } else {
+                    out.put("smart_vehicle_finder_fallback", true);
+                    vids = cf.requestAvailableVehicles();
+                }
+            } else {
+                vids = cf.requestAvailableVehicles();
+            }
+            if (vids != null) {
+                for (VehicleId v : vids) {
+                    if (v == null) continue;
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", v.getId());
+                    row.put("url", v.getURL());
+                    row.put("diag_address", v.getDiagAddressString());
+                    row.put("inet_address", v.getInetAddress() != null ? v.getInetAddress().getHostAddress() : null);
+                    row.put("summary", v.getAsString());
+                    found.add(row);
+                }
+            }
+        }
+        out.put("count", found.size());
+        out.put("vehicles", found);
+        return out;
+    }
+
+    private static Map<String, Object> formatVcmStatusInfo(Object st) {
+        Map<String, Object> vm = new LinkedHashMap<>();
+        if (st == null) return vm;
+        vm.put("version", PsdzPathXmlUtils.invokeOptionalNoArg(st, "getVersionStatusList"));
+        Object tsObj = PsdzPathXmlUtils.invokeOptionalNoArg(st, "getTimeStamp");
+        vm.put("timestamp", tsObj instanceof java.util.Date
+            ? PsdzPathXmlUtils.formatDateIso((java.util.Date) tsObj) : null);
+        vm.put("fa_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFaStatus")));
+        vm.put("fa_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFaSignatureStatus")));
+        vm.put("fp_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFpStatus")));
+        vm.put("fp_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFpSignatureStatus")));
+        vm.put("istep_triple_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getIStufenTripleStatus")));
+        vm.put("istep_triple_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getIStufenTripleSignatureStatus")));
+        vm.put("soll_svt_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getSollSvtStatus")));
+        vm.put("soll_svt_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getSollSvtSignatureStatus")));
+        vm.put("vin_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getVinStatus")));
+        vm.put("vpc_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getVpcStatus")));
+        Object tempFa = PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getTempFaStatus"));
+        if (tempFa != null) vm.put("temp_fa_status", tempFa);
+        Object tempFp = PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getTempFpStatus"));
+        if (tempFp != null) vm.put("temp_fp_status", tempFp);
+        Object tempIstep = PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getTempIStufenTripleStatus"));
+        if (tempIstep != null) vm.put("temp_istep_triple_status", tempIstep);
+        Object tempSollSvt = PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getTempSollSvtStatus"));
+        if (tempSollSvt != null) vm.put("temp_soll_svt_status", tempSollSvt);
+        Object tempVpc = PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getTempVpcStatus"));
+        if (tempVpc != null) vm.put("temp_vpc_status", tempVpc);
+        return vm;
+    }
+
+    private static Map<String, Object> formatVcmVersionsInfo(Object ver) {
+        Map<String, Object> vm = new LinkedHashMap<>();
+        if (ver == null) return vm;
+        vm.put("component", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(ver, "getVCMComponent")));
+        vm.put("requirement_specification", PsdzPathXmlUtils.invokeOptionalNoArg(ver, "getRequirementSpecification"));
+        vm.put("supported_version_fa", PsdzPathXmlUtils.invokeOptionalNoArg(ver, "getSupportedVersionFA"));
+        vm.put("supported_version_fp", PsdzPathXmlUtils.invokeOptionalNoArg(ver, "getmSupportedVersionFP", "getSupportedVersionFP"));
+        vm.put("supported_version_vpc", PsdzPathXmlUtils.invokeOptionalNoArg(ver, "getSupportedVersionVPC"));
+        vm.put("supported_version_ilevel_triple", PsdzPathXmlUtils.invokeOptionalNoArg(ver, "getSupportedVersionILevelTriple"));
+        vm.put("supported_version_svt_soll", PsdzPathXmlUtils.invokeOptionalNoArg(ver, "getSupportedVersionSVTSoll"));
+        return vm;
+    }
+
+    private static boolean hasMeaningfulVcmStatus(Map<?, ?> m) {
+        if (m == null || m.isEmpty()) return false;
+        for (Map.Entry<?, ?> e : m.entrySet()) {
+            Object k = e.getKey();
+            Object v = e.getValue();
+            if (v == null) continue;
+            if ("version".equals(k)) {
+                if (v instanceof Number && ((Number) v).longValue() > 0L) return true;
+                continue;
+            }
+            if (!(v instanceof String) || !((String) v).isBlank()) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasMeaningfulVcmVersions(Map<?, ?> m) {
+        if (m == null || m.isEmpty()) return false;
+        for (Map.Entry<?, ?> e : m.entrySet()) {
+            Object v = e.getValue();
+            if (v == null) continue;
+            if (v instanceof Number) {
+                if (((Number) v).longValue() > 0L) return true;
+            } else if (!(v instanceof String) || !((String) v).isBlank()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Strictly read-only official E-Sys PSdZ Live Bridge: connects over ENET or ICOM,
-     * reads VIN, I-Step triple, FA (official FA.xml), SVT from VCM and/or live ECUs, and optional SWT/FSC status,
-     * then always closes the PSdZ connection cleanly in a finally block.
+     * reads VIN, I-Step triple, FA (official FA.xml), SVT from VCM and/or live ECUs, optional SWT/FSC status,
+     * and optional VPC from VCM (PSdZ 25.10 / 26.10+), then always closes the PSdZ connection cleanly in a finally block.
      */
     static Map<String, Object> handleLiveReadVcm(JsonObject req) throws Exception {
         boolean readEcuSvt = PsdzPathXmlUtils.optBool(req, "read_ecu_svt", true);
         boolean includeSwt = PsdzPathXmlUtils.optBool(req, "include_swt", false);
         boolean includeXml = PsdzPathXmlUtils.optBool(req, "include_xml", true);
+        String rawTarget = PsdzPathXmlUtils.optString(req, "target");
+        if (rawTarget == null || rawTarget.isBlank()) {
+            rawTarget = PsdzPathXmlUtils.optString(req, "vcm_target");
+        }
+        boolean targetWantsVpc = rawTarget != null
+            && ("VPC".equalsIgnoreCase(rawTarget.trim()) || "VCP".equalsIgnoreCase(rawTarget.trim()));
+        boolean includeVpc = PsdzPathXmlUtils.optBool(req, "include_vpc", false) || targetWantsVpc;
 
         PsdzSessionManager.LiveConnContext ctx = PsdzSessionManager.openPsdzConnection(req);
         Connection conn = ctx.conn;
@@ -209,13 +359,62 @@ final class PsdzLiveVehicleService {
                 }
             }
 
+            // 7. Optional read-only VPC from VCM (PSdZ 25.10 / 26.10+; cleanly noted unsupported on 23.10)
+            boolean hasVpc = false;
+            if (includeVpc) {
+                try {
+                    if (!PsdzPathXmlUtils.hasMethod(vcm, "requestVpcFromVcm", Connection.class)) {
+                        Map<String, Object> vpcUnsupported = new LinkedHashMap<>();
+                        vpcUnsupported.put("supported", false);
+                        vpcUnsupported.put("note", "VCM.requestVpcFromVcm is not available in this PSdZ version (requires E-Sys 25.10 / 26.10+)");
+                        out.put("vpc", vpcUnsupported);
+                    } else {
+                        Object vpcRes = PsdzPathXmlUtils.invokeMethod(
+                            vcm, "requestVpcFromVcm", new Class<?>[] { Connection.class }, conn
+                        );
+                        Object vpcInner = PsdzPathXmlUtils.invokeOptionalNoArg(vpcRes, "getResultObject");
+                        if (vpcInner != null) {
+                            List<Map<String, Object>> fails = PsdzSessionManager.formatEcuFailuresRaw(
+                                PsdzPathXmlUtils.invokeOptionalNoArg(vpcInner, "getFailures"), localizer
+                            );
+                            if (!fails.isEmpty()) {
+                                out.put("vpc_failures", fails);
+                            }
+                            Object vpcObj = PsdzPathXmlUtils.invokeOptionalNoArg(vpcInner, "getResultObject");
+                            if (vpcObj != null) {
+                                Map<String, Object> vpcMap = new LinkedHashMap<>();
+                                vpcMap.put("supported", true);
+                                Object verObj = PsdzPathXmlUtils.invokeOptionalNoArg(vpcObj, "getVpcVersion");
+                                Object crcObj = PsdzPathXmlUtils.invokeOptionalNoArg(vpcObj, "getVpcCrc");
+                                vpcMap.put("vpc_version", verObj);
+                                byte[] crcBytes = (crcObj instanceof byte[]) ? (byte[]) crcObj : null;
+                                if (crcBytes != null) {
+                                    vpcMap.put("vpc_crc_hex", PsdzPathXmlUtils.bytesToHex(crcBytes));
+                                    vpcMap.put("vpc_crc_len", crcBytes.length);
+                                } else {
+                                    vpcMap.put("vpc_crc_hex", null);
+                                }
+                                if ((verObj instanceof Number && ((Number) verObj).longValue() > 0L)
+                                        || (crcBytes != null && crcBytes.length > 0)) {
+                                    hasVpc = true;
+                                }
+                                out.put("vpc", vpcMap);
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    out.put("vpc_error", t.getMessage());
+                }
+            }
+
             boolean hasVcmSvt = out.get("vcm_svt_ecus") instanceof List && !((List<?>) out.get("vcm_svt_ecus")).isEmpty();
             boolean hasEcuSvt = out.get("ecu_svt_ecus") instanceof List && !((List<?>) out.get("ecu_svt_ecus")).isEmpty();
             boolean anySuccess = PsdzSessionManager.isUsableRealVin(vin)
                 || out.containsKey("istep_triple")
                 || out.containsKey("fa")
                 || hasVcmSvt
-                || hasEcuSvt;
+                || hasEcuSvt
+                || hasVpc;
             out.put("ok", anySuccess);
             if (!anySuccess) {
                 out.put("error", "All VCM/ECU read requests failed or returned empty data");
@@ -448,22 +647,10 @@ final class PsdzLiveVehicleService {
                         }
                         Object st = PsdzPathXmlUtils.invokeOptionalNoArg(stResInner, "getResultObject");
                         if (st != null) {
-                            Map<String, Object> vm = new LinkedHashMap<>();
-                            vm.put("version", PsdzPathXmlUtils.invokeOptionalNoArg(st, "getVersionStatusList"));
-                            Object tsObj = PsdzPathXmlUtils.invokeOptionalNoArg(st, "getTimeStamp");
-                            vm.put("timestamp", tsObj instanceof java.util.Date
-                                ? PsdzPathXmlUtils.formatDateIso((java.util.Date) tsObj) : null);
-                            vm.put("fa_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFaStatus")));
-                            vm.put("fa_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFaSignatureStatus")));
-                            vm.put("fp_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFpStatus")));
-                            vm.put("fp_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getFpSignatureStatus")));
-                            vm.put("istep_triple_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getIStufenTripleStatus")));
-                            vm.put("istep_triple_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getIStufenTripleSignatureStatus")));
-                            vm.put("soll_svt_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getSollSvtStatus")));
-                            vm.put("soll_svt_signature_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getSollSvtSignatureStatus")));
-                            vm.put("vin_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getVinStatus")));
-                            vm.put("vpc_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getVpcStatus")));
-                            out.put("vcm_status", vm);
+                            Map<String, Object> vm = formatVcmStatusInfo(st);
+                            if (hasMeaningfulVcmStatus(vm)) {
+                                out.put("vcm_status", vm);
+                            }
                         }
                     }
                 }
@@ -527,6 +714,58 @@ final class PsdzLiveVehicleService {
                 }
             } catch (Throwable t) {
                 errors.put("vcm_backup_fa", t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
+            try {
+                if (PsdzPathXmlUtils.hasMethod(vcm, "requestVCMBStatusInfoFromBackup", Connection.class)) {
+                    Object bStRes = PsdzPathXmlUtils.invokeMethod(
+                        vcm, "requestVCMBStatusInfoFromBackup", new Class<?>[] { Connection.class }, conn
+                    );
+                    Object bStInner = PsdzPathXmlUtils.invokeOptionalNoArg(bStRes, "getResultObject");
+                    if (bStInner != null) {
+                        List<Map<String, Object>> fails = PsdzSessionManager.formatEcuFailuresRaw(
+                            PsdzPathXmlUtils.invokeOptionalNoArg(bStInner, "getFailures"), localizer
+                        );
+                        if (!fails.isEmpty()) {
+                            vcmBackup.put("status_failures", fails);
+                            errors.put("vcm_backup_status_failures", fails.size() + " ECU failure(s)");
+                        }
+                        Object bSt = PsdzPathXmlUtils.invokeOptionalNoArg(bStInner, "getResultObject");
+                        if (bSt != null) {
+                            Map<String, Object> bvm = formatVcmStatusInfo(bSt);
+                            if (hasMeaningfulVcmStatus(bvm)) {
+                                vcmBackup.put("status", bvm);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                errors.put("vcm_backup_status", t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
+            try {
+                if (PsdzPathXmlUtils.hasMethod(vcm, "requestVCMVersionsInfoFromBackup", Connection.class)) {
+                    Object bVerRes = PsdzPathXmlUtils.invokeMethod(
+                        vcm, "requestVCMVersionsInfoFromBackup", new Class<?>[] { Connection.class }, conn
+                    );
+                    Object bVerInner = PsdzPathXmlUtils.invokeOptionalNoArg(bVerRes, "getResultObject");
+                    if (bVerInner != null) {
+                        List<Map<String, Object>> fails = PsdzSessionManager.formatEcuFailuresRaw(
+                            PsdzPathXmlUtils.invokeOptionalNoArg(bVerInner, "getFailures"), localizer
+                        );
+                        if (!fails.isEmpty()) {
+                            vcmBackup.put("versions_failures", fails);
+                            errors.put("vcm_backup_versions_failures", fails.size() + " ECU failure(s)");
+                        }
+                        Object bVer = PsdzPathXmlUtils.invokeOptionalNoArg(bVerInner, "getResultObject");
+                        if (bVer != null) {
+                            Map<String, Object> bvm = formatVcmVersionsInfo(bVer);
+                            if (hasMeaningfulVcmVersions(bvm)) {
+                                vcmBackup.put("versions", bvm);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                errors.put("vcm_backup_versions", t.getClass().getSimpleName() + ": " + t.getMessage());
             }
             out.put("vcm_backup", vcmBackup);
 
@@ -680,12 +919,18 @@ final class PsdzLiveVehicleService {
             }
             boolean hasBackupVin = vcmBackup.get("vin") instanceof String
                 && PsdzSessionManager.isUsableRealVin((String) vcmBackup.get("vin"));
+            boolean hasBackupStatus = vcmBackup.get("status") instanceof Map
+                && hasMeaningfulVcmStatus((Map<?, ?>) vcmBackup.get("status"));
+            boolean hasBackupVersions = vcmBackup.get("versions") instanceof Map
+                && hasMeaningfulVcmVersions((Map<?, ?>) vcmBackup.get("versions"));
             boolean anyData = hasEcuContext
                 || out.containsKey("odometer")
                 || out.containsKey("vcm_status")
                 || hasBackupVin
                 || vcmBackup.containsKey("fa")
                 || vcmBackup.containsKey("istep_triple")
+                || hasBackupStatus
+                || hasBackupVersions
                 || out.containsKey("msm_status")
                 || hasSecocData
                 || hasBatHafData

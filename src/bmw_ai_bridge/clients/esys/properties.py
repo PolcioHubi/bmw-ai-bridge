@@ -57,7 +57,7 @@ def _prop_path(p: str | Path, *, reject_semicolon: bool = False) -> str:
 
 
 class EsysPropertiesMixin:
-    """E-Sys 25.10 `.properties` and `istufen.txt` configuration file writers."""
+    """E-Sys 23.10–26.10+ `.properties` and `istufen.txt` configuration file writers."""
 
     cfg: BridgeConfig
 
@@ -73,9 +73,10 @@ class EsysPropertiesMixin:
         series: str = "",
         istep_shipment: str = "",
         secure_diagnostics: bool = False,
+        smart_vehicle_finder: bool | None = None,
         require_explicit_target: bool = False,
     ) -> list[str]:
-        """Generates official E-Sys 25.10 section-20 connection `.properties` lines (universal across all BMW series)."""
+        """Generates official E-Sys 23.10–26.10+ connection `.properties` lines (universal across all BMW series)."""
         lines: list[str] = []
         eff_proj, eff_vinfo = resolve_installed_esys_project(
             self.cfg.paths.psdzdata_dir,
@@ -173,6 +174,8 @@ class EsysPropertiesMixin:
 
         if secure_diagnostics:
             lines.append("CONNECTION_WITH_AUTHENTICATION = on")
+        if smart_vehicle_finder is not None:
+            lines.append(f"SMART_VEHICLE_FINDER = {'on' if smart_vehicle_finder else 'off'}")
         return lines
 
     def _connection_or_project_lines(
@@ -184,6 +187,7 @@ class EsysPropertiesMixin:
         interface: str = "ENET",
         enet_ip: str = "",
         vin: str = "",
+        smart_vehicle_finder: bool | None = None,
         require_explicit_target: bool = False,
     ) -> list[str]:
         """Single Source of Truth for E-Sys .properties connection / PROJECT+VEHICLEINFO header lines."""
@@ -194,9 +198,10 @@ class EsysPropertiesMixin:
                 interface=interface,
                 enet_ip=enet_ip,
                 vin=vin,
+                smart_vehicle_finder=smart_vehicle_finder,
                 require_explicit_target=require_explicit_target,
             )
-        # E-Sys 25.10 still requires PROJECT & VEHICLEINFO even in server/offline mode (C367 if omitted).
+        # E-Sys 23.10–26.10+ still requires PROJECT & VEHICLEINFO even in server/offline mode (C367 if omitted).
         lines: list[str] = []
         eff_proj, eff_vinfo = resolve_installed_esys_project(
             self.cfg.paths.psdzdata_dir, project=project, vehicle_info=vehicle_info
@@ -227,12 +232,14 @@ class EsysPropertiesMixin:
         idr_backup_path: str | Path | None = None,
         enforce_uds_flash: bool = False,
         separate_reset_from_coding: bool = False,
+        apply_approved_bip_ref: bool = False,
         include_connection: bool = True,
         project: str = "",
         vehicle_info: str = "",
         interface: str = "ENET",
         enet_ip: str = "",
         vin: str = "",
+        smart_vehicle_finder: bool | None = None,
         out_path: Path | None = None,
         require_explicit_target: bool = False,
     ) -> Path:
@@ -243,6 +250,7 @@ class EsysPropertiesMixin:
             interface=interface,
             enet_ip=enet_ip,
             vin=vin,
+            smart_vehicle_finder=smart_vehicle_finder,
             require_explicit_target=require_explicit_target,
         )
         canonical_tal_types = {"normal": "normal", "idrbackup": "idrBackup", "idrrestore": "idrRestore"}
@@ -266,6 +274,8 @@ class EsysPropertiesMixin:
             lines.append(f"TAL_FILTER = {_prop_path(tal_filter_path)}")
         if idr_backup_path:
             lines.append(f"IDR_BACKUP_PATH = {_prop_path(idr_backup_path)}")
+        if apply_approved_bip_ref:
+            lines.append("APPLY_APPROVED_BIP_REF = on")
         return self._write_properties_file(lines, prefix="esys_talcalc", out_path=out_path)
 
     def write_swt_action_config(
@@ -344,7 +354,7 @@ class EsysPropertiesMixin:
             lines.append(f"VIN = {_strict_vin17(vin)}")
         else:
             raise ValueError(
-                f"SWT_ACTION={act} requires either fa_path or vin (E-Sys 25.10 FaVinReader throws C183 when both FA and VIN are omitted)."
+                f"SWT_ACTION={act} requires either fa_path or vin (E-Sys 23.10–26.10+ FaVinReader throws C183 when both FA and VIN are omitted)."
             )
 
         lines.append(f"SWT_ACTION = {act}")
@@ -425,11 +435,14 @@ class EsysPropertiesMixin:
         parallel_programming: bool = False,
         check_programming_counter: bool = True,
         separate_reset_from_coding: bool = False,
+        filter_preprocessing_only: bool = False,
+        enable_expected_sgbmid_check_smac: bool | None = None,
         include_connection: bool = True,
         project: str = "",
         vehicle_info: str = "",
         interface: str = "ENET",
         enet_ip: str = "",
+        smart_vehicle_finder: bool | None = None,
         out_path: Path | None = None,
         require_explicit_target: bool = False,
     ) -> Path:
@@ -438,7 +451,7 @@ class EsysPropertiesMixin:
             raise ValueError(f"Invalid CODING_TYPE '{coding_type}'. Allowed: 'fa', 'shipment', 'ncd'")
         if ct_clean == "ncd" and not [str(n).strip() for n in (ncd_list or []) if str(n).strip()]:
             raise ValueError(
-                "CODING_TYPE='ncd' requires a non-empty ncd_list (E-Sys 25.10 throws EsysAppException C547 without NCD_LIST)."
+                "CODING_TYPE='ncd' requires a non-empty ncd_list (E-Sys 23.10–26.10+ throws EsysAppException C547 without NCD_LIST)."
             )
 
         lines = self._connection_or_project_lines(
@@ -448,6 +461,7 @@ class EsysPropertiesMixin:
             interface=interface,
             enet_ip=enet_ip,
             vin=vin,
+            smart_vehicle_finder=smart_vehicle_finder,
             require_explicit_target=require_explicit_target,
         )
         if not str(tal_path or "").strip():
@@ -455,7 +469,7 @@ class EsysPropertiesMixin:
         lines.append(f"TAL = {_prop_path(tal_path)}")
         if not str(fa_path).strip():
             raise ValueError(
-                "fa_path is required for -talexecution (E-Sys 25.10 TalExecutionBatchLogic unconditionally reads FA via FaReader and throws C367 if FA is omitted)."
+                "fa_path is required for -talexecution (E-Sys 23.10–26.10+ TalExecutionBatchLogic unconditionally reads FA via FaReader and throws C367 if FA is omitted)."
             )
         lines.append(f"FA = {_prop_path(fa_path)}")
 
@@ -474,6 +488,12 @@ class EsysPropertiesMixin:
             f"SEPARATE_RESET_FROM_CODING = {'on' if separate_reset_from_coding else 'off'}",
             "EVENT = all",
         ]
+        if filter_preprocessing_only:
+            lines.append("FILTER_PREPROCESSING_ONLY = on")
+        if enable_expected_sgbmid_check_smac is not None:
+            lines.append(
+                f"ENABLE_EXPECTED_SGBMID_CHECK_SMAC = {'on' if enable_expected_sgbmid_check_smac else 'off'}"
+            )
         if ncd_list:
             clean_ncds = [str(n).strip() for n in ncd_list if str(n or "").strip()]
             if clean_ncds:

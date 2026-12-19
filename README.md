@@ -9,7 +9,7 @@
 It also ships with a local **Zero-Write Web UI Cockpit** (`http://127.0.0.1:8765`, PL / EN) for monitoring AI tool calls, browsing offline ISTA+/E-Sys data, and viewing live read-only telemetry.
 
 - **Stack:** Python 3.11+ · Java 11 PSdZ worker · C# .NET 4.8 x64 worker · Windows x64
-- **Surface:** 40 MCP tools · 10 MCP resources · 6 MCP prompts · 239 automated tests passing
+- **Surface:** 40 MCP tools · 10 MCP resources · 6 MCP prompts · 265 automated tests passing
 - **License:** [PolyForm Noncommercial 1.0.0](LICENSE) *(free written permission granted to independent BMW workshops on request — see [License](#license))*
 
 ---
@@ -27,7 +27,7 @@ This project is actively developed and tested on real hardware, **but only on th
   - Live ECU writing (`dry_run=False`) is the next hardware milestone (planned with an external stabilized power supply).
   - Chassis coverage includes **258 BMW / MINI / Rolls-Royce / Motorrad codes** (23 PSdZ `mainseries`) and **32 universal EDIABAS `.grp` procedures**, but **only F48 has been tested on a real car**. Many vehicle-specific quirks simply cannot be found or confirmed without physical access to other models.
   - Older or newer ISTA+ / E-Sys versions beyond the local reference stack (`E-Sys 25.10`, `PSdZData 4.62.12`, `ISTA+ 4.62.11`, `EDIABAS 7.7.3`) have not all been verified yet.
-- **Automated test suite:** `239/239` pytest tests passing, `ruff = 0`, `mypy = 0`, Java 11 bytecode (`v55`), C# `.NET 4.8` (`Release` + `x64\Release`, `0` warnings / `0` errors), and `go vet` clean on Windows and Linux.
+- **Automated test suite:** `265/265` pytest tests passing, `ruff = 0`, `mypy = 0`, Java 11 bytecode (`v55`), C# `.NET 4.8` (`Release` + `x64\Release`, `0` warnings / `0` errors), and `go vet` clean on Windows and Linux.
 
 If you run `bmw-ai-bridge` on another BMW series or software version and hit an edge case, please [open an issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues) with logs — real-world reports from other cars are the main way compatibility gets verified.
 
@@ -157,7 +157,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 # Start Zero-Write Web UI Cockpit (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Install dev dependencies and run the full test suite (239 tests)
+# Install dev dependencies and run the full test suite (265 tests)
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
@@ -210,7 +210,7 @@ Run `bmw_ai_bridge.cli ui` and open `http://127.0.0.1:8765` (instant **PL / EN**
 
 Because `setup.ps1` compiles both workers locally against your installed libraries, 64-bit **ISTA+ 4.35–4.6x+** (with `api64.dll`) and 64-bit **E-Sys 23.x–26.x+** (Java 11+) have a good chance of working out of the box. Planned versions to formally verify next:
 
-- **E-Sys:** **Verified:** `23.10.00` (JDK 11), `25.10` (JDK 11), `26.10.01` (JDK 17). *Planned:* `24.04.00`.
+- **E-Sys:** **Verified multi-version compatibility:** `23.10.00` (JDK 11) · `25.10` (JDK 11) · `26.10.01` (JDK 17), with automatic `psdz-api.jar` class-major detection in `setup.ps1`/`doctor.py` and reflection-guarded 26.10 PSdZ & CLI capabilities (CRL/CA, NCD qualification, KDS SP25, TAL preprocessing-only/SMAC/BIP ref, PDX/NCD-to-FWL offline tools, VCM VPC & backup, smart vehicle finder). *Planned:* `24.04.00`.
 - **ISTA+ Standalone:** `4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30`, `4.39.20` *(in addition to verified `4.62.11`)*
 
 Older 32-bit ISTA (`< 4.32`) or legacy E-Sys (`3.27–3.40` / `22.x` without newer PSdZ classes) may fail during `javac` compilation. If your version fails, open a **[Version Support Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new?template=version_support.md)** with the plain-text error log and `compat_report.txt` from the template (**never upload proprietary BMW `.jar`, `.dll`, `.exe`, or `.sqlite` files**).
@@ -220,7 +220,7 @@ Older 32-bit ISTA (`< 4.32`) or legacy E-Sys (`3.27–3.40` / `22.x` without new
 ## Roadmap
 
 - [x] Full modular SRP refactor across Python, Java 11, C# .NET 4.8, Cockpit UI, and tests (`v0.3.0`, 0 files > 1,800 lines).
-- [x] Multi-wave adversarial audits and fixes across safety, IPC, parsers, ISTA+ KB, and native workers (`239/239` tests passing).
+- [x] Multi-wave adversarial audits and fixes across safety, IPC, parsers, ISTA+ KB, and native workers (`265/265` tests passing).
 - [ ] Live ECU coding write verification (`dry_run=False`) on BMW F48 with external battery maintainer.
 - [ ] Field verification on additional BMW chassis (E/F/G/U/I) and D-CAN hardware via community testing.
 - [ ] Confirm compatibility across the planned E-Sys (`23.10`–`26.10`) and ISTA+ (`4.39`–`4.61`) matrix.

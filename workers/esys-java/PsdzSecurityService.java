@@ -1,10 +1,13 @@
 import com.bmw.psdz.api.Connection;
 import com.bmw.psdz.api.Kds;
+import com.bmw.psdz.api.Logic;
 import com.bmw.psdz.api.MessageLocalizer;
 import com.bmw.psdz.api.ProgrammingTokenManagement;
+import com.bmw.psdz.api.SecureCoding;
 import com.bmw.psdz.api.SecureDiagnostics;
 import com.bmw.psdz.api.SecureEcuModesAndFeatureActivation;
 import com.bmw.psdz.api.SecurityManagement;
+import com.bmw.psdz.api.Service;
 import com.bmw.psdz.api.ServiceLocator;
 import com.bmw.psdz.api.data.SVT;
 import com.bmw.psdz.api.data.VIN;
@@ -45,7 +48,9 @@ import com.bmw.psdz.api.data.to.ecu.ECUIdentifierCto;
 import com.google.gson.JsonObject;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -115,14 +120,14 @@ final class PsdzSecurityService {
     }
 
     private static final Set<String> VALID_SECURE_DIAG_SECTIONS = Set.of(
-        "secoc", "ipsec", "macsec", "acl", "features", "token_import", "ecu_uid", "cert_ca", "ecu_mode", "sfa"
+        "secoc", "ipsec", "macsec", "acl", "features", "token_import", "ecu_uid", "cert_ca", "cert_crl", "ecu_mode", "sfa", "ncd_qual"
     );
 
     static Map<String, Object> handleLiveSecureDiagnostics(JsonObject req) throws Exception {
         List<String> reqSections = PsdzPathXmlUtils.optStringList(req, "sections");
         Set<String> sections = new LinkedHashSet<>();
         if (reqSections.isEmpty() || reqSections.stream().anyMatch(s -> "all".equalsIgnoreCase(s))) {
-            sections.addAll(Arrays.asList("secoc", "ipsec", "macsec", "acl", "features", "token_import", "ecu_uid", "cert_ca", "ecu_mode", "sfa"));
+            sections.addAll(Arrays.asList("secoc", "ipsec", "macsec", "acl", "features", "token_import", "ecu_uid", "cert_ca", "cert_crl", "ecu_mode", "sfa"));
         } else {
             List<String> unknown = new ArrayList<>();
             for (String s : reqSections) {
@@ -232,9 +237,10 @@ final class PsdzSecurityService {
                 }
             }
 
-            // Read SVT (ECU -> VCM fallback) to obtain ECUIdentifierCto set
+            // Read SVT (ECU -> VCM fallback) to obtain ECUIdentifierCto set & ECUIdentifier map
             SVT svtObj = PsdzSessionManager.fetchLiveSvtWithFallback(conn, null, null, errors);
             Set<ECUIdentifierCto> ecuIdCtos = new LinkedHashSet<>();
+            Map<String, ECUIdentifier> ecuIdsByKey = new LinkedHashMap<>();
             if (svtObj != null) {
                 for (ECU ecu : PsdzSvtTalKisService.getSvtEcuList(svtObj)) {
                     ECUIdentifier pk = ecu.getPrimaryKey();
@@ -245,6 +251,7 @@ final class PsdzSecurityService {
                         new DiagAddressCto(pk.getDiagAddress().getOffsetAsInt()),
                         pk.getBaseVariant()
                     ));
+                    ecuIdsByKey.putIfAbsent((da != null ? da : "") + ":" + String.valueOf(pk.getBaseVariant()), pk);
                 }
             }
             out.put("ecu_count", ecuIdCtos.size());
@@ -616,6 +623,67 @@ final class PsdzSecurityService {
                 }
             }
 
+            if (sections.contains("cert_crl") && secMgmt != null && svtObj != null && !ecuIdCtos.isEmpty()) {
+                try {
+                    if (PsdzPathXmlUtils.hasMethod(secMgmt, "ecuCertReadCrlStatus", Connection.class, SVT.class, Set.class)) {
+                        Object r = PsdzPathXmlUtils.invokeMethod(
+                            secMgmt,
+                            "ecuCertReadCrlStatus",
+                            new Class<?>[] { Connection.class, SVT.class, Set.class },
+                            conn, svtObj, ecuIdCtos
+                        );
+                        Object rObj = PsdzPathXmlUtils.invokeOptionalNoArg(r, "getResultObject");
+                        if (rObj != null) {
+                            List<Map<String, Object>> list = new ArrayList<>();
+                            Object mapObj = PsdzPathXmlUtils.invokeOptionalNoArg(rObj, "getCertCRLDataMap", "getCertCrlDataMap");
+                            if (mapObj instanceof Map<?, ?>) {
+                                for (Map.Entry<?, ?> e : ((Map<?, ?>) mapObj).entrySet()) {
+                                    List<Map<String, Object>> crls = new ArrayList<>();
+                                    if (e.getValue() instanceof Iterable<?>) {
+                                        for (Object c : (Iterable<?>) e.getValue()) {
+                                            if (c == null) continue;
+                                            Map<String, Object> cm = new LinkedHashMap<>();
+                                            cm.put("issuer_cn", PsdzPathXmlUtils.invokeOptionalNoArg(c, "getCrlIssuerCn"));
+                                            Object fp = PsdzPathXmlUtils.invokeOptionalNoArg(c, "getCrlFingerprint");
+                                            cm.put("fingerprint_hex", fp instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) fp) : null);
+                                            Object iss = PsdzPathXmlUtils.invokeOptionalNoArg(c, "getCrlIssueTimestamp");
+                                            cm.put("issue_timestamp_hex", iss instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) iss) : null);
+                                            Object exp = PsdzPathXmlUtils.invokeOptionalNoArg(c, "getCrlExpiryTimestamp");
+                                            cm.put("expiry_timestamp_hex", exp instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) exp) : null);
+                                            crls.add(cm);
+                                        }
+                                    }
+                                    ECUIdentifierCto cid = (e.getKey() instanceof ECUIdentifierCto)
+                                        ? (ECUIdentifierCto) e.getKey() : null;
+                                    Map<String, Object> m = new LinkedHashMap<>();
+                                    m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
+                                    m.put("base_variant", cid != null ? cid.getBaseVariant() : null);
+                                    m.put("crls", crls);
+                                    list.add(m);
+                                }
+                            }
+                            List<Map<String, Object>> crlFail = PsdzSessionManager.formatEcuFailuresRaw(
+                                PsdzPathXmlUtils.invokeOptionalNoArg(rObj, "getFailures"), localizer
+                            );
+                            Map<String, Object> crlOut = new LinkedHashMap<>();
+                            crlOut.put("ecus", list);
+                            crlOut.put("failures", crlFail);
+                            out.put("cert_crl_status", crlOut);
+                            if (!crlFail.isEmpty()) {
+                                errors.put("cert_crl_failures", crlFail.size() + " ECU failure(s)");
+                            }
+                            if (!list.isEmpty()) {
+                                anyData = true;
+                            }
+                        }
+                    } else {
+                        errors.put("cert_crl", "ecuCertReadCrlStatus requires E-Sys 25.10+ (method not supported in installed E-Sys version).");
+                    }
+                } catch (Throwable t) {
+                    errors.put("cert_crl", PsdzPathXmlUtils.compactErrorMessage(t));
+                }
+            }
+
             if (sections.contains("ecu_mode") && sfaSvc != null && svtObj != null && !ecuIdCtos.isEmpty()) {
                 try {
                     GenericPsdzResult<ReadSecureEcuModeResultCto> r = sfaSvc.readSecureEcuMode(conn, ecuIdCtos, svtObj);
@@ -683,6 +751,66 @@ final class PsdzSecurityService {
                 }
             }
 
+            if (sections.contains("ncd_qual")) {
+                try {
+                    SecureCoding scSvc = PsdzSessionManager.secureCoding;
+                    if (scSvc == null) {
+                        scSvc = ServiceLocator.locate(SecureCoding.class);
+                    }
+                    if (scSvc == null) {
+                        errors.put("ncd_qual", "PSdZ SecureCoding service is unavailable.");
+                    } else if (!PsdzPathXmlUtils.hasMethod(scSvc, "readNcdQualificationInfo", Connection.class, ECUIdentifier.class)) {
+                        errors.put("ncd_qual", "readNcdQualificationInfo requires E-Sys 26.10+ (method not supported in installed E-Sys version).");
+                    } else if (!ecuIdsByKey.isEmpty()) {
+                        List<Map<String, Object>> ncdList = new ArrayList<>();
+                        List<Map<String, Object>> ncdFail = new ArrayList<>();
+                        for (ECUIdentifier ecuId : ecuIdsByKey.values()) {
+                            String da = ecuId.getDiagAddress() != null
+                                ? PsdzPathXmlUtils.normalizeEcuHex(ecuId.getDiagAddress().getOffsetAsHex()) : null;
+                            try {
+                                Object info = PsdzPathXmlUtils.invokeMethod(
+                                    scSvc,
+                                    "readNcdQualificationInfo",
+                                    new Class<?>[] { Connection.class, ECUIdentifier.class },
+                                    conn, ecuId
+                                );
+                                if (info == null) continue;
+                                Map<String, Object> m = new LinkedHashMap<>();
+                                m.put("diag_addr", da);
+                                m.put("base_variant", ecuId.getBaseVariant());
+                                m.put("vin_received", PsdzPathXmlUtils.invokeOptionalNoArg(info, "isVinReceived"));
+                                m.put("vpc_received", PsdzPathXmlUtils.invokeOptionalNoArg(info, "isVpcReceived"));
+                                Object ab = PsdzPathXmlUtils.invokeOptionalNoArg(info, "getAnalysisByte");
+                                m.put("analysis_byte", ab);
+                                if (ab instanceof Number) {
+                                    m.put("analysis_byte_hex", String.format("0x%02X", ((Number) ab).intValue() & 0xFF));
+                                }
+                                m.put("ncd_state", PsdzPathXmlUtils.invokeOptionalNoArg(info, "getNcdState"));
+                                ncdList.add(m);
+                            } catch (Throwable perEcuErr) {
+                                Map<String, Object> fm = new LinkedHashMap<>();
+                                fm.put("diag_addr", da);
+                                fm.put("base_variant", ecuId.getBaseVariant());
+                                fm.put("error", PsdzPathXmlUtils.compactErrorMessage(perEcuErr));
+                                ncdFail.add(fm);
+                            }
+                        }
+                        Map<String, Object> ncdOut = new LinkedHashMap<>();
+                        ncdOut.put("ecus", ncdList);
+                        ncdOut.put("failures", ncdFail);
+                        out.put("ncd_qualification", ncdOut);
+                        if (!ncdFail.isEmpty()) {
+                            errors.put("ncd_qual_failures", ncdFail.size() + " ECU failure(s)");
+                        }
+                        if (!ncdList.isEmpty()) {
+                            anyData = true;
+                        }
+                    }
+                } catch (Throwable t) {
+                    errors.put("ncd_qual", PsdzPathXmlUtils.compactErrorMessage(t));
+                }
+            }
+
             boolean overallOk = (anyData || (doUnlockGw && unlockOk)) && authOk && unlockOk;
             out.put("auth_ok", authOk);
             if (doUnlockGw) {
@@ -717,6 +845,7 @@ final class PsdzSecurityService {
         int timeoutMs = Math.max(1000, Math.min(rawTimeout, 120000));
         boolean sp25 = PsdzPathXmlUtils.optBool(req, "sp25", false);
         boolean quickCheck = PsdzPathXmlUtils.optBool(req, "quick_check", true);
+        boolean readKdsData = PsdzPathXmlUtils.optBool(req, "read_kds_data", false);
 
         KdsIdCto explicitKid = null;
         String explicitKdsId = PsdzPathXmlUtils.optString(req, "kds_id");
@@ -868,11 +997,63 @@ final class PsdzSecurityService {
                     explicitQuickSucceeded = true;
                 }
             }
+            List<Map<String, Object>> kdsDataResults = new ArrayList<>();
+            boolean anyKdsDataSucceeded = false;
+            boolean explicitKdsDataSucceeded = false;
+            boolean kdsDataUnsupported = false;
+            if (readKdsData) {
+                String kdsDataMethod = sp25 ? "requestKdsDataSP25" : "requestKdsDataSP21";
+                Class<?>[] boxedSig = new Class<?>[] { Connection.class, KdsIdCto.class, Integer.class, Integer.class };
+                Class<?>[] primSig = new Class<?>[] { Connection.class, KdsIdCto.class, int.class, int.class };
+                Class<?>[] useSig = PsdzPathXmlUtils.hasMethod(kds, kdsDataMethod, boxedSig)
+                    ? boxedSig
+                    : (PsdzPathXmlUtils.hasMethod(kds, kdsDataMethod, primSig) ? primSig : null);
+                if (useSig == null) {
+                    kdsDataUnsupported = true;
+                    errors.put("kds_data", kdsDataMethod + " requires E-Sys 25.10+ (method not supported in installed E-Sys version).");
+                } else if (!dedupIds.isEmpty()) {
+                    for (KdsIdCto kid : dedupIds.values()) {
+                        try {
+                            Object rawList = PsdzPathXmlUtils.invokeMethod(
+                                kds,
+                                kdsDataMethod,
+                                useSig,
+                                conn, kid, Integer.valueOf(retries), Integer.valueOf(timeoutMs)
+                            );
+                            if (rawList instanceof Iterable<?>) {
+                                for (Object rec : (Iterable<?>) rawList) {
+                                    if (rec == null) continue;
+                                    Map<String, Object> dm = formatKdsDataRecord(rec, kid, sp25, localizer, errors);
+                                    kdsDataResults.add(dm);
+                                    if (!dm.containsKey("failure")) {
+                                        anyKdsDataSucceeded = true;
+                                        if (explicitKid != null && dm.get("kds_id") instanceof Number
+                                            && ((Number) dm.get("kds_id")).intValue() == explicitKid.getValue()) {
+                                            explicitKdsDataSucceeded = true;
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            errors.put("kds_data_" + kid.getAsHexString(), PsdzPathXmlUtils.compactErrorMessage(t));
+                        }
+                    }
+                }
+                out.put("kds_data_variant", sp25 ? "SP25" : "SP21");
+                out.put("kds_data", kdsDataResults);
+            }
+
             boolean kdsOk;
             if (quickCheck && explicitKid != null) {
-                kdsOk = explicitQuickSucceeded;
+                kdsOk = explicitQuickSucceeded || (readKdsData && explicitKdsDataSucceeded);
             } else if (quickCheck && !dedupIds.isEmpty()) {
-                kdsOk = anyQuickSucceeded;
+                kdsOk = anyQuickSucceeded || (readKdsData && anyKdsDataSucceeded);
+            } else if (readKdsData && kdsDataUnsupported && !quickCheck) {
+                kdsOk = false;
+            } else if (readKdsData && explicitKid != null) {
+                kdsOk = explicitKdsDataSucceeded;
+            } else if (readKdsData && !dedupIds.isEmpty()) {
+                kdsOk = anyKdsDataSucceeded;
             } else {
                 kdsOk = refurbishSucceeded || anyQuickSucceeded;
             }
@@ -1009,5 +1190,283 @@ final class PsdzSecurityService {
             try { Files.deleteIfExists(tmpOut.toPath()); } catch (Throwable ignored) {}
             try { conn.close(); } catch (Throwable ignored) {}
         }
+    }
+
+    private static Map<String, Object> formatKdsDataRecord(
+        Object rec,
+        KdsIdCto fallbackKid,
+        boolean sp25,
+        MessageLocalizer localizer,
+        Map<String, String> errors
+    ) {
+        Map<String, Object> dm = new LinkedHashMap<>();
+        Object kidObj = PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getKdsId");
+        KdsIdCto recKid = (kidObj instanceof KdsIdCto) ? (KdsIdCto) kidObj : fallbackKid;
+        dm.put("kds_id", recKid != null ? recKid.getValue() : null);
+        dm.put("kds_id_hex", recKid != null ? recKid.getAsHexString() : null);
+        dm.put("index", PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getIndex"));
+        dm.put("result_state", PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getResultState"));
+        Object verObj = PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getVersionHex");
+        dm.put("version_hex", verObj instanceof Number ? String.format("0x%X", ((Number) verObj).longValue()) : verObj);
+        dm.put("individualization", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getIndividualization")));
+        dm.put("pairing", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getPairing")));
+        dm.put("verification", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getVerification")));
+        dm.put("reaction", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getReaction")));
+        dm.put("group_reaction", PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getGroupReaction"));
+        dm.put("verification_freq", PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getVerificationFreq"));
+        dm.put("debouncing_counter", PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getDebouncingCounter"));
+        dm.put("last_err_code", PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getLastErrCode"));
+        Object uidBytes = PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getEcuUid");
+        dm.put("ecu_uid_hex", uidBytes instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) uidBytes) : null);
+        Object vinBytes = PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getVin17");
+        if (vinBytes instanceof byte[]) {
+            byte[] vb = (byte[]) vinBytes;
+            dm.put("vin17_hex", PsdzPathXmlUtils.bytesToHex(vb));
+            String ascii = new String(vb, StandardCharsets.US_ASCII).trim();
+            if (ascii.matches("^[A-HJ-NPR-Z0-9]{17}$")) {
+                dm.put("vin17", ascii);
+            }
+        } else {
+            dm.put("vin17_hex", null);
+        }
+        if (sp25) {
+            dm.put("locking", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getLocking")));
+            Object featId = PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getLastTokenFeatureId");
+            dm.put("last_token_feature_id_hex", featId instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) featId) : null);
+            Object ts = PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getLastTokenTimestamp");
+            dm.put("last_token_timestamp_hex", ts instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) ts) : null);
+        } else {
+            dm.put("operation_mode", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getOperationMode")));
+            dm.put("dh_key", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getDhKey")));
+            dm.put("platform_integrity", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getPlatformIntegrity")));
+            Object uData = PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getUserData");
+            dm.put("user_data_hex", uData instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) uData) : null);
+        }
+        Object failObj = PsdzPathXmlUtils.invokeOptionalNoArg(rec, "getKdsFailureResponse");
+        if (failObj instanceof KdsFailureResponseCto) {
+            String fMsg = PsdzSessionManager.localizeMessage(localizer, ((KdsFailureResponseCto) failObj).getCause());
+            dm.put("failure", fMsg);
+            String errKey = "kds_data_" + (recKid != null ? recKid.getAsHexString() : "unknown");
+            errors.putIfAbsent(errKey, (fMsg != null && !fMsg.isBlank()) ? fMsg : "KDS data request failure");
+        }
+        return dm;
+    }
+
+    static Map<String, Object> handleProgrammingProtection(JsonObject req) throws Exception {
+        String talFile = PsdzPathXmlUtils.reqString(req, "tal_file");
+        String svtFile = PsdzPathXmlUtils.reqString(req, "svt_file");
+        boolean rsuTestMode = PsdzPathXmlUtils.optBool(req, "rsu_test_mode", false);
+
+        TAL tal = PsdzSvtTalKisService.loadTalFromFile(talFile);
+        SVT svt = PsdzSvtTalKisService.loadSvtFromFile(svtFile);
+
+        Logic logicSvc = PsdzSessionManager.logic != null ? PsdzSessionManager.logic : ServiceLocator.locate(Logic.class);
+        if (logicSvc == null) {
+            throw new IllegalStateException("PSdZ Logic service is unavailable.");
+        }
+
+        Object rawResult;
+        boolean has3Arg = PsdzPathXmlUtils.hasMethod(
+            logicSvc, "generateSweListForProgrammingProtection", TAL.class, SVT.class, boolean.class
+        );
+        try {
+            if (has3Arg) {
+                rawResult = PsdzPathXmlUtils.invokeMethod(
+                    logicSvc,
+                    "generateSweListForProgrammingProtection",
+                    new Class<?>[] { TAL.class, SVT.class, boolean.class },
+                    tal, svt, Boolean.valueOf(rsuTestMode)
+                );
+            } else if (rsuTestMode) {
+                throw new UnsupportedOperationException(
+                    "Logic.generateSweListForProgrammingProtection(TAL, SVT, boolean) requires E-Sys 26.10+ (rsu_test_mode is not supported in installed E-Sys version)."
+                );
+            } else if (PsdzPathXmlUtils.hasMethod(logicSvc, "generateSweListForProgrammingProtection", TAL.class, SVT.class)) {
+                rawResult = PsdzPathXmlUtils.invokeMethod(
+                    logicSvc,
+                    "generateSweListForProgrammingProtection",
+                    new Class<?>[] { TAL.class, SVT.class },
+                    tal, svt
+                );
+            } else {
+                throw new UnsupportedOperationException(
+                    "Logic.generateSweListForProgrammingProtection requires E-Sys 26.10+ (method not supported in installed E-Sys version)."
+                );
+            }
+        } catch (UnsupportedOperationException uoe) {
+            throw uoe;
+        } catch (Exception ex) {
+            throw ex;
+        } catch (Throwable t) {
+            throw new RuntimeException(PsdzPathXmlUtils.compactErrorMessage(t), t);
+        }
+
+        List<Map<String, Object>> ecuList = new ArrayList<>();
+        List<String> sweList = new ArrayList<>();
+        byte[] sweBytes = null;
+        if (rawResult != null) {
+            Object ecusObj = PsdzPathXmlUtils.invokeOptionalNoArg(rawResult, "getProgrammingProtectionEcus");
+            if (ecusObj instanceof Iterable<?>) {
+                for (Object item : (Iterable<?>) ecusObj) {
+                    if (item == null) continue;
+                    ECUIdentifierCto cid = (item instanceof ECUIdentifierCto) ? (ECUIdentifierCto) item : null;
+                    Map<String, Object> em = new LinkedHashMap<>();
+                    em.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
+                    em.put("base_variant", cid != null ? cid.getBaseVariant() : item.toString());
+                    ecuList.add(em);
+                }
+            }
+            Object swesObj = PsdzPathXmlUtils.invokeOptionalNoArg(rawResult, "getSWEList");
+            if (swesObj instanceof Iterable<?>) {
+                for (Object s : (Iterable<?>) swesObj) {
+                    if (s != null) {
+                        sweList.add(s.toString());
+                    }
+                }
+            }
+            Object bytesObj = PsdzPathXmlUtils.invokeOptionalNoArg(rawResult, "getSWEListAsBytes");
+            if (bytesObj instanceof byte[]) {
+                sweBytes = (byte[]) bytesObj;
+            }
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("tal_file", talFile);
+        out.put("svt_file", svtFile);
+        out.put("rsu_test_mode", rsuTestMode);
+        out.put("rsu_test_mode_supported", has3Arg);
+        out.put("programming_protection_required", !ecuList.isEmpty() || !sweList.isEmpty());
+        out.put("ecu_count", ecuList.size());
+        out.put("ecus", ecuList);
+        out.put("swe_count", sweList.size());
+        out.put("swe_list", sweList);
+        out.put("swe_list_byte_length", sweBytes != null ? sweBytes.length : 0);
+        if (sweBytes != null) {
+            out.put("swe_list_hex", PsdzPathXmlUtils.bytesToHex(sweBytes));
+        }
+        return out;
+    }
+
+    private static List<Map<String, List<String>>> normalizeFileSearchEntries(
+        Object rawList,
+        Map<String, List<String>> mergedById
+    ) {
+        List<Map<String, List<String>>> out = new ArrayList<>();
+        if (!(rawList instanceof Iterable<?>)) return out;
+        for (Object item : (Iterable<?>) rawList) {
+            if (!(item instanceof Map<?, ?>)) continue;
+            Map<String, List<String>> entryMap = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) item).entrySet()) {
+                String key = e.getKey() != null ? e.getKey().toString() : "";
+                List<String> vals = new ArrayList<>();
+                if (e.getValue() instanceof Iterable<?>) {
+                    for (Object v : (Iterable<?>) e.getValue()) {
+                        if (v != null) vals.add(v.toString());
+                    }
+                } else if (e.getValue() != null) {
+                    vals.add(e.getValue().toString());
+                }
+                entryMap.put(key, vals);
+                if (mergedById != null && !vals.isEmpty()) {
+                    mergedById.computeIfAbsent(key, k -> new ArrayList<>()).addAll(vals);
+                }
+            }
+            if (!entryMap.isEmpty()) {
+                out.add(entryMap);
+            }
+        }
+        return out;
+    }
+
+    static Map<String, Object> handleFindSweFiles(JsonObject req) throws Exception {
+        List<String> technicalIds = PsdzPathXmlUtils.optStringList(req, "technical_ids");
+        if (technicalIds.isEmpty()) {
+            throw new IllegalArgumentException("technical_ids (non-empty list of SWE technical ID strings) is required");
+        }
+        String basePath = PsdzPathXmlUtils.optString(req, "base_path");
+        String resolvedBasePath;
+        if (basePath == null || basePath.isBlank()) {
+            if (PsdzSessionManager.cfg == null || PsdzSessionManager.cfg.getRootDirectory() == null) {
+                throw new IllegalStateException("PSdZ root directory is not configured and base_path was not provided.");
+            }
+            resolvedBasePath = PsdzSessionManager.cfg.getRootDirectory().toPath().toRealPath().toString();
+        } else {
+            String safeBase = PsdzPathXmlUtils.validateSafePath(basePath, false);
+            Path rawPath;
+            try {
+                rawPath = Path.of(safeBase);
+            } catch (java.nio.file.InvalidPathException ipe) {
+                throw new IllegalArgumentException("Invalid base_path: " + basePath, ipe);
+            }
+            for (Path seg : rawPath) {
+                if ("..".equals(seg.toString())) {
+                    throw new IllegalArgumentException("Path traversal ('..') is not allowed in base_path: " + basePath);
+                }
+            }
+            Path realPath;
+            try {
+                realPath = rawPath.toRealPath();
+            } catch (IOException ioe) {
+                throw new IllegalArgumentException("base_path does not exist or cannot be resolved: " + basePath, ioe);
+            }
+            if (!Files.isDirectory(realPath)) {
+                throw new IllegalArgumentException("base_path is not a directory: " + basePath);
+            }
+            resolvedBasePath = realPath.toString();
+        }
+
+        Class<?> fileSearchCls;
+        try {
+            fileSearchCls = Class.forName("com.bmw.psdz.api.filesearch.FileSearch");
+        } catch (ClassNotFoundException cnfe) {
+            throw new UnsupportedOperationException(
+                "PSdZ FileSearch service requires E-Sys 26.10+ (com.bmw.psdz.api.filesearch.FileSearch not available in installed E-Sys version)."
+            );
+        }
+        if (!Service.class.isAssignableFrom(fileSearchCls)) {
+            throw new UnsupportedOperationException("PSdZ FileSearch class does not implement com.bmw.psdz.api.Service.");
+        }
+        Service fileSearchSvc = ServiceLocator.locate(fileSearchCls.asSubclass(Service.class));
+        if (fileSearchSvc == null || !PsdzPathXmlUtils.hasMethod(fileSearchSvc, "requestSweFilePaths", String.class, List.class)) {
+            throw new UnsupportedOperationException(
+                "FileSearch.requestSweFilePaths requires E-Sys 26.10+ (method not supported in installed E-Sys version)."
+            );
+        }
+
+        Object rawRes;
+        try {
+            rawRes = PsdzPathXmlUtils.invokeMethod(
+                fileSearchSvc,
+                "requestSweFilePaths",
+                new Class<?>[] { String.class, List.class },
+                resolvedBasePath, technicalIds
+            );
+        } catch (Exception ex) {
+            throw ex;
+        } catch (Throwable t) {
+            throw new RuntimeException(PsdzPathXmlUtils.compactErrorMessage(t), t);
+        }
+
+        Map<String, List<String>> filesById = new LinkedHashMap<>();
+        List<Map<String, List<String>>> matches = normalizeFileSearchEntries(
+            PsdzPathXmlUtils.invokeOptionalNoArg(rawRes, "getTechnicalIdsFilePath"),
+            filesById
+        );
+        List<Map<String, List<String>>> searchErrors = normalizeFileSearchEntries(
+            PsdzPathXmlUtils.invokeOptionalNoArg(rawRes, "getErrorMap"),
+            null
+        );
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("base_path", resolvedBasePath);
+        out.put("requested_count", technicalIds.size());
+        out.put("found_count", filesById.size());
+        out.put("matches", matches);
+        out.put("files_by_id", filesById);
+        out.put("error_count", searchErrors.size());
+        out.put("errors", searchErrors);
+        return out;
     }
 }

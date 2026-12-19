@@ -29,10 +29,18 @@ def build_tal_filter_xml(
     allow_smac_transfer_start: bool = False,
     allow_smac_transfer_status: bool = False,
     allow_sfa_deploy: bool = False,
+    include_sfa_deploy: bool = True,
     out_path: Path | None = None,
     exports_dir: Path | None = None,
 ) -> Path:
-    """Generates a 100% XSD-valid E-Sys 25.10 `talfilter.xml` per `doc/xsd/psdz/talfilter.xsd`."""
+    """Generates a 100% XSD-valid E-Sys 23.10–26.10+ `talfilter.xml` per `xsd/psdz/talfilter.xsd`."""
+    if not include_sfa_deploy and allow_sfa_deploy:
+        raise ValueError("sfaDeploy category is not supported by E-Sys 23.10 talfilter.xsd")
+    categories = (
+        ALL_TAL_CATEGORIES
+        if include_sfa_deploy
+        else tuple(tag for tag in ALL_TAL_CATEGORIES if tag != "sfaDeploy")
+    )
     root = ET.Element("talfilter")
     all_ecu = ET.SubElement(root, "allEcu")
 
@@ -53,12 +61,12 @@ def build_tal_filter_xml(
     default_off = bool(raw_incl)
 
     def set_all_blocked(parent: ET.Element) -> None:
-        for tag in ALL_TAL_CATEGORIES:
+        for tag in categories:
             el = ET.SubElement(parent, tag)
             el.set("action", "mustNotBeTreated")
 
     def set_coding_only(parent: ET.Element, *, cd_action: str) -> None:
-        for tag in ALL_TAL_CATEGORIES:
+        for tag in categories:
             el = ET.SubElement(parent, tag)
             el.set("action", cd_action if tag == "cdDeploy" else "mustNotBeTreated")
 
@@ -83,7 +91,7 @@ def build_tal_filter_xml(
             "smacTransferStatus": "allowedToBeTreated" if allow_smac_transfer_status else "mustNotBeTreated",
             "sfaDeploy": "allowedToBeTreated" if allow_sfa_deploy else "mustNotBeTreated",
         }
-        for tag in ALL_TAL_CATEGORIES:
+        for tag in categories:
             el = ET.SubElement(parent, tag)
             el.set("action", overrides.get(tag, "mustNotBeTreated"))
 

@@ -488,33 +488,6 @@ final class PsdzSessionManager {
         return ctx;
     }
 
-    /**
-     * Read-only discovery of BMW vehicles reachable via E-Sys PSdZ ConnectionFactory (ENET/ICOM).
-     */
-    static Map<String, Object> handleLiveDiscoverVehicles() {
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("ok", true);
-        List<Map<String, Object>> found = new ArrayList<>();
-        if (connFactory != null) {
-            VehicleId[] vids = connFactory.requestAvailableVehicles();
-            if (vids != null) {
-                for (VehicleId v : vids) {
-                    if (v == null) continue;
-                    Map<String, Object> row = new LinkedHashMap<>();
-                    row.put("id", v.getId());
-                    row.put("url", v.getURL());
-                    row.put("diag_address", v.getDiagAddressString());
-                    row.put("inet_address", v.getInetAddress() != null ? v.getInetAddress().getHostAddress() : null);
-                    row.put("summary", v.getAsString());
-                    found.add(row);
-                }
-            }
-        }
-        out.put("count", found.size());
-        out.put("vehicles", found);
-        return out;
-    }
-
     static String formatEcuCtoAddr(ECUIdentifierCto cid) {
         return (cid != null && cid.getDiagAddress() != null)
             ? PsdzPathXmlUtils.normalizeEcuHex(cid.getDiagAddress().getOffsetAsHex())

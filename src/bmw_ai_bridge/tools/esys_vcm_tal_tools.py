@@ -28,6 +28,7 @@ from ..orchestrator import (
     GuardedPlanSpec,
     LiveExecutionGrant,
     ResolvedExecutionContext,
+    _assert_no_symlink_or_junction,
 )
 from ..safety import (
     OperationRisk,
@@ -79,6 +80,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         read_ecu_svt: bool = True,
         include_swt: bool = False,
         include_xml: bool = False,
+        smart_vehicle_finder: bool | None = None,
         voltage_v: float | None = None,
         rpm: float | None = None,
         confirm_vehicle_stationary_pn_brake: bool = False,
@@ -86,7 +88,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         use_server: bool = False,
         dry_run: bool = True,
     ) -> str:
-        """Full VCM Master & Backup manager (universal across all BMW series): read FA/SVT/SVT_REF/SVT_SMAC/FP/ISTUFEN/SVTSOLL/VIN/STATUS/VERSIONS/VCP/BACKUP_* or write FA/ISTUFEN/SVTSOLL (write requires mode='batch' + SafetyGate preflight)."""
+        """Full VCM Master & Backup manager (universal across all BMW series, E-Sys 23.10–26.10+): read FA/SVT/SVT_REF/SVT_SMAC/FP/ISTUFEN/SVTSOLL/VIN/STATUS/VERSIONS/VPC|VCP/BACKUP_* (or DISCOVER with optional `smart_vehicle_finder`) or write FA/ISTUFEN/SVTSOLL (write requires mode='batch' + SafetyGate preflight)."""
         vt = vcm_target.upper().strip()
         m_mode = mode.strip().lower()
         if m_mode not in ("java_psdz", "psdz_live", "batch"):
@@ -400,8 +402,11 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 args = ["-readSvtReference", *conn_args, "-out", str(out_dir)]
             elif vt == "SVT_SMAC":
                 args = ["-readsvtsmac", *conn_args, "-out", str(out_dir)]
-            elif vt == "VCP":
-                args = ["-readVcmVcp", *conn_args, "-out", str(out_dir)]
+            elif vt in ("VCP", "VPC"):
+                if esys_cli.supports_read_vcm_vpc():
+                    args = ["-readVcmVpc", *conn_args]
+                else:
+                    args = ["-readVcmVcp", *conn_args, "-out", str(out_dir)]
             elif vt in ("FP", "ISTUFEN", "SVTSOLL"):
                 args = ["-readVcmMaster", vt, *conn_args, "-out", str(out_dir)]
             elif vt in ("BACKUP_FA", "BACKUP_ISTUFEN"):
@@ -421,7 +426,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
             else:
                 return err_response(
                     "ERR_INVALID_INPUT",
-                    f"Unknown vcm_target '{vcm_target}'. Valid: FA, SVT, SVT_REF, SVT_SMAC, VCP, FP, ISTUFEN, SVTSOLL, VIN, STATUS, VERSIONS, BACKUP_FA, BACKUP_ISTUFEN, BACKUP_VIN, BACKUP_STATUS, BACKUP_VERSIONS, WRITE_MASTER_FA, WRITE_MASTER_ISTUFEN, WRITE_MASTER_SVTSOLL, WRITE_BACKUP_FA, WRITE_BACKUP_ISTUFEN, DISCOVER.",
+                    f"Unknown vcm_target '{vcm_target}'. Valid: FA, SVT, SVT_REF, SVT_SMAC, VPC, VCP, FP, ISTUFEN, SVTSOLL, VIN, STATUS, VERSIONS, BACKUP_FA, BACKUP_ISTUFEN, BACKUP_VIN, BACKUP_STATUS, BACKUP_VERSIONS, WRITE_MASTER_FA, WRITE_MASTER_ISTUFEN, WRITE_MASTER_SVTSOLL, WRITE_BACKUP_FA, WRITE_BACKUP_ISTUFEN, DISCOVER.",
                 )
 
             res = orch.execute_readonly(
@@ -440,6 +445,9 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
             return _json(res)
 
         if vt == "DISCOVER":
+            disc_params: dict[str, Any] = {}
+            if smart_vehicle_finder is not None:
+                disc_params["smart_vehicle_finder"] = bool(smart_vehicle_finder)
             return _json(
                 orch.execute_readonly(
                     owner="esys",
@@ -448,9 +456,27 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     target_ip=eff_ip,
                     vin=eff_vin,
                     use_esys_server=False,
-                    fn=lambda: esys_java.call("live_discover_vehicles", timeout_s=30.0),
+                    fn=lambda: (
+                        esys_java.call("live_discover_vehicles", disc_params, timeout_s=30.0)
+                        if disc_params
+                        else esys_java.call("live_discover_vehicles", timeout_s=30.0)
+                    ),
                 )
             )
+
+        live_vcm_params = _build_psdz_live_params(
+            interface=interface,
+            enet_ip=eff_ip,
+            project=eff_proj,
+            vehicle_info=eff_vinfo,
+            vin=eff_vin,
+            istep_hint=istep_shipment or istep_current,
+            read_ecu_svt=read_ecu_svt,
+            include_swt=include_swt,
+            include_xml=include_xml,
+        )
+        if vt in ("VPC", "VCP"):
+            live_vcm_params["include_vpc"] = True
 
         res = orch.execute_readonly(
             owner="esys",
@@ -461,17 +487,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
             use_esys_server=False,
             fn=lambda: esys_java.call(
                 "live_read_vcm",
-                _build_psdz_live_params(
-                    interface=interface,
-                    enet_ip=eff_ip,
-                    project=eff_proj,
-                    vehicle_info=eff_vinfo,
-                    vin=eff_vin,
-                    istep_hint=istep_shipment or istep_current,
-                    read_ecu_svt=read_ecu_svt,
-                    include_swt=include_swt,
-                    include_xml=include_xml,
-                ),
+                live_vcm_params,
                 timeout_s=120.0,
             ),
         )
@@ -504,6 +520,8 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         tal_xml_path: str = "",
         include_xml: bool = False,
         use_batch_talcalc: bool = False,
+        apply_approved_bip_ref: bool = False,
+        rsu_test_mode: bool = False,
         interface: str = "ENET",
         enet_ip: str = "",
         vin: str = "",
@@ -514,10 +532,39 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         use_server: bool = False,
         dry_run: bool | None = None,
     ) -> str:
-        """Calculate SVT_soll and TAL offline via Java PSdZ 4.62 (with real TALFilter, KIS Exclusion `kis_exclude_ecus_hex`, per-ECU TAL breakdown, DME 0x12 alert, human-readable SVT descriptions, offline SVT-Editor `svt_action='describe'|'edit'`, and native PSdZ Idr backup/restore TAL via `idr_mode='restore_offline'|'backup_live'|'restore_live'`) OR official E-Sys `-talcalculation`."""
+        """Calculate SVT_soll and TAL offline via Java PSdZ (with real TALFilter, KIS Exclusion `kis_exclude_ecus_hex`, per-ECU TAL breakdown, DME 0x12 alert, human-readable SVT descriptions, offline SVT-Editor `svt_action='describe'|'edit'`, offline 26.10 programming-protection check `svt_action='programming_protection'`, and native PSdZ Idr backup/restore TAL via `idr_mode='restore_offline'|'backup_live'|'restore_live'`) OR official E-Sys `-talcalculation` (supports `apply_approved_bip_ref`)."""
         svt_act = (svt_action or "").strip().lower()
-        if svt_act and svt_act not in ("describe", "edit"):
-            return err_response("ERR_INVALID_INPUT", f"Invalid svt_action '{svt_action}'. Allowed: '', 'describe', 'edit'.")
+        if svt_act and svt_act not in ("describe", "edit", "programming_protection"):
+            return err_response(
+                "ERR_INVALID_INPUT",
+                f"Invalid svt_action '{svt_action}'. Allowed: '', 'describe', 'edit', 'programming_protection'.",
+            )
+        if svt_act == "programming_protection":
+            target_svt = svt_ist_xml_path or svt_soll_xml_path
+            if not tal_xml_path or not target_svt:
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    "tal_xml_path and svt_ist_xml_path (or svt_soll_xml_path) are required for svt_action='programming_protection'.",
+                )
+            for raw_p, lbl in ((tal_xml_path, "TAL XML file"), (target_svt, "SVT XML file")):
+                try:
+                    _assert_no_symlink_or_junction(Path(raw_p), lbl)
+                except OSError as exc:
+                    return err_response("ERR_INVALID_INPUT", str(exc))
+            if not Path(tal_xml_path).is_file():
+                return err_response("ERR_FILE_NOT_FOUND", f"TAL XML file not found: {tal_xml_path}")
+            if not Path(target_svt).is_file():
+                return err_response("ERR_FILE_NOT_FOUND", f"SVT XML file not found: {target_svt}")
+            pp_res = esys_java.call(
+                "programming_protection",
+                {
+                    "tal_file": tal_xml_path,
+                    "svt_file": target_svt,
+                    "rsu_test_mode": bool(rsu_test_mode),
+                },
+                timeout_s=120.0,
+            )
+            return _bounded(pp_res, prefix="prog_protection")
         if svt_act in ("describe", "edit"):
             target_svt = svt_ist_xml_path or svt_soll_xml_path
             if not target_svt:
@@ -781,7 +828,12 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
             eff_vin, _, _, eff_ip = _resolve_live_ctx(arbiter, vin=vin, enet_ip=enet_ip, interface=interface)
             out_tal = cfg.paths.exports_dir / f"TAL_{safe_filename_slug(tal_type)}_{unique_tag()}.xml"
             filt = (
-                esys_cli.build_tal_filter_xml(exclude_ecus_hex=exclude_ecus_hex, include_ecus_hex=include_ecus_hex, coding_only=coding_only)
+                esys_cli.build_tal_filter_xml(
+                    exclude_ecus_hex=exclude_ecus_hex,
+                    include_ecus_hex=include_ecus_hex,
+                    coding_only=coding_only,
+                    include_sfa_deploy=esys_cli.supports_sfa_deploy_filter(),
+                )
                 if (exclude_ecus_hex or include_ecus_hex is not None or coding_only)
                 else None
             )
@@ -793,6 +845,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 tal_filter_path=filt,
                 tal_type=tal_type,
                 idr_backup_path=idr_backup_path or None,
+                apply_approved_bip_ref=apply_approved_bip_ref,
                 include_connection=not use_server,
                 project=eff_proj,
                 vehicle_info=eff_vinfo,

@@ -1,3 +1,5 @@
+# Default bmw-ai-bridge configuration template (E-Sys 23.10–26.10+ / Java 11–17+, ISTA+, EDIABAS).
+# Adjust esys_home and java_home for your installed E-Sys version (JDK 11+ for 23.10/25.10, JDK 17+ for 26.10+).
 [paths]
 esys_home = "C:\\EC-APPS\\E-Sys2510"
 psdz_home = "C:\\Data"

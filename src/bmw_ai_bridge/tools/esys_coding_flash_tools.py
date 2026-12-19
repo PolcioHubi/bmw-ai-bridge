@@ -75,7 +75,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
         use_server: bool = False,
         dry_run: bool = True,
     ) -> str:
-        """Execute VO (`coding_type='fa'`) or FDL (`coding_type='ncd'`) coding across ANY BMW series via official E-Sys 25.10 `-talexecution` with strict `cdDeploy`-only `TAL_FILTER`, DME 0x12/0x13 protection, and SHA-256 content-bound `plan_hash`."""
+        """Execute VO (`coding_type='fa'`) or FDL (`coding_type='ncd'`) coding across ANY BMW series via official E-Sys 23.10–26.10+ `-talexecution` with strict `cdDeploy`-only `TAL_FILTER`, DME 0x12/0x13 protection, and SHA-256 content-bound `plan_hash`."""
         ecu_norm = normalize_ecu_hex(ecu_diag_hex)
         if not ecu_norm:
             return err_response("ERR_INVALID_INPUT", f"ecu_diag_hex must be a valid 1-byte ECU diagnostic hex address (e.g. '0x40' or '63'); got {ecu_diag_hex!r}")
@@ -183,7 +183,11 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
                 if stage_err:
                     return Path(), Path(), Path(), "", staged_ncds, ncd_stage_warnings, stage_err
-            f_xml = esys_cli.build_tal_filter_xml(include_ecus_hex=[ecu_diag_hex], coding_only=True)
+            f_xml = esys_cli.build_tal_filter_xml(
+                include_ecus_hex=[ecu_diag_hex],
+                coding_only=True,
+                include_sfa_deploy=esys_cli.supports_sfa_deploy_filter(),
+            )
             t_target = eff_tal_c or str(cfg.paths.exports_dir / f"TAL_cdDeploy_{safe_filename_slug(ecu_diag_hex)}_{unique_tag()}.xml")
             # Per BMW PSdZ CdDeployGenerator, TAL_FILTER cdDeploy='mustBeTreated' generates the cdDeploy TALLine
             # even when SVT_IST == SVT_SOLL (in-place VO/FDL coding without SWFL flash); pass svt_soll_xml_path if CAFD version changes.
@@ -457,6 +461,8 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
         parallel_programming: bool = False,
         check_programming_counter: bool = True,
         separate_reset_from_coding: bool = False,
+        filter_preprocessing_only: bool = False,
+        enable_expected_sgbmid_check_smac: bool | None = None,
         use_local_ncd: bool = True,
         path_ncd: str = "",
         ignore_bathaf: bool = False,
@@ -472,7 +478,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
         use_server: bool = False,
         dry_run: bool = True,
     ) -> str:
-        """Execute headless E-Sys 25.10 TAL flashing across ANY BMW series with XSD-valid `TAL_FILTER`, mandatory DME 0x12 & 0x13 protection, mandatory SHA-256 content-bound `confirm_plan_hash` on live flash, and full granular flash controls."""
+        """Execute headless E-Sys 23.10–26.10+ TAL flashing across ANY BMW series with XSD-valid `TAL_FILTER`, mandatory DME 0x12 & 0x13 protection, mandatory SHA-256 content-bound `confirm_plan_hash` on live flash, and full granular flash controls."""
         if not Path(tal_xml_path).exists():
             return err_response("ERR_FILE_NOT_FOUND", f"tal_xml_path not found: {tal_xml_path}")
         if not Path(fa_xml_path).exists():
@@ -647,6 +653,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 allow_smac_transfer_start=allow_smac_transfer_start,
                 allow_smac_transfer_status=allow_smac_transfer_status,
                 allow_sfa_deploy=allow_sfa_deploy,
+                include_sfa_deploy=esys_cli.supports_sfa_deploy_filter(),
             )
             ex_cfg = esys_cli.write_tal_execution_config(
                 tal_path=eff_tal, fa_path=eff_fa, svt_path=eff_svt, vin=ctx.vin,
@@ -654,7 +661,10 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 coding_type=eff_tal_coding_type, ncd_list=eff_tal_ncds,
                 path_ncd=eff_path_ncd or None, use_local_ncd=use_local_ncd,
                 parallel_programming=parallel_programming, check_programming_counter=check_programming_counter,
-                separate_reset_from_coding=separate_reset_from_coding, include_connection=not use_server,
+                separate_reset_from_coding=separate_reset_from_coding,
+                filter_preprocessing_only=filter_preprocessing_only,
+                enable_expected_sgbmid_check_smac=enable_expected_sgbmid_check_smac,
+                include_connection=not use_server,
                 project=ctx.project, vehicle_info=ctx.vehicle_info, interface=ctx.interface, enet_ip=ctx.enet_ip,
                 require_explicit_target=explicit_target,
             )
@@ -875,6 +885,8 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 "parallel_programming": parallel_programming,
                 "check_programming_counter": check_programming_counter,
                 "separate_reset_from_coding": separate_reset_from_coding,
+                "filter_preprocessing_only": filter_preprocessing_only,
+                "enable_expected_sgbmid_check_smac": enable_expected_sgbmid_check_smac,
                 "use_local_ncd": use_local_ncd,
                 "path_ncd": path_ncd,
                 "idr_backup_path": idr_backup_path,

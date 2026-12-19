@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     One-command setup script for bmw-ai-bridge (Windows x64).
-    Auto-detects E-Sys, PSdZData, ISTA+, EDIABAS, Python, JDK 11+, and .NET SDK,
-    builds both native workers (C# .NET 4.8 x64 + Java 11 PSdZ), generates
+    Auto-detects E-Sys (23.10-26.10+), PSdZData, ISTA+, EDIABAS, Python, JDK 11/17+, and .NET SDK,
+    builds both native workers (C# .NET 4.8 x64 + Java PSdZ), generates
     config/bridge.toml, and runs bridge doctor.
 
 .EXAMPLE
@@ -87,45 +87,262 @@ function Resolve-AbsolutePath([string]$RawPath, [string]$BaseDir = "") {
     return [System.IO.Path]::GetFullPath($trimmed)
 }
 
-function Test-Java11Plus([string]$JavaExe) {
-    if (-not $JavaExe -or -not (Test-Path -LiteralPath $JavaExe -PathType Leaf)) { return $false }
+function Get-PsdzApiClassMajor([string]$EsysDir) {
+    if ([string]::IsNullOrWhiteSpace($EsysDir)) { return 0 }
+    $jarPath = Join-Path $EsysDir "lib\PsdZ\psdz-api.jar"
+    if (-not (Test-Path -LiteralPath $jarPath -PathType Leaf)) {
+        $psdzDir = Join-Path $EsysDir "lib\PsdZ"
+        if (Test-Path -LiteralPath $psdzDir -PathType Container) {
+            $alt = Get-ChildItem -LiteralPath $psdzDir -File -Filter "psdz-api*.jar" -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1
+            if ($alt) { $jarPath = $alt.FullName } else { return 0 }
+        } else {
+            return 0
+        }
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+    $zf = $null
+    try {
+        $zf = [System.IO.Compression.ZipFile]::OpenRead($jarPath)
+        foreach ($entry in $zf.Entries) {
+            if ($entry.FullName.EndsWith(".class", [System.StringComparison]::OrdinalIgnoreCase) -and $entry.Length -ge 8) {
+                $stream = $null
+                try {
+                    $stream = $entry.Open()
+                    $buf = New-Object byte[] 8
+                    $readTotal = 0
+                    while ($readTotal -lt 8) {
+                        $n = $stream.Read($buf, $readTotal, 8 - $readTotal)
+                        if ($n -le 0) { break }
+                        $readTotal += $n
+                    }
+                    if ($readTotal -eq 8 -and $buf[0] -eq 0xCA -and $buf[1] -eq 0xFE -and $buf[2] -eq 0xBA -and $buf[3] -eq 0xBE) {
+                        $maj = (([int]$buf[6]) -shl 8) -bor ([int]$buf[7])
+                        if ($maj -ge 45) { return $maj }
+                    }
+                } catch {
+                    continue
+                } finally {
+                    if ($null -ne $stream) { $stream.Dispose() }
+                }
+            }
+        }
+    } catch {
+        return 0
+    } finally {
+        if ($null -ne $zf) { $zf.Dispose() }
+    }
+    return 0
+}
+
+function Get-JavaMajor([string]$JavaExe) {
+    if (-not $JavaExe -or -not (Test-Path -LiteralPath $JavaExe -PathType Leaf)) { return 0 }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
         $vOut = (& $JavaExe -version 2>&1) -join " "
         if ($LASTEXITCODE -eq 0 -and $vOut -match 'version\s+"(\d+)(?:\.(\d+))?') {
             $maj = [int]$matches[1]
-            if ($maj -eq 1 -and $matches[2]) { return ([int]$matches[2] -ge 11) }
-            return ($maj -ge 11)
+            if ($maj -eq 1 -and $matches[2]) { return [int]$matches[2] }
+            return $maj
         }
     } catch { } finally { $ErrorActionPreference = $prevEap }
-    return $false
+    return 0
 }
 
-function Test-Javac11Plus([string]$JavacExe) {
-    if (-not $JavacExe -or -not (Test-Path -LiteralPath $JavacExe -PathType Leaf)) { return $false }
+function Test-Java11Plus([string]$JavaExe, [int]$MinMajor = 11) {
+    return ((Get-JavaMajor $JavaExe) -ge $MinMajor)
+}
+
+function Get-JavacMajor([string]$JavacExe) {
+    if (-not $JavacExe -or -not (Test-Path -LiteralPath $JavacExe -PathType Leaf)) { return 0 }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
         $vOut = (& $JavacExe -version 2>&1) -join " "
-        if ($LASTEXITCODE -eq 0 -and $vOut -match 'javac\s+(\d+)') {
-            return ([int]$matches[1] -ge 11)
+        if ($LASTEXITCODE -eq 0 -and $vOut -match 'javac\s+(\d+)(?:\.(\d+))?') {
+            $maj = [int]$matches[1]
+            if ($maj -eq 1 -and $matches[2]) { return [int]$matches[2] }
+            return $maj
         }
     } catch { } finally { $ErrorActionPreference = $prevEap }
-    return $false
+    return 0
 }
 
-function Find-Jdk11PlusJavac([string]$PreferredJavaHome = "") {
-    $javacCandidates = @()
-    if ($PreferredJavaHome) { $javacCandidates += (Join-Path $PreferredJavaHome "bin\javac.exe") }
-    $javacCmds = @(Get-Command javac -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
-    $javacCandidates += $javacCmds
-    $javacFound = @(Get-ChildItem "C:\Program Files\Eclipse Adoptium", "C:\Program Files\Java", "C:\Program Files\Microsoft" -Recurse -Filter "javac.exe" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
-    $javacCandidates += $javacFound
-    foreach ($jc in ($javacCandidates | Select-Object -Unique)) {
-        if (Test-Javac11Plus $jc) { return $jc }
+function Test-Javac11Plus([string]$JavacExe, [int]$MinMajor = 11) {
+    return ((Get-JavacMajor $JavacExe) -ge $MinMajor)
+}
+
+function Find-Jdk11PlusJavac([string]$PreferredJavaHome = "", [int]$MinMajor = 11) {
+    $rawCandidates = @()
+    $preferredJavac = ""
+    if ($PreferredJavaHome) {
+        $preferredJavac = Join-Path $PreferredJavaHome "bin\javac.exe"
+        $rawCandidates += $preferredJavac
     }
+    if ($env:JAVA_HOME) {
+        $rawCandidates += (Join-Path $env:JAVA_HOME "bin\javac.exe")
+    }
+    $javacCmds = @(Get-Command javac -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+    $rawCandidates += $javacCmds
+    $javacFound = @(Get-ChildItem "C:\Program Files\Eclipse Adoptium", "C:\Program Files\Java", "C:\Program Files\Microsoft" -Recurse -Filter "javac.exe" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $rawCandidates += $javacFound
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $scored = @()
+    $order = 0
+    foreach ($jc in $rawCandidates) {
+        if ([string]::IsNullOrWhiteSpace($jc)) { continue }
+        if (-not $seen.Add($jc)) { continue }
+        $maj = Get-JavacMajor $jc
+        if ($maj -ge $MinMajor) {
+            $isPref = if ($preferredJavac -and ($jc -ieq $preferredJavac)) { 1 } else { 0 }
+            $scored += [PSCustomObject]@{
+                Path        = $jc
+                Major       = $maj
+                IsPreferred = $isPref
+                Order       = $order
+            }
+        }
+        $order++
+    }
+    if ($scored.Count -eq 0) { return "" }
+    $best = $scored | Sort-Object `
+        @{ Expression = { $_.IsPreferred }; Descending = $true }, `
+        @{ Expression = { $_.Major }; Descending = $true }, `
+        @{ Expression = { $_.Order }; Ascending = $true } | Select-Object -First 1
+    return $best.Path
+}
+
+function Resolve-JavaHomeFromJavac([string]$JavacExe, [int]$MinMajor = 11) {
+    if (-not $JavacExe) { return "" }
+    $javacBinDir = Split-Path $JavacExe -Parent
+    if ((Split-Path $javacBinDir -Leaf) -ieq "bin") {
+        $candHome = Split-Path $javacBinDir -Parent
+        if (Test-Java11Plus (Join-Path $candHome "bin\java.exe") -MinMajor $MinMajor) {
+            return $candHome
+        }
+    }
+    $prevEapJh = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $propOut = & $JavacExe -J-XshowSettings:properties -version 2>&1
+        foreach ($pline in $propOut) {
+            if ("$pline" -match '^\s*java\.home\s*=\s*(.+?)\s*$') {
+                $candProp = $Matches[1].Trim()
+                if (Test-Java11Plus (Join-Path $candProp "bin\java.exe") -MinMajor $MinMajor) {
+                    return $candProp
+                }
+            }
+        }
+    } catch { } finally { $ErrorActionPreference = $prevEapJh }
     return ""
+}
+
+function Get-EsysInstallRank([string]$DirPath) {
+    if ([string]::IsNullOrWhiteSpace($DirPath)) { return $null }
+    $batPath = Join-Path $DirPath "E-Sys.bat"
+    if (-not (Test-Path -LiteralPath $batPath -PathType Leaf)) { return $null }
+    $apiJarPath = Join-Path $DirPath "lib\PsdZ\psdz-api.jar"
+    if (-not (Test-Path -LiteralPath $apiJarPath -PathType Leaf)) {
+        $psdzDir = Join-Path $DirPath "lib\PsdZ"
+        if (Test-Path -LiteralPath $psdzDir -PathType Container) {
+            $alt = Get-ChildItem -LiteralPath $psdzDir -File -Filter "psdz-api*.jar" -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1
+            if ($alt) { $apiJarPath = $alt.FullName } else { return $null }
+        } else {
+            return $null
+        }
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+    $hasSecureCoding = 0
+    $psdzClassMajor = 0
+    $zf = $null
+    try {
+        $zf = [System.IO.Compression.ZipFile]::OpenRead($apiJarPath)
+        foreach ($entry in $zf.Entries) {
+            if ($entry.FullName -eq "com/bmw/psdz/api/SecureCoding.class") {
+                $hasSecureCoding = 1
+            }
+            if ($psdzClassMajor -eq 0 -and $entry.FullName.EndsWith(".class", [System.StringComparison]::OrdinalIgnoreCase) -and $entry.Length -ge 8) {
+                $stream = $null
+                try {
+                    $stream = $entry.Open()
+                    $buf = New-Object byte[] 8
+                    $readTotal = 0
+                    while ($readTotal -lt 8) {
+                        $n = $stream.Read($buf, $readTotal, 8 - $readTotal)
+                        if ($n -le 0) { break }
+                        $readTotal += $n
+                    }
+                    if ($readTotal -eq 8 -and $buf[0] -eq 0xCA -and $buf[1] -eq 0xFE -and $buf[2] -eq 0xBA -and $buf[3] -eq 0xBE) {
+                        $maj = (([int]$buf[6]) -shl 8) -bor ([int]$buf[7])
+                        if ($maj -ge 45) { $psdzClassMajor = $maj }
+                    }
+                } catch {
+                    continue
+                } finally {
+                    if ($null -ne $stream) { $stream.Dispose() }
+                }
+            }
+            if ($hasSecureCoding -eq 1 -and $psdzClassMajor -gt 0) { break }
+        }
+    } catch { } finally {
+        if ($null -ne $zf) { $zf.Dispose() }
+    }
+
+    $vMaj = 0; $vMin = 0; $vPatch = 0
+    $esysCoreJar = Join-Path $DirPath "lib\esysCore.jar"
+    if (Test-Path -LiteralPath $esysCoreJar -PathType Leaf) {
+        $czf = $null
+        try {
+            $czf = [System.IO.Compression.ZipFile]::OpenRead($esysCoreJar)
+            $mfEntry = $czf.GetEntry("META-INF/MANIFEST.MF")
+            if ($null -ne $mfEntry) {
+                $sr = New-Object System.IO.StreamReader($mfEntry.Open())
+                try {
+                    $mfText = $sr.ReadToEnd()
+                    if ($mfText -match '(?m)^Implementation-Version\s*:\s*(\d{1,2})\.(\d{1,2})(?:\.(\d{1,2}))?') {
+                        $candMaj = [int]$matches[1]
+                        if ($candMaj -ge 3) {
+                            $vMaj = $candMaj
+                            $vMin = [int]$matches[2]
+                            $vPatch = if ($matches[3]) { [int]$matches[3] } else { 0 }
+                        }
+                    }
+                } finally {
+                    $sr.Dispose()
+                }
+            }
+        } catch { } finally {
+            if ($null -ne $czf) { $czf.Dispose() }
+        }
+    }
+
+    if ($vMaj -eq 0) {
+        $leaf = Split-Path -Leaf $DirPath
+        if ($leaf -match '(\d{1,2})\.(\d{1,2})(?:\.(\d{1,2}))?') {
+            $vMaj = [int]$matches[1]
+            $vMin = [int]$matches[2]
+            $vPatch = if ($matches[3]) { [int]$matches[3] } else { 0 }
+        } elseif ($leaf -match '(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)') {
+            $vMaj = [int]$matches[1]
+            $vMin = [int]$matches[2]
+            $vPatch = [int]$matches[3]
+        } elseif ($leaf -match '(?<!\d)(\d{2})(\d{2})(?!\d)') {
+            $vMaj = [int]$matches[1]
+            $vMin = [int]$matches[2]
+            $vPatch = 0
+        }
+    }
+
+    return [PSCustomObject]@{
+        FullName        = (Resolve-Path -LiteralPath $DirPath).Path
+        HasSecureCoding = $hasSecureCoding
+        VerMajor        = $vMaj
+        VerMinor        = $vMin
+        VerPatch        = $vPatch
+        PsdzClassMajor  = $psdzClassMajor
+    }
 }
 
 function Find-FirstExisting([string[]]$Candidates) {
@@ -146,19 +363,31 @@ function Prompt-Path([string]$Label, [string]$Detected, [string]$Fallback) {
 }
 
 Write-Host "============================================================" -ForegroundColor White
-Write-Host "  bmw-ai-bridge Setup (Windows x64 / MCP + C# + Java 11)" -ForegroundColor White
+Write-Host "  bmw-ai-bridge Setup (Windows x64 / MCP + C# + Java 11/17+)" -ForegroundColor White
 Write-Host "============================================================" -ForegroundColor White
 
 # 1. Auto-detect BMW software installations
 Write-Step "1/5 Detecting local BMW installations (E-Sys, PSdZData, ISTA+, EDIABAS)..."
 
 if (-not $EsysHome) {
-    $esysCandidates = @()
+    $esysRanked = @()
     foreach ($root in @("C:\EC-APPS", "D:\EC-APPS", "C:\BMW", "D:\BMW")) {
-        if (Test-Path $root) {
-            $esysCandidates += (Get-ChildItem -Path $root -Directory -Filter "E-Sys*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+        if (Test-Path -LiteralPath $root) {
+            foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -Filter "E-Sys*" -ErrorAction SilentlyContinue)) {
+                $ranked = Get-EsysInstallRank $dir.FullName
+                if ($null -ne $ranked) { $esysRanked += $ranked }
+            }
         }
     }
+    $esysCandidates = @(
+        $esysRanked | Sort-Object `
+            @{ Expression = { $_.HasSecureCoding }; Descending = $true }, `
+            @{ Expression = { $_.VerMajor }; Descending = $true }, `
+            @{ Expression = { $_.VerMinor }; Descending = $true }, `
+            @{ Expression = { $_.VerPatch }; Descending = $true }, `
+            @{ Expression = { $_.PsdzClassMajor }; Descending = $true }, `
+            @{ Expression = { $_.FullName }; Ascending = $true } | ForEach-Object { $_.FullName }
+    )
     $EsysHome = Prompt-Path "E-Sys install directory" (Find-FirstExisting $esysCandidates) "C:\EC-APPS\E-Sys2510"
 }
 
@@ -201,20 +430,38 @@ if (-not $EdiabasEcu) {
     if (-not $EdiabasEcu) { $EdiabasEcu = Join-Path $IstaHome "Ecu" }
 }
 
-$JavaHomeExplicit = -not [string]::IsNullOrWhiteSpace($JavaHome)
-if (-not $JavaHome) {
-    $JavaHome = Find-FirstExisting @(
-        (Join-Path $EsysHome "jre"),
-        $env:JAVA_HOME
-    )
-    if (-not $JavaHome) { $JavaHome = Join-Path $EsysHome "jre" }
-}
-
 $EsysHome = Resolve-AbsolutePath $EsysHome
 $PsdzHome = Resolve-AbsolutePath $PsdzHome
 $IstaHome = Resolve-AbsolutePath $IstaHome
 $EdiabasBin = Resolve-AbsolutePath $EdiabasBin
 $EdiabasEcu = Resolve-AbsolutePath $EdiabasEcu
+
+$psdzApiClassMajor = Get-PsdzApiClassMajor $EsysHome
+$minJavaMajor = [Math]::Max(11, $psdzApiClassMajor - 44)
+
+$JavaHomeExplicit = -not [string]::IsNullOrWhiteSpace($JavaHome)
+if (-not $JavaHome) {
+    foreach ($cand in @((Join-Path $EsysHome "jre"), $env:JAVA_HOME)) {
+        if ($cand -and (Test-Java11Plus (Join-Path $cand "bin\java.exe") -MinMajor $minJavaMajor)) {
+            $JavaHome = (Resolve-Path -LiteralPath $cand).Path
+            break
+        }
+    }
+    if (-not $JavaHome) {
+        $earlyJavac = Find-Jdk11PlusJavac -PreferredJavaHome $env:JAVA_HOME -MinMajor $minJavaMajor
+        if ($earlyJavac) {
+            $resolvedHome = Resolve-JavaHomeFromJavac -JavacExe $earlyJavac -MinMajor $minJavaMajor
+            if ($resolvedHome) { $JavaHome = (Resolve-Path -LiteralPath $resolvedHome).Path }
+        }
+    }
+    if (-not $JavaHome) {
+        $JavaHome = Find-FirstExisting @(
+            (Join-Path $EsysHome "jre"),
+            $env:JAVA_HOME
+        )
+    }
+    if (-not $JavaHome) { $JavaHome = Join-Path $EsysHome "jre" }
+}
 $JavaHome = Resolve-AbsolutePath $JavaHome
 
 $cfgPath = Join-Path $RepoRoot "config\bridge.toml"
@@ -240,6 +487,9 @@ if ((Test-Path -LiteralPath $cfgPath) -and (-not $ForceConfig)) {
         }
     } catch { }
 }
+
+$buildPsdzApiClassMajor = Get-PsdzApiClassMajor $BuildEsysHome
+$buildMinJavaMajor = [Math]::Max(11, $buildPsdzApiClassMajor - 44)
 
 $SqliteDbs = Join-Path $IstaHome "SQLiteDBs"
 $TestModules = Join-Path $IstaHome "Testmodule"
@@ -302,41 +552,19 @@ if (-not $SkipVenv) {
     Write-Ok "Using existing Python ($PythonExe)"
 }
 
-# 3. Build C# (.NET 4.8 x64) and Java 11 (PSdZ) workers
+# 3. Build C# (.NET 4.8 x64) and Java (PSdZ) workers
 $buildErrors = @()
-$javac = Find-Jdk11PlusJavac $BuildJavaHome
-if (-not $JavaHomeExplicit -and $javac -and (-not (Test-Java11Plus (Join-Path $JavaHome "bin\java.exe")))) {
-    $detectedHome = ""
-    $javacBinDir = Split-Path $javac -Parent
-    if ((Split-Path $javacBinDir -Leaf) -ieq "bin") {
-        $candHome = Split-Path $javacBinDir -Parent
-        if (Test-Java11Plus (Join-Path $candHome "bin\java.exe")) {
-            $detectedHome = $candHome
-        }
-    }
-    if (-not $detectedHome) {
-        $prevEapJh = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $propOut = & $javac -J-XshowSettings:properties -version 2>&1
-            foreach ($pline in $propOut) {
-                if ("$pline" -match '^\s*java\.home\s*=\s*(.+?)\s*$') {
-                    $candProp = $Matches[1].Trim()
-                    if (Test-Java11Plus (Join-Path $candProp "bin\java.exe")) {
-                        $detectedHome = $candProp
-                        break
-                    }
-                }
-            }
-        } catch { } finally { $ErrorActionPreference = $prevEapJh }
-    }
+$javac = Find-Jdk11PlusJavac -PreferredJavaHome $BuildJavaHome -MinMajor $buildMinJavaMajor
+if (-not $JavaHomeExplicit -and (-not (Test-Java11Plus (Join-Path $JavaHome "bin\java.exe") -MinMajor $minJavaMajor))) {
+    $javacForHome = if ($javac -and (Test-Javac11Plus $javac -MinMajor $minJavaMajor)) { $javac } else { Find-Jdk11PlusJavac -PreferredJavaHome $JavaHome -MinMajor $minJavaMajor }
+    $detectedHome = Resolve-JavaHomeFromJavac -JavacExe $javacForHome -MinMajor $minJavaMajor
     if ($detectedHome) {
         $JavaHome = $detectedHome
-        Write-Ok "Detected JDK 11+ JavaHome: $JavaHome"
+        Write-Ok "Detected JDK $minJavaMajor+ JavaHome: $JavaHome"
     }
 }
 if (-not $SkipBuild) {
-    Write-Step "3/5 Building native C# (.NET 4.8 x64) and Java 11 (PSdZ) workers..."
+    Write-Step "3/5 Building native C# (.NET 4.8 x64) and Java (PSdZ, JDK $buildMinJavaMajor+) workers..."
 
     $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source
     $hasDotnetSdk = $false
@@ -408,12 +636,12 @@ if (-not $SkipBuild) {
         if ($inspectedAny -and -not $hasSecureCoding) { $psdzLegacy3x = $true }
     }
     if (-not $javac) {
-        Write-Warn "JDK 11+ (javac.exe >= 11) not found — skipping Java PSdZ worker build. Install Temurin JDK 11+ or 21."
+        Write-Warn "JDK $buildMinJavaMajor+ (javac.exe >= $buildMinJavaMajor) not found — skipping Java PSdZ worker build. Install Temurin JDK $buildMinJavaMajor+ (e.g. JDK 17 or 21)."
     } elseif ($jars.Count -eq 0) {
         Write-Warn "No E-Sys JAR files found under '$esysLibDir' — skipping Java PSdZ worker build."
     } elseif ($psdzLegacy3x) {
         Write-Warn "Detected legacy E-Sys 3.x psdz-api.jar ('$psdzApiJar' lacks com.bmw.psdz.api.SecureCoding / PSdZ 5.x packages)."
-        Write-Warn "Skipping Java 11 PSdZ worker build (requires E-Sys 22.x-25.x / Java 11+). All ISTA+, EDIABAS, Live Telemetry, Health Report, Pre-Purchase Audit & Web UI Cockpit features work normally!"
+        Write-Warn "Skipping Java PSdZ worker build (requires E-Sys 23.10-26.10+ / Java 11-17+). All ISTA+, EDIABAS, Live Telemetry, Health Report, Pre-Purchase Audit & Web UI Cockpit features work normally!"
     } else {
         $cp = ($jars -join ";")
         $javaSrcDir = Join-Path $RepoRoot "workers\esys-java"

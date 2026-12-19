@@ -23,13 +23,13 @@ from ._worker_ipc import (
 
 
 class EsysJavaWorkerClient(BusGuardMixin):
-    """Persistent stdio NDJSON client for our Java 11/21 PSdZ 4.62 worker (`EsysPsdzWorker`).
+    """Persistent stdio NDJSON client for our Java 11/17/21 PSdZ worker (`EsysPsdzWorker`).
 
     Features:
       - Real wall-clock timeouts via dedicated stdout reader thread + Queue
       - `_req_id` request/response correlation preventing desynchronization
       - Automatic zombie reaping, log rotation, and single crash-recovery restart
-      - Complete E-Sys 25.10 classpath (`PsdZ`, `3rd-party`, `UUID`, `environment`, `xml`, `estcm`, `fs`, `odxchecker`)
+      - Complete E-Sys 23.10–26.10+ classpath (`PsdZ`, `3rd-party`, `UUID`, `environment`, `xml`, `estcm`, `fs`, `odxchecker`, `txCheck`)
     """
 
     def __init__(self, cfg: BridgeConfig) -> None:
@@ -69,6 +69,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
             str(lib / "fs" / "*"),
             str(lib / "odxchecker" / "*"),
             str(lib / "odxchecker" / "odx201" / "lib" / "*"),
+            str(lib / "txCheck" / "*"),
             str(lib / "*"),
         ]
         for entry in parts:

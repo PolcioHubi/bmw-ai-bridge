@@ -5,14 +5,14 @@ import time
 import uuid
 from pathlib import Path
 
-# Official E-Sys 25.10 Batch command catalog (verified against batch_instructions.html & BatchParameters.class)
+# Official E-Sys 23.10–26.10+ Batch command catalog (verified against batch_instructions.html & BatchParameters/BatchAction.class)
 ESYS_BATCH_CATALOG: dict[str, list[str]] = {
     "server": [
         "-startserver", "-server -check", "-server -stop",
         "-server -openconnection", "-server -closeconnection", "-server -aborttalexecution",
     ],
     "read_data": [
-        "-version", "-projects", "-getbrv", "-help", "-readfa", "-readsvt",
+        "-version", "-projects", "-getbrv", "-help", "-h", "-readfa", "-readsvt",
         "-readSvtReference", "-readsvtsmac", "-readVPCFromFA", "-properties",
         "-setLogPath", "-setHttpBandwidthLimit", "-printHttpBandwidthLimit",
         "-setProxy", "-removeProxy", "-readStatusProxy", "-hashUsername",
@@ -21,10 +21,10 @@ ESYS_BATCH_CATALOG: dict[str, list[str]] = {
         "-readVcmMaster", "-readVcmBackup", "-writeVcmMaster", "-writeVcmBackup",
         "-readVinFromMaster", "-readVinFromBackup", "-readVcmStatusMaster",
         "-readVcmStatusBackup", "-readVcmVersionsinfoMaster", "-readVcmVersionsinfoBackup",
-        "-readVcmVcp",
+        "-readVcmVcp", "-readVcmVpc",
     ],
     "coding": [
-        "-readNcd", "-generateNcd", "-fwl2Ncd", "-signNcd", "-generateNcdFromSvt",
+        "-readNcd", "-generateNcd", "-fwl2Ncd", "-ncd2Fwl", "-signNcd", "-generateNcdFromSvt",
         "-createCustomerNcd", "-generateTestNcds", "-unsignedTokenCreation",
         "-authenticationCoding", "-backendCheckSigning", "-importSwlSecCertificate",
     ],
@@ -33,10 +33,12 @@ ESYS_BATCH_CATALOG: dict[str, list[str]] = {
     "cvn_obd": ["-comparecvn", "-cvncalculation"],
     "ecu_modes_sfa_lcs": [
         "-switchEcuMode", "-switchEcuModeField", "-switchEcuModeOnline", "-createRequestEcuMode",
+        "-readEcuMode", "-resetEcu",
         "-readLcs", "-setLcs", "-writeLcsToken", "-readAcl", "-activateAcl", "-deactivateAcl",
         "-readBasicSecurityFeatures", "-verifySecureTokens", "-verifySecureTokensVehicle",
         "-readSecureTokenImportStatus", "-createRequestNewestPackage", "-createRequestPackageForOrder",
         "-writeSecureTokens", "-writeNewestPackageOnline", "-writePackageForOrderOnline",
+        "-writeSecureTokenToOBDFirewall",
         "-discoverAllFeatureStatus", "-readShortStatus", "-readSoftwareVersion",
         "-clearSecureToken", "-deleteSecureToken", "-getResponseFromRequest",
         "-authenticationSfa", "-removeAuthenticationSfa",
@@ -44,6 +46,8 @@ ESYS_BATCH_CATALOG: dict[str, list[str]] = {
     "tsl": ["-tslstatus", "-updatetsl"],
     "cert_secoc_ipsec": [
         "-certexecution", "-checkCERT", "-checkPersistentCert", "-readCERT",
+        "-readEcusCertificateCRL", "-writeEcuCertificateCRL", "-deleteEcusCertificateCRL",
+        "-readEcusCA", "-readEcuUIDs",
         "-deleteCert", "-deleteCertKeys", "-deleteCertTimestamps",
         "-writeBindings", "-generateCSR", "-writeCsrToFile", "-getCbbResponseFromRequest",
         "-printPublicKey", "-printClientCertificateExpirationDate", "-getTLSCertificates",
@@ -52,22 +56,24 @@ ESYS_BATCH_CATALOG: dict[str, list[str]] = {
         "-getSecOCMasterCounter", "-setSecOCMasterCounter", "-activateSecOC", "-deactivateSecOC",
         "-readIPsecStatus", "-readIpsecBitmask", "-generateWriteIpsecBitmask", "-writeIpsecBitmask",
         "-activateIPsec", "-deactivateIPsec", "-lockIPsec",
-        "-activateMACsec", "-deactivateMACsec", "-lockMACsec",
+        "-readMACsecStatus", "-activateMACsec", "-deactivateMACsec", "-lockMACsec",
     ],
     "pdx_fa": [
         "-convertorderxml", "-pdximport", "-pdxcontainer", "-pdxupdate",
-        "-mergepdxcontainer", "-updateSvt", "-generateSvtFromPdx", "-anflash", "-executeFv",
+        "-mergepdxcontainer", "-pdxEdit", "-listPdxSweVersions",
+        "-updateSvt", "-generateSvtFromPdx", "-generateSvtFromSwlCockpit",
+        "-anflash", "-executeFv",
     ],
 }
 
 # Commands that do NOT take a `-connection` CLI flag (offline or config-file driven)
 NO_CONNECTION_FLAG_COMMANDS = {
     "-anflash", "-executeFv", "-certexecution", "-generateNcdFromSvt",
-    "-createCustomerNcd", "-signNcd", "-generateTestNcds", "-fwl2Ncd",
+    "-createCustomerNcd", "-signNcd", "-generateTestNcds", "-fwl2Ncd", "-ncd2Fwl",
     "-generateNcd", "-talcalculation", "-talexecution", "-swtaction",
-    "-properties", "-getbrv", "-projects", "-version", "-help", "-?",
-    "-pdximport", "-pdxcontainer", "-pdxupdate", "-mergepdxcontainer",
-    "-updateSvt", "-generateSvtFromPdx", "-convertorderxml", "-readVPCFromFA",
+    "-properties", "-getbrv", "-projects", "-version", "-help", "-h", "-?",
+    "-pdximport", "-pdxcontainer", "-pdxupdate", "-mergepdxcontainer", "-pdxEdit",
+    "-listPdxSweVersions", "-updateSvt", "-generateSvtFromPdx", "-convertorderxml", "-readVPCFromFA",
     "-cvncalculation", "-setLogPath", "-setHttpBandwidthLimit", "-printHttpBandwidthLimit",
     "-printPublicKey", "-writeCsrToFile", "-printClientCertificateExpirationDate",
     "-getTLSCertificates", "-deleteExpiredTLSCertificate", "-importClientCertificate", "-importService29Cert",
@@ -80,28 +86,30 @@ NO_CONNECTION_FLAG_COMMANDS = {
 
 # Strictly read-only batch commands allowed without mutating preflight
 READ_ONLY_BATCH_COMMANDS = {
-    "-version", "-projects", "-getbrv", "-help", "-?", "-readfa", "-readsvt",
+    "-version", "-projects", "-getbrv", "-help", "-h", "-?", "-readfa", "-readsvt",
     "-readSvtReference", "-readsvtsmac", "-readVPCFromFA", "-readNcd",
-    "-readVcmMaster", "-readVcmBackup", "-readVcmVcp", "-readVinFromMaster",
+    "-readVcmMaster", "-readVcmBackup", "-readVcmVcp", "-readVcmVpc", "-readVinFromMaster",
     "-readVinFromBackup", "-readVcmStatusMaster", "-readVcmStatusBackup",
     "-readVcmVersionsinfoMaster", "-readVcmVersionsinfoBackup", "-swtstatus",
-    "-comparecvn", "-cvncalculation", "-tslstatus", "-readLcs", "-readAcl",
+    "-comparecvn", "-cvncalculation", "-tslstatus", "-readEcuMode", "-readLcs", "-readAcl",
     "-readBasicSecurityFeatures", "-verifySecureTokens", "-verifySecureTokensVehicle",
     "-readSecureTokenImportStatus", "-discoverAllFeatureStatus", "-readShortStatus",
-    "-readSoftwareVersion", "-readIpsecBitmask", "-readIPsecStatus", "-checkCERT",
-    "-checkPersistentCert", "-readCERT", "-readSecOCState", "-readSecOCDetails",
+    "-readSoftwareVersion", "-readIpsecBitmask", "-readIPsecStatus", "-readMACsecStatus",
+    "-checkCERT", "-checkPersistentCert", "-readCERT",
+    "-readEcusCertificateCRL", "-readEcusCA", "-readEcuUIDs",
+    "-readSecOCState", "-readSecOCDetails",
     "-getSecOCCounter", "-getSecOCMasterCounter", "-printPublicKey",
     "-printClientCertificateExpirationDate", "-getTLSCertificates",
     "-printHttpBandwidthLimit", "-isTokenForSecureFlashRequired", "-readStatusProxy",
-    "-backendCheckSigning", "-hashUsername", "-check",
+    "-backendCheckSigning", "-hashUsername", "-listPdxSweVersions", "-check",
 }
 
 # Offline / local-only batch commands (no live ECU write/flash transaction; safe to kill on timeout and never latch UNKNOWN ECU state)
 OFFLINE_LOCAL_BATCH_COMMANDS = {
-    "-talcalculation", "-fwl2ncd", "-generatencd", "-signncd", "-generatencdfromsvt",
+    "-talcalculation", "-fwl2ncd", "-ncd2fwl", "-generatencd", "-signncd", "-generatencdfromsvt",
     "-createcustomerncd", "-generatetestncds", "-convertorderxml", "-pdximport",
-    "-pdxcontainer", "-pdxupdate", "-mergepdxcontainer", "-updatesvt",
-    "-generatesvtfrompdx", "-setlogpath", "-sethttpbandwidthlimit", "-setproxy",
+    "-pdxcontainer", "-pdxupdate", "-mergepdxcontainer", "-pdxedit", "-listpdxsweversions",
+    "-updatesvt", "-generatesvtfrompdx", "-setlogpath", "-sethttpbandwidthlimit", "-setproxy",
     "-removeproxy", "-unsignedtokencreation", "-writecsrtofile",
 }
 
@@ -115,14 +123,17 @@ SECURITY_LIFECYCLE_BATCH_COMMANDS = {
     "-activatemacsec", "-deactivatemacsec", "-lockmacsec",
     # Certificate lifecycle & key/binding management
     "-certexecution", "-deletecert", "-deletecertkeys", "-deletecerttimestamps",
+    "-writeecucertificatecrl", "-deleteecuscertificatecrl",
     "-writebindings", "-generatecsr", "-writecsrtofile", "-getcbbresponsefromrequest",
     "-deleteexpiredtlscertificate", "-importclientcertificate", "-importservice29cert",
     "-importswlseccertificate",
     # SFA / Secure Tokens / LCS / ACL / ECU operating modes
     "-switchecumode", "-switchecumodefield", "-switchecumodeonline", "-createrequestecumode",
+    "-resetecu",
     "-setlcs", "-writelcstoken", "-activateacl", "-deactivateacl",
     "-createrequestnewestpackage", "-createrequestpackagefororder",
     "-writesecuretokens", "-writenewestpackageonline", "-writepackagefororderonline",
+    "-writesecuretokentoobdfirewall",
     "-clearsecuretoken", "-deletesecuretoken", "-getresponsefromrequest",
     "-authenticationsfa", "-removeauthenticationsfa", "-authenticationcoding",
     "-unsignedtokencreation",
@@ -159,14 +170,15 @@ SAFE_AUX_PARAM_FLAGS: frozenset[str] = frozenset({
     "-svtvcm", "-svtvcmist", "-svtvcmsoll", "-svtecu", "-get", "-info", "-help", "-key",
     "-project", "-vehicleinfo", "-vin", "-fsc", "-appid", "-upgradeindex",
     "-format", "-verbose", "-quiet", "-language", "-lang", "-timeout",
-    # Official E-Sys 25.10 read-only command flags (-isTokenForSecureFlashRequired, -checkCERT,
+    # Official E-Sys 23.10–26.10+ read-only command flags (-isTokenForSecureFlashRequired, -checkCERT,
     # -checkPersistentCert, -readCERT, -getSecOCCounter, -readSecOC*, -readLcs, -readShortStatus,
-    # -backendCheckSigning, -readNcd)
+    # -backendCheckSigning, -readNcd, -help/-h -filter, -listPdxSweVersions -processClass, -properties -usage)
     "-tal", "-retries", "-full", "-type", "-value", "-lcsname",
     "-blacklist", "-whitelist", "-featureid", "-sgbmno", "-notreadvin",
+    "-filter", "-processclass", "-usage",
 })
 
-# All 18 categories from C:\EC-APPS\E-Sys2510\doc\xsd\psdz\talfilter.xsd (v25.10.00)
+# All 18 categories from doc/xsd/psdz/talfilter.xsd (E-Sys 25.10–26.10+; E-Sys 23.10 omits sfaDeploy)
 ALL_TAL_CATEGORIES = (
     "blUpdate", "cdDeploy", "fscBackup", "fscDeploy",
     "hwDeinstall", "hwInstall", "idBackup", "idRestore",
@@ -189,7 +201,7 @@ ESYS_EXIT_CODES = {
 _CMD_META_RE = re.compile(r'[&|<>^%!\r\n"\x00]')
 _GW_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9._-]+(?::\d{1,5})?$")
 _HEX_RE = re.compile(r"^(?:0[xX])?[0-9A-Fa-f]{1,8}$")
-# Exact E-Sys 25.10 DomainUtils.buildCafPartIdentificationType() NCD filename contract:
+# Exact E-Sys 23.10–26.10+ DomainUtils.buildCafPartIdentificationType() NCD filename contract:
 #   <8-hex BTLD or 00000000>_<8-hex CAFD>.caf.<main>_<sub>_<patch>[suffix].ncd
 # Non-matching NCD names in NCD_LIST throw EsysException("C256") before any vehicle I/O.
 ESYS_NCD_FILENAME_RE = re.compile(
@@ -206,7 +218,7 @@ _BTLD_HEX8_RE = re.compile(r"(?:btld[_-]?)?([0-9A-Fa-f]{8})", re.IGNORECASE)
 
 
 def is_valid_esys_ncd_filename(name_or_path: str | Path) -> bool:
-    """Returns True iff basename matches E-Sys 25.10 DomainUtils.createCafdSGBMIDfromNcdFilename() with 0..255 version segments."""
+    """Returns True iff basename matches E-Sys 23.10–26.10+ DomainUtils.createCafdSGBMIDfromNcdFilename() with 0..255 version segments."""
     m = ESYS_NCD_FILENAME_RE.match(Path(str(name_or_path or "")).name)
     if not m:
         return False
@@ -252,7 +264,7 @@ def extract_cafd_id_from_name(text: str) -> str | None:
 
 
 def format_esys_ncd_filename(caf_id_or_name: str, *, btld: str = "", tag: str = "") -> str | None:
-    """Formats a canonical E-Sys 25.10 NCD filename accepted by TalExecutionPropertiesReader (NCD_LIST)."""
+    """Formats a canonical E-Sys 23.10–26.10+ NCD filename accepted by TalExecutionPropertiesReader (NCD_LIST)."""
     parsed = parse_cafd_sgbmid(caf_id_or_name)
     if parsed is None:
         return None
@@ -287,7 +299,7 @@ def resolve_installed_esys_project(
 ) -> tuple[str, str]:
     """Resolves bare mainseries (e.g. 'F056') to latest installed versioned MCD project name under psdzdata/mainseries.
 
-    E-Sys 25.10 ConnectionPropertiesReader requires BOTH PROJECT and VEHICLEINFO (throws C367 if either is absent),
+    E-Sys 23.10–26.10+ ConnectionPropertiesReader requires BOTH PROJECT and VEHICLEINFO (throws C367 if either is absent),
     and MCDSystem.selectProjectByName(PROJECT) matches the exact versioned directory name (e.g.
     'F056_26_07_530_V_004_000_001') rather than bare 'F056'. Falls back cleanly to bare mainseries if psdzdata
     is absent (e.g. offline unit tests).

@@ -1,3 +1,4 @@
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -358,6 +359,28 @@ public final class EsysPsdzWorker {
                 if (args.size() >= 2) obj.addProperty("project", args.get(1));
                 if (args.size() >= 3) obj.addProperty("vehicle_info", args.get(2));
                 break;
+            case "programming_protection":
+                if (args.size() < 2) {
+                    throw new IllegalArgumentException("usage: programming_protection <tal_file> <svt_file> [--rsu-test-mode]");
+                }
+                obj.addProperty("tal_file", args.get(0));
+                obj.addProperty("svt_file", args.get(1));
+                if (args.contains("--rsu-test-mode")) {
+                    obj.addProperty("rsu_test_mode", true);
+                }
+                break;
+            case "find_swe_files":
+                if (args.isEmpty()) {
+                    throw new IllegalArgumentException("usage: find_swe_files <technical_id_csv> [base_path]");
+                }
+                JsonArray tids = new JsonArray();
+                for (String tok : args.get(0).split(",")) {
+                    String t = tok.trim();
+                    if (!t.isEmpty()) tids.add(t);
+                }
+                obj.add("technical_ids", tids);
+                if (args.size() >= 2) obj.addProperty("base_path", args.get(1));
+                break;
             default:
                 throw new IllegalArgumentException("Unknown command: " + cmd);
         }
@@ -453,7 +476,7 @@ public final class EsysPsdzWorker {
                 res = PsdzSvtTalKisService.handleKisLookup(req);
                 break;
             case "live_discover_vehicles":
-                res = PsdzSessionManager.handleLiveDiscoverVehicles();
+                res = PsdzLiveVehicleService.handleLiveDiscoverVehicles(req);
                 break;
             case "live_read_vcm":
                 res = PsdzLiveVehicleService.handleLiveReadVcm(req);
@@ -466,6 +489,12 @@ public final class EsysPsdzWorker {
                 break;
             case "live_secure_diagnostics":
                 res = PsdzSecurityService.handleLiveSecureDiagnostics(req);
+                break;
+            case "programming_protection":
+                res = PsdzSecurityService.handleProgrammingProtection(req);
+                break;
+            case "find_swe_files":
+                res = PsdzSecurityService.handleFindSweFiles(req);
                 break;
             default:
                 throw new IllegalArgumentException("Unsupported command: " + cmd);

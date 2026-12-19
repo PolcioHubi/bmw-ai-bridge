@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -55,10 +56,10 @@ def _resolve_kill_process_tree() -> Callable[[int], bool]:
 
 
 class EsysClient(EsysPropertiesMixin, BusGuardMixin):
-    """100% Spec-Compliant wrapper for E-Sys 25.10 Batch CLI (`E-Sys.bat`) & Server-Client Mode.
+    """100% Spec-Compliant wrapper for E-Sys 23.10–26.10+ Batch CLI (`E-Sys.bat`) & Server-Client Mode.
 
     Every command, config `.properties` file, and `talfilter.xml` adheres strictly to
-    `C:\\EC-APPS\\E-Sys2510\\doc\\batch_instructions.html` and `doc\\xsd\\psdz\\talfilter.xsd` (v25.10.00).
+    `batch_instructions.html` and `xsd/psdz/talfilter.xsd` across E-Sys 23.10, 25.10, and 26.10+.
     """
 
     def __init__(self, cfg: BridgeConfig) -> None:
@@ -69,6 +70,76 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         self._managed_server_proc: subprocess.Popen[Any] | None = None
         self._managed_server_procs: list[subprocess.Popen[Any]] = []
         self._managed_server_pids: set[int] = set()
+        self._sfa_deploy_filter_cache: dict[str, bool] = {}
+        self._read_vcm_vpc_cache: dict[str, bool] = {}
+
+    def supports_sfa_deploy_filter(self) -> bool:
+        """Returns True iff installed E-Sys `talfilter.xsd` defines `sfaDeploy` (25.10+; False on 23.10)."""
+        esys_home = self.cfg.paths.esys_home
+        cache_key = str(esys_home)
+        cached = self._sfa_deploy_filter_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        supported: bool | None = None
+        doc_xsd = esys_home / "doc" / "xsd" / "psdz" / "talfilter.xsd"
+        if doc_xsd.is_file():
+            try:
+                supported = b"sfaDeploy" in doc_xsd.read_bytes()
+            except OSError:
+                supported = None
+
+        if supported is None:
+            psdz_api_jar = esys_home / "lib" / "PsdZ" / "psdz-api.jar"
+            if psdz_api_jar.is_file():
+                try:
+                    with zipfile.ZipFile(psdz_api_jar, "r") as zf:
+                        supported = b"sfaDeploy" in zf.read("xsd/psdz/talfilter.xsd")
+                except (OSError, zipfile.BadZipFile, KeyError):
+                    supported = None
+
+        result = True if supported is None else supported
+        self._sfa_deploy_filter_cache[cache_key] = result
+        return result
+
+    def supports_read_vcm_vpc(self) -> bool:
+        """Returns True iff installed E-Sys `esysCore.jar` supports `-readVcmVpc` (26.10+; False on 23.10/25.10)."""
+        esys_home = self.cfg.paths.esys_home
+        cache_key = str(esys_home)
+        cached = self._read_vcm_vpc_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        supported = False
+        core_jar = esys_home / "lib" / "esysCore.jar"
+        if core_jar.is_file():
+            try:
+                with zipfile.ZipFile(core_jar, "r") as zf:
+                    names = set(zf.namelist())
+                    probe_entries: list[str] = [
+                        name
+                        for name in (
+                            "com/bmw/esys/domain/batch/BatchAction.class",
+                            "com/bmw/esys/domain/batch/BatchParameters.class",
+                        )
+                        if name in names
+                    ]
+                    if not probe_entries:
+                        probe_entries = [
+                            name
+                            for name in names
+                            if name.endswith(("BatchAction.class", "BatchParameters.class"))
+                        ]
+                    for entry in probe_entries:
+                        data = zf.read(entry)
+                        if b"VCM_READ_VPC" in data or b"-readVcmVpc" in data:
+                            supported = True
+                            break
+            except (OSError, zipfile.BadZipFile, KeyError):
+                supported = False
+
+        self._read_vcm_vpc_cache[cache_key] = supported
+        return supported
 
     def _prune_managed_servers_locked(self) -> None:
         alive_procs: list[subprocess.Popen[Any]] = []
@@ -113,9 +184,15 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         allow_smac_transfer_start: bool = False,
         allow_smac_transfer_status: bool = False,
         allow_sfa_deploy: bool = False,
+        include_sfa_deploy: bool | None = None,
         out_path: Path | None = None,
     ) -> Path:
-        """Generates a 100% XSD-valid E-Sys 25.10 `talfilter.xml` per `doc/xsd/psdz/talfilter.xsd`."""
+        """Generates a 100% XSD-valid E-Sys 23.10–26.10+ `talfilter.xml` per `xsd/psdz/talfilter.xsd`."""
+        eff_include_sfa = (
+            self.supports_sfa_deploy_filter()
+            if include_sfa_deploy is None
+            else bool(include_sfa_deploy)
+        )
         return _build_tal_filter_xml(
             exclude_ecus_hex=exclude_ecus_hex,
             include_ecus_hex=include_ecus_hex,
@@ -138,6 +215,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             allow_smac_transfer_start=allow_smac_transfer_start,
             allow_smac_transfer_status=allow_smac_transfer_status,
             allow_sfa_deploy=allow_sfa_deploy,
+            include_sfa_deploy=eff_include_sfa,
             out_path=out_path,
             exports_dir=self.cfg.paths.exports_dir,
         )
@@ -148,7 +226,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         prop_file: str = "",
         proxy_file: str = "",
         dry_run: bool = True,
-        wait_ready_s: float = 15.0,
+        wait_ready_s: float = 45.0,
     ) -> dict[str, Any]:
         extra_cli = ["-startserver"]
         prop_clean = str(prop_file or "").strip()
@@ -248,7 +326,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         non_live_flags = (
             OFFLINE_LOCAL_BATCH_COMMANDS
             | {
-                "-version", "-projects", "-getbrv", "-help", "-?", "-properties",
+                "-version", "-projects", "-getbrv", "-help", "-h", "-?", "-properties",
                 "-readvpcfromfa", "-cvncalculation", "-printpublickey",
                 "-printclientcertificateexpirationdate", "-printhttpbandwidthlimit",
                 "-readstatusproxy", "-hashusername", "-check", "-stop",
@@ -264,13 +342,19 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             ({c.lower() for c in HIGH_RISK_BATCH_COMMANDS} - OFFLINE_LOCAL_BATCH_COMMANDS)
             | {"-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
         )
+        pdxedit_offline_flags = {"-config", "-out", "-uncompressedpdx", "-saveextractedpdxfolder", "-loadextractedpdx"}
+        is_offline_pdxedit = (
+            primary_cmd == "-pdxedit"
+            and not use_server
+            and all(fl in pdxedit_offline_flags for fl in cmd_flags[1:])
+        )
         has_mandatory_mut_flag = any(f in always_mutating_flags for f in cmd_flags)
         if mutating is None:
             eff_mutating = (
                 has_mandatory_mut_flag
                 or (not cmd_flags)
                 or (primary_cmd not in non_ecu_lower)
-                or any(f not in (non_ecu_lower | SAFE_AUX_PARAM_FLAGS) for f in cmd_flags[1:])
+                or (not is_offline_pdxedit and any(f not in (non_ecu_lower | SAFE_AUX_PARAM_FLAGS) for f in cmd_flags[1:]))
             )
         else:
             eff_mutating = bool(mutating) or has_mandatory_mut_flag
@@ -291,7 +375,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             or talcalc_is_live
             or not cmd_flags
             or (primary_cmd not in non_live_flags)
-            or any(fl not in (non_live_flags | SAFE_AUX_PARAM_FLAGS) for fl in cmd_flags[1:])
+            or (not is_offline_pdxedit and any(fl not in (non_live_flags | SAFE_AUX_PARAM_FLAGS) for fl in cmd_flags[1:]))
         )
         guard_meta = {"args": list(args), "use_server": use_server, "mutating": eff_mutating}
         if is_live_batch and self._pre_live_guard is not None:

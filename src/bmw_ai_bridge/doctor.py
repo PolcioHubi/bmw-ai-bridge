@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -171,6 +173,68 @@ def _parse_valid_java_class_major(path: Path) -> int | None:
     if pos + 8 > n:
         return None
     return major
+
+
+def _inspect_psdz_api_class_major(esys_home: Path) -> int | None:
+    """Inspect bytes 6..7 of the first valid .class entry inside lib/PsdZ/psdz-api*.jar.
+
+    Prefers exact psdz-api.jar and falls back to sorted psdz-api*.jar under
+    lib/PsdZ (or a case-insensitive 'psdz' subdirectory under lib).
+    Returns the JVM class file major version (e.g. 52 for E-Sys 23.10/25.10,
+    61 for E-Sys 26.10.01) or None if unavailable/unreadable.
+    """
+    lib_dir = esys_home / "lib"
+    psdz_dir = lib_dir / "PsdZ"
+    if not psdz_dir.is_dir():
+        psdz_dir_alt: Path | None = None
+        if lib_dir.is_dir():
+            try:
+                for entry in sorted(lib_dir.iterdir(), key=lambda p: p.name.lower()):
+                    if entry.is_dir() and entry.name.lower() == "psdz":
+                        psdz_dir_alt = entry
+                        break
+            except OSError:
+                return None
+        if psdz_dir_alt is None:
+            return None
+        psdz_dir = psdz_dir_alt
+
+    jar_path = psdz_dir / "psdz-api.jar"
+    if not jar_path.is_file():
+        try:
+            candidates = sorted(
+                (
+                    p
+                    for p in psdz_dir.iterdir()
+                    if p.is_file()
+                    and p.name.lower().startswith("psdz-api")
+                    and p.suffix.lower() == ".jar"
+                ),
+                key=lambda p: (0 if p.name.lower() == "psdz-api.jar" else 1, p.name.lower(), p.name),
+            )
+        except OSError:
+            return None
+        if not candidates:
+            return None
+        jar_path = candidates[0]
+
+    try:
+        with zipfile.ZipFile(jar_path, "r") as zf:
+            for name in zf.namelist():
+                if not name.endswith(".class"):
+                    continue
+                try:
+                    with zf.open(name, "r") as fp:
+                        header = fp.read(8)
+                except (OSError, zipfile.BadZipFile, RuntimeError, zlib.error, EOFError, NotImplementedError):
+                    continue
+                if len(header) >= 8 and header[:4] == b"\xca\xfe\xba\xbe":
+                    major = int.from_bytes(header[6:8], "big")
+                    if major >= 45:
+                        return major
+    except (OSError, zipfile.BadZipFile, RuntimeError, zlib.error, EOFError, NotImplementedError):
+        return None
+    return None
 
 
 _VIRTUAL_VPN_ADAPTER_TOKENS = (
@@ -363,10 +427,12 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             }
         )
 
-    # 1. E-Sys 25.10
+    # 1. E-Sys (23.10-26.10+)
     esys_bat = cfg.paths.esys_bat
     psdz_dir = cfg.paths.esys_home / "lib" / "PsdZ"
     psdz_jars = [p for p in psdz_dir.iterdir() if p.is_file() and p.suffix.lower() == ".jar"] if psdz_dir.is_dir() else []
+    psdz_api_major = _inspect_psdz_api_class_major(cfg.paths.esys_home)
+    esys_min_java_major = max(11, psdz_api_major - 44) if psdz_api_major is not None else 11
     add(
         "esys_installation",
         esys_bat.is_file() and len(psdz_jars) > 0,
@@ -374,6 +440,8 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             "esys_home": str(cfg.paths.esys_home),
             "esys_bat_exists": esys_bat.is_file(),
             "psdz_jar_count": len(psdz_jars),
+            "psdz_api_class_major": psdz_api_major,
+            "esys_min_java_major": esys_min_java_major,
         },
     )
 
@@ -402,7 +470,7 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         severity="warning",
     )
 
-    # 3. ISTA+ 4.62.11 files & SQLiteDBs
+    # 3. ISTA+ files & SQLiteDBs
     import sqlite3
     ista_gui = cfg.paths.ista_release_bin / "ISTAGUI.exe"
     conwoy_dll = cfg.paths.ista_release_bin / "RheingoldConWoyDataConnector.dll"
@@ -612,21 +680,51 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         else java_class_majors.get("EsysPsdzWorker.class")
     )
     java_built = len(missing_or_invalid_java_classes) == 0 and bool(valid_java_majors)
+    java_runtime_ok = (
+        bool(java_ver)
+        and java_runtime_major is not None
+        and java_runtime_major >= esys_min_java_major
+    )
+    psdz_api_compat = psdz_api_major is None or (
+        java_runtime_major is not None and psdz_api_major <= (44 + java_runtime_major)
+    )
     class_compat = (
         java_built
         and java_runtime_major is not None
         and all(45 <= maj <= (44 + java_runtime_major) for maj in valid_java_majors)
+        and psdz_api_compat
     )
+    toolchain_detail: dict[str, Any] = {
+        "java": java_ver,
+        "java_major": java_runtime_major,
+        "java_home_exists": java_home_exists,
+        "java_exe": str(java_exe),
+        "dotnet_sdk": dotnet_ver,
+        "psdz_api_class_major": psdz_api_major,
+        "esys_min_java_major": esys_min_java_major,
+        "java_version_compatible": java_runtime_ok,
+    }
+    if bool(java_ver) and not java_runtime_ok:
+        if java_runtime_major is None:
+            toolchain_detail["error"] = (
+                f"Could not parse Java runtime major version from '{java_ver}'; "
+                f"Java {esys_min_java_major}+ is required for the configured E-Sys installation."
+            )
+        else:
+            api_note = (
+                f" (psdz-api.jar class major {psdz_api_major})"
+                if psdz_api_major is not None
+                else ""
+            )
+            toolchain_detail["error"] = (
+                f"Java {java_runtime_major} is too old for the configured E-Sys installation{api_note}; "
+                f"Java {esys_min_java_major}+ is required. Point [paths].java_home to a JDK/JRE "
+                f"{esys_min_java_major}+ (e.g. Temurin 17 or 21) and re-run setup.ps1."
+            )
     add(
         "toolchains",
-        bool(java_ver) and (bool(dotnet_ver) or dotnet_built),
-        {
-            "java": java_ver,
-            "java_major": java_runtime_major,
-            "java_home_exists": java_home_exists,
-            "java_exe": str(java_exe),
-            "dotnet_sdk": dotnet_ver,
-        },
+        java_runtime_ok and (bool(dotnet_ver) or dotnet_built),
+        toolchain_detail,
     )
 
     add(
@@ -641,6 +739,8 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             "esys_java_runtime_compatible": class_compat,
             "esys_java_required_classes_count": len(_REQUIRED_JAVA_WORKER_CLASSES),
             "esys_java_missing_or_invalid_classes": missing_or_invalid_java_classes,
+            "psdz_api_class_major": psdz_api_major,
+            "esys_min_java_major": esys_min_java_major,
         },
         severity="warning",
     )
