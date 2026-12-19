@@ -180,27 +180,40 @@ class IstaDotNetClient(BusGuardMixin):
 
         if proc is not None:
             proc_alive = proc.poll() is None
-            # Close proc.stdin when killing, already dead, or detaching on Python-side timeout/EOF (Program.cs
-            # finishes its active synchronous command first and then exits cleanly on ReadLine()==null instead of
-            # leaking forever). Keep stdin open ONLY when close_stdin=False (explicit C# detach_worker=True where
-            # an in-process APIBUSY native thread or redirected TestAutomation.exe child is still running).
-            if kill_if_alive or not proc_alive or close_stdin:
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                except Exception:
-                    pass
             if kill_if_alive and proc_alive:
+                # Terminate & reap BEFORE closing stdin so a writer thread blocked in BufferedWriter.write()
+                # releases its lock on pipe break instead of deadlocking proc.stdin.close().
                 terminate_and_reap_process(proc)
                 if proc.poll() is None:
-                    self._detached_procs.append((proc, stderr_f, False, dcan))
+                    self._detached_procs.append((proc, stderr_f, True, dcan))
                     return
+                if close_stdin:
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                    except Exception:
+                        pass
             elif not proc_alive:
+                if close_stdin:
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                    except Exception:
+                        pass
                 try:
                     proc.wait(timeout=0.5)
                 except Exception:
                     pass
             else:
+                # Close proc.stdin when detaching on Python-side read timeout/EOF (Program.cs finishes its active
+                # synchronous command first and then exits cleanly on ReadLine()==null instead of leaking forever).
+                # Keep stdin open when close_stdin=False (explicit C# detach_worker=True or blocked writer thread).
+                if close_stdin:
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                    except Exception:
+                        pass
                 # Retain detached live worker along with its keep_stdin_open & channel flags
                 self._detached_procs.append((proc, stderr_f, not close_stdin, dcan))
                 return
@@ -577,32 +590,77 @@ class IstaDotNetClient(BusGuardMixin):
                         req_params["allow_mutating_ta"] = True
                 payload = {"id": req_id, "cmd": cmd, "params": req_params}
                 worker_pid = getattr(proc, "pid", None)
-                try:
-                    proc.stdin.write(json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n")
-                    proc.stdin.flush()
-                except (BrokenPipeError, OSError) as e:
-                    last_err = e
-                    still_alive = proc.poll() is None
-                    self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
-                    if authorize_write:
-                        return make_unknown_state_result(
-                            f"BmwIstaBridge pipe failed during mutating '{cmd}': {e}. Execution state is UNKNOWN.",
-                            process_name="BmwIstaBridge.exe",
-                            pid=worker_pid,
-                            process_left_running=still_alive,
-                        )
-                    if is_live_cmd and proc.poll() is None:
-                        return make_unknown_state_result(
-                            f"BmwIstaBridge pipe failed during live '{cmd}': {e} and worker (pid={worker_pid}) survived kill; bus latched UNKNOWN.",
-                            process_name="BmwIstaBridge.exe",
-                            pid=worker_pid,
-                            process_left_running=True,
-                        )
-                    if attempt == 0 and is_idempotent:
-                        continue
-                    raise RuntimeError(f"BmwIstaBridge pipe failed during '{cmd}': {e}") from e
+                line_out = json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
+                write_err: list[BaseException] = []
+                wt: threading.Thread | None = None
+
+                def _write_stdin() -> None:
+                    try:
+                        assert proc.stdin is not None
+                        proc.stdin.write(line_out)
+                        proc.stdin.flush()
+                    except BaseException as we:
+                        write_err.append(we)
 
                 try:
+                    try:
+                        # Bound stdin write so >4KB payloads cannot deadlock on Windows 4KB pipe buffer if worker stalls
+                        wt = threading.Thread(
+                            target=_write_stdin,
+                            daemon=True,
+                            name="ista-dotnet-dcan-stdin-write" if dcan else "ista-dotnet-stdin-write",
+                        )
+                        wt.start()
+                        wt.join(timeout=max(0.1, total_deadline - time.monotonic()))
+                        if wt.is_alive():
+                            err_tail = _read_log_tail(log_path, 2048)
+                            # Keep stdin unclosed when detaching a live mutating worker while wt holds BufferedWriter lock
+                            try:
+                                self._cleanup_handles(
+                                    kill_if_alive=not authorize_write,
+                                    dcan=dcan,
+                                    close_stdin=not authorize_write,
+                                )
+                            except TypeError:
+                                self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
+                            if authorize_write or (is_live_cmd and proc.poll() is None):
+                                return make_unknown_state_result(
+                                    (
+                                        f"BmwIstaBridge stdin write timed out after {eff_timeout_s:.1f}s for '{cmd}' (id={req_id}). "
+                                        f"stderr={err_tail[-500:]}"
+                                    ),
+                                    process_name="BmwIstaBridge.exe",
+                                    pid=worker_pid,
+                                    timed_out=True,
+                                    process_left_running=(proc.poll() is None),
+                                )
+                            raise TimeoutError(
+                                f"BmwIstaBridge timed out writing request '{cmd}' to stdin after {eff_timeout_s:.1f}s (id={req_id}). stderr={err_tail[-800:]}"
+                            )
+                        if write_err:
+                            raise write_err[0]
+                    except (BrokenPipeError, OSError) as e:
+                        last_err = e
+                        still_alive = proc.poll() is None
+                        self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
+                        if authorize_write:
+                            return make_unknown_state_result(
+                                f"BmwIstaBridge pipe failed during mutating '{cmd}': {e}. Execution state is UNKNOWN.",
+                                process_name="BmwIstaBridge.exe",
+                                pid=worker_pid,
+                                process_left_running=still_alive,
+                            )
+                        if is_live_cmd and proc.poll() is None:
+                            return make_unknown_state_result(
+                                f"BmwIstaBridge pipe failed during live '{cmd}': {e} and worker (pid={worker_pid}) survived kill; bus latched UNKNOWN.",
+                                process_name="BmwIstaBridge.exe",
+                                pid=worker_pid,
+                                process_left_running=True,
+                            )
+                        if attempt == 0 and is_idempotent:
+                            continue
+                        raise RuntimeError(f"BmwIstaBridge pipe failed during '{cmd}': {e}") from e
+
                     while True:
                         rem = total_deadline - time.monotonic()
                         if rem <= 0:
@@ -738,8 +796,13 @@ class IstaDotNetClient(BusGuardMixin):
                 except BaseException as exc:
                     if not isinstance(exc, (TimeoutError, RuntimeError)):
                         flat_params = dict(params or {})
+                        wt_alive = wt is not None and wt.is_alive()
                         try:
-                            self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan, close_stdin=True)
+                            self._cleanup_handles(
+                                kill_if_alive=not authorize_write,
+                                dcan=dcan,
+                                close_stdin=not (authorize_write and wt_alive),
+                            )
                         except TypeError:
                             self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
                         if authorize_write and self._on_unresolved_hook is not None:

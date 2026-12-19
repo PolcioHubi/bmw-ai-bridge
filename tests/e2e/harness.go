@@ -1,10 +1,12 @@
 // Package e2e drives the Zero-Write Cockpit UI in a real browser via playwright-go.
 //
 // It exists because the localization defects tracked in issues #3 through #7 were all invisible to
-// the Python suite: the bugs live in index.html, app.js and in how the two consume the server's
-// narration payload, and none of that is exercised by tests/test_bridge.py. The Python package also
-// imports winreg at module scope (doctor.py), so the existing suite cannot run anywhere but Windows
-// — this suite only needs ui_server.py, which is platform-neutral, so it runs on Linux and macOS.
+// the Python suite: the bugs live in index.html, ui_static/js/*.js and in how they consume the
+// server's narration payload, and none of that is executed in a real DOM by the core Python suites
+// (tests/test_mcp_and_core.py, tests/test_invariants_*.py, etc.). Those suites also import winreg
+// at module scope (doctor.py), so they cannot run anywhere but Windows — this suite only needs the
+// platform-neutral bmw_ai_bridge.ui package (ui/server.py, re-exported via ui_server.py), so it
+// runs on Linux and macOS.
 package e2e
 
 import (

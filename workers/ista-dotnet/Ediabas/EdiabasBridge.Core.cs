@@ -575,19 +575,17 @@ namespace BmwIstaBridge
                 catch { return false; }
                 if (st != 0)
                 {
-                    bool claimed = false;
                     lock (_apiLock)
                     {
                         if (_hasDetachedBusyHandle && _detachedBusyHandle == busyH)
                         {
+                            if (apiEnd != null)
+                            {
+                                try { apiEnd(busyH); } catch { }
+                            }
                             _hasDetachedBusyHandle = false;
                             _detachedBusyHandle = 0;
-                            claimed = true;
                         }
-                    }
-                    if (claimed && apiEnd != null)
-                    {
-                        try { apiEnd(busyH); } catch { }
                     }
                     return true;
                 }

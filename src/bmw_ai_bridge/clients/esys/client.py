@@ -442,7 +442,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 stdout, stderr = proc.communicate(timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                _terminate_and_reap(proc)
+                _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
                 try:
                     stdout, stderr = proc.communicate(timeout=2)
                 except Exception:
@@ -457,14 +457,28 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 if proc.poll() is None:
                     process_left_running = True
             except BaseException as exc:
-                _terminate_and_reap(proc)
+                _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
                 for fh in (proc.stdout, proc.stderr):
                     if fh is not None:
                         try:
                             fh.close()
                         except Exception:
                             pass
-                if eff_is_live and proc.poll() is None and self._on_unresolved_hook is not None:
+                server_still_running = bool(eff_is_live and use_server)
+                if eff_is_live and (proc.poll() is None or use_server) and self._on_unresolved_hook is not None:
+                    intr_srv_pid: int | None = None
+                    if server_still_running:
+                        with self._managed_server_lock:
+                            if self._managed_server_proc is not None and self._managed_server_proc.poll() is None:
+                                intr_srv_pid = self._managed_server_proc.pid
+                    eff_pid = intr_srv_pid if server_still_running and intr_srv_pid else getattr(proc, "pid", None)
+                    eff_proc_name = "java.exe" if (server_still_running and intr_srv_pid) else "E-Sys.bat"
+                    err_msg = (
+                        f"Interrupted during live E-Sys -server batch ({type(exc).__name__}: {exc}); killing the thin CLI forwarder "
+                        "does not stop the persistent E-Sys Batch Server JVM on the vehicle bus."
+                        if (server_still_running and proc.poll() is not None)
+                        else f"Interrupted during E-Sys batch and process survived termination ({type(exc).__name__}: {exc})"
+                    )
                     self._on_unresolved_hook(
                         str(args[0]).strip().lower() if args else "esys_batch",
                         {"args": list(args), "use_server": use_server, "mutating": False},
@@ -472,9 +486,9 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                             "ok": False,
                             "execution_state": "UNKNOWN",
                             "process_left_running": True,
-                            "pid": getattr(proc, "pid", None),
-                            "process_name": "E-Sys.bat",
-                            "error": f"Interrupted during E-Sys batch and process survived termination ({type(exc).__name__}: {exc})",
+                            "pid": eff_pid,
+                            "process_name": eff_proc_name,
+                            "error": err_msg,
                         },
                     )
                 raise

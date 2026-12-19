@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import _create_verified_backup
+from tests._helpers import _create_verified_backup
 
 from bmw_ai_bridge.arbiter import BusConflictError, VehicleBusArbiter
 from bmw_ai_bridge.cli import main as cli_main

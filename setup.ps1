@@ -424,11 +424,12 @@ if (-not $SkipBuild) {
             $buildErrors += "No Java source files found under $javaSrcDir"
         } else {
             New-Item -ItemType Directory -Force -Path $javaBuildDir | Out-Null
-            Get-ChildItem -LiteralPath $javaBuildDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force
+            $javaStageDir = Join-Path $javaBuildDir ("_stage_" + [System.Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Force -Path $javaStageDir | Out-Null
             # Use @argfile to avoid Windows 32KB command-line length limit on large E-Sys classpaths (#517)
-            $javacArgFile = Join-Path $javaBuildDir "javac_setup.args"
+            $javacArgFile = Join-Path $javaStageDir "javac_setup.args"
             $cpEsc = ($cp -replace '\\', '\\') -replace '"', '\"'
-            $outEsc = ($javaBuildDir -replace '\\', '\\') -replace '"', '\"'
+            $outEsc = ($javaStageDir -replace '\\', '\\') -replace '"', '\"'
             $argLines = @(
                 "--release", "11",
                 "-proc:none",
@@ -440,24 +441,32 @@ if (-not $SkipBuild) {
                 $srcEsc = ($srcPath -replace '\\', '\\') -replace '"', '\"'
                 $argLines += "`"$srcEsc`""
             }
-            [System.IO.File]::WriteAllLines($javacArgFile, $argLines, (New-Object System.Text.UTF8Encoding($false)))
             $javacRc = 1
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
+                [System.IO.File]::WriteAllLines($javacArgFile, $argLines, (New-Object System.Text.UTF8Encoding($false)))
                 & $javac "-J-Dfile.encoding=UTF-8" "@$javacArgFile"
                 $javacRc = $LASTEXITCODE
+                if ($javacRc -ne 0) {
+                    Write-Warn "Java 11 worker build failed (exit $javacRc) — keeping existing compiled classes and continuing setup to write config/bridge.toml..."
+                    $buildErrors += "Java 11 worker build failed (exit $javacRc)"
+                } else {
+                    $stagedClasses = @(Get-ChildItem -LiteralPath $javaStageDir -File -Filter "*.class")
+                    if ($stagedClasses.Count -eq 0) {
+                        Write-Warn "Java 11 worker build produced no .class files — keeping existing compiled classes..."
+                        $buildErrors += "Java 11 worker build produced no .class files"
+                    } else {
+                        Get-ChildItem -LiteralPath $javaBuildDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force
+                        $stagedClasses | Copy-Item -Destination $javaBuildDir -Force
+                        Get-ChildItem -LiteralPath $javaSrcDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force
+                        $stagedClasses | Copy-Item -Destination $javaSrcDir -Force
+                        Write-Ok "Built Java 11 PSdZ worker classes ($($javaSrcFiles.Count) source files, Java 11 bytecode)"
+                    }
+                }
             } finally {
                 $ErrorActionPreference = $prevEap
-                Remove-Item -LiteralPath $javacArgFile -Force -ErrorAction SilentlyContinue
-            }
-            if ($javacRc -ne 0) {
-                Write-Warn "Java 11 worker build failed (exit $javacRc) — continuing setup to write config/bridge.toml..."
-                $buildErrors += "Java 11 worker build failed (exit $javacRc)"
-            } else {
-                Get-ChildItem -LiteralPath $javaSrcDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force
-                Get-ChildItem -LiteralPath $javaBuildDir -File -Filter "*.class" | Copy-Item -Destination $javaSrcDir -Force
-                Write-Ok "Built Java 11 PSdZ worker classes ($($javaSrcFiles.Count) source files, Java 11 bytecode)"
+                Remove-Item -LiteralPath $javaStageDir -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
     }

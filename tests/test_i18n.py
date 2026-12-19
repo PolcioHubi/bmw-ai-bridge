@@ -532,7 +532,7 @@ def test_applyuilang_rerenders_every_cached_panel() -> None:
 
 
 # --------------------------------------------------------------------------------------------------
-# #9: ui_server.py must forward the bilingual shield verdict, not just its Polish arm.
+# #9: ui/routes_live.py must forward the bilingual shield verdict, not just its Polish arm.
 #
 # These guards are source-level on purpose. Every payload below requires real bus state to produce --
 # an engaged AI-priority shield, a latched bus, or two ENET vehicles answering discovery -- so the
@@ -540,8 +540,6 @@ def test_applyuilang_rerenders_every_cached_panel() -> None:
 # data dir with no vehicle, and /api/live/sample never returns a 409 yield. The suite was 100% green
 # while all four paths rendered Polish to an EN operator.
 # --------------------------------------------------------------------------------------------------
-
-UI_SERVER_PY = SRC / "bmw_ai_bridge" / "ui_server.py"
 
 # Polish that a diacritic scan cannot see. Three of the four #9 sites hold no Polish in the source at
 # all (it arrives at runtime via shield["reason_pl"]), and the fourth -- "Wykryto N pojazdy po ENET --

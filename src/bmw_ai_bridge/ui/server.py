@@ -79,23 +79,32 @@ class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return resp
 
 
+_ORIG_ISTA_DOTNET_CLIENT = IstaDotNetClient
+_ORIG_ISTA_KB = IstaKnowledgeBase
+
+
 def _resolve_ista_dotnet_cls() -> Any:
     """Honors monkeypatches applied to either `bmw_ai_bridge.ui_server.IstaDotNetClient` or `bmw_ai_bridge.ui.server.IstaDotNetClient`."""
+    if IstaDotNetClient is not _ORIG_ISTA_DOTNET_CLIENT:
+        return IstaDotNetClient
     facade = sys.modules.get("bmw_ai_bridge.ui_server")
     if facade is not None:
         facade_cls = getattr(facade, "IstaDotNetClient", None)
-        if facade_cls is not None and facade_cls is not IstaDotNetClient:
+        if facade_cls is not None and facade_cls is not _ORIG_ISTA_DOTNET_CLIENT:
             return facade_cls
-    return IstaDotNetClient
+    return _ORIG_ISTA_DOTNET_CLIENT
 
 
 def _resolve_ista_kb_cls() -> Any:
+    """Honors monkeypatches applied to either `bmw_ai_bridge.ui_server.IstaKnowledgeBase` or `bmw_ai_bridge.ui.server.IstaKnowledgeBase`."""
+    if IstaKnowledgeBase is not _ORIG_ISTA_KB:
+        return IstaKnowledgeBase
     facade = sys.modules.get("bmw_ai_bridge.ui_server")
     if facade is not None:
         facade_cls = getattr(facade, "IstaKnowledgeBase", None)
-        if facade_cls is not None and facade_cls is not IstaKnowledgeBase:
+        if facade_cls is not None and facade_cls is not _ORIG_ISTA_KB:
             return facade_cls
-    return IstaKnowledgeBase
+    return _ORIG_ISTA_KB
 
 
 def _serve_allowed_static(rel_path: str) -> Response:

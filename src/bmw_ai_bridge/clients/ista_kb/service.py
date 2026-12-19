@@ -26,6 +26,7 @@ from .xml_decode import (
     _doc_header_slice,
     _extract_assets,
     _extract_doc_meta,
+    _extract_validity_attr,
     _norm_chassis_code,
     _strip_xml_readable,
     _tag_text,
@@ -1005,6 +1006,7 @@ class IstaKnowledgeBase(IstaDbBase):
             full_doc_val = (
                 _tag_text(doc_hdr, "VALIDITY")
                 or _tag_text(doc_hdr, "VALIDITYINFO")
+                or _extract_validity_attr(doc_hdr, collapse_ws=True)
                 or str(doc.get("validity") or "")
             )
             doc_m_status = (
@@ -1215,6 +1217,7 @@ class IstaKnowledgeBase(IstaDbBase):
             full_doc_val = (
                 _tag_text(doc_hdr, "VALIDITY")
                 or _tag_text(doc_hdr, "VALIDITYINFO")
+                or _extract_validity_attr(doc_hdr, collapse_ws=True)
                 or str(doc.get("validity") or "")
             )
             doc_m_status = (

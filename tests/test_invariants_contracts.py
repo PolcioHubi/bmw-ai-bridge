@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _matrix_fixtures import (
+from tests._matrix_fixtures import (
     IP_A,
     IP_B,
     LIVE_READ_ONLY_TOOLS,
@@ -424,16 +424,19 @@ def test_matrix_08_static_source_and_java11_bytecode_invariants():
             f"Unconditional `anyData = true;` found in handleLiveSecureDiagnostics near: {preceding[-80:]!r}"
         )
 
-    # 8c. Compiled EsysPsdzWorker.class MUST target Java <= 11 (classfile major version <= 55) for E-Sys 25.10 Zulu11 JRE!
-    cls_path = repo_root / "workers" / "esys-java" / "build" / "EsysPsdzWorker.class"
-    if cls_path.is_file():
-        hdr = cls_path.read_bytes()[:8]
-        magic, _minor, major = struct.unpack(">IHH", hdr)
-        assert magic == 0xCAFEBABE, f"Invalid Java classfile magic in {cls_path}"
-        assert major <= 55, (
-            f"EsysPsdzWorker.class compiled with major version {major} (> Java 11 / 55)! "
-            "Recompile with `javac --release 11` for E-Sys 25.10 Zulu11 JRE compatibility."
-        )
+    # 8c. All compiled Java worker .class files MUST target Java <= 11 (classfile major version <= 55) for E-Sys 25.10 Zulu11 JRE!
+    java_build_dir = repo_root / "workers" / "esys-java" / "build"
+    if java_build_dir.is_dir():
+        class_files = sorted(java_build_dir.glob("*.class"))
+        assert class_files, f"No compiled .class files found in {java_build_dir}"
+        for cls_path in class_files:
+            hdr = cls_path.read_bytes()[:8]
+            magic, _minor, major = struct.unpack(">IHH", hdr)
+            assert magic == 0xCAFEBABE, f"Invalid Java classfile magic in {cls_path}"
+            assert major <= 55, (
+                f"{cls_path.name} compiled with major version {major} (> Java 11 / 55)! "
+                "Recompile with `javac --release 11` for E-Sys 25.10 Zulu11 JRE compatibility."
+            )
 
     # 8d. Web UI frontend JS MUST pass `node --check` (prevents static SyntaxError like unparenthesized `||` + `??`)
     import shutil

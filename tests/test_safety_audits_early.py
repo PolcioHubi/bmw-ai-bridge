@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import _create_verified_backup, _sample_f48_fa_xml
+from tests._helpers import _create_verified_backup, _sample_f48_fa_xml
 
 from bmw_ai_bridge.arbiter import BusConflictError, VehicleBusArbiter
 from bmw_ai_bridge.clients.esys_client import (

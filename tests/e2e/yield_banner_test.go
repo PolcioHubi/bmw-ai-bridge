@@ -134,7 +134,7 @@ func (b *browser) yieldBannerText(t *testing.T, desc string) string {
 //
 // That distinction is the whole point. An intercepted 409 carrying a hand-written error_en passes
 // against the pre-fix code, because the pre-fix client already rendered error_en correctly whenever
-// one was present; what was missing was ui_server.py *emitting* it. Only the real response proves it.
+// one was present; what was missing was ui/routes_live.py *emitting* it. Only the real response proves it.
 //
 // /api/state is still pinned CLEAR, because the pre-flight short-circuit would otherwise fire on the
 // same blocked shield and this test would silently become a second copy of the pre-flight test. The

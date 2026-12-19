@@ -830,6 +830,17 @@ class VehicleBusArbiter:
                         ),
                         "unresolved_operation": dict(live_now),
                     }
+                if cur is not None and cur.get("active") and live_now is None:
+                    if self._os_mutex.is_unresolved_signaled():
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
+                            "error": (
+                                "Previous unresolved operation was cleared by another process, but the OS kernel unresolved event "
+                                "is still signaled (possible new unpersisted latch); verify all workers have exited and retry clear_unresolved_operation."
+                            ),
+                        }
+                    return {"ok": True, "cleared": False, "note": "Already cleared by another process."}
                 prev_unres = dict(self._unresolved_operation) if isinstance(self._unresolved_operation, dict) else None
                 prev_corrupt = self._state_corrupt_error
                 prev_persist = self._persist_failure_error

@@ -270,9 +270,13 @@ namespace BmwIstaBridge
                 }
                 if (!allowed) return false;
 
-                // Explicitly validate values for DefaultDirectoryForSavingFiles and EnetIp instead of blacklisting BuildTestAutomationConfig!
+                // Explicitly validate values for directory-path keys and EnetIp/IcomIp instead of blacklisting BuildTestAutomationConfig!
                 if (kl == "bmw.rheingold.apimode.defaultdirectoryforsavingfiles" ||
-                    kl.EndsWith(".defaultdirectoryforsavingfiles", StringComparison.Ordinal))
+                    kl.EndsWith(".defaultdirectoryforsavingfiles", StringComparison.Ordinal) ||
+                    kl == "bmw.rheingold.apimode.vehiclesavepath" ||
+                    kl.EndsWith(".vehiclesavepath", StringComparison.Ordinal) ||
+                    kl == "destinationdirectory" ||
+                    kl.EndsWith(".destinationdirectory", StringComparison.Ordinal))
                 {
                     if (!(pair.Value is string dirStr) || string.IsNullOrWhiteSpace(dirStr)) return false;
                     if (IstaOperationBridge.HasUnsafePathSyntax(dirStr)) return false;

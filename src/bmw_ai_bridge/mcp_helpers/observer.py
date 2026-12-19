@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import sys
 import xml.etree.ElementTree as ET
 from typing import Any, Callable
 
@@ -8,12 +9,28 @@ from ..arbiter import BusConflictError, UnresolvedExecutionError
 from .responses import err_response
 
 _ACTIVE_TOOL_OBSERVER: Any = None
+_LAST_SYNCED_OBSERVER: Any = None
 
 
 def set_tool_observer(observer: Any) -> None:
     """Registers an optional fail-silent observer (`on_tool_start` / `on_tool_end`) for live UI cockpit telemetry."""
-    global _ACTIVE_TOOL_OBSERVER
+    global _ACTIVE_TOOL_OBSERVER, _LAST_SYNCED_OBSERVER
     _ACTIVE_TOOL_OBSERVER = observer
+    _LAST_SYNCED_OBSERVER = observer
+    pkg = sys.modules.get(__package__ or "")
+    if pkg is not None:
+        setattr(pkg, "_ACTIVE_TOOL_OBSERVER", observer)
+
+
+def _resolve_active_tool_observer() -> Any:
+    """Resolves the active observer dynamically, honoring monkeypatches on either `mcp_helpers` or `mcp_helpers.observer`."""
+    pkg = sys.modules.get(__package__ or "")
+    pkg_obs = getattr(pkg, "_ACTIVE_TOOL_OBSERVER", _ACTIVE_TOOL_OBSERVER) if pkg is not None else _ACTIVE_TOOL_OBSERVER
+    if _ACTIVE_TOOL_OBSERVER is not _LAST_SYNCED_OBSERVER:
+        return _ACTIVE_TOOL_OBSERVER
+    if pkg_obs is not _LAST_SYNCED_OBSERVER:
+        return pkg_obs
+    return _ACTIVE_TOOL_OBSERVER
 
 
 def _unresolved_latch_err_response(
@@ -49,7 +66,7 @@ def wrap_tool_errors(fn: Callable[..., str] | None = None, *, observer: Any = No
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> str:
-        obs = observer if observer is not None else _ACTIVE_TOOL_OBSERVER
+        obs = observer if observer is not None else _resolve_active_tool_observer()
         call_id = ""
         if obs is not None:
             try:

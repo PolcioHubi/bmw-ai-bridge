@@ -110,7 +110,7 @@ func TestLanguageSwitchRepaintsAlreadyRenderedPanels(t *testing.T) {
 }
 
 // TestChartPlaceholderIsLocalized covers the one string no DOM walk can see: the empty-chart text is
-// painted onto a <canvas> with ctx.fillText (app.js drawChart). Issue #6 noted it never recovered
+// painted onto a <canvas> with ctx.fillText (ui_static/js/charts.js drawChart). Issue #6 noted it never recovered
 // after a language switch because applyUiLang() did not call drawAllCharts().
 //
 // It is asserted by re-deriving the string through the page's own L() path rather than by reading
@@ -184,7 +184,7 @@ func TestServerNarrationIsBilingual(t *testing.T) {
 	assertContainsAny(t, "SafetyGate block narration", rows, []string{"SafetyGate blocked the operation"})
 	assertContainsAny(t, "live TAL flash narration", rows, []string{"LIVE ECU PROGRAMMING", "TAL"})
 
-	// The safety-critical flash warning (ui_events.py detail_en) must be English, not Polish.
+	// The safety-critical flash warning (ui/events.py detail_en) must be English, not Polish.
 	joined := strings.Join(rows, "\n")
 	if strings.Contains(joined, "NIE wyłączaj") || strings.Contains(joined, "zasilacz") {
 		t.Error("safety-critical flash warning is still Polish in EN mode")

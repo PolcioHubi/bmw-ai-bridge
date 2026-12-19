@@ -2,8 +2,8 @@
 #
 # Needs three things in one place: Go (the test driver), Python + starlette/uvicorn (the UI server
 # under test), and a Chromium build Playwright can drive. The project's main Python suite cannot run
-# here — doctor.py does `import winreg` at module scope — but ui_server.py is platform-neutral, and
-# the localization defects all live in ui_server.py / index.html / app.js.
+# here — doctor.py does `import winreg` at module scope — but bmw_ai_bridge.ui is platform-neutral,
+# and the localization defects all live in bmw_ai_bridge/ui/ / index.html / ui_static/js/*.js.
 FROM docker.io/library/golang:1.23-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \

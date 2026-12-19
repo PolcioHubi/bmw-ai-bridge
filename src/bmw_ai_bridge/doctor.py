@@ -24,6 +24,19 @@ except ImportError:  # not Windows. ImportError, not ModuleNotFoundError: it als
 _HKLM: int = getattr(winreg, "HKEY_LOCAL_MACHINE", 0)
 _HKCU: int = getattr(winreg, "HKEY_CURRENT_USER", 0)
 
+_REQUIRED_JAVA_WORKER_CLASSES: tuple[str, ...] = (
+    "EsysPsdzWorker.class",
+    "PsdzCafdInspector.class",
+    "PsdzFaService.class",
+    "PsdzLiveVehicleService.class",
+    "PsdzNcdDiffService.class",
+    "PsdzNcdPatcher.class",
+    "PsdzPathXmlUtils.class",
+    "PsdzSecurityService.class",
+    "PsdzSessionManager.class",
+    "PsdzSvtTalKisService.class",
+)
+
 
 def _require_winreg(action: str) -> dict[str, Any] | None:
     """Returns an error payload when a registry *write* is attempted off-Windows, else None."""
@@ -402,7 +415,7 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         "xmlvalueprimitive_OTHER.sqlite",
         "streamdataprimitive_OTHER.sqlite",
     )
-    # ConWoyDb.sqlite is absent on some ISTA+ Standalone builds (e.g. 4.57.30, #2) and not required by ista_kb.py.
+    # ConWoyDb.sqlite is absent on some ISTA+ Standalone builds (e.g. 4.57.30, #2) and not required by clients/ista_kb/.
     optional_dbs = ("ConWoyDb.sqlite", f"streamdataprimitive_{lang}.sqlite")
     encrypted_ista_dbs = {"DiagDocDb.sqlite", "ConWoyDb.sqlite"}
     dbs: dict[str, float | None] = {}
@@ -579,20 +592,30 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     java_ver = _run_version([str(java_exe), "-version"])
     dotnet_ver = _run_version(["dotnet", "--version"])
     dotnet_built = _is_valid_pe_exe(cfg.workers.ista_dotnet_exe)
-    java_class_path = cfg.workers.esys_java_classes / "EsysPsdzWorker.class"
-    # Parse Java runtime feature version and .class bytecode major version (#242, #518, #519)
+    # Parse Java runtime feature version and .class bytecode major version across all required worker classes (#242, #518, #519)
     java_runtime_major: int | None = None
     m_jv = _re.search(r'"(\d+)(?:\.(\d+))?', java_ver or "")
     if m_jv:
         v1 = int(m_jv.group(1))
         java_runtime_major = int(m_jv.group(2)) if (v1 == 1 and m_jv.group(2)) else v1
-    class_major: int | None = _parse_valid_java_class_major(java_class_path)
-    java_built = class_major is not None
+    java_class_majors: dict[str, int | None] = {
+        cls_name: _parse_valid_java_class_major(cfg.workers.esys_java_classes / cls_name)
+        for cls_name in _REQUIRED_JAVA_WORKER_CLASSES
+    }
+    missing_or_invalid_java_classes = [
+        cls_name for cls_name, maj in java_class_majors.items() if maj is None
+    ]
+    valid_java_majors = [maj for maj in java_class_majors.values() if maj is not None]
+    class_major: int | None = (
+        max(valid_java_majors)
+        if not missing_or_invalid_java_classes and valid_java_majors
+        else java_class_majors.get("EsysPsdzWorker.class")
+    )
+    java_built = len(missing_or_invalid_java_classes) == 0 and bool(valid_java_majors)
     class_compat = (
         java_built
         and java_runtime_major is not None
-        and class_major is not None
-        and 45 <= class_major <= (44 + java_runtime_major)
+        and all(45 <= maj <= (44 + java_runtime_major) for maj in valid_java_majors)
     )
     add(
         "toolchains",
@@ -616,6 +639,8 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             "esys_java_built": java_built,
             "esys_java_class_major": class_major,
             "esys_java_runtime_compatible": class_compat,
+            "esys_java_required_classes_count": len(_REQUIRED_JAVA_WORKER_CLASSES),
+            "esys_java_missing_or_invalid_classes": missing_or_invalid_java_classes,
         },
         severity="warning",
     )

@@ -288,13 +288,12 @@ namespace BmwIstaBridge
             isReadOnlyConfig = false;
             if (dryRun) return null; // Dry-run never spawns TestAutomation.exe
 
-            bool hasUnsafeReparse = isUnsafeReparsePath != null
-                ? isUnsafeReparsePath(configJsonPath)
-                : IstaOperationBridge.HasReparsePointOnPath(configJsonPath);
             if (string.IsNullOrWhiteSpace(configJsonPath) ||
                 configJsonPath.IndexOfAny(new[] { '"', '\r', '\n', '\0' }) >= 0 ||
                 IstaOperationBridge.HasUnsafePathSyntax(configJsonPath) ||
-                hasUnsafeReparse)
+                (isUnsafeReparsePath != null
+                    ? isUnsafeReparsePath(configJsonPath)
+                    : IstaOperationBridge.HasReparsePointOnPath(configJsonPath)))
             {
                 return Blocked(
                     "ERR_WORKER_SAFETY_BLOCKED",

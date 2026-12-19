@@ -83,6 +83,12 @@ def build_live_routes(ctx: LiveRouteContext) -> list[Route]:
 
     async def api_events_stream(request: Request) -> Response:
         nonlocal _sse_clients_count
+        if request.method == "HEAD":
+            return Response(
+                status_code=200,
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache"},
+            )
         with _sse_clients_lock:
             if _sse_clients_count >= _MAX_SSE_CLIENTS:
                 return JSONResponse(

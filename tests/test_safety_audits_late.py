@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import _sample_f48_fa_xml
+from tests._helpers import _sample_f48_fa_xml
 
 from bmw_ai_bridge.arbiter import VehicleBusArbiter
 from bmw_ai_bridge.clients.ista_client import IstaDotNetClient
@@ -34,7 +34,7 @@ def test_wave21_findings_39_to_59_regressions(cfg, tmp_path, monkeypatch):
     c.safety.bus_state_file = str(tmp_path / "w21_bus_state.json")
     c.safety.bus_mutex_name = f"Local\\BmwAiBridge_W21_{tmp_path.name}"
     c.safety.require_measured_telemetry_for_live_writes = True
-    c.safety.require_backup_before_write = True
+    c.safety.require_golden_backup = True
     for d in (c.paths.data_dir, c.paths.exports_dir, c.paths.backups_dir, c.paths.audit_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -662,7 +662,7 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
     c.safety.bus_state_file = str(tmp_path / "srv_bus.json")
     c.safety.bus_mutex_name = f"Local\\BmwAiBridge_P1Reg_{tmp_path.name}"
     c.safety.require_measured_telemetry_for_live_writes = False
-    c.safety.require_backup_before_write = False
+    c.safety.require_golden_backup = False
     c.safety.protect_dme = False
     for d in (c.paths.data_dir, c.paths.exports_dir, c.paths.backups_dir, c.paths.audit_dir):
         d.mkdir(parents=True, exist_ok=True)

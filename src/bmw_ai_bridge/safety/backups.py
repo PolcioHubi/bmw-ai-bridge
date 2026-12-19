@@ -205,35 +205,97 @@ class BackupVerifier:
         hash_errors: list[str] = []
         xml_errors: list[str] = []
 
+        # Cryptographic provenance verification (#68) BEFORE touching any external path in data["files"]:
+        # reject locally fabricated/unsealed golden_manifest.json files before resolving/statting external paths.
+        claimed_hmac = str(data.get("manifest_hmac") or "").strip().lower()
+        prov_src = str(data.get("provenance_source") or "").strip()
+        provenance_ok = False
+        if not claimed_hmac or prov_src != "vehicle_snapshot_backup":
+            hash_errors.append(
+                "Golden Backup manifest lacks valid provenance HMAC seal (manifest was not certified by vehicle_snapshot_backup)."
+            )
+        else:
+            try:
+                existing_key = self._load_existing_backup_hmac_key()
+            except Exception as hmac_err:
+                hash_errors.append(f"Golden Backup manifest HMAC verification failed: {hmac_err}")
+            else:
+                if existing_key is None:
+                    hash_errors.append(
+                        "Local backup HMAC key is missing in data_dir (cannot verify signature of a relocated/external backup without its original host key)."
+                    )
+                else:
+                    expected_hmac = self._compute_manifest_hmac(data, key_override=existing_key)
+                    if hmac.compare_digest(claimed_hmac.encode("utf-8"), expected_hmac.encode("utf-8")):
+                        provenance_ok = True
+                    else:
+                        hash_errors.append(
+                            "Golden Backup manifest provenance HMAC mismatch (manifest was tampered with or fabricated outside vehicle_snapshot_backup)."
+                        )
+
         backup_root_resolved = backup_dir.resolve()
+        root_res_nc = os.path.normcase(str(backup_root_resolved))
+        root_abs_nc = os.path.normcase(os.path.abspath(str(backup_dir)))
+        root_res_prefix = root_res_nc.rstrip("\\/") + os.sep
+        root_abs_prefix = root_abs_nc.rstrip("\\/") + os.sep
         for key, raw_p in files.items():
             if not isinstance(raw_p, str) or not raw_p.strip():
                 hash_errors.append(f"Invalid/empty path entry for '{key}' in manifest")
                 continue
             raw_clean = raw_p.strip()
-            # Reject NTFS Alternate Data Streams (colon outside drive prefix `X:\`)
-            colon_idx = raw_clean.find(":")
-            if colon_idx >= 0 and not (colon_idx == 1 and raw_clean[0].isalpha() and (len(raw_clean) == 2 or raw_clean[2] in ("\\", "/")) and ":" not in raw_clean[2:]):
-                hash_errors.append(f"Unsafe NTFS ADS/colon path syntax for '{key}': {raw_p}")
+            if "\x00" in raw_clean or "\r" in raw_clean or "\n" in raw_clean:
+                hash_errors.append(f"Unsafe control/NUL character in path for '{key}': {raw_p!r}")
+                continue
+            norm_clean = raw_clean.replace("/", "\\")
+            # Reject UNC / SMB / Windows device / extended paths BEFORE touching Path.resolve()/exists()
+            if norm_clean.startswith("\\\\"):
+                hash_errors.append(f"Unsafe UNC/device path syntax for '{key}': {raw_p}")
+                continue
+            # Reject NTFS Alternate Data Streams and bare/drive-relative paths (`C:`, `C:foo`)
+            colon_idx = norm_clean.find(":")
+            if colon_idx >= 0 and not (
+                colon_idx == 1
+                and norm_clean[0].isalpha()
+                and len(norm_clean) >= 3
+                and norm_clean[2] == "\\"
+                and ":" not in norm_clean[2:]
+            ):
+                hash_errors.append(f"Unsafe NTFS ADS/drive-relative/colon path syntax for '{key}': {raw_p}")
                 continue
             p_raw = Path(raw_clean)
+            if ".." in p_raw.parts:
+                hash_errors.append(f"Path escape outside backup_dir for '{key}': {raw_p}")
+                continue
             if not p_raw.is_absolute():
                 # Resolve relative paths strictly against backup_dir first (never CWD!)
                 cand_rel = backup_dir / p_raw
                 cand_ncd = backup_dir / "ncds" / p_raw.name
                 p = cand_rel if cand_rel.exists() else (cand_ncd if cand_ncd.exists() else cand_rel)
             else:
-                # For absolute paths (e.g. portable/copied backup while original still exists):
-                # prefer the local file inside backup_dir when p_raw points outside backup_root_resolved.
-                in_root = False
-                try:
-                    p_raw.resolve().relative_to(backup_root_resolved)
-                    in_root = True
-                except (ValueError, OSError):
+                # Lexical containment check BEFORE touching external absolute paths on the filesystem
+                cand_nc = os.path.normcase(os.path.normpath(norm_clean))
+                lex_in_root = (
+                    cand_nc == root_res_nc
+                    or cand_nc.startswith(root_res_prefix)
+                    or cand_nc == root_abs_nc
+                    or cand_nc.startswith(root_abs_prefix)
+                )
+                if lex_in_root:
                     in_root = False
-                if in_root and p_raw.exists():
-                    p = p_raw
+                    try:
+                        p_raw.resolve().relative_to(backup_root_resolved)
+                        in_root = True
+                    except (ValueError, OSError):
+                        in_root = False
+                    p = p_raw if (in_root and p_raw.exists()) else (backup_dir / p_raw.name)
+                elif not provenance_ok:
+                    hash_errors.append(
+                        f"Refusing unauthenticated external absolute path for '{key}' (manifest HMAC not verified): {raw_p}"
+                    )
+                    continue
                 else:
+                    # For authenticated relocated/copied backups whose manifest still lists the original absolute path,
+                    # look ONLY inside backup_dir (never touch or resolve external absolute paths!).
                     alt = backup_dir / p_raw.name
                     alt_ncd = backup_dir / "ncds" / p_raw.name
                     nested_hit: Path | None = None
@@ -251,7 +313,8 @@ class BackupVerifier:
                     elif alt_ncd.exists():
                         p = alt_ncd
                     else:
-                        p = p_raw
+                        hash_errors.append(f"Path escape outside backup_dir for '{key}': {raw_p}")
+                        continue
             try:
                 if not p.exists():
                     hash_errors.append(f"Missing file for '{key}': {raw_p}")
@@ -363,32 +426,6 @@ class BackupVerifier:
             hash_errors.append(
                 f"Manifest ncd_count mismatch: manifest declares {raw_claimed_ncds}, but {ncd_count} verified ncd_* file(s) exist in manifest."
             )
-        # Cryptographic provenance verification (#68): reject locally fabricated/unsealed golden_manifest.json files!
-        claimed_hmac = str(data.get("manifest_hmac") or "").strip().lower()
-        prov_src = str(data.get("provenance_source") or "").strip()
-        provenance_ok = False
-        if not claimed_hmac or prov_src != "vehicle_snapshot_backup":
-            hash_errors.append(
-                "Golden Backup manifest lacks valid provenance HMAC seal (manifest was not certified by vehicle_snapshot_backup)."
-            )
-        else:
-            try:
-                existing_key = self._load_existing_backup_hmac_key()
-            except Exception as hmac_err:
-                hash_errors.append(f"Golden Backup manifest HMAC verification failed: {hmac_err}")
-            else:
-                if existing_key is None:
-                    hash_errors.append(
-                        "Local backup HMAC key is missing in data_dir (cannot verify signature of a relocated/external backup without its original host key)."
-                    )
-                else:
-                    expected_hmac = self._compute_manifest_hmac(data, key_override=existing_key)
-                    if hmac.compare_digest(claimed_hmac.encode("utf-8"), expected_hmac.encode("utf-8")):
-                        provenance_ok = True
-                    else:
-                        hash_errors.append(
-                            "Golden Backup manifest provenance HMAC mismatch (manifest was tampered with or fabricated outside vehicle_snapshot_backup)."
-                        )
         # Golden Backup integrity requires BOTH FA.xml and SVT XML (#25)
         if not (has_fa and has_svt):
             missing_core = [name for name, present in (("fa_xml", has_fa), ("svt_xml", has_svt)) if not present]

@@ -343,7 +343,7 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
     # 1. Extract connector metadata from <*:PLUGTABLE> for fallback or enrichment (#745: support XML namespace prefix)
     plug_entries: list[dict[str, Any]] = []
     for m_plug in re.finditer(
-        r"<(?:[A-Za-z0-9_-]+:)?PLUGROW\b[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?PLUGROW>",
+        r"<(?:[A-Za-z0-9_-]+:)?PLUGROW\b(?:[^>/]|/(?!>))*>(.*?)</(?:[A-Za-z0-9_-]+:)?PLUGROW>",
         xml_text,
         re.IGNORECASE | re.DOTALL,
     ):
@@ -363,9 +363,12 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
             )
 
     # 2. Extract all <*:PINS> sections AND any standalone <*:PINTABLE> blocks outside <PINS> (#447, #448, #449, #741, #742)
-    pins_re = re.compile(r"<(?:[A-Za-z0-9_-]+:)?PINS\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?PINS>", re.IGNORECASE | re.DOTALL)
+    pins_re = re.compile(
+        r"<(?:[A-Za-z0-9_-]+:)?PINS\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?PINS>",
+        re.IGNORECASE | re.DOTALL,
+    )
     pintbl_re = re.compile(
-        r"<(?:[A-Za-z0-9_-]+:)?PINTABLE\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?PINTABLE>",
+        r"<(?:[A-Za-z0-9_-]+:)?PINTABLE\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?PINTABLE>",
         re.IGNORECASE | re.DOTALL,
     )
     pins_sections = list(pins_re.finditer(xml_text))
@@ -408,7 +411,7 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
         # Pair <*:PINROW1> with optional immediately following <*:PINROW2> strictly within the same table (#275, #447, #743)
         row_matches = list(
             re.finditer(
-                r"<(?:[A-Za-z0-9_-]+:)?(PINROW1|PINROW2|PINROW)\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?\1>",
+                r"<(?:[A-Za-z0-9_-]+:)?(PINROW1|PINROW2|PINROW)\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?\1>",
                 sec_xml,
                 re.IGNORECASE | re.DOTALL,
             )
@@ -490,6 +493,10 @@ def _extract_torques_from_xml(
 ) -> list[dict[str, Any]]:
     """Extracts structured torque entries from both <TIGHTENINGTORQUES> and <tigh:INCLUDE_TIGHTENING>."""
     entries: list[dict[str, Any]] = []
+    if not xml_text:
+        return entries
+    # Strip XML comments so commented-out torque blocks never leak as live specs
+    xml_text = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
     q_low = [t.lower() for t in query_tokens if len(t) >= 2]
     m_low = [t.lower() for t in model_tokens if len(t) >= 2]
 
@@ -497,7 +504,7 @@ def _extract_torques_from_xml(
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?(?:INCLUDE_TIGHTENING|TIGHTENING)\b", xml_text, re.IGNORECASE):
         inc_matches = list(
             re.finditer(
-                r"<(?:[A-Za-z0-9_-]+:)?INCLUDE_TIGHTENING\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?INCLUDE_TIGHTENING>",
+                r"<(?:[A-Za-z0-9_-]+:)?INCLUDE_TIGHTENING\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?INCLUDE_TIGHTENING>",
                 xml_text,
                 re.IGNORECASE | re.DOTALL,
             )
@@ -505,7 +512,7 @@ def _extract_torques_from_xml(
         if not inc_matches:
             inc_matches = list(
                 re.finditer(
-                    r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING>",
+                    r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING>",
                     xml_text,
                     re.IGNORECASE | re.DOTALL,
                 )
@@ -519,7 +526,7 @@ def _extract_torques_from_xml(
 
             tigh_blocks = list(
                 re.finditer(
-                    r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING>",
+                    r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING>",
                     inc_body,
                     re.IGNORECASE | re.DOTALL,
                 )
@@ -538,7 +545,7 @@ def _extract_torques_from_xml(
                 extra_notes: list[str] = []
                 for n_tag in ("REMARK", "NOTE"):
                     for m_n in re.finditer(
-                        rf"<(?:[A-Za-z0-9_-]+:)?{n_tag}\b[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?{n_tag}>",
+                        rf"<(?:[A-Za-z0-9_-]+:)?{n_tag}\b(?:[^>/]|/(?!>))*>(.*?)</(?:[A-Za-z0-9_-]+:)?{n_tag}>",
                         tb_body,
                         re.IGNORECASE | re.DOTALL,
                     ):
@@ -549,7 +556,7 @@ def _extract_torques_from_xml(
                 values: list[str] = []
                 notes_list: list[str] = []
                 for m_td in re.finditer(
-                    r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING_DATA\b[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING_DATA>",
+                    r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING_DATA\b(?:[^>/]|/(?!>))*>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING_DATA>",
                     tb_body,
                     re.IGNORECASE | re.DOTALL,
                 ):
@@ -614,14 +621,14 @@ def _extract_torques_from_xml(
 
     # Format B: Classic <TIGHTENINGTORQUES> (<TABLE>...<TBODY><ROW>) anywhere in document (not just first 600 chars!)
     for m_tt in re.finditer(
-        r"<(?:[A-Za-z0-9_-]+:)?TIGHTENINGTORQUES\b[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENINGTORQUES>",
+        r"<(?:[A-Za-z0-9_-]+:)?TIGHTENINGTORQUES\b(?:[^>/]|/(?!>))*>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENINGTORQUES>",
         xml_text,
         re.IGNORECASE | re.DOTALL,
     ):
         tt_xml = m_tt.group(1)
         current_entry: dict[str, Any] | None = None
         current_full_validity = ""
-        for m_row in re.finditer(r"<ROW\b[^>]*>(.*?)</ROW>", tt_xml, re.IGNORECASE | re.DOTALL):
+        for m_row in re.finditer(r"<ROW\b(?:[^>/]|/(?!>))*>(.*?)</ROW>", tt_xml, re.IGNORECASE | re.DOTALL):
             row_xml = m_row.group(1)
             if "<TYPEHEADER" in row_xml.upper() or "<TORQUEHEADER" in row_xml.upper():
                 continue
@@ -717,13 +724,17 @@ def _extract_fluid_specs_from_xml(
 ) -> list[dict[str, Any]]:
     """Extracts structured fluid/technical data specs from TD, TD_OVERVIEW, SI-ENCLOSURE, SERVICEDOCUMENT, REP."""
     specs: list[dict[str, Any]] = []
+    if not xml_text:
+        return specs
+    # Strip XML comments so commented-out fluid/spec blocks never leak as live specs
+    xml_text = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
     q_low = [t.lower() for t in query_tokens if len(t) >= 2]
     m_low = [t.lower() for t in model_tokens if len(t) >= 2]
 
     # 1. Modern <*:TD_GENERAL> blocks with any namespace prefix (#263, #271)
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?TD_GENERAL\b", xml_text, re.IGNORECASE):
         for m_td in re.finditer(
-            r"<(?:[A-Za-z0-9_-]+:)?TD_GENERAL\b([^>]*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TD_GENERAL>",
+            r"<(?:[A-Za-z0-9_-]+:)?TD_GENERAL\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TD_GENERAL>",
             xml_text,
             re.IGNORECASE | re.DOTALL,
         ):
@@ -764,9 +775,13 @@ def _extract_fluid_specs_from_xml(
     # 2. Classic <TECHNICALDATA> table rows anywhere in document (#268, #269, #270)
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?TECHNICALDATA\b", xml_text, re.IGNORECASE):
         doc_hdr = _doc_header_slice(xml_text)
-        doc_val = _tag_text(doc_hdr, "VALIDITY") or _tag_text(doc_hdr, "VALIDITYINFO")
+        doc_val = (
+            _tag_text(doc_hdr, "VALIDITY")
+            or _tag_text(doc_hdr, "VALIDITYINFO")
+            or _extract_validity_attr(doc_hdr, collapse_ws=True)
+        )
         td_rows: list[dict[str, Any]] = []
-        for m_row in re.finditer(r"<ROW\b([^>]*)>(.*?)</ROW>", xml_text, re.IGNORECASE | re.DOTALL):
+        for m_row in re.finditer(r"<ROW\b((?:[^>/]|/(?!>))*)>(.*?)</ROW>", xml_text, re.IGNORECASE | re.DOTALL):
             rattrs = m_row.group(1)
             rxml = m_row.group(2)
             rel = _tag_text(rxml, "RELATION")
@@ -855,7 +870,11 @@ def _extract_fluid_specs_from_xml(
                 + sum(2 for t in m_low if t in plain.lower())
             )
             hdr_s3 = _doc_header_slice(xml_text)
-            doc_val_s3 = _tag_text(hdr_s3, "VALIDITY") or _tag_text(hdr_s3, "VALIDITYINFO")
+            doc_val_s3 = (
+                _tag_text(hdr_s3, "VALIDITY")
+                or _tag_text(hdr_s3, "VALIDITYINFO")
+                or _extract_validity_attr(hdr_s3, collapse_ws=True)
+            )
             specs.append(
                 {
                     "doc_id": doc_id,

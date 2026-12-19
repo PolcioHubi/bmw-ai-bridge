@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from ..arbiter import BusConflictError
 from ..diagnostics import extract_unparsed_fault_fields
 from ..mcp_helpers import (
     MUTATING_VEHICLE_ANN,
@@ -365,6 +366,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                             },
                             timeout_s=max(2.0, per_call_s + 2.0),
                         )
+                    except BusConflictError:
+                        raise
                     except (TimeoutError, RuntimeError) as tel_exc:
                         rd = {"ok": False, "error": f"{type(tel_exc).__name__}: {tel_exc}"}
                         snap["readings"][it["label"]] = rd

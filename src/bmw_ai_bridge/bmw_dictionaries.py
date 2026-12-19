@@ -703,24 +703,6 @@ def edit_svt_xml(
 
     tree = ET.parse(src)
     root = tree.getroot()
-    # Explicitly re-attach xmlns:<prefix> declarations for prefixes referenced in xsi:type values
-    # when either the URI is unused in tags/attrs OR a different alias prefix was registered for that URI (#573).
-    used_uris: set[str] = set()
-    xsi_prefixes: set[str] = set()
-    for el_ns in root.iter():
-        if el_ns.tag.startswith("{") and "}" in el_ns.tag:
-            used_uris.add(el_ns.tag[1 : el_ns.tag.index("}")])
-        for ak, av in el_ns.attrib.items():
-            if ak.startswith("{") and "}" in ak:
-                used_uris.add(ak[1 : ak.index("}")])
-            if ak.endswith("}type") or ak.lower() == "xsi:type":
-                if isinstance(av, str) and ":" in av:
-                    xsi_prefixes.add(av.split(":", 1)[0].strip())
-    for xp in sorted(xsi_prefixes):
-        if xp and xp in ns_map and f"xmlns:{xp}" not in root.attrib:
-            uri = ns_map[xp]
-            if uri not in used_uris or uri_to_registered_prefix.get(uri) != xp:
-                root.set(f"xmlns:{xp}", uri)
     root_local = root.tag.split("}")[-1].lower()
     if root_local not in ("svt", "standardsvt"):
         raise ValueError(f"Not an SVT XML document: unexpected root element <{root_local}> in {src.name}")
@@ -806,6 +788,41 @@ def edit_svt_xml(
             hdr_tag = f"{{{root_ns}}}header" if root_ns else "header"
             hdr_el = ET.Element(hdr_tag, {"vinLong": vin_clean})
             root.insert(0, hdr_el)
+
+    # Explicitly re-attach xmlns:<prefix> declarations for prefixes referenced in xsi:type values
+    # when either the URI is unused in tags/attrs OR a different alias prefix will be emitted for that URI (#573).
+    # Mirror ElementTree._namespaces() in document order so auto-assigned `ns0`, `ns1`, ... prefixes
+    # never collide with manual `root.set("xmlns:nsN", ...)` (which causes ET.ParseError: duplicate attribute).
+    global_ns_map: dict[str, str] = dict(getattr(ET, "_namespace_map", {}))
+    et_uri_to_prefix: dict[str, str] = {}
+    xsi_prefixes: set[str] = set()
+
+    def _track_qname_uri(qname: str) -> None:
+        if qname.startswith("{") and "}" in qname:
+            u = qname[1 : qname.rindex("}")]
+            if u not in et_uri_to_prefix:
+                pfx_et = global_ns_map.get(u)
+                if pfx_et is None:
+                    pfx_et = f"ns{len(et_uri_to_prefix)}"
+                if pfx_et != "xml":
+                    et_uri_to_prefix[u] = pfx_et
+
+    for el_ns in root.iter():
+        if isinstance(el_ns.tag, str):
+            _track_qname_uri(el_ns.tag)
+        for ak, av in el_ns.items():
+            if isinstance(ak, str):
+                _track_qname_uri(ak)
+                if ak.endswith("}type") or ak.lower() == "xsi:type":
+                    if isinstance(av, str) and ":" in av:
+                        xsi_prefixes.add(av.split(":", 1)[0].strip())
+    et_emitted_prefixes: set[str] = set(et_uri_to_prefix.values())
+    for xp in sorted(xsi_prefixes):
+        if xp and xp in ns_map and f"xmlns:{xp}" not in root.attrib:
+            uri = ns_map[xp]
+            if et_uri_to_prefix.get(uri) == xp or xp in et_emitted_prefixes:
+                continue
+            root.set(f"xmlns:{xp}", uri)
 
     atomic_write_xml(dst, tree, verify_parse=True)
 

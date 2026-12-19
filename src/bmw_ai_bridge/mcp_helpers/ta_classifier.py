@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from pathlib import Path
@@ -64,6 +65,21 @@ _TA_FORBIDDEN_CONFIG_TOKENS = (
 _TA_ACTION_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _TA_DOTNET_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)?$")
 
+_TA_BENIGN_META_KEYS = frozenset({
+    "description",
+    "name",
+    "comment",
+    "notes",
+    "timestamp",
+    "created",
+    "createdutc",
+    "date",
+    "time",
+    "interface",
+    "vciinterface",
+    "vcitype",
+})
+
 _TA_CONFIG_ACTION_META_KEYS = frozenset({
     "actiontype",
     "type",
@@ -84,11 +100,72 @@ _TA_CONFIG_ACTION_META_KEYS = frozenset({
     "globalactions",
     "actions",
     "subactions",
+    "preactions",
+    "postactions",
+    "steps",
+    "tasks",
+    "children",
 })
+
+
+def _is_ipv6_literal(val: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(val), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def _has_unsafe_ro_parameter_value(val: Any, current_key: str = "", depth: int = 0) -> bool:
+    """Port of C# TestAutomationClassifier.HasUnsafeRoParameterValue: rejects UNC/NUL/traversal/ADS/drive-relative/unsafe colon values."""
+    if depth > 16:
+        return True
+    if val is None:
+        return False
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return False
+        if "\x00" in s:
+            return True
+        norm = s.replace("/", "\\")
+        if norm.startswith("\\\\"):
+            return True
+        if "..\\" in norm or "\\.." in norm or norm == "..":
+            return True
+        is_benign_meta = bool(current_key) and current_key.strip().lower() in _TA_BENIGN_META_KEYS
+        if len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":":
+            if len(norm) < 3 or norm[2] != "\\":
+                return True
+            if ":" in norm[2:]:
+                return True
+        elif (
+            not is_benign_meta
+            and ":" in norm
+            and not s.lower().startswith(("http://", "https://", "tcp://", "std:"))
+            and not _is_ipv6_literal(s)
+        ):
+            return True
+        return False
+    if isinstance(val, dict):
+        for k, v in val.items():
+            if _has_unsafe_ro_parameter_value(v, str(k).strip(), depth + 1):
+                return True
+        return False
+    if isinstance(val, list):
+        for item in val:
+            if _has_unsafe_ro_parameter_value(item, current_key, depth + 1):
+                return True
+    return False
 
 
 def _is_safe_ro_config_change_action(obj: dict[str, Any]) -> bool:
     """Allows ConfigurationChangeAction as read-only ONLY for benign VCI/OPAPI/ApiMode keys without restart/programming overrides."""
+    if _has_unsafe_ro_parameter_value(obj):
+        return False
+    for raw_k in obj:
+        rk = str(raw_k)
+        if rk != rk.strip():
+            return False
     lower_map = {str(k).lower(): v for k, v in obj.items()}
     # Inspect Parameters, ActionParameters, AND any non-meta sibling keys directly on the action object
     # so omitting Parameters (or using ActionParameters) cannot bypass restart/programming/forbidden key checks!
@@ -99,6 +176,10 @@ def _is_safe_ro_config_change_action(obj: dict[str, Any]) -> bool:
             if not isinstance(pv, dict):
                 return False
             if pv:
+                for raw_pk in pv:
+                    rpk = str(raw_pk)
+                    if rpk != rpk.strip():
+                        return False
                 sources.append({str(k).lower(): v for k, v in pv.items()})
     sibling_map = {k: v for k, v in lower_map.items() if k not in _TA_CONFIG_ACTION_META_KEYS}
     if sibling_map:
@@ -108,6 +189,8 @@ def _is_safe_ro_config_change_action(obj: dict[str, Any]) -> bool:
 
     items: list[tuple[str, Any]] = []
     for p_low in sources:
+        if _has_unsafe_ro_parameter_value(p_low):
+            return False
         if "restartfzgsimulation" in p_low:
             rv = p_low["restartfzgsimulation"]
             if rv is not None and rv is not False:
@@ -118,11 +201,19 @@ def _is_safe_ro_config_change_action(obj: dict[str, Any]) -> bool:
         if "configuration" in p_low:
             cfg_v = p_low["configuration"]
             if isinstance(cfg_v, dict):
-                items.extend((str(k), v) for k, v in cfg_v.items())
+                for ck_raw, cv_raw in cfg_v.items():
+                    cks = str(ck_raw)
+                    if cks != cks.strip():
+                        return False
+                    items.append((cks, cv_raw))
             elif isinstance(cfg_v, list):
                 for entry in cfg_v:
                     if not isinstance(entry, dict):
                         return False
+                    for ek_raw in entry:
+                        eks = str(ek_raw)
+                        if eks != eks.strip():
+                            return False
                     e_low = {str(k).lower(): v for k, v in entry.items()}
                     if set(e_low.keys()) - {"key", "value"}:
                         return False
@@ -227,13 +318,17 @@ def _extract_host_only(raw_val: str) -> str:
     return authority.strip().lower()
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-RFC-8259 JSON constant rejected: {token!r}")
+
+
 def _strict_no_case_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     seen_low: set[str] = set()
     for k, v in pairs:
-        kl = str(k).lower()
+        kl = str(k).strip().lower()
         if kl in seen_low:
-            raise ValueError(f"Case-insensitive duplicate JSON key rejected: {k!r}")
+            raise ValueError(f"Case-insensitive or whitespace-colliding duplicate JSON key rejected: {k!r}")
         seen_low.add(kl)
         out[k] = v
     return out
@@ -258,6 +353,7 @@ def validate_test_automation_target_binding(
         data = json.loads(
             raw_txt,
             object_pairs_hook=_strict_no_case_dup_pairs,
+            parse_constant=_reject_json_constant,
         )
         if not isinstance(data, dict):
             return f"TestAutomation config '{cfg_path.name}' must be a JSON object."
@@ -335,7 +431,8 @@ def validate_test_automation_target_binding(
             or kl.endswith((".testautomationresult", ".destinationdirectory", ".defaultdirectoryforsavingfiles"))
         ):
             norm_res = vs.replace("/", "\\")
-            colon_start = 2 if (len(norm_res) >= 2 and norm_res[1] == ":" and norm_res[0].isalpha()) else 0
+            has_drive_root = len(norm_res) >= 3 and norm_res[0].isalpha() and norm_res[1] == ":" and norm_res[2] == "\\"
+            colon_start = 2 if has_drive_root else 0
             if (
                 norm_res.startswith("\\\\")
                 or "\x00" in vs
@@ -365,12 +462,13 @@ def validate_test_automation_target_binding(
                     violations.append(f"Config key '{ks}' has unresolvable output path '{vs}': {exc}")
         elif kl in ("refvehicle", "reftherapyplan", "rules") or kl.endswith((".refvehicle", ".reftherapyplan", ".rules")):
             norm_ref = vs.replace("/", "\\")
-            colon_start = 2 if (len(norm_ref) >= 2 and norm_ref[1] == ":" and norm_ref[0].isalpha()) else 0
+            has_drive_root = len(norm_ref) >= 3 and norm_ref[0].isalpha() and norm_ref[1] == ":" and norm_ref[2] == "\\"
+            colon_start = 2 if has_drive_root else 0
             if norm_ref.startswith("\\\\") or "\x00" in vs or ":" in norm_ref[colon_start:] or ".." in Path(norm_ref).parts:
                 violations.append(f"Config key '{ks}' contains unsafe path syntax: '{vs}'.")
                 return
-        elif vs.replace("/", "\\").startswith("\\\\"):
-            violations.append(f"Config key '{ks}' uses disallowed UNC/SMB network path '{vs}'.")
+        elif _has_unsafe_ro_parameter_value(vs, ks):
+            violations.append(f"Config key '{ks}' contains unsafe path/parameter value '{vs}'.")
 
     def _walk(node: Any, depth: int = 0) -> None:
         if violations:
@@ -381,12 +479,21 @@ def validate_test_automation_target_binding(
             )
             return
         if isinstance(node, dict):
-            low = {str(k).lower(): v for k, v in node.items()}
+            low = {str(k).strip().lower(): v for k, v in node.items()}
+            has_kv_pair = (
+                "key" in low
+                and "value" in low
+                and isinstance(low.get("key"), str)
+                and bool(str(low.get("key")).strip())
+                and not isinstance(low.get("value"), (dict, list))
+            )
             if "key" in low and "value" in low:
                 _check_kv(low.get("key"), low.get("value"))
             for k, v in node.items():
                 if isinstance(v, (dict, list)):
                     _walk(v, depth + 1)
+                elif has_kv_pair and str(k).strip().lower() == "value":
+                    continue
                 else:
                     _check_kv(k, v)
         elif isinstance(node, list):
@@ -395,7 +502,7 @@ def validate_test_automation_target_binding(
                     _walk(item, depth + 1)
                 elif isinstance(item, str):
                     vs = item.strip()
-                    if "\x00" in vs or vs.replace("/", "\\").startswith("\\\\"):
+                    if _has_unsafe_ro_parameter_value(vs):
                         violations.append(f"Config array contains disallowed UNC/unsafe path '{vs}'.")
                         return
 
@@ -425,6 +532,7 @@ def classify_test_automation_config(
         data = json.loads(
             raw_txt,
             object_pairs_hook=_strict_no_case_dup_pairs,
+            parse_constant=_reject_json_constant,
         )
         if not isinstance(data, dict):
             return "flash", True, ["<non-object-json>"]
@@ -432,7 +540,7 @@ def classify_test_automation_config(
         return "flash", True, ["<unparseable-or-duplicate-key-json>"]
 
     # Reject external Configuration file reference in root (cannot verify its contents here)
-    root_low = {str(k).lower(): v for k, v in data.items()}
+    root_low = {str(k).strip().lower(): v for k, v in data.items()}
     root_cfg = root_low.get("configuration")
     if root_cfg not in (None, "", {}):
         return "flash", True, ["<external-configuration-reference>"]
@@ -447,7 +555,7 @@ def classify_test_automation_config(
             return False
         if isinstance(obj, dict):
             for k, v in obj.items():
-                if str(k).lower() == "$type":
+                if str(k).strip().lower() == "$type":
                     if not isinstance(v, str) or not v.strip() or not _TA_DOTNET_TYPE_RE.fullmatch(v.strip()):
                         return False
                     vs = v.strip()
@@ -470,7 +578,7 @@ def classify_test_automation_config(
         if depth > 16:
             return False  # fail closed on excessive nesting
         if isinstance(obj, dict):
-            lower_map = {str(k).lower(): v for k, v in obj.items()}
+            lower_map = {str(k).strip().lower(): v for k, v in obj.items()}
             found_action_here = False
             # Collect ALL action type/name keys (fail-closed on non-string values such as numeric enum ActionType=108!)
             for k in ("actiontype", "type", "$type"):
@@ -524,7 +632,10 @@ def classify_test_automation_config(
                 dt_leaf = lower_map["$type"].split(",", 1)[0].split(".")[-1].strip().lower()
                 if dt_leaf:
                     declared_low.add(dt_leaf)
-            if "configurationchangeaction" in declared_low and not _is_safe_ro_config_change_action(obj):
+            if "configurationchangeaction" in declared_low:
+                if not _is_safe_ro_config_change_action(obj):
+                    saw_unsafe_config_change = True
+            elif _has_unsafe_ro_parameter_value(obj):
                 saw_unsafe_config_change = True
             action_list_keys = ("globalactions", "actions", "subactions", "preactions", "postactions", "steps", "tasks", "children")
             for sub_k, sub_v in lower_map.items():

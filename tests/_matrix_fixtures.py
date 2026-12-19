@@ -81,7 +81,7 @@ def _make_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
     cfg.safety.bus_state_file = str(tmp_path / "m_bus_state.json")
     cfg.safety.bus_mutex_name = f"Local\\BmwAiBridge_Matrix_{tmp_path.name}"
     cfg.safety.require_measured_telemetry_for_live_writes = True
-    cfg.safety.require_backup_before_write = True
+    cfg.safety.require_golden_backup = True
     for d in (cfg.paths.data_dir, cfg.paths.exports_dir, cfg.paths.backups_dir, cfg.paths.audit_dir):
         d.mkdir(parents=True, exist_ok=True)
 

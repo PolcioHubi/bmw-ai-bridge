@@ -1,32 +1,83 @@
 # AGENTS.md — Multi-Agent & Multi-Contributor Collaboration Guide
 
-This repository (`bmw-ai-bridge`, v0.2.8) is a native Windows x64 AI MCP server for BMW E-Sys 25.10 / PSdZData 4.62, ISTA+ 4.62, and EDIABAS 7.7.3. It combines:
+This repository (`bmw-ai-bridge`, v0.2.9) is a native Windows x64 AI MCP server for BMW E-Sys 25.10 / PSdZData 4.62, ISTA+ 4.62, and EDIABAS 7.7.3. Following the Wave 1–4 enterprise modularization, it is organized under strict Single Responsibility Principle (SRP) boundaries:
 
-- **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`): 40 MCP tools, 10 resources, 6 prompts, fail-closed `SafetyGate`, cross-process `VehicleBusArbiter`, offline ISTA+ SQLite KB / OpenCAFDMap / XML Cheat Sheets.
-- **Zero-Write Web UI Cockpit** (`src/bmw_ai_bridge/ui_server.py`, `ui_events.py`, `ui_static/`): Local `127.0.0.1:8765` bilingual (PL / EN) SSE read-only companion dashboard.
+- **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, 95 `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
+- **Zero-Write Web UI Cockpit** (`src/bmw_ai_bridge/ui/`, thin facades `ui_server.py` / `ui_events.py`, `ui_static/`): Local `127.0.0.1:8765` bilingual (PL / EN) SSE read-only companion dashboard with 8 backend Python modules, 9 modular CSP-safe JS files (`ui_static/js/`), and 4 modular CSS stylesheets (`ui_static/css/`).
 - **Native Windows x64 Workers**:
-  - **C# `.NET Framework 4.8` x64** (`workers/ista-dotnet/`): ISTA+ / EDIABAS (`api64.dll`, `EdiabasLib`, ConWoy DB) with HMAC-SHA256 `WorkerSafetyGuard`.
-  - **Java 11 PSdZ** (`workers/esys-java/EsysPsdzWorker.java`): E-Sys 25.10 / PSdZData 4.62 VCM, FA, SVT/TAL, FDL/NCD, and RT-3 fail-closed BTLD signing.
-- **Automated Test & E2E Suites** (`tests/`, `tests/e2e/`): Python `pytest` suites (including 40-tool safety invariant matrix, PL/EN i18n structural guards, platform portability) and Go + Playwright browser E2E tests.
+  - **C# `.NET Framework 4.8` x64** (`workers/ista-dotnet/`, 15 `.cs` files): `Program.cs` + modular `Safety/` (`WorkerSafetyGuard`, `WorkerAuthHmac`, `TestAutomationClassifier`), `Ediabas/` (`EdiabasBridge.*.cs` partial classes), `Ista/` (`IstaOperationBridge.*.cs` partial classes), and `Db/ConWoyDbBridge.cs`.
+  - **Java 11 PSdZ** (`workers/esys-java/`, 10 `.java` files): Default-package `EsysPsdzWorker.java` dispatcher + 9 cohesive `Psdz*.java` service classes (`PsdzSessionManager`, `PsdzSecurityService`, `PsdzPathXmlUtils`, `PsdzFaService`, `PsdzSvtTalKisService`, `PsdzCafdInspector`, `PsdzNcdDiffService`, `PsdzNcdPatcher`, `PsdzLiveVehicleService`).
+- **Automated Test & E2E Suites** (`tests/`, 16 Python test modules + `tests/e2e/`): Modular domain `pytest` suites (40-tool safety invariant contracts, wave audits, E-Sys/OCM, UI/HIL, PL/EN i18n structural guards, platform portability) and Go + Playwright browser E2E tests.
 
 Workspace rules and repeatable audit runbooks live alongside this file:
-- Workspace rule: `.agents/rules/swarm-collaboration.md`
+- SRP & modular architecture rule (`always_on`): `.agents/rules/srp-architecture.md`
+- Swarm collaboration & zone rule (`always_on`): `.agents/rules/swarm-collaboration.md`
 - Audit / Fix / Verify / Integrate skill: `.agents/skills/multi-agent-audit/SKILL.md`
 - Git worktree helper (PowerShell 5.1): `scripts/setup-worktrees.ps1`
 
 ---
 
-## 1. Strict Zone Ownership Matrix
+## 1. Repository Architecture Map
+
+```text
+src/bmw_ai_bridge/
+  config.py, file_io.py, cafd_norm.py, bmw_dictionaries.py, presets.py   # Layer 0: leaf foundation
+  safety/          (gate, validators, backups, plans)                    # Layer 1: fail-closed SafetyGate
+  arbiter/         (bus_arbiter, processes, state_store, win32_sync)     # Layer 1: cross-process bus lock
+  diagnostics/     (scanner, dtc, completeness, verdict)                 # Layer 1: DTC & verdict engine
+  mcp_helpers/     (responses, observer, ediabas_classifier, ta_classifier)
+  clients/         (_worker_ipc.py + thin facades esys_client, esys_java_client, ista_client)
+    clients/esys/      (client, constants, properties, tal_filter)       # Layer 2: E-Sys CLI client
+    clients/ista/      (client, dcan)                                    # Layer 2: ISTA .NET IPC client
+    clients/ista_kb/   (db, parsers, service, svg, vin, xml_decode)      # Layer 2: Offline SQLite KB
+  opencafdmap/     (store, models, table, versions, enrichment)          # Layer 2: OpenCAFDMap store
+  cheatsheets/     (catalog, models, parser, validator)                  # Layer 2: XML Cheat Sheets
+  orchestrator/    (engine, models, snapshots)                           # Layer 3: workflow orchestration
+  server_helpers/  (transport, vin_telemetry, svt_fa, ncd_staging, esys_properties)
+  tools/           (context.py + 11 domain *_tools.py modules)           # Layer 5: 40 MCP tools
+  mcp_resources_prompts.py, server.py, cli.py, doctor.py                 # Layer 5-6: MCP entrypoints
+  ui/              (server, routes_live, routes_ista, routes_esys, events, narrator, shield, helpers)
+  ui_server.py, ui_events.py                                             # Zero-Write UI facades
+  ui_static/       (index.html, boot-lang.js, app.js, styles.css, js/*.js, css/*.css, fonts/*)
+
+workers/
+  ista-dotnet/     (Program.cs, BmwIstaBridge.csproj, App.config, Safety/, Ediabas/, Ista/, Db/)
+  esys-java/       (EsysPsdzWorker.java + 9 Psdz*.java service classes)
+
+tests/
+  conftest.py, _matrix_fixtures.py, test_config_validation.py, test_esys_coding_ocm.py,
+  test_i18n.py, test_invariants_contracts.py, test_invariants_waves.py, test_mcp_and_core.py,
+  test_platform_portability.py, test_safety_audits_{early,mid,late}.py,
+  test_swarm_audit_regressions.py, test_ui_and_hil.py, test_ui_audit_regressions.py,
+  test_workers_integration.py, e2e/ (*.go, serve_test_ui.py, ci/Containerfile)
+```
+
+---
+
+## 2. SRP Engineering Standard
+
+All contributions **must** comply with `.agents/rules/srp-architecture.md` (enforced permanently):
+
+- **Single Domain Responsibility**: Each file/class owns one cohesive concern; never mix IPC transport, input validation, business logic, persistence, and UI rendering in one module.
+- **File Sizing Caps**: Target **200–1,000 lines** per production file; **soft warning > 1,200 lines**; **hard ban > 1,800 lines** for any new or expanded production file (extract a sibling SRP module first).
+- **Flat 1–2 Level Nesting**: Keep hierarchies shallow under `src/bmw_ai_bridge/`, `workers/ista-dotnet/`, `workers/esys-java/`, and `ui_static/`; never introduce deep `a/b/c/d` nesting.
+- **Thin Facades & Monkeypatch-Safe Re-exports**: Keep `__init__.py` and root facades (`server.py`, `ui_server.py`, `ui_events.py`, `clients/*_client.py`) thin and resolve patchable hooks dynamically via `sys.modules.get(__package__ or "")` (or facade lookup) so `pytest` `monkeypatch.setattr` stays intact.
+- **Acyclic Layers & Zero-Write UI Isolation**: Imports flow strictly downward (`Layer 0 -> Layer 6`); `ui/` is a strictly read-only side-car that **never** imports `server.py`, `tools/`, `server_helpers/`, `orchestrator/`, or any mutating worker/tool callback.
+- **Clean Refactor Discipline**: Separate pure structural splits from behavioral changes and update static AST/i18n/contract guards in the same change set.
+
+---
+
+## 3. Strict Zone Ownership Matrix
 
 Parallel contributors and AI agents **must** operate in strictly disjoint write zones. **Never allow two authors to edit the same file concurrently.**
 
 | Zone / Role | Mode | Exclusive Write Globs | Explicitly Out of Bounds |
 | :--- | :--- | :--- | :--- |
-| **`collab-setup`** | Write | `AGENTS.md`, `.agents/rules/swarm-collaboration.md`, `.agents/skills/multi-agent-audit/SKILL.md`, `scripts/setup-worktrees.ps1` | `src/**`, `workers/**`, `tests/**`, `pyproject.toml`, `setup.ps1`, `config/**`, `data/**` |
-| **`workers-native`** | Write | `workers/ista-dotnet/*.cs`, `workers/ista-dotnet/BmwIstaBridge.csproj`, `workers/ista-dotnet/App.config`, `workers/esys-java/EsysPsdzWorker.java` | `src/**`, `tests/**`, `AGENTS.md`, `.agents/**`, `scripts/**`, `setup.ps1`, `pyproject.toml`, `config/**`, `data/**`, compiled `bin/`/`obj/`/`build/`/`*.class` |
-| **`core-backend`** | Write | `src/bmw_ai_bridge/*.py` **excluding** `ui_server.py` and `ui_events.py`; `src/bmw_ai_bridge/clients/*.py` | `src/bmw_ai_bridge/ui_server.py`, `src/bmw_ai_bridge/ui_events.py`, `src/bmw_ai_bridge/ui_static/**`, `workers/**`, `tests/**`, `AGENTS.md`, `.agents/**`, `scripts/**`, `pyproject.toml`, `setup.ps1`, `config/**`, `data/**` |
-| **`ui-and-tests`** | Write | `src/bmw_ai_bridge/ui_server.py`, `src/bmw_ai_bridge/ui_events.py`, `src/bmw_ai_bridge/ui_static/**`, `tests/**` (including `tests/e2e/**`) | Non-UI `src/bmw_ai_bridge/*.py`, `src/bmw_ai_bridge/clients/**`, `workers/**`, `AGENTS.md`, `.agents/**`, `scripts/**`, `pyproject.toml`, `setup.ps1`, `config/**`, `data/**` |
-| **`verifier`** | **Read-Only** | **None** (never edits repository files) | All repository files (inspects diffs, runs gates, routes fixes/test specs) |
+| **`collab-setup`** | Write | `AGENTS.md`, `.agents/rules/srp-architecture.md`, `.agents/rules/swarm-collaboration.md`, `.agents/skills/multi-agent-audit/SKILL.md`, `scripts/setup-worktrees.ps1` | `src/**`, `workers/**`, `tests/**`, `pyproject.toml`, `setup.ps1`, `config/**`, `data/**` |
+| **`workers-native`** | Write | `workers/ista-dotnet/**/*.cs` (`Program.cs`, `Safety/`, `Ediabas/`, `Ista/`, `Db/`), `workers/ista-dotnet/BmwIstaBridge.csproj`, `workers/ista-dotnet/App.config`, `workers/esys-java/*.java` (`EsysPsdzWorker.java`, `Psdz*.java`) | `src/**`, `tests/**`, `AGENTS.md`, `.agents/**`, `scripts/**`, `setup.ps1`, `pyproject.toml`, `config/**`, `data/**`, compiled `bin/`/`obj/`/`build/`/`*.class` |
+| **`core-backend`** | Write | `src/bmw_ai_bridge/*.py` **excluding** `ui_server.py` and `ui_events.py`; `src/bmw_ai_bridge/{arbiter,cheatsheets,clients,diagnostics,mcp_helpers,opencafdmap,orchestrator,safety,server_helpers,tools}/**/*.py` | `src/bmw_ai_bridge/ui_server.py`, `src/bmw_ai_bridge/ui_events.py`, `src/bmw_ai_bridge/ui/**`, `src/bmw_ai_bridge/ui_static/**`, `workers/**`, `tests/**`, `AGENTS.md`, `.agents/**`, `scripts/**`, `pyproject.toml`, `setup.ps1`, `config/**`, `data/**` |
+| **`ui-and-tests`** | Write | `src/bmw_ai_bridge/ui_server.py`, `src/bmw_ai_bridge/ui_events.py`, `src/bmw_ai_bridge/ui/**/*.py`, `src/bmw_ai_bridge/ui_static/**`, `tests/**` (including `tests/e2e/**`) | Non-UI `src/bmw_ai_bridge/**`, `workers/**`, `AGENTS.md`, `.agents/**`, `scripts/**`, `pyproject.toml`, `setup.ps1`, `config/**`, `data/**` |
+| **`verifier`** | **Read-Only** | **None** (never edits repository files) | All repository files (inspects diffs, checks SRP & invariants, runs gates, routes fixes/test specs) |
 
 ### Shared & Release-Controlled Files
 
@@ -36,12 +87,12 @@ Files outside the 4 zones — `pyproject.toml`, `setup.ps1`, `README.md`, `READM
 
 If a fix in `core-backend` or `workers-native` needs a new regression test in `tests/`:
 1. The author commits ONLY changes within their own zone.
-2. In their `[ready]` post to `@verifier`, the author includes a concise regression-test spec (target test file, inputs, expected behavior/invariant).
+2. In their `[ready]` post to `@verifier`, the author includes a concise regression-test spec (target domain test file, inputs, expected behavior/invariant).
 3. `@verifier` reviews the fix and routes the exact test spec to `@ui-and-tests`.
 
 ---
 
-## 2. Git Worktree & Branch Isolation Workflow
+## 4. Git Worktree & Branch Isolation Workflow
 
 Every write zone runs in its own **git worktree** and **branch**, never inside the main repository checkout (`<root>\bmw-ai-bridge`) and never inside another contributor's worktree.
 
@@ -113,7 +164,7 @@ $py = "$mainRepo\.venv\Scripts\python.exe"
 
 ### Commit, Integration & Cleanup Discipline
 
-1. **Small, atomic commits** scoped strictly to your owned zone.
+1. **Small, atomic commits** scoped strictly to your owned zone (separate pure SRP refactors from behavior changes).
 2. **Stage files explicitly** (`git add <file1> <file2>`) — never run `git add -A` or `git add .` blindly (prevents staging compiled binaries, logs, or local configs).
 3. **Never push, tag, or release** (`git push`, `git tag`, GitHub releases) without explicit user approval.
 4. **Integration (Coordinator / Maintainer only, after `@verifier` green-lights all zones)**:
@@ -123,7 +174,7 @@ $py = "$mainRepo\.venv\Scripts\python.exe"
 
 ---
 
-## 3. Inter-Agent Communication & Handoff Protocol
+## 5. Inter-Agent Communication & Handoff Protocol
 
 Swarm agents coordinate on the shared message board with minimal token overhead:
 
@@ -133,10 +184,10 @@ Swarm agents coordinate on the shared message board with minimal token overhead:
      @verifier [ready] <zone> | wt=<worktree-path> | branch=<branch> | commit=<short-sha|no-changes>
      Findings: <P0/P1/P2 one-liners or "clean audit">
      Files: <exact committed file list>
-     Checks: <ruff/mypy/pytest/node/ps1/dotnet/javac/go-vet pass summary>
+     Checks: <ruff/mypy/pytest/node/ps1/dotnet/javac/go-vet/srp pass summary>
      Test requests: <exact spec for ui-and-tests, or "none">
      ```
-   - If `@verifier` finds a defect, invariant violation, or out-of-zone edit, `@verifier` tags **only** `@<author>` with exact `file:line` details. The author fixes, amends/commits, re-verifies, and posts `@verifier [ready]` again.
+   - If `@verifier` finds a defect, SRP/invariant violation, or out-of-zone edit, `@verifier` tags **only** `@<author>` with exact `file:line` details. The author fixes, amends/commits, re-verifies, and posts `@verifier [ready]` again.
    - If an author requests a cross-zone regression test, `@verifier` routes the exact spec to `@ui-and-tests`.
 2. **Board Hygiene**:
    - Reference earlier posts by sequence number (`#3`, `#12`) — **never** copy-paste long diffs, stack traces, or reports into board posts.
@@ -149,21 +200,22 @@ Swarm agents coordinate on the shared message board with minimal token overhead:
 
 ---
 
-## 4. Hard Project Invariants
+## 6. Hard Project Invariants
 
 Every commit merged into `main` must preserve **all** of the following invariants without exception:
 
-### Architecture & Safety Invariants
+### Architecture, SRP & Safety Invariants
 
-- **Exact 40 MCP Tools**: `server.py` exposes exactly **40** tools, **10** resources, and **6** prompts (`tests/test_bridge.py`, `tests/test_invariant_matrix.py`).
-- **Zero-Write Cockpit UI**: No mutating vehicle endpoints or jobs in `ui_server.py` or `ui_static/**`.
-- **UI Live Sample Timeout**: Preserve `"timeout_ms": 3000` in `src/bmw_ai_bridge/ui_server.py` live sample calls (Wave 28 invariant).
-- **Bilingual PL/EN UI Parity**: `tests/test_i18n.py` must pass — zero untagged Polish literals outside `L(...)` / `UI_I18N` in `app.js`, preserve `'pickNarration(data.error, data.error_en)'` literal, identical PL/EN dictionary keys.
+- **Exact 40 MCP Tools**: `server.py` + `tools/*_tools.py` expose exactly **40** tools, **10** resources, and **6** prompts (`tests/test_invariants_contracts.py`, `tests/test_mcp_and_core.py`).
+- **SRP Modularity**: No new or expanded production file > 1,800 lines; flat 1–2 level nesting; acyclic dependency layers; monkeypatch-safe package/facade re-exports (`.agents/rules/srp-architecture.md`).
+- **Zero-Write Cockpit UI**: No mutating vehicle endpoints, jobs, or mutating backend imports in `ui/**`, `ui_server.py`, or `ui_static/**`.
+- **UI Live Sample Timeout**: Preserve `"timeout_ms": 3000` in `src/bmw_ai_bridge/ui/routes_live.py` live sample calls (Wave 28 invariant).
+- **Bilingual PL/EN UI Parity & CSP**: `tests/test_i18n.py` must pass — zero untagged Polish literals outside `L(...)` / `UI_I18N` across `ui_static/js/*.js`, preserve `'pickNarration(data.error, data.error_en)'` literal, identical PL/EN dictionary keys, CSP `default-src 'self'` (zero inline `<script>`).
 - **Fail-Closed Safety Stack Never Weakened**:
-  - `SafetyGate`: live battery voltage (`>= 12.2 V` coding/service, `>= 13.2 V` flash), `RPM == 0`, stationary `0 km/h`, fresh measured telemetry, SHA-256 Golden Backup matching 17-char VIN, `dry_run=True` default, single-use `confirm_plan_hash`.
+  - `safety/`: live battery voltage (`>= 12.2 V` coding/service, `>= 13.2 V` flash), `RPM == 0`, stationary `0 km/h`, fresh measured telemetry, SHA-256 Golden Backup matching 17-char VIN, `dry_run=True` default, single-use `confirm_plan_hash`.
   - **DME / DDE `0x12` & `0x13` Protection**: Locked by default across coding, flashing, FSC, EDIABAS, and ABL.
-  - **`VehicleBusArbiter`**: Cross-process OS mutex, external BMW app detection, **never `taskkill` a live ECU write**, unresolved-bus `UNKNOWN` latching intact.
-  - **Native Worker Guards**: C# `WorkerSafetyGuard` HMAC-SHA256 tokens and read-only allowlists intact; Java 11 symmetric 17-char live VIN verification, XXE-safe XML, atomic writes, and RT-3 fail-closed BTLD signing intact.
+  - **`arbiter/` (`VehicleBusArbiter`)**: Cross-process OS mutex, external BMW app detection, **never `taskkill` a live ECU write**, unresolved-bus `UNKNOWN` latching intact.
+  - **Native Worker Guards**: C# `Safety/WorkerSafetyGuard.cs`, `Safety/WorkerAuthHmac.cs`, and `Safety/TestAutomationClassifier.cs` HMAC-SHA256 tokens and read-only allowlists intact; Java 11 `PsdzSecurityService` / `PsdzLiveVehicleService` symmetric 17-char live VIN verification, `PsdzPathXmlUtils` XXE-safe XML, atomic writes, and RT-3 fail-closed BTLD signing intact.
 - **Python 3.11 & Platform Portability**: No Python 3.12+ f-string backslashes; no module-scope `import winreg` in `doctor.py` (`tests/test_platform_portability.py`).
 
 ### Mandatory Verification Commands (PowerShell 5.1 — All Must Exit 0)
@@ -180,27 +232,35 @@ python -m pytest -q
 # Fast cross-platform subset:
 python -m pytest -q tests/test_i18n.py tests/test_config_validation.py tests/test_platform_portability.py
 
-# 3. Cockpit UI JavaScript syntax check
-node --check src/bmw_ai_bridge/ui_static/app.js
-node --check src/bmw_ai_bridge/ui_static/boot-lang.js
+# 3. SRP production file size hard-cap check (<= 1,800 lines)
+$over = Get-ChildItem src, workers -Recurse -File |
+    Where-Object { $_.FullName -notmatch '\\(__pycache__|bin|obj|build)\\' -and $_.Extension -in @('.py','.cs','.java','.js','.css') } |
+    ForEach-Object { $n = (Get-Content $_.FullName | Measure-Object -Line).Lines; if ($n -gt 1800) { "$n $($_.FullName)" } }
+if ($over) { $over | ForEach-Object { Write-Error "SRP hard cap (>1800 lines): $_" }; exit 1 }
 
-# 4. PowerShell 5.1 AST syntax validation (0 parse errors on every .ps1 file)
+# 4. Cockpit UI JavaScript syntax check (all modular JS files + manifest/boot shims)
+$jsFiles = @("src\bmw_ai_bridge\ui_static\app.js", "src\bmw_ai_bridge\ui_static\boot-lang.js") +
+    @(Get-ChildItem "src\bmw_ai_bridge\ui_static\js" -File -Filter "*.js" | Sort-Object Name | ForEach-Object { $_.FullName })
+foreach ($jf in $jsFiles) { node --check $jf; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+
+# 5. PowerShell 5.1 AST syntax validation (0 parse errors on every .ps1 file)
 foreach ($psFile in @(".\setup.ps1", ".\scripts\setup-worktrees.ps1")) {
     $tokens = $null; $errors = $null
     [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psFile).Path, [ref]$tokens, [ref]$errors) | Out-Null
     if ($errors.Count -ne 0) { $errors | ForEach-Object { Write-Error "$psFile`: $_" }; exit 1 }
 }
 
-# 5. C# .NET Framework 4.8 x64 worker (0 warnings, 0 errors; adjust IstaBinDir to your local ISTA+ path)
+# 6. C# .NET Framework 4.8 x64 worker (0 warnings, 0 errors; adjust IstaBinDir to your local ISTA+ path)
 dotnet build workers\ista-dotnet\BmwIstaBridge.csproj -c Release -p:Platform=x64 -p:IstaBinDir="<ISTA_HOME>\TesterGUI\bin\Release"
 
-# 6. Java 11 PSdZ worker (--release 11 -proc:none, verify classfile major version <= 55)
+# 7. Java 11 PSdZ worker (all *.java classes, --release 11 -proc:none, verify classfile major version <= 55)
 $jars = (Get-ChildItem "<ESYS_HOME>\lib" -Recurse -File -Filter "*.jar" | ForEach-Object { $_.FullName }) -join ";"
+$javaFiles = @(Get-ChildItem workers\esys-java -File -Filter "*.java" | Sort-Object Name | ForEach-Object { $_.FullName })
 New-Item -ItemType Directory -Force -Path workers\esys-java\build | Out-Null
-javac --release 11 -proc:none -encoding UTF-8 -cp $jars -d workers\esys-java\build workers\esys-java\EsysPsdzWorker.java
-python -c "import pathlib, struct; majors = {p.name: struct.unpack('>H', p.read_bytes()[6:8])[0] for p in pathlib.Path('workers/esys-java/build').glob('*.class')}; assert majors and all(v <= 55 for v in majors.values()), majors; print('Java classfile majors OK:', majors)"
+javac --release 11 -proc:none -encoding UTF-8 -cp $jars -d workers\esys-java\build @javaFiles
+python -c "import pathlib, struct; majors = {p.name: struct.unpack('>H', p.read_bytes()[6:8])[0] for p in pathlib.Path('workers/esys-java/build').glob('*.class')}; assert majors and all(v <= 55 for v in majors.values()), majors; print('Java classfile majors OK:', len(majors))"
 
-# 7. Go E2E static vet on BOTH Windows and Linux targets
+# 8. Go E2E static vet on BOTH Windows and Linux targets
 Push-Location tests\e2e
 go vet ./...; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 $env:GOOS = "linux"; $env:GOARCH = "amd64"
@@ -210,11 +270,11 @@ Pop-Location
 if ($rc -ne 0) { exit $rc }
 ```
 
-*(For very long E-Sys classpaths exceeding Windows' 32 KB command-line limit, write `javac` flags to a temporary `@argfile` as in `setup.ps1` and delete the argfile afterward.)*
+*(For very long E-Sys classpaths exceeding Windows' 32 KB command-line limit, write `javac` flags and `*.java` paths to a temporary `@argfile` as in `setup.ps1` and delete the argfile afterward.)*
 
 ---
 
-## 5. Forbidden Commits
+## 7. Forbidden Commits
 
 **Never** stage or commit any of the following — `@verifier` must reject any branch containing them:
 

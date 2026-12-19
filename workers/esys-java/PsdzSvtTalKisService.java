@@ -1706,7 +1706,7 @@ final class PsdzSvtTalKisService {
                     }
                 }
                 out.put("high_voltage_support_ecus", hvHex);
-                anyData = true;
+                if (hvAddrs != null) anyData = true;
             } catch (Throwable t) {
                 out.put("high_voltage_support_ecus_error", PsdzPathXmlUtils.compactErrorMessage(t));
             }
@@ -1722,7 +1722,7 @@ final class PsdzSvtTalKisService {
                         }
                     }
                     protoMap.put(proto.name(), hx);
-                    anyData = true;
+                    if (addrs != null) anyData = true;
                 } catch (Throwable t) {
                     protoMap.put(proto.name() + "_error", PsdzPathXmlUtils.compactErrorMessage(t));
                 }

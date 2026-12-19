@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import _sample_f48_fa_xml
+from tests._helpers import _sample_f48_fa_xml
 
 from bmw_ai_bridge.clients.esys_java_client import EsysJavaWorkerClient
 from bmw_ai_bridge.config import load_config

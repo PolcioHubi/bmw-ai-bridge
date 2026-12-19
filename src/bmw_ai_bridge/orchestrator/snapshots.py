@@ -56,8 +56,12 @@ def _assert_no_symlink_or_junction(p: Path, label: str = "artifact path") -> Non
     norm_raw = raw.replace("/", "\\")
     if norm_raw.startswith("\\\\"):
         raise OSError(f"Refusing UNC/Windows device/extended path {label}: {p}")
-    # Reject NTFS Alternate Data Streams (colons anywhere outside a valid leading drive prefix 'X:\\')
-    colon_check = norm_raw[2:] if (len(norm_raw) >= 2 and norm_raw[0].isalpha() and norm_raw[1] == ":") else norm_raw
+    # Reject NTFS Alternate Data Streams and drive-relative paths (`C:foo.xml`)
+    colon_check = (
+        norm_raw[2:]
+        if (len(norm_raw) >= 3 and norm_raw[0].isalpha() and norm_raw[1] == ":" and norm_raw[2] == "\\")
+        else norm_raw
+    )
     if ":" in colon_check:
         raise OSError(f"Refusing NTFS ADS/colon path {label}: {p}")
     for part in norm_raw.split("\\"):

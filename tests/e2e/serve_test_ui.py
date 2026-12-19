@@ -4,7 +4,7 @@
 Used by the playwright-go localization suite (tests/e2e/localization_test.go). This deliberately
 starts the *production* `create_ui_app` / `run_ui_server` code path rather than a stub, so the
 assertions in the Go suite cover the shipped `/api/state`, `/api/telemetry/presets` and static-asset
-handlers and the shipped `index.html` / `app.js`.
+handlers and the shipped `index.html` / `ui_static/js/*.js`.
 
 Usage:
     python3 serve_test_ui.py --port 8799 [--data-dir DIR] [--ui-language pl|en] [--seed-events]

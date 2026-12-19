@@ -25,11 +25,15 @@ def enrich_caf_payload(store: OpenCafdMapStore, caf_id: str, res: dict[str, Any]
     """Enriches `inspect_caf` (`datagroups`) or `decode_blocks` (`decoded_groups`) in-place before filtering."""
     if not isinstance(res, dict) or not res.get("ok"):
         return res
-    eff_caf = caf_id or str(res.get("caf_id") or "")
+    eff_caf = caf_id or str(res.get("caf_id") or res.get("caf") or "")
     cid = extract_cafd_id(eff_caf)
     if not cid or not store.available:
         return res
-    caf_ver = extract_cafd_version(eff_caf)
+    caf_ver = (
+        extract_cafd_version(eff_caf)
+        or extract_cafd_version(str(res.get("caf_id") or ""))
+        or extract_cafd_version(str(res.get("caf") or ""))
+    )
 
     tbl = store.get_table(cid)
     ecu_names = store.lookup_ecu_for_cafd(cid)
@@ -137,11 +141,20 @@ def enrich_diff_result(
     """Enriches `diff_ncd` (`diffs[]`) and `diff_fa_coding` (`diff_groups[]` / `diffs[]`) with OpenCAFDMap names."""
     if not isinstance(res, dict) or not res.get("ok"):
         return res
-    eff_caf = caf_id or str(res.get("caf") or "")
+    eff_caf = caf_id or str(res.get("caf") or res.get("caf_id") or "")
     cid = extract_cafd_id(eff_caf)
     if not cid or not store.available:
         return res
-    caf_ver = extract_cafd_version(eff_caf)
+    caf_ver = (
+        extract_cafd_version(eff_caf)
+        or extract_cafd_version(str(res.get("caf_id") or ""))
+        or extract_cafd_version(str(res.get("caf") or ""))
+        or (
+            extract_cafd_version(str(caf_structure.get("caf_id") or ""))
+            if isinstance(caf_structure, dict)
+            else None
+        )
+    )
     tbl = store.get_table(cid)
     if tbl is None:
         return res
@@ -246,7 +259,11 @@ def resolve_symbolic_patches(
         return list(patches), [], []
     eff_caf = caf_id or str(caf_structure.get("caf_id") or "")
     cid = extract_cafd_id(eff_caf)
-    caf_ver = extract_cafd_version(eff_caf)
+    caf_ver = (
+        extract_cafd_version(eff_caf)
+        or extract_cafd_version(str(caf_structure.get("caf_id") or ""))
+        or extract_cafd_version(str(caf_structure.get("caf") or ""))
+    )
     tbl = store.get_table(cid) if cid and store.available else None
     if tbl is None:
         return list(patches), [], []

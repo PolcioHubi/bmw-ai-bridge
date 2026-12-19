@@ -231,7 +231,7 @@ def validate_and_enrich_patches_with_caf(
         matches: list[dict[str, Any]] = []
         for fn in fns:
             f_name = str(fn.get("name") or "").strip()
-            f_trimmed = (not f_name) or (f_name == ".")
+            f_trimmed = (not f_name) or (f_name == ".") or (fn.get("name_verified") is False)
             raw_f_st = fn.get("start")
             raw_f_en = fn.get("end")
             f_start: int | None = None
@@ -311,6 +311,8 @@ def validate_and_enrich_patches_with_caf(
                 known_opt_names: set[str] = set()
                 for opt_item in raw_opts:
                     if isinstance(opt_item, dict):
+                        if opt_item.get("name_verified") is False:
+                            continue
                         on = str(opt_item.get("name") or opt_item.get("option_name") or "").strip().lower()
                         if on and on != ".":
                             known_opt_names.add(on)
@@ -421,7 +423,7 @@ def validate_and_enrich_patches_with_caf(
         if ncd_data_type_fn:
             p["ncd_data_type"] = ncd_data_type_fn
         m_name = str(mfn.get("name") or "").strip()
-        if m_name and m_name != "." and not req_fn:
+        if m_name and m_name != "." and mfn.get("name_verified") is not False and not req_fn:
             p["function_name"] = m_name
         enriched.append(p)
 

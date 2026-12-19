@@ -4,12 +4,14 @@ Localization regression suite for the Zero-Write Cockpit UI, covering issues #3�
 
 ## Why this exists separately from `tests/`
 
-`tests/test_bridge.py` and `tests/test_invariant_matrix.py` import `bmw_ai_bridge.server`, which
-imports `doctor.py`, which does `import winreg` at module scope — so the Python suite only runs on
-Windows. The localization defects, however, live in `index.html`, `app.js` and in how those consume
-the server's narration payload, none of which the Python suite touches at all.
+The core Windows Python suites (`tests/test_mcp_and_core.py`, `tests/test_invariants_contracts.py`,
+`tests/test_invariants_waves.py`, etc.) import `bmw_ai_bridge.server`, which imports `doctor.py`,
+which does `import winreg` at module scope — so those Python suites only run on Windows. The
+localization defects, however, live in `index.html`, `ui_static/js/*.js` and in how those consume
+the server's narration payload, none of which the browser-less Python tests execute in a real DOM.
 
-This suite only needs `ui_server.py` (platform-neutral), so it runs on Linux and macOS.
+This suite only needs the platform-neutral `bmw_ai_bridge.ui` package (`ui/server.py`,
+`ui/routes_live.py`, `ui/events.py`, re-exported by `ui_server.py`), so it runs on Linux and macOS.
 
 ## Running
 
@@ -46,7 +48,7 @@ Environment:
 | `TestConfigUiLanguageDefault` | #7 | Install-wide `[ui] language` in `bridge.toml` |
 | `TestTimestampLocaleFollowsSelection` | #7 | `fmtTime()` hardcoded `pl-PL` for all users |
 | `TestI18nDictionaryIntegrity` | #7 | `UI_I18N.pl`/`.en` key parity and that every `data-i18n*` node is actually reached (`applyUiLang` silently skips unknown keys) |
-| `TestYieldBannerRendersEnglishOnServerYield` | #9 | `ui_server.py` sent `error` (Polish) with no `error_en` on 3 of 4 yield paths, so the client's `|| data.error` fallback rendered Polish |
+| `TestYieldBannerRendersEnglishOnServerYield` | #9 | `ui/routes_live.py` sent `error` (Polish) with no `error_en` on 3 of 4 yield paths, so the client's `|| data.error` fallback rendered Polish |
 | `TestYieldBannerRendersEnglishOnPreflightShield` | #9 | The pre-flight short-circuit in `pollLiveSample()` assigned `shield.reason_pl` with no language check at all |
 
 ## Note on the yield-banner tests

@@ -37,9 +37,12 @@ import com.bmw.psdz.api.data.to.ecu.ECUIdentifierCto;
 import com.bmw.psdz.api.data.versions.SVTVersion;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -470,8 +473,9 @@ final class PsdzLiveVehicleService {
                         vcmBackup.put("vin_failures", fails);
                         errors.put("vcm_backup_vin_failures", fails.size() + " ECU failure(s)");
                     }
-                    if (bVin.getResultObject().getResultObject() != null) {
-                        vcmBackup.put("vin", bVin.getResultObject().getResultObject());
+                    String rawBackupVin = bVin.getResultObject().getResultObject();
+                    if (PsdzSessionManager.isUsableRealVin(rawBackupVin)) {
+                        vcmBackup.put("vin", rawBackupVin.trim().toUpperCase(Locale.ROOT));
                     }
                 }
             } catch (Throwable t) {
@@ -661,10 +665,12 @@ final class PsdzLiveVehicleService {
             if (out.get("bat_haf_switch1") instanceof Map) {
                 hasBatHafData = ((Map<?, ?>) out.get("bat_haf_switch1")).get("status") != null;
             }
+            boolean hasBackupVin = vcmBackup.get("vin") instanceof String
+                && PsdzSessionManager.isUsableRealVin((String) vcmBackup.get("vin"));
             boolean anyData = hasEcuContext
                 || out.containsKey("odometer")
                 || out.containsKey("vcm_status")
-                || vcmBackup.containsKey("vin")
+                || hasBackupVin
                 || vcmBackup.containsKey("fa")
                 || vcmBackup.containsKey("istep_triple")
                 || out.containsKey("msm_status")
@@ -742,21 +748,38 @@ final class PsdzLiveVehicleService {
                 String boundDirVin = null;
                 java.nio.file.Path backupDirReal = backupDir.toPath().toRealPath();
                 for (File mf : new File[] { idrMan, gMan }) {
-                    if (mf != null && mf.exists()) {
-                        java.nio.file.attribute.BasicFileAttributes mattrs = java.nio.file.Files.readAttributes(
-                            mf.toPath(),
+                    if (mf != null && Files.exists(mf.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                        java.nio.file.Path mfPath = mf.toPath();
+                        java.nio.file.attribute.BasicFileAttributes mattrs = Files.readAttributes(
+                            mfPath,
                             java.nio.file.attribute.BasicFileAttributes.class,
-                            java.nio.file.LinkOption.NOFOLLOW_LINKS
+                            LinkOption.NOFOLLOW_LINKS
                         );
                         java.nio.file.Path expectedMfReal = backupDirReal.resolve(mf.getName()).normalize();
                         if (mattrs.isSymbolicLink() || mattrs.isDirectory()
-                            || (mattrs.isOther() && PsdzPathXmlUtils.isRedirectingReparsePoint(mf.toPath(), expectedMfReal, mattrs))) {
+                            || (mattrs.isOther() && PsdzPathXmlUtils.isRedirectingReparsePoint(mfPath, expectedMfReal, mattrs))) {
                             throw new SecurityException("Refusing symlink/non-regular IDR manifest file: " + mf.getName());
                         }
                         if (mattrs.size() > 1024L * 1024L) {
                             throw new SecurityException("IDR manifest file exceeds 1 MiB safety limit: " + mf.getName());
                         }
-                        String txt = Files.readString(mf.toPath(), StandardCharsets.UTF_8);
+                        byte[] rawBytes;
+                        try (InputStream in = Files.newInputStream(mfPath, LinkOption.NOFOLLOW_LINKS)) {
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                            byte[] buf = new byte[8192];
+                            int total = 0;
+                            int maxBytes = 1024 * 1024;
+                            int n;
+                            while ((n = in.read(buf, 0, Math.min(buf.length, (maxBytes + 1) - total))) != -1) {
+                                total += n;
+                                if (total > maxBytes) {
+                                    throw new SecurityException("IDR manifest file exceeds 1 MiB safety limit: " + mf.getName());
+                                }
+                                baos.write(buf, 0, n);
+                            }
+                            rawBytes = baos.toByteArray();
+                        }
+                        String txt = new String(rawBytes, StandardCharsets.UTF_8);
                         JsonElement mel = PsdzPathXmlUtils.parseJsonCompat(txt);
                         if (mel == null || !mel.isJsonObject()) {
                             throw new SecurityException("IDR manifest '" + mf.getName() + "' must be a JSON object.");

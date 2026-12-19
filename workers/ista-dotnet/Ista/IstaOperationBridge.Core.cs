@@ -181,7 +181,7 @@ namespace BmwIstaBridge
 
         internal static bool HasReparsePointOnPath(string rawPath)
         {
-            if (string.IsNullOrWhiteSpace(rawPath)) return false;
+            if (HasUnsafePathSyntax(rawPath)) return true;
             try
             {
                 string cur = Path.GetFullPath(rawPath.Trim());
@@ -285,7 +285,7 @@ namespace BmwIstaBridge
 
         internal bool HasUnsafeConfigReparsePoint(string rawPath)
         {
-            if (string.IsNullOrWhiteSpace(rawPath)) return false;
+            if (HasUnsafePathSyntax(rawPath)) return true;
             try
             {
                 string full = ExpandLongPathPreserveReparse(rawPath);

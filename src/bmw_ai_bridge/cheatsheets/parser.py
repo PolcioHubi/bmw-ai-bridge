@@ -91,9 +91,10 @@ def _iter_cheatsheet_code_nodes(
                     g_attrs = {k.lower(): v for k, v in child.attrib.items()}
                     raw_gid = (g_attrs.get("id", "") or g_attrs.get("did", "")).strip()
                     g_kind = (g_attrs.get("kind", "") or "").strip().lower()
-                    did_hex = normalize_did_hex(raw_gid)
-                    if not did_hex and g_kind == "coding23" and _is_coding23_group_id(raw_gid):
+                    if g_kind == "coding23" and _is_coding23_group_id(raw_gid):
                         did_hex = raw_gid
+                    else:
+                        did_hex = normalize_did_hex(raw_gid)
                     group_did_invalid = bool(raw_gid) and not did_hex
                     for fn_el in child.iter():
                         if _local_tag(fn_el.tag) != "function":
@@ -252,7 +253,7 @@ def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str, reject_missin
     mem_layout_attr = (f_attrs.get("memory_layout") or f_attrs.get("memorylayout") or "").strip().upper()
     # Support ML_WORD / WORDLSB / WORDMSB (16-bit word-addressed) CAFDs where each unit is 2 bytes
     is_word_fn = _is_word_memory_layout(mem_layout_attr) or (
-        unit_span is not None and mask_bin and len(mask_bin) == 16 and unit_span == 1
+        not mem_layout_attr and unit_span is not None and bool(mask_bin) and len(mask_bin) == 16 and unit_span == 1
     )
     byte_len = (unit_span * 2) if (unit_span is not None and is_word_fn) else unit_span
     # Reject bitmasks wider than the declared byte/word span (#632)
@@ -296,9 +297,21 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
         if not isinstance(raw_p, dict):
             raise ValueError(f"Patch #{idx} must be a JSON object.")
         did_raw = str(raw_p.get("did_hex") or raw_p.get("group") or raw_p.get("did") or "").strip()
+        start_val = raw_p.get("start")
+        end_val = raw_p.get("end")
+        has_start = start_val is not None and str(start_val).strip() != ""
+        is_c23_patch = str(raw_p.get("coding_schema") or "").strip().lower() == "coding23"
         did_norm = normalize_did_hex(did_raw)
         is_c23_non_hex = False
-        if did_norm:
+        if (
+            is_c23_patch
+            and not has_start
+            and _is_coding23_group_id(did_raw)
+            and not did_raw.lower().startswith("0x")
+        ):
+            group_id = did_raw
+            is_c23_non_hex = True
+        elif did_norm:
             group_id = did_norm.removeprefix("0x").upper()
         elif _is_coding23_group_id(did_raw):
             group_id = did_raw
@@ -306,11 +319,9 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
         else:
             raise ValueError(f"Patch #{idx} requires a valid hex did_hex/group (e.g. '3020' or '0x3020').")
 
-        start_val = raw_p.get("start")
-        end_val = raw_p.get("end")
         start_int: int | None = None
         end_int: int | None = None
-        if start_val is not None and str(start_val).strip() != "":
+        if has_start:
             if is_c23_non_hex:
                 raise ValueError(
                     f"Patch #{idx}: non-hex group id '{did_raw}' is only valid for Coding 2/3 symbolic patches (without byte start/end offsets)."
@@ -343,7 +354,8 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
             mask_raw = f"0x{mask_raw}"
         mask_bin = ""
         mask_int: int | None = None
-        is_word_patch = _is_word_memory_layout(raw_p.get("memory_layout"))
+        raw_ml_str = str(raw_p.get("memory_layout") or "").strip()
+        is_word_patch = _is_word_memory_layout(raw_ml_str)
         if mask_val_obj is not None:
             if isinstance(mask_val_obj, bool):
                 raise ValueError(f"Patch #{idx}: mask cannot be a bool.")
@@ -352,7 +364,14 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
                 raise ValueError(
                     f"Patch #{idx}: invalid or zero bitmask '{mask_raw}' (expected non-zero mask e.g. '00000001b', '11111111b', or '0x01')."
                 )
-            if not is_word_patch and start_int is not None and end_int is not None and end_int == start_int and len(mask_bin) == 16:
+            if (
+                not is_word_patch
+                and not raw_ml_str
+                and start_int is not None
+                and end_int is not None
+                and end_int == start_int
+                and len(mask_bin) == 16
+            ):
                 is_word_patch = True
             unit_bytes_s = 2 if is_word_patch else 1
             if start_int is not None and end_int is not None and mask_int >= (1 << ((end_int - start_int + 1) * unit_bytes_s * 8)):
@@ -364,7 +383,6 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
         opt_name_raw = str(raw_p.get("option_name") or "").strip()
         raw_val_fallback = str(raw_p.get("value") or "").strip()
         unit_bytes_s = 2 if is_word_patch else 1
-        is_c23_patch = str(raw_p.get("coding_schema") or "").strip().lower() == "coding23"
         c23_data_type = str(raw_p.get("ncd_data_type") or "").strip().lower()
         if not val_hex_raw and not opt_name_raw and raw_val_fallback:
             span_b = ((end_int - start_int + 1) * unit_bytes_s) if (start_int is not None and end_int is not None) else None
@@ -483,24 +501,25 @@ def build_code_xml_element(
     if series_list:
         code_attrs["series"] = ",".join(series_list)
     code_el = ET.SubElement(cafd_el, "code", code_attrs)
-    groups_by_id: dict[str, ET.Element] = {}
-    grouped_patches_by_id: dict[str, list[tuple[str, bool, dict[str, str], str]]] = {}
+    groups_by_key: dict[tuple[str, bool], ET.Element] = {}
+    grouped_patches_by_key: dict[tuple[str, bool], list[tuple[str, bool, dict[str, str], str]]] = {}
     for group_id, is_c23_non_hex, fn_attrs, text_val in norm_patches:
-        grp_el = groups_by_id.get(group_id)
+        gkey = (group_id, is_c23_non_hex)
+        grp_el = groups_by_key.get(gkey)
         if grp_el is None:
             grp_attrs = {"id": group_id}
             if is_c23_non_hex:
                 grp_attrs["kind"] = "coding23"
             grp_el = ET.SubElement(code_el, "group", grp_attrs)
-            groups_by_id[group_id] = grp_el
-            grouped_patches_by_id[group_id] = []
+            groups_by_key[gkey] = grp_el
+            grouped_patches_by_key[gkey] = []
         fn_el = ET.SubElement(grp_el, "function", fn_attrs)
         fn_el.text = text_val
-        grouped_patches_by_id[group_id].append((group_id, is_c23_non_hex, fn_attrs, text_val))
+        grouped_patches_by_key[gkey].append((group_id, is_c23_non_hex, fn_attrs, text_val))
 
     # Build exact expected patch signature in the grouped DID XML write order (#151)
     expected_sig_parts: list[str] = []
-    for grp_patches in grouped_patches_by_id.values():
+    for grp_patches in grouped_patches_by_key.values():
         for grp_id_s, is_c23_s, f_attrs_s, txt_v_s in grp_patches:
             d_h = grp_id_s if is_c23_s else normalize_did_hex(grp_id_s)
             st_s = f_attrs_s.get("start")

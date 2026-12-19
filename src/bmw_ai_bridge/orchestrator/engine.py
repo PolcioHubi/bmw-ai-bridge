@@ -164,9 +164,25 @@ class ExecutionOrchestrator:
             return None
         existing = self.arbiter.get_unresolved_operation()
         if existing and existing.get("active"):
-            res.setdefault("bus_latched_unresolved", True)
-            res.setdefault("unresolved_operation", existing)
-            return existing
+            if stage_dir_path:
+                self.arbiter.attach_unresolved_stage_dir(stage_dir_path)
+                refreshed = self.arbiter.get_unresolved_operation()
+                if refreshed and refreshed.get("active"):
+                    existing = refreshed
+            existing_out = dict(existing)
+            prev_unres = res.get("unresolved_operation")
+            if isinstance(prev_unres, dict) and isinstance(prev_unres.get("persisted"), bool):
+                persisted_ok = prev_unres["persisted"]
+                if not persisted_ok and prev_unres.get("persist_error") and "persist_error" not in existing_out:
+                    existing_out["persist_error"] = prev_unres["persist_error"]
+            elif isinstance(existing_out.get("persisted"), bool):
+                persisted_ok = existing_out["persisted"]
+            else:
+                persisted_ok = not bool(getattr(self.arbiter, "_persist_failure_error", ""))
+            existing_out["persisted"] = persisted_ok
+            res.setdefault("bus_latched_unresolved", bool(existing_out["persisted"]))
+            res["unresolved_operation"] = existing_out
+            return existing_out
         pid_i = _valid_pid(hit.get("pid"), res.get("pid"))
         proc_name = str(hit.get("process_name") or res.get("process_name") or default_proc)
         reason = str(hit.get("error") or hit.get("error_text") or res.get("error") or "Live call returned UNKNOWN/timeout")

@@ -87,7 +87,15 @@ def test_wave14_zero_write_ui_cockpit_and_ai_shield(cfg, tmp_path, monkeypatch):
         assert r_idx.headers.get("x-frame-options") == "DENY"
         assert client.get("/static/styles.css").status_code == 200
         assert client.get("/static/app.js").status_code == 200
+        assert client.get("/boot-lang.js").status_code == 200
+        assert client.get("/js/boot.js").status_code == 200
+        assert client.get("/css/tokens.css").status_code == 200
         assert client.get("/static/../../pyproject.toml").status_code == 404
+        assert client.get("/js/../../pyproject.toml").status_code == 404
+        assert client.get("/css/../../pyproject.toml").status_code == 404
+        r_sse_head = client.head("/api/events/stream")
+        assert r_sse_head.status_code == 200
+        assert "text/event-stream" in (r_sse_head.headers.get("content-type") or "")
 
         # 4. State, ISTA VIN, E-Sys overview, Telemetry presets
         r_st = client.get("/api/state")
