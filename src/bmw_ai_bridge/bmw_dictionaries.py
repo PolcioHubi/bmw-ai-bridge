@@ -446,17 +446,18 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
     for child in ecu_el.iter():
         tag = child.tag.split("}")[-1].lower()
         if tag == "diagnosticaddress":
-            for attr_hx in ("physicalOffsetAsHex", "offsetAsHex"):
-                hx = (child.get(attr_hx) or "").strip()
-                if hx:
-                    n = normalize_ecu_hex(hx)
+            for attr_k, attr_v in child.attrib.items():
+                ak_l = attr_k.split("}")[-1].lower()
+                raw_v = (attr_v or "").strip()
+                if not raw_v:
+                    continue
+                if ak_l in ("physicaloffsetashex", "offsetashex"):
+                    n = normalize_ecu_hex(raw_v)
                     if not n:
                         return ""
                     candidates.add(n)
-            for attr_dec in ("physicalOffset", "offset"):
-                raw_dec = (child.get(attr_dec) or "").strip()
-                if raw_dec:
-                    dec_cand = _parse_ascii_dec_byte(raw_dec)
+                elif ak_l in ("physicaloffset", "offset"):
+                    dec_cand = _parse_ascii_dec_byte(raw_v)
                     if not dec_cand:
                         return ""
                     candidates.add(dec_cand)
@@ -491,9 +492,9 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
 
 
 def _extract_ecu_basevariant(ecu_el: ET.Element) -> str:
-    bv_attr = (ecu_el.attrib.get("baseVariant") or ecu_el.attrib.get("basevariant") or "").strip()
-    if bv_attr:
-        return bv_attr
+    for ak, av in ecu_el.attrib.items():
+        if ak.split("}")[-1].lower() == "basevariant" and (av or "").strip():
+            return av.strip()
     for child in ecu_el.iter():
         tag = child.tag.split("}")[-1].lower()
         if tag == "basevariant" and (child.text or "").strip():
@@ -646,25 +647,35 @@ def edit_svt_xml(
             f"Refusing to overwrite input SVT XML in-place ({src}); specify a distinct out_svt_path."
         )
 
-    rem_set: set[str] = set()
-    for a in (remove_ecus_hex or []):
-        s_a = str(a or "").strip()
+    def _parse_ecu_addr_item(raw_a: Any, list_name: str) -> str | None:
+        if raw_a is None:
+            return None
+        if isinstance(raw_a, bool):
+            raise ValueError(f"Invalid boolean ECU address in {list_name}: {raw_a!r} (expected hex string 0x00..0xFF).")
+        if isinstance(raw_a, int):
+            norm_a = normalize_ecu_hex(raw_a)
+            if not norm_a:
+                raise ValueError(f"Invalid integer ECU address in {list_name}: {raw_a!r} (expected 0x00..0xFF).")
+            return norm_a
+        s_a = str(raw_a).strip()
         if not s_a:
-            continue
+            return None
         norm_a = normalize_ecu_hex(s_a)
         if not norm_a:
-            raise ValueError(f"Invalid ECU hex address in remove_ecus_hex: {a!r} (expected 0x00..0xFF).")
-        rem_set.add(norm_a)
+            raise ValueError(f"Invalid ECU hex address in {list_name}: {raw_a!r} (expected 0x00..0xFF).")
+        return norm_a
+
+    rem_set: set[str] = set()
+    for a in (remove_ecus_hex or []):
+        parsed_a = _parse_ecu_addr_item(a, "remove_ecus_hex")
+        if parsed_a is not None:
+            rem_set.add(parsed_a)
     keep_set: set[str] = set()
     if keep_ecus_hex is not None:
         for a in keep_ecus_hex:
-            s_a = str(a or "").strip()
-            if not s_a:
-                continue
-            norm_a = normalize_ecu_hex(s_a)
-            if not norm_a:
-                raise ValueError(f"Invalid ECU hex address in keep_ecus_hex: {a!r} (expected 0x00..0xFF).")
-            keep_set.add(norm_a)
+            parsed_a = _parse_ecu_addr_item(a, "keep_ecus_hex")
+            if parsed_a is not None:
+                keep_set.add(parsed_a)
         if not keep_set:
             raise ValueError("keep_ecus_hex contained no valid ECU addresses (refusing to disable filter silently).")
     rem_pclasses = {str(pc).strip().upper() for pc in (remove_process_classes or []) if str(pc).strip()}

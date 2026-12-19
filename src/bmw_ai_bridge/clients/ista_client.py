@@ -1118,6 +1118,13 @@ class IstaDotNetClient(BusGuardMixin):
         and exclusive COM ports are free before handing the bus over to E-Sys / PSdZ / TestAutomation. Keeps this client open
         so subsequent EDIABAS calls transparently spawn a fresh worker."""
         with self._lock:
+            if self._closed:
+                return False
+            if self._pre_live_guard is not None:
+                try:
+                    self._pre_live_guard("shutdown", {})
+                except Exception:
+                    return False
             released_any = False
             for is_dcan, proc in ((False, self._proc), (True, self._dcan_proc)):
                 if proc is None:
@@ -1133,6 +1140,19 @@ class IstaDotNetClient(BusGuardMixin):
                 except Exception:
                     pass
                 self._cleanup_handles(kill_if_alive=True, dcan=is_dcan)
+                if proc.poll() is None:
+                    if self._on_unresolved_hook is not None:
+                        self._on_unresolved_hook(
+                            "shutdown",
+                            {},
+                            make_unknown_state_result(
+                                f"BmwIstaBridge worker (pid={getattr(proc, 'pid', None)}) survived termination during release_enet_session; bus latched UNKNOWN.",
+                                process_name="BmwIstaBridge.exe",
+                                pid=getattr(proc, "pid", None),
+                                process_left_running=True,
+                            ),
+                        )
+                    continue
                 released_any = True
             return released_any
 

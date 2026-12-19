@@ -1360,6 +1360,7 @@ def _extract_torques_from_xml(
     ):
         tt_xml = m_tt.group(1)
         current_entry: dict[str, Any] | None = None
+        current_full_validity = ""
         for m_row in re.finditer(r"<ROW\b[^>]*>(.*?)</ROW>", tt_xml, re.IGNORECASE | re.DOTALL):
             row_xml = m_row.group(1)
             if "<TYPEHEADER" in row_xml.upper() or "<TORQUEHEADER" in row_xml.upper():
@@ -1389,9 +1390,10 @@ def _extract_torques_from_xml(
             # Merge multi-step continuation rows (empty RELATION & empty SCREW) into the previous torque entry
             # ONLY when the row does NOT introduce a different link_id/address or a new/conflicting validity (#88, #265)!
             same_addr = (not addr) or (not current_entry.get("link_id")) or (addr == current_entry.get("link_id")) if current_entry is not None else False
+            cur_full_val = current_full_validity.strip().lower() if current_entry is not None else ""
             same_val = (
                 (not validities)
-                or (bool(current_entry.get("validity")) and validities.strip().lower() == str(current_entry.get("validity") or "").strip().lower())
+                or (bool(cur_full_val) and validities.strip().lower() == cur_full_val)
             ) if current_entry is not None else False
             if not rel and not screw and current_entry is not None and same_addr and same_val:
                 for tv in t_vals:
@@ -1425,11 +1427,11 @@ def _extract_torques_from_xml(
                 "replace_bolt": replace_bolt,
                 "notes": op_step[:240],
                 "validity": validities[:200],
-                "_full_validity": validities,
                 "_score": score,
             }
             entries.append(entry)
             current_entry = entry
+            current_full_validity = validities
 
     return entries
 

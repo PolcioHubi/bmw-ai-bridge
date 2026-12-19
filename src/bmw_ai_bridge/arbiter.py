@@ -350,11 +350,11 @@ class _CrossProcessBusMutex:
         with self._ev_lock:
             if self._unresolved_ev_handle:
                 try:
-                    self._kernel32.ResetEvent(self._unresolved_ev_handle)
+                    ok_reset = bool(self._kernel32.ResetEvent(self._unresolved_ev_handle))
                 finally:
                     self._kernel32.CloseHandle(self._unresolved_ev_handle)
                     self._unresolved_ev_handle = None
-                return True
+                return ok_reset
         h = self._kernel32.OpenEventW(_WIN_EVENT_MODIFY_STATE | _WIN_SYNCHRONIZE_ONLY, False, self._unresolved_event_name)
         if not h:
             err = ctypes.get_last_error()
@@ -1654,6 +1654,19 @@ class VehicleBusArbiter:
                             "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
                             "error": "Another process abandoned the OS bus mutex while verifying previous latch; verify ECU state and retry.",
                             "unresolved_operation": dict(ab_rec),
+                        }
+                    # Guard against TOCTOU corruption/tampering arriving between Phase 1 checks and Phase 2 commit:
+                    # if state was NOT corrupt in Phase 1 (so orphaned-worker checks were not run) and is corrupt now,
+                    # refuse to silently wipe the newly corrupt state.
+                    new_corrupt_err = self._persist_failure_error or self._state_corrupt_error
+                    if new_corrupt_err and not corrupt_err:
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_BUS_STATE_CORRUPT",
+                            "error": (
+                                f"Shared bus state became corrupt or tampered while verifying previous latch ({new_corrupt_err}); "
+                                "verify all workers have exited and retry clear_unresolved_operation."
+                            ),
                         }
                     # Guard against TOCTOU race: if a newer active unresolved latch arrived while we ran slow process checks,
                     # refuse to wipe it without inspecting its live worker PID.

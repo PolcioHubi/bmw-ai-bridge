@@ -771,6 +771,8 @@ class CheatsheetCatalog:
             opt_name_raw = str(raw_p.get("option_name") or "").strip()
             raw_val_fallback = str(raw_p.get("value") or "").strip()
             unit_bytes_s = 2 if is_word_patch else 1
+            is_c23_patch = str(raw_p.get("coding_schema") or "").strip().lower() == "coding23"
+            c23_data_type = str(raw_p.get("ncd_data_type") or "").strip().lower()
             if not val_hex_raw and not opt_name_raw and raw_val_fallback:
                 span_b = ((end_int - start_int + 1) * unit_bytes_s) if (start_int is not None and end_int is not None) else None
                 pv_hex, pv_opt = parse_function_value(raw_val_fallback, byte_len=span_b)
@@ -805,8 +807,18 @@ class CheatsheetCatalog:
                             step_chars = unit_bytes_s * 2
                             for u_i in range(0, len(cleaned_hex), step_chars):
                                 uv = int(cleaned_hex[u_i : u_i + step_chars], 16)
-                                if ((uv << shift) & ~mask_int) != 0:
+                                if is_c23_patch:
+                                    if (uv & ~mask_int) != 0:
+                                        raise ValueError(f"Patch #{idx}: unit #{u_i // step_chars} (0x{uv:X}) in value_hex '{val_hex_raw}' sets bit(s) outside Coding 2/3 mask {mask_bin}b.")
+                                elif ((uv << shift) & ~mask_int) != 0:
                                     raise ValueError(f"Patch #{idx}: unit #{u_i // step_chars} (0x{uv:X}) in value_hex '{val_hex_raw}' sets bit(s) outside mask {mask_bin}b.")
+                        elif is_c23_patch:
+                            if act_bytes != exp_bytes:
+                                raise ValueError(f"Patch #{idx}: Coding 2/3 value_hex '{val_hex_raw}' ({act_bytes} byte(s)) requires exact {exp_bytes} byte(s) for span {start_int}..{end_int}.")
+                            iv = int(cleaned_hex, 16)
+                            is_c23_bool_one = exp_bytes == 1 and c23_data_type == "boolean" and iv in (0, 1)
+                            if not is_c23_bool_one and (iv & ~mask_int) != 0:
+                                raise ValueError(f"Patch #{idx}: value_hex 0x{cleaned_hex.upper()} sets bit(s) outside Coding 2/3 mask {mask_bin}b.")
                         else:
                             shift = (mask_int & -mask_int).bit_length() - 1
                             iv = int(cleaned_hex, 16)
@@ -1359,6 +1371,11 @@ def validate_and_enrich_patches_with_caf(
                         f"Patch #{idx}: option_name '{opt_name_raw}' is not present in CAFD options for {did_norm}@{loc_lbl} (available: {sorted(known_opt_names)[:10]})."
                     )
                     continue
+        is_coding23_fn = (
+            str(mfn.get("coding_schema") or "").strip().lower() == "coding23"
+            or str(dg.get("datagroup_class") or "").strip().upper() == "CODING23_GROUP"
+        )
+        ncd_data_type_fn = str(mfn.get("ncd_data_type") or "").strip().lower()
         if val_hex_raw:
             cleaned = _normalize_hex_bytes(val_hex_raw)
             if not cleaned:
@@ -1374,11 +1391,8 @@ def validate_and_enrich_patches_with_caf(
                     )
                     continue
                 mask_full = int(f_mask_bin, 2) if (f_mask_bin and re.fullmatch(r"[01]+", f_mask_bin)) else f_mask_int
-                is_coding23 = (
-                    str(mfn.get("coding_schema") or "").strip().lower() == "coding23"
-                    or str(dg.get("datagroup_class") or "").strip().upper() == "CODING23_GROUP"
-                )
-                ncd_data_type = str(mfn.get("ncd_data_type") or "").strip().lower()
+                is_coding23 = is_coding23_fn
+                ncd_data_type = ncd_data_type_fn
                 if mask_full > 0:
                     full_span_mask = (1 << (expected_bytes * 8)) - 1
                     unit_max_mask = (1 << (unit_bytes * 8)) - 1
@@ -1451,6 +1465,10 @@ def validate_and_enrich_patches_with_caf(
             p["memory_layout"] = orig_ml
         if f_mask_bin:
             p["mask"] = f"{f_mask_bin}b"
+        if is_coding23_fn:
+            p["coding_schema"] = "coding23"
+        if ncd_data_type_fn:
+            p["ncd_data_type"] = ncd_data_type_fn
         m_name = str(mfn.get("name") or "").strip()
         if m_name and m_name != "." and not req_fn:
             p["function_name"] = m_name

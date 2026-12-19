@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import re
 import threading
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -86,6 +87,19 @@ def validate_versions_spec(spec: str) -> str:
     return ",".join(tokens)
 
 
+def _is_ascii_digits(s: str) -> bool:
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _parse_int_pair(st: Any, en: Any) -> tuple[int, int] | None:
+    if st is None or en is None or isinstance(st, bool) or isinstance(en, bool):
+        return None
+    try:
+        return int(st), int(en)
+    except (TypeError, ValueError):
+        return None
+
+
 def version_matches_spec(caf_version: tuple[int, int, int] | None, spec: str) -> bool:
     """Checks whether `caf_version` matches an OpenCAFDMap 9th-column `versions` specification."""
     raw = (spec or "").strip()
@@ -97,26 +111,26 @@ def version_matches_spec(caf_version: tuple[int, int, int] | None, spec: str) ->
     for tok in (t.strip() for t in raw.split(",") if t.strip()):
         if "_" in tok:
             parts = tok.split("_")
-            if len(parts) == 3 and all(p.isdigit() for p in parts):
+            if len(parts) == 3 and all(_is_ascii_digits(p) for p in parts):
                 if caf_version == (int(parts[0]), int(parts[1]), int(parts[2])):
                     return True
-        elif tok.startswith("-") and tok[1:].isdigit():
+        elif tok.startswith("-") and _is_ascii_digits(tok[1:]):
             if main_v <= int(tok[1:]):
                 return True
-        elif tok.endswith("-") and tok[:-1].isdigit():
+        elif tok.endswith("-") and _is_ascii_digits(tok[:-1]):
             if main_v >= int(tok[:-1]):
                 return True
         elif "-" in tok:
             lo_s, hi_s = tok.split("-", 1)
-            if lo_s.isdigit() and hi_s.isdigit() and int(lo_s) <= main_v <= int(hi_s):
+            if _is_ascii_digits(lo_s) and _is_ascii_digits(hi_s) and int(lo_s) <= main_v <= int(hi_s):
                 return True
-        elif tok.isdigit():
+        elif _is_ascii_digits(tok):
             if main_v == int(tok):
                 return True
     return False
 
 
-_EXACT_TRIPLET_RE = re.compile(r"^(\d{1,3})_(\d{1,3})_(\d{1,3})$")
+_EXACT_TRIPLET_RE = re.compile(r"^([0-9]{1,3})_([0-9]{1,3})_([0-9]{1,3})$")
 
 
 def _parse_version_ranges(spec: str) -> list[tuple[int, int]]:
@@ -130,15 +144,15 @@ def _parse_version_ranges(spec: str) -> list[tuple[int, int]]:
         if m_tri:
             maj = int(m_tri.group(1))
             ranges.append((maj, maj))
-        elif tok.startswith("-") and tok[1:].isdigit():
+        elif tok.startswith("-") and _is_ascii_digits(tok[1:]):
             ranges.append((0, int(tok[1:])))
-        elif tok.endswith("-") and tok[:-1].isdigit():
+        elif tok.endswith("-") and _is_ascii_digits(tok[:-1]):
             ranges.append((int(tok[:-1]), 999999))
         elif "-" in tok:
             lo_s, hi_s = tok.split("-", 1)
-            if lo_s.isdigit() and hi_s.isdigit():
+            if _is_ascii_digits(lo_s) and _is_ascii_digits(hi_s):
                 ranges.append((int(lo_s), int(hi_s)))
-        elif tok.isdigit():
+        elif _is_ascii_digits(tok):
             v = int(tok)
             ranges.append((v, v))
     return ranges
@@ -153,15 +167,15 @@ def _parse_version_spec_items(spec: str) -> list[tuple[str, Any]]:
         m_tri = _EXACT_TRIPLET_RE.fullmatch(tok)
         if m_tri:
             items.append(("exact", (int(m_tri.group(1)), int(m_tri.group(2)), int(m_tri.group(3)))))
-        elif tok.startswith("-") and tok[1:].isdigit():
+        elif tok.startswith("-") and _is_ascii_digits(tok[1:]):
             items.append(("range", (0, int(tok[1:]))))
-        elif tok.endswith("-") and tok[:-1].isdigit():
+        elif tok.endswith("-") and _is_ascii_digits(tok[:-1]):
             items.append(("range", (int(tok[:-1]), 999999)))
         elif "-" in tok:
             lo_s, hi_s = tok.split("-", 1)
-            if lo_s.isdigit() and hi_s.isdigit():
+            if _is_ascii_digits(lo_s) and _is_ascii_digits(hi_s):
                 items.append(("range", (int(lo_s), int(hi_s))))
-        elif tok.isdigit():
+        elif _is_ascii_digits(tok):
             v = int(tok)
             items.append(("range", (v, v)))
     return items
@@ -1010,7 +1024,7 @@ class OpenCafdMapStore:
             ms = str(plat.get("mainseries") or "").strip().upper()
             if ms and ms in self._series_codes:
                 return ms
-            ch = str(plat.get("chassis") or "").strip().upper()
+            ch = str(plat.get("series") or plat.get("chassis") or "").strip().upper()
             if ch and ch in self._series_codes:
                 return ch
         except Exception:
@@ -1269,9 +1283,12 @@ class OpenCafdMapStore:
                 legacy.setdefault(key, hit)
 
         # 1. Local my_names.tsv / versioned / community / cheatsheet / legacy TSV rows
-        # Pre-pass: collect unverified parent function coordinates per bucket so child value rows
-        # whose column 8 omits "unverified" inherit verified=False (prevents allow_unverified=False bypass!).
-        unverified_fn_coords: set[tuple[str, str, int, int, str, str]] = set()
+        # Pre-pass: collect unverified parent function coordinates per logical bucket so child value rows
+        # with overlapping version specs or split across names/*.tsv and names/versioned/*.tsv inherit verified=False.
+        def _logical_bucket(bk: str) -> str:
+            return "community" if bk in ("community_tsv", "community_versioned") else bk
+
+        unverified_fn_vers: dict[tuple[str, str, int, int, str], list[str]] = {}
         for bucket_kind, verified, cols, versions in comm_rows:
             if verified:
                 continue
@@ -1288,7 +1305,7 @@ class OpenCafdMapStore:
             except ValueError:
                 continue
             mk = norm_mask_bin(mk_s)
-            unverified_fn_coords.add((bucket_kind, addr, st, en, mk, versions))
+            unverified_fn_vers.setdefault((_logical_bucket(bucket_kind), addr, st, en, mk), []).append(versions)
 
         for bucket_kind, verified, cols, versions in comm_rows:
             addr = norm_did_addr(cols[1])
@@ -1324,10 +1341,8 @@ class OpenCafdMapStore:
                 continue
             mk = norm_mask_bin(mk_s)
             if vh_s and eff_verified:
-                if (
-                    (bucket_kind, addr, st, en, mk, versions) in unverified_fn_coords
-                    or (bucket_kind, addr, st, en, mk, "") in unverified_fn_coords
-                ):
+                parent_vers = unverified_fn_vers.get((_logical_bucket(bucket_kind), addr, st, en, mk))
+                if parent_vers and any(version_specs_overlap(pv, versions) for pv in parent_vers):
                     eff_verified = False
             src_label = (
                 ("local_verified" if eff_verified else "local_re_hypothesis")
@@ -1430,61 +1445,76 @@ class OpenCafdMapStore:
     # ------------------------------------------------------------------
     # Writable local/AI-discovered OpenCAFDMap overlay (`names/my_names.tsv`)
     # ------------------------------------------------------------------
-    def _read_my_names_rows(self) -> list[dict[str, Any]]:
+    def _read_my_names_rows(self, *, raise_on_error: bool = False) -> list[dict[str, Any]]:
         path = self.my_names_path
         if not path.is_file():
             return []
-        rows: list[dict[str, Any]] = []
-        try:
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line or line.startswith("#"):
-                    continue
-                cols = line.split("\t")
-                if len(cols) < 7:
-                    continue
-                cid = extract_cafd_id(cols[0])
-                addr = norm_did_addr(cols[1])
-                if not cid or not addr:
-                    continue
-                st_s = cols[2].strip()
-                en_s = cols[3].strip()
-                mk_s = cols[4].strip()
-                vh_s = norm_value_hex(cols[5])
-                name = cols[6].strip()
-                comment = cols[7].strip() if len(cols) >= 8 else ""
-                versions = cols[8].strip() if len(cols) >= 9 else ""
-                if not st_s and not en_s and not mk_s and not vh_s:
-                    st_v, en_v, mk_v = None, None, ""
-                    kind = "group"
-                else:
-                    try:
-                        st_v = int(st_s)
-                        en_v = int(en_s) if en_s else st_v
-                    except ValueError:
-                        continue
-                    mk_v = norm_mask_bin(mk_s)
-                    if vh_s:
-                        kind = "value"
-                    elif name:
-                        kind = "function"
-                    else:
-                        kind = "comment"
-                rows.append({
-                    "cafd_id": cid,
-                    "address": addr,
-                    "did_hex": f"0x{addr}",
-                    "kind": kind,
-                    "start": st_v,
-                    "end": en_v,
-                    "mask": mk_v,
-                    "value_hex": vh_s,
-                    "name": name,
-                    "comment": comment,
-                    "verified": not _is_unverified_comment(comment),
-                    "versions": versions,
-                })
-        except OSError:
+        raw_text = ""
+        last_err: OSError | None = None
+        for attempt in range(5):
+            try:
+                raw_text = path.read_text(encoding="utf-8", errors="replace")
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if attempt < 4:
+                    time.sleep(0.02 * (attempt + 1))
+            except OSError as exc:
+                last_err = exc
+                break
+        if last_err is not None:
+            if raise_on_error:
+                raise last_err
             return []
+        rows: list[dict[str, Any]] = []
+        for line in raw_text.splitlines():
+            if not line or line.startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) < 7:
+                continue
+            cid = extract_cafd_id(cols[0])
+            addr = norm_did_addr(cols[1])
+            if not cid or not addr:
+                continue
+            st_s = cols[2].strip()
+            en_s = cols[3].strip()
+            mk_s = cols[4].strip()
+            vh_s = norm_value_hex(cols[5])
+            name = cols[6].strip()
+            comment = cols[7].strip() if len(cols) >= 8 else ""
+            versions = cols[8].strip() if len(cols) >= 9 else ""
+            if not st_s and not en_s and not mk_s and not vh_s:
+                st_v, en_v, mk_v = None, None, ""
+                kind = "group"
+            else:
+                try:
+                    st_v = int(st_s)
+                    en_v = int(en_s) if en_s else st_v
+                except ValueError:
+                    continue
+                mk_v = norm_mask_bin(mk_s)
+                if vh_s:
+                    kind = "value"
+                elif name:
+                    kind = "function"
+                else:
+                    kind = "comment"
+            rows.append({
+                "cafd_id": cid,
+                "address": addr,
+                "did_hex": f"0x{addr}",
+                "kind": kind,
+                "start": st_v,
+                "end": en_v,
+                "mask": mk_v,
+                "value_hex": vh_s,
+                "name": name,
+                "comment": comment,
+                "verified": not _is_unverified_comment(comment),
+                "versions": versions,
+            })
         return rows
 
     @staticmethod
@@ -1554,7 +1584,7 @@ class OpenCafdMapStore:
 
         with self._lock, _cross_process_file_lock(self.my_names_path.with_suffix(".tsv.lock")):
             existing_tbl = self.get_table(cid)
-            current_rows = self._read_my_names_rows()
+            current_rows = self._read_my_names_rows(raise_on_error=True)
             row_by_key = {self._row_key(r): idx for idx, r in enumerate(current_rows)}
 
             saved_items: list[dict[str, Any]] = []
@@ -1593,7 +1623,20 @@ class OpenCafdMapStore:
                         raise ValueError(
                             f"Entry #{idx_e}: invalid boolean mask ({raw_mask!r}/{raw_mask_bin!r})."
                         )
-                    mk_v = norm_mask_bin(raw_mask, raw_mask_bin)
+                    has_m_only = raw_mask is not None and str(raw_mask).strip() != ""
+                    has_mb_only = raw_mask_bin is not None and str(raw_mask_bin).strip() != ""
+                    if has_m_only and has_mb_only:
+                        mk_from_m = norm_mask_bin(raw_mask, default="")
+                        mk_from_mb = norm_mask_bin(raw_mask_bin, default="")
+                        if not mk_from_m or not mk_from_mb or mk_from_m != mk_from_mb:
+                            raise ValueError(
+                                f"Entry #{idx_e}: invalid or conflicting mask ({raw_mask!r}) and mask_bin ({raw_mask_bin!r})."
+                            )
+                        mk_v = mk_from_mb
+                    elif has_raw_mask:
+                        mk_v = norm_mask_bin(raw_mask, raw_mask_bin, default="")
+                    else:
+                        mk_v = "11111111b"
                     if has_raw_mask and (not re.fullmatch(r"[01]+b", mk_v) or "1" not in mk_v):
                         raise ValueError(
                             f"Entry #{idx_e}: invalid or zero mask ({raw_mask!r}/{raw_mask_bin!r}); expected non-zero binary or hex bitmask."
@@ -1798,7 +1841,7 @@ class OpenCafdMapStore:
             target_keys.add((cid, addr, st_v, en_v, mk_v, vh_s, ver))
 
         with self._lock, _cross_process_file_lock(self.my_names_path.with_suffix(".tsv.lock")):
-            current_rows = self._read_my_names_rows()
+            current_rows = self._read_my_names_rows(raise_on_error=True)
             kept: list[dict[str, Any]] = []
             removed: list[dict[str, Any]] = []
             for r in current_rows:
@@ -1873,11 +1916,11 @@ class OpenCafdMapStore:
             for fn in fns or []:
                 if not isinstance(fn, dict):
                     continue
-                st = fn.get("start")
-                en = fn.get("end")
+                pair = _parse_int_pair(fn.get("start"), fn.get("end"))
                 mk = norm_mask_bin(fn.get("mask"), fn.get("mask_bin"))
-                if tbl is not None and st is not None and en is not None:
-                    fhit = tbl.resolve_function(addr, lhash, int(st), int(en), mk, caf_version=caf_ver)
+                if tbl is not None and pair is not None:
+                    st_i, en_i = pair
+                    fhit = tbl.resolve_function(addr, lhash, st_i, en_i, mk, caf_version=caf_ver)
                     if fhit:
                         if fhit.name and is_trimmed_name(fn.get("name")):
                             fn["name"] = fhit.name
@@ -1891,7 +1934,7 @@ class OpenCafdMapStore:
                     # Enrich decode_blocks live_option
                     live_hex = fn.get("live_hex")
                     if live_hex and is_trimmed_option_name(fn.get("live_option")):
-                        vhit = tbl.resolve_value(addr, lhash, int(st), int(en), mk, str(live_hex), caf_version=caf_ver)
+                        vhit = tbl.resolve_value(addr, lhash, st_i, en_i, mk, str(live_hex), caf_version=caf_ver)
                         if vhit and vhit.name:
                             fn["live_option"] = vhit.name
                             fn["live_option_source"] = vhit.source
@@ -1902,8 +1945,8 @@ class OpenCafdMapStore:
                     if not isinstance(opt, dict):
                         continue
                     vh = opt.get("value_hex")
-                    if tbl is not None and st is not None and en is not None and vh and is_trimmed_option_name(opt.get("name")):
-                        vhit = tbl.resolve_value(addr, lhash, int(st), int(en), mk, str(vh), caf_version=caf_ver)
+                    if tbl is not None and pair is not None and vh and is_trimmed_option_name(opt.get("name")):
+                        vhit = tbl.resolve_value(addr, lhash, pair[0], pair[1], mk, str(vh), caf_version=caf_ver)
                         if vhit and vhit.name:
                             opt["name"] = vhit.name
                             opt["name_source"] = vhit.source
@@ -1960,15 +2003,15 @@ class OpenCafdMapStore:
                 if ghit and ghit.name:
                     row["datagroup"] = ghit.name
                     row["datagroup_source"] = ghit.source
-            st = row.get("start")
-            en = row.get("end")
+            pair = _parse_int_pair(row.get("start"), row.get("end"))
             raw_mh = row.get("mask_hex")
             mh_pref = (f"0x{str(raw_mh).strip()}" if (raw_mh is not None and str(raw_mh).strip() and not str(raw_mh).strip().lower().startswith("0x")) else raw_mh)
             mk = norm_mask_bin(row.get("mask") or mh_pref, row.get("mask_bin"))
-            if st is None or en is None:
+            if pair is None:
                 return
+            st_i, en_i = pair
             fname_key = "function_name" if "function_name" in row else "name"
-            fhit = tbl.resolve_function(addr, lhash, int(st), int(en), mk, caf_version=caf_ver)
+            fhit = tbl.resolve_function(addr, lhash, st_i, en_i, mk, caf_version=caf_ver)
             if fhit:
                 if fhit.name and is_trimmed_name(row.get(fname_key)):
                     row[fname_key] = fhit.name
@@ -1980,7 +2023,7 @@ class OpenCafdMapStore:
             for v_key, o_key in (("value_a_hex", "option_a"), ("value_b_hex", "option_b"), ("before_hex", "before_option"), ("after_hex", "after_option")):
                 vh = row.get(v_key)
                 if vh and is_trimmed_option_name(row.get(o_key)):
-                    vhit = tbl.resolve_value(addr, lhash, int(st), int(en), mk, str(vh), caf_version=caf_ver)
+                    vhit = tbl.resolve_value(addr, lhash, st_i, en_i, mk, str(vh), caf_version=caf_ver)
                     if vhit and vhit.name:
                         row[o_key] = vhit.name
 
@@ -2058,29 +2101,46 @@ class OpenCafdMapStore:
             for fn in fns:
                 if not isinstance(fn, dict):
                     continue
-                st = fn.get("start")
-                en = fn.get("end")
-                if st is None or en is None:
+                pair = _parse_int_pair(fn.get("start"), fn.get("end"))
+                if pair is None:
                     continue
+                st_i, en_i = pair
                 mk = norm_mask_bin(fn.get("mask"), fn.get("mask_bin"))
-                fhit = tbl.resolve_function(addr, lhash, int(st), int(en), mk, caf_version=caf_ver)
+                fhit = tbl.resolve_function(addr, lhash, st_i, en_i, mk, caf_version=caf_ver)
                 raw_name = str(fn.get("name") or "").strip()
-                eff_name = raw_name if not is_trimmed_name(raw_name) else (fhit.name if fhit else "")
+                is_already_enriched = bool(fn.get("name_source")) or ("name_verified" in fn)
+                if is_already_enriched:
+                    if fhit and fhit.name:
+                        eff_name = fhit.name
+                        eff_source = fhit.source
+                        eff_verified = fhit.verified
+                    else:
+                        eff_name = raw_name if not is_trimmed_name(raw_name) else ""
+                        eff_source = str(fn.get("name_source") or "enriched")
+                        eff_verified = bool(fn.get("name_verified"))
+                elif not is_trimmed_name(raw_name):
+                    eff_name = raw_name
+                    eff_source = "psdz"
+                    eff_verified = True
+                else:
+                    eff_name = fhit.name if fhit else ""
+                    eff_source = fhit.source if fhit else ""
+                    eff_verified = fhit.verified if fhit else False
                 rec = {
                     "addr": addr,
                     "did_hex": f"0x{addr}",
                     "lhash": lhash,
-                    "start": int(st),
-                    "end": int(en),
+                    "start": st_i,
+                    "end": en_i,
                     "mask": fn.get("mask"),
                     "mask_bin": mk,
                     "index": fn.get("index"),
                     "name": eff_name,
-                    "source": "psdz" if not is_trimmed_name(raw_name) else (fhit.source if fhit else ""),
-                    "verified": True if not is_trimmed_name(raw_name) else (fhit.verified if fhit else False),
+                    "source": eff_source,
+                    "verified": eff_verified,
                     "options": fn.get("options") or [],
                 }
-                by_coord[(addr, int(st), int(en), mk)] = rec
+                by_coord[(addr, st_i, en_i, mk)] = rec
                 if eff_name:
                     by_name.setdefault(eff_name.lower(), []).append(rec)
 
@@ -2216,6 +2276,8 @@ class OpenCafdMapStore:
                     native_hits: list[str] = []
                     for opt_obj in matched_rec["options"]:
                         if not isinstance(opt_obj, dict):
+                            continue
+                        if opt_obj.get("name_source") or opt_obj.get("name_verified") is False:
                             continue
                         oname = str(opt_obj.get("name") or opt_obj.get("label") or "").strip()
                         if not oname or is_trimmed_option_name(oname):

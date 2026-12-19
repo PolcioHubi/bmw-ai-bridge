@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import functools
 import hashlib
 import json
 import math
@@ -9,6 +8,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -56,6 +56,7 @@ from .clients.esys_client import (
     READ_ONLY_BATCH_COMMANDS,
     SAFE_AUX_PARAM_FLAGS,
     SECURITY_LIFECYCLE_BATCH_COMMANDS,
+    SERVER_BATCH_COMMANDS,
     extract_cafd_id_from_name,
     format_esys_ncd_filename,
     is_nhtsa_valid_vin,
@@ -463,6 +464,9 @@ def _extract_engine_rpm(job_res: dict[str, Any]) -> float | None:
                 num = float(s)
             if not math.isfinite(num):
                 continue
+            # Fail closed on negative RPM fault sentinels (e.g. -1, -32768) so they can never be masked as 0.0 RPM!
+            if num < 0.0:
+                return None
 
             all_vals.append(num)
             if best_tier is None or tier < best_tier:
@@ -891,10 +895,15 @@ def _validate_properties_target_binding(
     """
     exp_vin = (expected_vin or "").strip().upper()
     exp_host, exp_ip_port = _parse_host_and_port(expected_ip)
-    eff_exp_port = expected_port if expected_port is not None else (exp_ip_port if exp_ip_port is not None else 6801)
+    eff_exp_port = (
+        exp_ip_port
+        if (exp_ip_port is not None and exp_ip_port > 0)
+        else (expected_port if expected_port is not None else 6801)
+    )
     search_bases = (base_dir, *extra_base_dirs)
     saw_verified_url = False
     saw_verified_vin = False
+    _url_conn_modes = frozenset({"gateway_url", "icom_ethernet", "icom_d_can", "icom_vcpi"})
     for tok in tokens:
         s = str(tok or "").strip()
         if not s or s.startswith("-"):
@@ -924,7 +933,7 @@ def _validate_properties_target_binding(
         target_variants: dict[str, list[tuple[str, str]]] = {}
         for k_exact, val in exact_props.items():
             ku = k_exact.upper()
-            if ku in ("URL", "GATEWAY_VIN", "VIN"):
+            if ku in ("URL", "GATEWAY_VIN", "VIN", "CONNECTION"):
                 target_variants.setdefault(ku, []).append((k_exact, val))
         for ku, variants in target_variants.items():
             if len(variants) > 1:
@@ -933,8 +942,19 @@ def _validate_properties_target_binding(
                     f"Properties file '{p.name}' defines ambiguous mixed-case duplicate '{ku}' keys {names}; "
                     "refusing execution (fail-closed)."
                 )
+        file_verified_url = False
+        file_verified_vin = False
+        file_conn_mode = ""
         for k_exact, val in exact_props.items():
             ku = k_exact.upper()
+            if ku == "CONNECTION" and val:
+                if k_exact != "CONNECTION" and require_bound_target:
+                    return (
+                        f"Properties file '{p.name}' uses non-uppercase key '{k_exact}' instead of exact 'CONNECTION' "
+                        "(Java Properties is case-sensitive); refusing unbound AUTODETECT execution."
+                    )
+                if k_exact == "CONNECTION":
+                    file_conn_mode = val.strip().lower()
             if ku == "URL" and val:
                 vu_url = val.strip().upper()
                 if vu_url in ("AUTODETECT", "AUTO"):
@@ -954,7 +974,14 @@ def _validate_properties_target_binding(
                     return (
                         f"Properties file '{p.name}' URL port '{port}' does not match expected vehicle gateway port '{eff_exp_port}'."
                     )
-                saw_verified_url = True
+                if k_exact == "URL":
+                    file_verified_url = True
+                    saw_verified_url = True
+                elif require_bound_target:
+                    return (
+                        f"Properties file '{p.name}' uses non-uppercase key '{k_exact}' instead of exact 'URL' "
+                        "(Java Properties is case-sensitive); refusing unbound AUTODETECT execution."
+                    )
             if ku in ("GATEWAY_VIN", "VIN") and val:
                 vu = val.strip().upper().split("_DIAGADR", 1)[0].strip()
                 if vu in ("AUTODETECT", "AUTO"):
@@ -970,8 +997,30 @@ def _validate_properties_target_binding(
                     return (
                         f"Properties file '{p.name}' {ku}='{val}' must match exact 17-char verified vehicle VIN '{exp_vin}'."
                     )
-                if ku == "GATEWAY_VIN":
+                if k_exact == "GATEWAY_VIN":
+                    file_verified_vin = True
                     saw_verified_vin = True
+                elif ku == "GATEWAY_VIN" and require_bound_target:
+                    return (
+                        f"Properties file '{p.name}' uses non-uppercase key '{k_exact}' instead of exact 'GATEWAY_VIN' "
+                        "(Java Properties is case-sensitive); refusing unbound AUTODETECT execution."
+                    )
+        if require_bound_target and file_conn_mode:
+            if file_conn_mode == "vin" and not file_verified_vin:
+                return (
+                    f"Properties file '{p.name}' sets CONNECTION=vin without exact verified GATEWAY_VIN "
+                    f"(expected_vin='{exp_vin}'); refusing unbound AUTODETECT execution."
+                )
+            if file_conn_mode in _url_conn_modes and not file_verified_url:
+                return (
+                    f"Properties file '{p.name}' sets CONNECTION={file_conn_mode} without exact verified URL "
+                    f"(expected_ip='{exp_host}'); refusing unbound AUTODETECT execution."
+                )
+            if file_conn_mode != "vin" and file_conn_mode not in _url_conn_modes:
+                return (
+                    f"Properties file '{p.name}' uses unsupported CONNECTION='{file_conn_mode}'; "
+                    "refusing unbound AUTODETECT execution."
+                )
     if require_bound_target and (exp_host or exp_vin) and not (saw_verified_url or saw_verified_vin):
         return (
             "Properties configuration for standalone live command omits explicit verified URL or GATEWAY_VIN "
@@ -1534,7 +1583,7 @@ def _validate_ncd_files_for_ecu(
 
 def _default_psdz_port(interface: str) -> int:
     iface_u = (interface or "ENET").strip().upper()
-    if iface_u == "ICOM_DCAN":
+    if iface_u in ("ICOM_DCAN", "ICOM_D"):
         return 52410
     if iface_u == "ICOM_DOIP":
         return 50162
@@ -1542,6 +1591,8 @@ def _default_psdz_port(interface: str) -> int:
         return 6801
     if iface_u.startswith("ICOM"):
         return 50160
+    if iface_u == "DOIP":
+        return 13400
     return 6801
 
 
@@ -2007,6 +2058,7 @@ def create_server(
     esys_java = orch.esys_java
     ocm_store = OpenCafdMapStore(cfg.paths.opencafdmap_dir, cheatsheets_dir=cfg.paths.cheatsheets_dir)
     _ocm_caf_struct_cache: dict[str, dict[str, Any]] = {}
+    _ocm_caf_struct_lock = threading.Lock()
 
     _VER_CAFD_RE = re.compile(
         r"^(?:cafd[_-]?)?([0-9a-fA-F]{8})(?:\.caf\.|[_.\-])(\d{1,3})[_.](\d{1,3})[_.](\d{1,3})$",
@@ -2087,15 +2139,17 @@ def create_server(
         key = (caf_target or "").strip().lower()
         if not key or not ocm_store.available:
             return None
-        cached = _ocm_caf_struct_cache.get(key)
+        with _ocm_caf_struct_lock:
+            cached = _ocm_caf_struct_cache.get(key)
         if cached is not None:
             return cached
         try:
             insp = esys_java.call("inspect_caf", {"target": caf_target}, timeout_s=60.0)
             if isinstance(insp, dict) and insp.get("ok"):
-                if len(_ocm_caf_struct_cache) >= 32:
-                    _ocm_caf_struct_cache.pop(next(iter(_ocm_caf_struct_cache)))
-                _ocm_caf_struct_cache[key] = insp
+                with _ocm_caf_struct_lock:
+                    if len(_ocm_caf_struct_cache) >= 32 and key not in _ocm_caf_struct_cache:
+                        _ocm_caf_struct_cache.pop(next(iter(_ocm_caf_struct_cache)))
+                    _ocm_caf_struct_cache[key] = insp
                 return insp
         except Exception:
             return None
@@ -2155,25 +2209,7 @@ def create_server(
                     pass
 
     def wrap_tool_errors(fn: Any) -> Any:
-        wrapped = _base_wrap_tool_errors(fn, observer=ui_bus)
-
-        @functools.wraps(fn)
-        def _with_ediabas_handoff(*args: Any, **kwargs: Any) -> Any:
-            try:
-                return wrapped(*args, **kwargs)
-            finally:
-                try:
-                    st = arbiter.status(check_external=False)
-                    if (
-                        not st.get("locked")
-                        and not st.get("unresolved_operation")
-                        and hasattr(ista_net, "release_ediabas_session")
-                    ):
-                        ista_net.release_ediabas_session()
-                except Exception:
-                    pass
-
-        return _with_ediabas_handoff
+        return _base_wrap_tool_errors(fn, observer=ui_bus)
 
     def _bounded(data: Any, prefix: str = "mcp_output", max_bytes: int = 80_000) -> str:
         return json_bounded(data, exports_dir=cfg.paths.exports_dir, max_bytes=max_bytes, spill_prefix=prefix)
@@ -2244,9 +2280,10 @@ def create_server(
         prop_target_cmds = {"-anflash", "-executefv", "-certexecution"}
 
         def _map_arg(a: str, pm: dict[str, str]) -> str:
-            if a in pm:
-                return pm[a]
-            cand = _resolve_existing_path_candidates(a, esys_cwd, cfg.paths.esys_home)
+            s = str(a or "").strip()
+            if s in pm:
+                return pm[s]
+            cand = _resolve_existing_path_candidates(s, esys_cwd, cfg.paths.esys_home)
             if cand is not None and str(cand) in pm:
                 return pm[str(cand)]
             return a
@@ -5509,12 +5546,22 @@ def create_server(
                             f"PSdZ GWSZ odometer read failed ({odo_err or 'read failed'}); odometer cross-check is incomplete.",
                         )
                     for k in ("ram_km", "eeprom_km", "kombi_display_km"):
-                        if isinstance(odo, dict) and isinstance(odo.get(k), (int, float)) and 0 < odo[k] < 2_000_000:
+                        if (
+                            isinstance(odo, dict)
+                            and isinstance(odo.get(k), (int, float))
+                            and not isinstance(odo.get(k), bool)
+                            and math.isfinite(float(odo[k]))
+                            and 0 < odo[k] < 2_000_000
+                        ):
                             audit["odometer_sources"][f"gwsz_{k}"] = odo[k]
                     if (
                         isinstance(odo, dict)
                         and isinstance(odo.get("eeprom_km"), (int, float))
+                        and not isinstance(odo.get("eeprom_km"), bool)
                         and isinstance(odo.get("kombi_display_km"), (int, float))
+                        and not isinstance(odo.get("kombi_display_km"), bool)
+                        and math.isfinite(float(odo["eeprom_km"]))
+                        and math.isfinite(float(odo["kombi_display_km"]))
                         and 0 < odo["eeprom_km"] < 2_000_000
                         and 0 < odo["kombi_display_km"] < 2_000_000
                     ):
@@ -5619,7 +5666,12 @@ def create_server(
         independent_odo_ecus: set[str] = set()
         odo_vals: list[float] = []
         for src_k, src_v in audit["odometer_sources"].items():
-            if isinstance(src_v, (int, float)) and 0 < src_v < 2_000_000:
+            if (
+                isinstance(src_v, (int, float))
+                and not isinstance(src_v, bool)
+                and math.isfinite(float(src_v))
+                and 0 < src_v < 2_000_000
+            ):
                 odo_vals.append(float(src_v))
                 independent_odo_ecus.add(_odo_ecu_map.get(src_k, src_k))
         if len(odo_vals) >= 2 and (max(odo_vals) - min(odo_vals)) > 1500:
@@ -5631,7 +5683,13 @@ def create_server(
                 "cross_ecu_odometer_match",
                 f"Only 1 independent ECU odometer source read ({sorted(independent_odo_ecus)}: {audit['odometer_sources']}); at least 2 independent ECUs are required to cross-verify mileage for PASS.",
             )
-        if odo_vals and isinstance(audit["operating_hours"], (int, float)) and audit["operating_hours"] > 50:
+        if (
+            odo_vals
+            and isinstance(audit["operating_hours"], (int, float))
+            and not isinstance(audit["operating_hours"], bool)
+            and math.isfinite(float(audit["operating_hours"]))
+            and audit["operating_hours"] > 50
+        ):
             avg_spd = round(max(odo_vals) / float(audit["operating_hours"]), 1)
             audit["implied_avg_speed_kmh"] = avg_spd
             if avg_spd < 18.0 or avg_spd > 115.0:
@@ -6032,7 +6090,10 @@ def create_server(
                 fa_err = _check_vcm_fa_vin(ctx)
                 if fa_err is not None:
                     return fa_err
-                w_args, c_cfg, out_d = _build_vcm_write(ctx)
+                try:
+                    w_args, c_cfg, out_d = _build_vcm_write(ctx, explicit_target=bool(getattr(_pf, "passed", False)))
+                except ValueError as ve:
+                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_INPUT", "error": str(ve)}
                 r = esys_cli.run_batch(w_args, use_server=use_server, dry_run=True, log_prefix="vcm")
                 if c_cfg is not None:
                     r["connection_config"] = str(c_cfg)
@@ -6044,7 +6105,10 @@ def create_server(
                 fa_err = _check_vcm_fa_vin(ctx, file_override=snap_wf)
                 if fa_err is not None:
                     return fa_err
-                w_args, c_cfg, out_d = _build_vcm_write(ctx, explicit_target=True, write_file_override=snap_wf)
+                try:
+                    w_args, c_cfg, out_d = _build_vcm_write(ctx, explicit_target=True, write_file_override=snap_wf)
+                except ValueError as ve:
+                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_INPUT", "error": str(ve)}
                 r = esys_cli.run_batch(w_args, use_server=use_server, dry_run=False, log_prefix="vcm")
                 if c_cfg is not None:
                     r["connection_config"] = str(c_cfg)
@@ -6515,9 +6579,17 @@ def create_server(
                 conn_args: list[str] = []
                 out_d = dict(res)
                 if not use_server:
-                    c_cfg = esys_cli.write_connection_config(
-                        project=ctx.project, vehicle_info=ctx.vehicle_info, interface=ctx.interface, enet_ip=ctx.enet_ip, vin=ctx.vin
-                    )
+                    try:
+                        c_cfg = esys_cli.write_connection_config(
+                            project=ctx.project,
+                            vehicle_info=ctx.vehicle_info,
+                            interface=ctx.interface,
+                            enet_ip=ctx.enet_ip,
+                            vin=ctx.vin,
+                            require_explicit_target=bool(getattr(_pf, "passed", False)),
+                        )
+                    except ValueError as ve:
+                        return {**out_d, "ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_INPUT", "error": str(ve)}
                     out_d["connection_config"] = str(c_cfg)
                     conn_args = ["-connection", str(c_cfg)]
                 vcm_fa_dry, vcm_ece_staged_dry = _stage_nhtsa_safe_fa_for_vcm_write(
@@ -6554,10 +6626,13 @@ def create_server(
                 conn_args: list[str] = []
                 out_l = dict(res)
                 if not use_server:
-                    c_cfg = esys_cli.write_connection_config(
-                        project=ctx.project, vehicle_info=ctx.vehicle_info, interface=ctx.interface,
-                        enet_ip=ctx.enet_ip, vin=ctx.vin, require_explicit_target=True,
-                    )
+                    try:
+                        c_cfg = esys_cli.write_connection_config(
+                            project=ctx.project, vehicle_info=ctx.vehicle_info, interface=ctx.interface,
+                            enet_ip=ctx.enet_ip, vin=ctx.vin, require_explicit_target=True,
+                        )
+                    except ValueError as ve:
+                        return {**out_l, "ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_INPUT", "error": str(ve)}
                     out_l["connection_config"] = str(c_cfg)
                     conn_args = ["-connection", str(c_cfg)]
                 vcm_fa_live, vcm_ece_staged_live = _stage_nhtsa_safe_fa_for_vcm_write(
@@ -6654,6 +6729,8 @@ def create_server(
     ) -> str:
         """Calculate SVT_soll and TAL offline via Java PSdZ 4.62 (with real TALFilter, KIS Exclusion `kis_exclude_ecus_hex`, per-ECU TAL breakdown, DME 0x12 alert, human-readable SVT descriptions, offline SVT-Editor `svt_action='describe'|'edit'`, and native PSdZ Idr backup/restore TAL via `idr_mode='restore_offline'|'backup_live'|'restore_live'`) OR official E-Sys `-talcalculation`."""
         svt_act = (svt_action or "").strip().lower()
+        if svt_act and svt_act not in ("describe", "edit"):
+            return err_response("ERR_INVALID_INPUT", f"Invalid svt_action '{svt_action}'. Allowed: '', 'describe', 'edit'.")
         if svt_act in ("describe", "edit"):
             target_svt = svt_ist_xml_path or svt_soll_xml_path
             if not target_svt:
@@ -8041,7 +8118,8 @@ def create_server(
 
             if want_undo and undo_patches:
                 undo_desc = f"[UNDO] {cheatsheet_description.strip()}"
-                undo_mode = "overwrite_entry" if (cheatsheet_overwrite or cheatsheet_mode in ("overwrite_entry", "overwrite_file")) else "append"
+                cs_mode_norm = (cheatsheet_mode or "").strip().lower()
+                undo_mode = "overwrite_entry" if (cheatsheet_overwrite or cs_mode_norm in ("overwrite_entry", "overwrite_file")) else "append"
                 try:
                     undo_saved = cs_catalog.save_entry(
                         caf_id=caf_id,
@@ -8867,6 +8945,30 @@ def create_server(
             )
             if fa_err is not None:
                 return fa_err
+            snap_ncds_live = grant.verified_snapshot_lists.get("ncds") or (list(ncd_paths) if ncd_paths else [])
+            if snap_ncds_live:
+                snap_svt_ist = Path(snaps.get("svt_xml") or svt_xml_path)
+                snap_svt_soll_raw = (
+                    snaps.get("svt_soll_xml")
+                    or (snaps.get("svt_xml") if not svt_soll_xml_path else eff_svt_soll)
+                    or eff_svt_soll
+                )
+                snap_svt_soll = Path(snap_svt_soll_raw)
+                live_ncd_err = _validate_ncd_files_for_ecu(
+                    list(snap_ncds_live),
+                    ecu_norm,
+                    [snap_svt_ist, snap_svt_soll],
+                    require_svt_cafds=True,
+                )
+                if live_ncd_err:
+                    live_ncd_code = "ERR_INVALID_NCD_FILENAME" if "no identifiable CAFD" in live_ncd_err else "ERR_NCD_ECU_MISMATCH"
+                    return {
+                        "ok": False,
+                        "blocked_by_safety": True,
+                        "error_code": live_ncd_code,
+                        "error": live_ncd_err,
+                        "ecu_diag_hex": ecu_diag_hex,
+                    }
             try:
                 f_xml, tc_cfg, ex_cfg, _, staged_ncds, ncd_warnings, stage_err = _build_coding_configs(
                     ctx,
@@ -9260,6 +9362,48 @@ def create_server(
             )
             if fa_err is not None:
                 return fa_err
+            if eff_tal_coding_type == "ncd":
+                snap_ncds_tal = grant.verified_snapshot_lists.get("ncds") or list(ncd_paths or [])
+                snap_svt_soll_p = Path(snaps.get("svt_soll_xml") or svt_soll_xml_path)
+                live_tal_ecus = _extract_ecus_from_svt(snap_svt_soll_p)
+                live_inc_norm = {normalize_ecu_hex(a) for a in (include_ecus_hex or []) if normalize_ecu_hex(a)}
+                live_exc_norm = {normalize_ecu_hex(a) for a in (exclude_ecus_hex or []) if normalize_ecu_hex(a)}
+                if not allow_dme_flash:
+                    live_exc_norm.update(_protected_dme_addrs(cfg))
+                live_scoped_ecus = [
+                    e_norm for e_hex in live_tal_ecus
+                    if (e_norm := normalize_ecu_hex(e_hex))
+                    and (not live_inc_norm or e_norm in live_inc_norm)
+                    and (e_norm not in live_exc_norm)
+                ]
+                live_cafd_ecus = [
+                    e_norm for e_norm in live_scoped_ecus
+                    if _extract_svt_cafds_for_ecu(snap_svt_soll_p, e_norm) or _extract_svt_ecu_cafd_sgbmids(snap_svt_soll_p, e_norm)[0]
+                ]
+                if len(live_cafd_ecus) == 1:
+                    live_tal_ncd_err = _validate_ncd_files_for_ecu(list(snap_ncds_tal), live_cafd_ecus[0], [snap_svt_soll_p], require_svt_cafds=True)
+                    if live_tal_ncd_err:
+                        return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_NCD", "error": live_tal_ncd_err}
+                elif live_cafd_ecus:
+                    for raw_snap_ncd in snap_ncds_tal:
+                        snap_errs = [
+                            _validate_ncd_files_for_ecu([raw_snap_ncd], e_norm, [snap_svt_soll_p], require_svt_cafds=True)
+                            for e_norm in live_cafd_ecus
+                        ]
+                        if all(err is not None for err in snap_errs):
+                            return {
+                                "ok": False,
+                                "blocked_by_safety": True,
+                                "error_code": "ERR_INVALID_NCD",
+                                "error": f"NCD file '{Path(raw_snap_ncd).name}' does not match any CAFD-bearing ECU in SVT_soll ({snap_errs[0]}).",
+                            }
+                else:
+                    return {
+                        "ok": False,
+                        "blocked_by_safety": True,
+                        "error_code": "ERR_INVALID_NCD",
+                        "error": "No CAFD-bearing ECU in scoped SVT_soll targets matches coding_type='ncd'; refusing unverified NCD_LIST.",
+                    }
             if allow_id_restore:
                 if not idr_backup_path:
                     return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_INPUT", "error": "allow_id_restore=True requires idr_backup_path with verified VIN provenance."}
@@ -9639,6 +9783,18 @@ def create_server(
                 extra={"blocked_by_safety": True},
             )
 
+        disallowed_secondary_cmds = (
+            (ALLOWED_BATCH_COMMANDS - {"-help", "-?"})
+            | SERVER_BATCH_COMMANDS
+            | {"-server", "-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
+        )
+        secondary_hits = [fl for fl in extra_flags_lower if fl in disallowed_secondary_cmds]
+        if secondary_hits:
+            return err_response(
+                "ERR_SAFETY_BLOCKED",
+                f"Secondary E-Sys batch/server command flag(s) {secondary_hits} are blocked in extra_args; invoke each command via its dedicated tool or primary batch_command.",
+                extra={"blocked_by_safety": True, "blocked_flags": secondary_hits},
+            )
         # Fail-closed allowlist of benign auxiliary option flags permitted on read-only E-Sys batch commands.
         # Any other flag in extra_args (e.g. -code, -write*, -clear*, -set, unknown flags) is treated as mutating!
         ro_lower = {c.lower() for c in READ_ONLY_BATCH_COMMANDS}
@@ -10105,18 +10261,25 @@ def create_server(
             ecu_scoped_allowlist = {"-deletesecuretoken", "-clearsecuretoken"}
             has_svt_flag = "-svt" in extra_flags_lower
             explicit_targets: list[str] = []
+            has_unparseable_diag_tok = False
             idx_e = 0
             while idx_e < len(extras):
                 flag_low = str(extras[idx_e] or "").strip().lower()
                 if flag_low == "-diagaddress" and idx_e + 1 < len(extras):
-                    for sub_tok in re.split(r"[,;=:\s]+", str(extras[idx_e + 1] or "")):
+                    raw_da_val = str(extras[idx_e + 1] or "").strip()
+                    sub_toks = [t for t in re.split(r"[,;=:\s]+", raw_da_val) if t]
+                    if not sub_toks:
+                        has_unparseable_diag_tok = True
+                    for sub_tok in sub_toks:
                         nt = normalize_ecu_hex(sub_tok)
-                        if nt and nt not in explicit_targets:
+                        if not nt:
+                            has_unparseable_diag_tok = True
+                        elif nt not in explicit_targets:
                             explicit_targets.append(nt)
                     idx_e += 2
                 else:
                     idx_e += 1
-            if cmd_lower not in ecu_scoped_allowlist or has_svt_flag or not explicit_targets:
+            if cmd_lower not in ecu_scoped_allowlist or has_svt_flag or has_unparseable_diag_tok or not explicit_targets:
                 inferred_targets: list[str] = list(protected_dmes)
             else:
                 inferred_targets = list(explicit_targets)
@@ -10548,8 +10711,18 @@ def create_server(
         op_key = (operation or "").strip().lower()
         extras = list(extra_args or [])
         extra_flags_lower = [a.strip().lower() for a in extras if isinstance(a, str) and a.strip().startswith("-")]
-        if any(fl in ("-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup") for fl in extra_flags_lower):
-            return err_response("ERR_SAFETY_BLOCKED", "Blocked forbidden flag in extra_args.", extra={"blocked_by_safety": True})
+        disallowed_sec_cmds = (
+            (ALLOWED_BATCH_COMMANDS - {"-help", "-?"})
+            | SERVER_BATCH_COMMANDS
+            | {"-server", "-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
+        )
+        sec_secondary_hits = [fl for fl in extra_flags_lower if fl in disallowed_sec_cmds]
+        if sec_secondary_hits:
+            return err_response(
+                "ERR_SAFETY_BLOCKED",
+                f"Blocked forbidden/secondary E-Sys command flag(s) in extra_args: {sec_secondary_hits}.",
+                extra={"blocked_by_safety": True, "blocked_flags": sec_secondary_hits},
+            )
         sec_out_err = _validate_batch_output_args(extras, cfg.paths.exports_dir)
         if sec_out_err:
             return err_response("ERR_INVALID_INPUT", sec_out_err)
@@ -10692,19 +10865,26 @@ def create_server(
             life_scoped_allowlist = {"-deletesecuretoken", "-clearsecuretoken"}
             life_has_svt = any(str(a or "").strip().lower() == "-svt" for a in extras)
             life_explicit_targets: list[str] = []
+            life_has_unparseable_diag = False
             idx_l = 0
             while idx_l < len(extras):
                 if str(extras[idx_l] or "").strip().lower() == "-diagaddress" and idx_l + 1 < len(extras):
-                    for sub_tok in re.split(r"[,;=:\s]+", str(extras[idx_l + 1] or "")):
+                    raw_da_l = str(extras[idx_l + 1] or "").strip()
+                    sub_toks_l = [t for t in re.split(r"[,;=:\s]+", raw_da_l) if t]
+                    if not sub_toks_l:
+                        life_has_unparseable_diag = True
+                    for sub_tok in sub_toks_l:
                         nt = normalize_ecu_hex(sub_tok)
-                        if nt and nt not in life_explicit_targets:
+                        if not nt:
+                            life_has_unparseable_diag = True
+                        elif nt not in life_explicit_targets:
                             life_explicit_targets.append(nt)
                     idx_l += 2
                 else:
                     idx_l += 1
             life_targets = (
                 list(life_explicit_targets)
-                if (life_explicit_targets and cmd.lower() in life_scoped_allowlist and not life_has_svt)
+                if (life_explicit_targets and not life_has_unparseable_diag and cmd.lower() in life_scoped_allowlist and not life_has_svt)
                 else list(life_protected)
             )
             for raw_tok in (str(a) for a in extras):
@@ -12095,10 +12275,11 @@ def create_server(
                 cfg_p = existing_cfg
                 cfg_res_dir = ""
                 try:
-                    raw_ta_obj = json.loads(existing_cfg.read_text(encoding="utf-8", errors="replace"))
+                    raw_ta_obj = json.loads(existing_cfg.read_text(encoding="utf-8-sig", errors="replace"))
                     if isinstance(raw_ta_obj, dict):
-                        for rk in ("TestAutomationResult", "ResultDir", "resultDir", "result_dir"):
-                            rv = raw_ta_obj.get(rk)
+                        raw_ta_low = {str(k).lower(): v for k, v in raw_ta_obj.items()}
+                        for rk in ("testautomationresult", "resultdir", "result_dir"):
+                            rv = raw_ta_low.get(rk)
                             if isinstance(rv, str) and rv.strip():
                                 cfg_res_dir = rv.strip()
                                 break

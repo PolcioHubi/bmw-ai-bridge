@@ -72,14 +72,25 @@ def _is_reparse_point_path(p: Path) -> bool:
     return False
 
 
+def _raise_oserror(exc: OSError) -> None:
+    raise exc
+
+
+def _valid_pid(primary: Any, fallback: Any = None) -> int | None:
+    for cand in (primary, fallback):
+        if isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
+            return int(cand)
+    return None
+
+
 def _assert_no_symlink_or_junction(p: Path, label: str = "artifact path") -> None:
-    """Rejects unsafe path syntax (ADS/device/reserved), symlinks, junctions, and reparse points on leaf AND all ancestors."""
+    """Rejects unsafe path syntax (UNC/ADS/device/reserved), symlinks, junctions, and reparse points on leaf AND all ancestors."""
     raw = str(p)
     if not raw or "\0" in raw or "\r" in raw or "\n" in raw:
         raise OSError(f"Refusing invalid {label}: {p!r}")
     norm_raw = raw.replace("/", "\\")
-    if norm_raw.startswith("\\\\.\\") or norm_raw.startswith("\\\\?\\"):
-        raise OSError(f"Refusing Windows device/extended path {label}: {p}")
+    if norm_raw.startswith("\\\\"):
+        raise OSError(f"Refusing UNC/Windows device/extended path {label}: {p}")
     # Reject NTFS Alternate Data Streams (colons anywhere outside a valid leading drive prefix 'X:\\')
     colon_check = norm_raw[2:] if (len(norm_raw) >= 2 and norm_raw[0].isalpha() and norm_raw[1] == ":") else norm_raw
     if ":" in colon_check:
@@ -127,7 +138,7 @@ def safe_file_sha(path_str: str) -> str:
         h = hashlib.sha256()
         h.update(b"DIR_V1\n")
         file_entries: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(p, followlinks=False, onerror=_raise_oserror):
             dp = Path(dirpath)
             dirnames.sort(key=str.lower)
             for dn in dirnames:
@@ -395,8 +406,7 @@ class ExecutionOrchestrator:
         else:
             owner = "esys"
             default_proc = "E-Sys.exe"
-        pid_val = res.get("pid")
-        pid_int = int(pid_val) if isinstance(pid_val, int) and pid_val > 0 else None
+        pid_int = _valid_pid(res.get("pid"))
         proc_name = str(res.get("process_name") or "").strip() or default_proc
         vin_val = str(params.get("vin") or "").strip().upper()
         if not vin_val:
@@ -460,8 +470,7 @@ class ExecutionOrchestrator:
             res.setdefault("bus_latched_unresolved", True)
             res.setdefault("unresolved_operation", existing)
             return existing
-        pid_raw = hit.get("pid") or res.get("pid")
-        pid_i = int(pid_raw) if isinstance(pid_raw, int) and pid_raw > 0 else None
+        pid_i = _valid_pid(hit.get("pid"), res.get("pid"))
         proc_name = str(hit.get("process_name") or res.get("process_name") or default_proc)
         reason = str(hit.get("error") or hit.get("error_text") or res.get("error") or "Live call returned UNKNOWN/timeout")
         lt = self.arbiter.mark_unresolved_operation(
@@ -693,7 +702,7 @@ class ExecutionOrchestrator:
             dst_dir.mkdir(parents=True, exist_ok=True)
             total_bytes = 0
             max_dir_bytes = 256 * 1024 * 1024
-            for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+            for dirpath, dirnames, filenames in os.walk(src, followlinks=False, onerror=_raise_oserror):
                 dp = Path(dirpath)
                 dirnames.sort(key=str.lower)
                 rel_dir = dp.relative_to(src)
@@ -936,9 +945,23 @@ class ExecutionOrchestrator:
             timed_out_dry = bool(res.get("timed_out"))
             failed_steps = _collect_nested_step_failures(res)
             # Fail-closed (#162): NEVER register an executable plan unless dry_run_fn explicitly returned ok=True,
-            # no nested step failed, no timeout/unresolved execution occurred, AND SafetyGate preflight passed!
+            # no nested step failed, no timeout/unresolved execution occurred, SafetyGate preflight passed,
+            # AND artifact hashes did not drift during dry_run_fn!
+            artifact_drift_err = ""
+            if explicit_ok and not failed_steps and not unresolved_dry and not timed_out_dry and preflight.passed and spec.artifact_paths:
+                try:
+                    post_payload = self.build_canonical_plan_payload(spec, ctx)
+                    if self.safety.compute_plan_hash(post_payload) != computed_hash:
+                        artifact_drift_err = (
+                            f"Artifact file/directory contents changed during dry-run for '{spec.op}'; "
+                            "refusing to register plan_hash (re-run dry_run=True)."
+                        )
+                except OSError as post_art_err:
+                    artifact_drift_err = (
+                        f"Failed to re-verify artifact file/directory after dry-run for '{spec.op}': {post_art_err}"
+                    )
             registered_hash = ""
-            if explicit_ok and not failed_steps and not unresolved_dry and not timed_out_dry and preflight.passed:
+            if explicit_ok and not failed_steps and not unresolved_dry and not timed_out_dry and preflight.passed and not artifact_drift_err:
                 plan_hash = self.safety.register_plan(plan_payload, risk=spec.risk, vin=ctx.vin, ttl_s=spec.ttl_s)
                 registered_hash = plan_hash
                 preflight.plan_hash = plan_hash
@@ -953,6 +976,10 @@ class ExecutionOrchestrator:
                 res["plan_registered"] = False
                 res.pop("plan_hash", None)
                 preflight.plan_hash = ""
+                if artifact_drift_err:
+                    res["blocked_by_safety"] = True
+                    res["error_code"] = "ERR_ARTIFACT_CHANGED_DURING_DRY_RUN"
+                    res["error"] = artifact_drift_err
                 if not preflight.passed:
                     res["blocked_by_safety"] = True
                     res.setdefault("error_code", "ERR_SAFETY_BLOCKED")
@@ -1377,13 +1404,13 @@ class ExecutionOrchestrator:
                             res["bus_latched_unresolved"] = True
                             res.setdefault("unresolved_operation", cur_latch)
                         else:
-                            pid_val = unres_hit.get("pid")
-                            hit_proc = str(unres_hit.get("process_name") or "").strip() or default_proc_name
+                            pid_int_live = _valid_pid(unres_hit.get("pid"), res.get("pid"))
+                            hit_proc = str(unres_hit.get("process_name") or res.get("process_name") or "").strip() or default_proc_name
                             latch = self.arbiter.mark_unresolved_operation(
                                 operation=spec.bus_operation,
                                 owner=spec.bus_owner,
                                 process_name=hit_proc,
-                                pid=int(pid_val) if isinstance(pid_val, int) and pid_val > 0 else None,
+                                pid=pid_int_live,
                                 vin=ctx.vin,
                                 error_code=str(unres_hit.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
                                 reason=str(unres_hit.get("error") or f"Live operation '{spec.bus_operation}' ended in UNKNOWN execution state."),
@@ -1490,8 +1517,7 @@ class ExecutionOrchestrator:
     def make_scanner(self, *, owner: BusOwner = "ediabas", vin_hint: str = "") -> EdiabasScanner:
         """Creates a unified EdiabasScanner wired to this orchestrator's ISTA client, KB, and fail-closed bus arbiter."""
         def _latch(res: dict[str, Any], op_tag: str) -> dict[str, Any]:
-            pid_val = res.get("pid")
-            pid_int = int(pid_val) if isinstance(pid_val, int) and pid_val > 0 else None
+            pid_int = _valid_pid(res.get("pid"))
             proc_name = str(res.get("process_name") or "").strip() or "BmwIstaBridge.exe"
             v_use = (vin_hint or "").strip().upper()
             if not v_use:
@@ -1601,13 +1627,13 @@ class ExecutionOrchestrator:
                             res["bus_latched_unresolved"] = True
                             res.setdefault("unresolved_operation", cur_latch)
                         else:
-                            pid_val = unres_hit.get("pid")
-                            hit_proc = str(unres_hit.get("process_name") or "").strip() or default_proc
+                            pid_int_ro = _valid_pid(unres_hit.get("pid"), res.get("pid"))
+                            hit_proc = str(unres_hit.get("process_name") or res.get("process_name") or "").strip() or default_proc
                             latch = self.arbiter.mark_unresolved_operation(
                                 operation=operation,
                                 owner=owner,
                                 process_name=hit_proc,
-                                pid=int(pid_val) if isinstance(pid_val, int) and pid_val > 0 else None,
+                                pid=pid_int_ro,
                                 vin=(vin or "").strip().upper(),
                                 error_code=str(unres_hit.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
                                 reason=str(unres_hit.get("error") or f"Read-only operation '{operation}' ended in UNKNOWN execution state."),

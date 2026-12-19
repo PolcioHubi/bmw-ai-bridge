@@ -111,9 +111,9 @@ class VehicleConfig:
             )
         if not isinstance(self.default_enet_ip, str):
             raise ValueError(f"vehicle.default_enet_ip must be a string, got {self.default_enet_ip!r}")
-        self.default_enet_ip = self.default_enet_ip.strip()
-        if any(ord(c) < 32 or c in ("\r", "\n", "\0") for c in self.default_enet_ip):
+        if any(ord(c) < 32 or ord(c) == 127 or c in ("\r", "\n", "\0") for c in self.default_enet_ip):
             raise ValueError("vehicle.default_enet_ip contains invalid control characters")
+        self.default_enet_ip = self.default_enet_ip.strip()
         if self.default_enet_ip:
             if any(ch.isspace() for ch in self.default_enet_ip) or not re.fullmatch(r"[A-Za-z0-9._:\-\[\]]{1,253}", self.default_enet_ip):
                 raise ValueError(
@@ -438,7 +438,10 @@ def load_config(path: Path | str | None = None, *, ensure_dirs: bool = True) -> 
     v = _require_table("vehicle")
     s = _require_table("safety")
     if isinstance(s.get("bus_state_file"), str):
-        bsf = s["bus_state_file"].strip()
+        raw_bsf = s["bus_state_file"]
+        if any(ord(c) < 32 or ord(c) == 127 for c in raw_bsf):
+            raise ValueError(f"safety.bus_state_file contains illegal control characters: {raw_bsf!r}")
+        bsf = raw_bsf.strip()
         s["bus_state_file"] = str(_resolve_cfg_path(bsf)) if bsf else ""
     ps = _require_table("psdz")
     ui_tbl = _require_table("ui")
