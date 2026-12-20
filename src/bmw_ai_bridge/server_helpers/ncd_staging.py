@@ -146,6 +146,13 @@ def _stage_ncd_files_for_esys(
 
     for idx, raw_np in enumerate(ncd_paths):
         p = Path(raw_np)
+        if p.is_symlink():
+            return (
+                effective,
+                staged,
+                warnings,
+                f"Refusing symlink NCD file '{p.name}': {raw_np}",
+            )
         if is_valid_esys_ncd_filename(p.name):
             effective.append(raw_np)
             continue
@@ -250,6 +257,8 @@ def _validate_ncd_files_for_ecu(
 
     for raw_np in ncd_paths:
         p = Path(raw_np)
+        if p.is_symlink():
+            return f"Refusing symlink NCD file '{p.name}': {raw_np}"
         if not p.is_file():
             return f"NCD file not found: {raw_np}"
         try:
@@ -277,35 +286,47 @@ def _validate_ncd_files_for_ecu(
                 f"disagrees with internal NCD header SGBMID {hdr_sgbmid[0].upper()}.{hdr_sgbmid[1]:03d}_{hdr_sgbmid[2]:03d}_{hdr_sgbmid[3]:03d}."
             )
 
-        file_cafds: set[str] = set()
+        name_cafds: set[str] = set()
         if name_sgbmid is not None:
-            file_cafds.add(name_sgbmid[0].upper())
-        if hdr_sgbmid is not None:
-            file_cafds.add(hdr_sgbmid[0].upper())
+            name_cafds.add(name_sgbmid[0].upper())
         name_cafd = extract_cafd_id_from_name(p.name)
         if name_cafd:
-            file_cafds.add(name_cafd.upper())
+            name_cafds.add(name_cafd.upper())
         for m in re.finditer(r"cafd[_-]?([0-9a-fA-F]{8})", p.name, re.IGNORECASE):
-            file_cafds.add(m.group(1).upper())
+            name_cafds.add(m.group(1).upper())
+
+        hdr_cafds: set[str] = set()
+        if hdr_sgbmid is not None:
+            hdr_cafds.add(hdr_sgbmid[0].upper())
         head_txt = (
             data[:4096].decode("utf-16", errors="ignore")
             if data.startswith((b"\xff\xfe", b"\xfe\xff"))
             else _strip_utf8_bom_bytes(data)[:4096].decode("latin-1", errors="ignore")
         )
         for m in re.finditer(r"cafd[_-]?([0-9a-fA-F]{8})", head_txt, re.IGNORECASE):
-            file_cafds.add(m.group(1).upper())
+            hdr_cafds.add(m.group(1).upper())
         for line in head_txt.splitlines()[:4]:
             ls = line.strip()
             if ls.startswith("S0") and len(ls) >= 12 and re.fullmatch(r"S0[0-9A-Fa-f]+", ls):
                 try:
                     s0_bytes = bytes.fromhex(ls[8:-2])
                     if len(s0_bytes) == 7:
-                        file_cafds.add(s0_bytes[:4].hex().upper())
+                        hdr_cafds.add(s0_bytes[:4].hex().upper())
                     s0_ascii = s0_bytes.decode("latin-1", errors="ignore")
                     for m in re.finditer(r"cafd[_-]?([0-9a-fA-F]{8})", s0_ascii, re.IGNORECASE):
-                        file_cafds.add(m.group(1).upper())
+                        hdr_cafds.add(m.group(1).upper())
                 except ValueError:
                     pass
+
+        if name_cafds and hdr_cafds and hdr_cafds != name_cafds:
+            return (
+                f"NCD file '{p.name}' filename CAFD {sorted(name_cafds)} disagrees with internal NCD header CAFD {sorted(hdr_cafds)}."
+            )
+        if name_sgbmid is not None and hdr_cafds and hdr_cafds != {name_sgbmid[0].upper()}:
+            return (
+                f"NCD file '{p.name}' filename SGBMID CAFD {name_sgbmid[0].upper()} disagrees with internal NCD header CAFD {sorted(hdr_cafds)}."
+            )
+        file_cafds = name_cafds | hdr_cafds
 
         if svt_sgbmids:
             eff_sgbmid = hdr_sgbmid or name_sgbmid
@@ -317,12 +338,17 @@ def _validate_ncd_files_for_ecu(
                         f"NCD file '{p.name}' targets CAFD version {got_fmt}, which does NOT match any CAFD version assigned to ECU "
                         f"0x{target_ecu.upper()} in SVT ({svt_fmt})."
                     )
+                if svt_cafds and file_cafds and not (file_cafds <= svt_cafds):
+                    return (
+                        f"NCD file '{p.name}' targets CAFD {sorted(file_cafds)}, which does NOT match any CAFD assigned to ECU 0x{target_ecu.upper()} "
+                        f"in SVT ({sorted(svt_cafds)})."
+                    )
             elif not file_cafds:
                 return (
                     f"NCD file '{p.name}' has no identifiable CAFD ID/version in filename or header; refusing to apply unverified NCD "
                     f"to ECU 0x{target_ecu.upper()}."
                 )
-            elif svt_cafds and not (file_cafds & svt_cafds):
+            elif svt_cafds and not (file_cafds <= svt_cafds):
                 return (
                     f"NCD file '{p.name}' targets CAFD {sorted(file_cafds)}, which does NOT match any CAFD assigned to ECU 0x{target_ecu.upper()} "
                     f"in SVT ({sorted(svt_cafds)})."
@@ -332,7 +358,7 @@ def _validate_ncd_files_for_ecu(
                 f"NCD file '{p.name}' has no identifiable CAFD ID/version in filename or header; refusing to apply unverified NCD "
                 f"to ECU 0x{target_ecu.upper()}."
             )
-        elif svt_cafds and not (file_cafds & svt_cafds):
+        elif svt_cafds and not (file_cafds <= svt_cafds):
             return (
                 f"NCD file '{p.name}' targets CAFD {sorted(file_cafds)}, which does NOT match any CAFD assigned to ECU 0x{target_ecu.upper()} "
                 f"in SVT ({sorted(svt_cafds)})."

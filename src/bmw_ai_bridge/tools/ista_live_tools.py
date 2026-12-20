@@ -14,6 +14,7 @@ from ..mcp_helpers import (
     RO_LIVE_ANN,
     classify_test_automation_config,
     err_response,
+    is_ediabas_job_mutating,
     json_dumps as _json,
     safe_filename_slug,
     unique_tag,
@@ -23,6 +24,7 @@ from ..orchestrator import (
     GuardedPlanSpec,
     LiveExecutionGrant,
     ResolvedExecutionContext,
+    _assert_no_symlink_or_junction,
     _detect_unresolved_execution,
 )
 from ..presets import (
@@ -633,12 +635,30 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 eff_abl_risk = t_risk
             abl_upper = abl_real_name.upper()
             ref_jobs_upper = " ".join(str(x).upper() for x in (insp.get("referenced_ediabas_jobs") or []))
+            if any(
+                k in abl_upper or k in ref_jobs_upper
+                for k in (
+                    "EWS", "ISN", "SK_SCHREIBEN", "SFA", "C_FG_SCHREIBEN",
+                    "FG_NR_SCHREIBEN", "FG_SCHREIBEN", "VIN_SCHREIBEN",
+                    "SECOC", "IPSEC", "MACSEC", "CERT", "ZERTIFIKAT",
+                    "TOKEN", "LCS", "ACL", "KEY_SCHREIBEN", "SCHLUESSEL",
+                )
+            ):
+                if _risk_rank["security_lifecycle"] > _risk_rank[eff_abl_risk]:
+                    eff_abl_risk = "security_lifecycle"
             if any(k in abl_upper or k in ref_jobs_upper for k in ("FLASH", "PROGRAMMIER", "PROGRAMMING", "TAL_EXEC", "BTLD", "SWFL")):
                 if _risk_rank["flash"] > _risk_rank[eff_abl_risk]:
                     eff_abl_risk = "flash"
-            elif any(k in abl_upper or k in ref_jobs_upper for k in ("CODIER", "CODING", "CAFD", "FA_SCHREIBEN")):
+            if any(k in abl_upper or k in ref_jobs_upper for k in ("FSC", "SWT")):
+                if _risk_rank["fsc"] > _risk_rank[eff_abl_risk]:
+                    eff_abl_risk = "fsc"
+            if any(k in abl_upper or k in ref_jobs_upper for k in ("CODIER", "CODING", "CAFD", "FA_SCHREIBEN")):
                 if _risk_rank["coding"] > _risk_rank[eff_abl_risk]:
                     eff_abl_risk = "coding"
+            abl_jobs_truncated = bool(insp.get("referenced_ediabas_jobs_truncated"))
+            if abl_jobs_truncated:
+                if _risk_rank["security_lifecycle"] > _risk_rank[eff_abl_risk]:
+                    eff_abl_risk = "security_lifecycle"
 
             _ta_allowed_roots = (
                 cfg.paths.exports_dir,
@@ -718,7 +738,12 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
             abl_ref_jobs = [str(j).strip() for j in (insp.get("referenced_ediabas_jobs") or []) if str(j).strip()]
             abl_dme_refs = list(insp.get("dme_referenced_sgbds") or [])
             abl_sgbds_truncated = bool(insp.get("referenced_sgbds_truncated"))
-            abl_dme_protected = eff_abl_risk in ("coding", "flash") or bool(abl_dme_refs) or abl_sgbds_truncated
+            abl_dme_protected = (
+                eff_abl_risk in ("coding", "fsc", "flash", "security_lifecycle")
+                or bool(abl_dme_refs)
+                or abl_sgbds_truncated
+                or abl_jobs_truncated
+            )
             spec = GuardedPlanSpec(
                 audit_event="ista_execute_abl",
                 op="execute_abl",
@@ -760,8 +785,14 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
             )
 
         if act == "test_automation":
-            cfg_p = Path(test_automation_config_json) if test_automation_config_json else None
-            if not cfg_p or not cfg_p.exists():
+            if not test_automation_config_json:
+                return err_response("ERR_FILE_NOT_FOUND", f"test_automation_config_json not found: {test_automation_config_json}")
+            cfg_p = Path(test_automation_config_json)
+            try:
+                _assert_no_symlink_or_junction(cfg_p, "test_automation_config_json")
+            except OSError as exc:
+                return err_response("ERR_INVALID_INPUT", str(exc))
+            if not cfg_p.exists():
                 return err_response("ERR_FILE_NOT_FOUND", f"test_automation_config_json not found: {test_automation_config_json}")
 
             eff_ta_timeout = max(30, min(int(timeout_sec), 7200))
@@ -948,8 +979,9 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 primary_sgbd = fallback_sgbd
                 fallback_sgbd = ""
 
+            is_mut = bool(proc.get("mutating")) or is_ediabas_job_mutating(str(proc.get("job") or ""))
+
             def _run_proc_ediabas(ctx: ResolvedExecutionContext, grant: LiveExecutionGrant | None) -> dict[str, Any]:
-                is_mut = bool(proc["mutating"])
                 call_kw: dict[str, Any] = {
                     "timeout_s": 90.0,
                     "authorize_write": is_mut,
@@ -998,7 +1030,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     res = {"primary_attempt": res, "used_fallback_grp": fallback_sgbd, **fb}
                 return {"procedure": proc_key, **res}
 
-            if proc["mutating"]:
+            if is_mut:
                 spec = GuardedPlanSpec(
                     audit_event="ista_service_procedure",
                     op=f"service_{proc_key}",
@@ -1034,6 +1066,16 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                 )
 
+            if dry_run:
+                return _json({
+                    "ok": True,
+                    "dry_run": True,
+                    "procedure": proc_key,
+                    **proc,
+                    "mutating": False,
+                    "sgbd": primary_sgbd,
+                    "fallback_grp": fallback_sgbd,
+                })
             eff_vin, _, _, eff_ip = _resolve_live_ctx(arbiter, vin=vin, enet_ip=enet_ip, interface=interface)
             ro_ctx = ResolvedExecutionContext(
                 vin=eff_vin, voltage_v=None, rpm=None, enet_ip=eff_ip,
@@ -1088,6 +1130,10 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
         if m == "parse_result":
             if not result_dir:
                 return err_response("ERR_INVALID_INPUT", "result_dir is required for mode='parse_result'")
+            try:
+                _assert_no_symlink_or_junction(Path(result_dir), "result_dir")
+            except OSError as exc:
+                return err_response("ERR_INVALID_INPUT", str(exc))
             allowed_roots = list(_allowed_ta_result_roots(include_extended_parse_roots=True))
             resolved_dir: Path | None = None
             last_err = ""
@@ -1108,9 +1154,16 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
         if m in ("build", "run"):
             eff_vin, _, _, eff_ip = _resolve_live_ctx(arbiter, vin=vin, enet_ip=enet_ip, interface=interface)
             tag = unique_tag()
-            if m == "run" and config_json_path and not Path(config_json_path).exists():
-                return err_response("ERR_FILE_NOT_FOUND", f"config_json_path not found: {config_json_path}")
-            existing_cfg = Path(config_json_path) if (m == "run" and config_json_path and Path(config_json_path).exists()) else None
+            existing_cfg: Path | None = None
+            if m == "run" and config_json_path:
+                cfg_cand = Path(config_json_path)
+                try:
+                    _assert_no_symlink_or_junction(cfg_cand, "config_json_path")
+                except OSError as exc:
+                    return err_response("ERR_INVALID_INPUT", str(exc))
+                if not cfg_cand.exists():
+                    return err_response("ERR_FILE_NOT_FOUND", f"config_json_path not found: {config_json_path}")
+                existing_cfg = cfg_cand
             built: dict[str, Any] | None = None
             if existing_cfg is not None:
                 cfg_p = existing_cfg
@@ -1128,9 +1181,12 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     cfg_res_dir = ""
                 if result_dir:
                     try:
+                        _assert_no_symlink_or_junction(Path(result_dir), "result_dir")
                         caller_res_dir = str(_resolve_safe_export_path(result_dir, cfg.paths.exports_dir, allow_dir=True))
-                    except ValueError as ve:
-                        return err_response("ERR_INVALID_INPUT", str(ve))
+                        if cfg_res_dir:
+                            _assert_no_symlink_or_junction(Path(cfg_res_dir), "TestAutomationResult")
+                    except (OSError, ValueError) as exc:
+                        return err_response("ERR_INVALID_INPUT", str(exc))
                     if cfg_res_dir and Path(cfg_res_dir).resolve() != Path(caller_res_dir).resolve():
                         return err_response(
                             "ERR_INVALID_INPUT",
@@ -1138,20 +1194,27 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         )
                     out_res_dir = caller_res_dir
                 else:
+                    if cfg_res_dir:
+                        try:
+                            _assert_no_symlink_or_junction(Path(cfg_res_dir), "TestAutomationResult")
+                        except OSError as exc:
+                            return err_response("ERR_INVALID_INPUT", str(exc))
                     out_res_dir = cfg_res_dir or str(existing_cfg.parent)
             else:
                 if config_json_path:
                     try:
+                        _assert_no_symlink_or_junction(Path(config_json_path), "config_json_path")
                         out_cfg = str(_resolve_safe_export_path(config_json_path, cfg.paths.exports_dir, allowed_exts={".json"}))
-                    except ValueError as ve:
-                        return err_response("ERR_INVALID_INPUT", str(ve))
+                    except (OSError, ValueError) as exc:
+                        return err_response("ERR_INVALID_INPUT", str(exc))
                 else:
                     out_cfg = str(cfg.paths.exports_dir / f"ta_{safe_filename_slug(workflow)}_{tag}.json")
                 if result_dir:
                     try:
+                        _assert_no_symlink_or_junction(Path(result_dir), "result_dir")
                         out_res_dir = str(_resolve_safe_export_path(result_dir, cfg.paths.exports_dir, allow_dir=True))
-                    except ValueError as ve:
-                        return err_response("ERR_INVALID_INPUT", str(ve))
+                    except (OSError, ValueError) as exc:
+                        return err_response("ERR_INVALID_INPUT", str(exc))
                 else:
                     out_res_dir = str(cfg.paths.exports_dir / f"ta_result_{safe_filename_slug(workflow)}_{tag}")
                 build_params: dict[str, Any] = {

@@ -53,6 +53,25 @@ from ..server_helpers import (
 from .context import ServerContext
 
 
+def _validate_opt_paths(paths: list[tuple[str, str]], *, extra_roots: tuple[Path, ...] = ()) -> str | None:
+    """Runs _assert_no_symlink_or_junction upfront on all non-empty path params BEFORE any filesystem/XML probe."""
+    for raw, label in paths:
+        if not raw:
+            continue
+        s = str(raw)
+        if not s.strip():
+            return f"Invalid {label}: must not be whitespace-only"
+        try:
+            p = Path(s)
+            _assert_no_symlink_or_junction(p, label)
+            if extra_roots and not p.is_absolute():
+                for root in extra_roots:
+                    _assert_no_symlink_or_junction(root / p, label)
+        except OSError as exc:
+            return str(exc)
+    return None
+
+
 def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
     cfg = ctx.cfg
     orch = ctx.orch
@@ -96,7 +115,10 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         is_write = vt.startswith("WRITE_")
         if is_write and m_mode != "batch":
             return err_response("ERR_INVALID_INPUT", f"vcm_target='{vt}' is a write operation and requires mode='batch'.")
-        if is_write and write_file_path and not Path(write_file_path).exists():
+        wf_err = _validate_opt_paths([(write_file_path, "write_file_path")])
+        if wf_err:
+            return err_response("ERR_INVALID_INPUT", wf_err)
+        if is_write and write_file_path and not Path(write_file_path).is_file():
             return err_response("ERR_FILE_NOT_FOUND", f"write_file_path not found: {write_file_path}")
 
         if is_write:
@@ -525,6 +547,8 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         use_batch_talcalc: bool = False,
         apply_approved_bip_ref: bool = False,
         rsu_test_mode: bool = False,
+        technical_ids: list[str] | None = None,
+        base_path: str = "",
         interface: str = "ENET",
         enet_ip: str = "",
         vin: str = "",
@@ -535,13 +559,42 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         use_server: bool = False,
         dry_run: bool | None = None,
     ) -> str:
-        """Calculate SVT_soll and TAL offline via Java PSdZ (with real TALFilter, KIS Exclusion `kis_exclude_ecus_hex`, per-ECU TAL breakdown, DME 0x12 alert, human-readable SVT descriptions, offline SVT-Editor `svt_action='describe'|'edit'`, offline 26.10 programming-protection check `svt_action='programming_protection'`, and native PSdZ Idr backup/restore TAL via `idr_mode='restore_offline'|'backup_live'|'restore_live'`) OR official E-Sys `-talcalculation` (supports `apply_approved_bip_ref`)."""
+        """Calculate SVT_soll and TAL offline via Java PSdZ (with real TALFilter, KIS Exclusion `kis_exclude_ecus_hex`, per-ECU TAL breakdown, DME 0x12 alert, human-readable SVT descriptions, offline SVT-Editor `svt_action='describe'|'edit'`, offline 26.10 programming-protection check `svt_action='programming_protection'`, offline 26.10 SWE file lookup `svt_action='find_swe_files'`, and native PSdZ Idr backup/restore TAL via `idr_mode='restore_offline'|'backup_live'|'restore_live'`) OR official E-Sys `-talcalculation` (supports `apply_approved_bip_ref`)."""
         svt_act = (svt_action or "").strip().lower()
-        if svt_act and svt_act not in ("describe", "edit", "programming_protection"):
+        if svt_act and svt_act not in ("describe", "edit", "programming_protection", "find_swe_files"):
             return err_response(
                 "ERR_INVALID_INPUT",
-                f"Invalid svt_action '{svt_action}'. Allowed: '', 'describe', 'edit', 'programming_protection'.",
+                f"Invalid svt_action '{svt_action}'. Allowed: '', 'describe', 'edit', 'programming_protection', 'find_swe_files'.",
             )
+        upfront_path_err = (
+            _validate_opt_paths([
+                (fa_xml_path, "fa_xml_path"),
+                (svt_ist_xml_path, "svt_ist_xml_path"),
+                (svt_soll_xml_path, "svt_soll_xml_path"),
+                (tal_xml_path, "tal_xml_path"),
+                (base_path, "base_path"),
+            ])
+            or _validate_opt_paths([(out_svt_file, "out_svt_file")], extra_roots=(cfg.paths.exports_dir,))
+            or _validate_opt_paths(
+                [(idr_backup_path, "idr_backup_path")],
+                extra_roots=(cfg.paths.backups_dir, cfg.paths.exports_dir),
+            )
+        )
+        if upfront_path_err:
+            return err_response("ERR_INVALID_INPUT", upfront_path_err)
+        if svt_act == "find_swe_files":
+            clean_tids = [str(t or "").strip() for t in (technical_ids or []) if str(t or "").strip()]
+            if not clean_tids:
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    "technical_ids (non-empty list of SWE technical ID strings) is required for svt_action='find_swe_files'.",
+                )
+            swe_req: dict[str, Any] = {"technical_ids": clean_tids}
+            if base_path:
+                if not Path(base_path).is_dir():
+                    return err_response("ERR_FILE_NOT_FOUND", f"base_path directory not found: {base_path}")
+                swe_req["base_path"] = str(Path(base_path).resolve())
+            return _bounded(esys_java.call("find_swe_files", swe_req, timeout_s=120.0), prefix="find_swe_files")
         if svt_act == "programming_protection":
             target_svt = svt_ist_xml_path or svt_soll_xml_path
             if not tal_xml_path or not target_svt:
@@ -638,7 +691,6 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                 idr_backup_path = idr_resolved
             out_idr_tal = cfg.paths.exports_dir / f"TAL_IDR_{safe_filename_slug(im)}_{unique_tag()}.xml"
-            out_idr_tal.parent.mkdir(parents=True, exist_ok=True)
             eff_idr_excl: list[str] = []
             excl_norm_set: set[str] = set()
             for raw_ex in (exclude_ecus_hex or []):
@@ -741,6 +793,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                             if snap_vin_err is not None:
                                 return snap_vin_err
                             p_call["backup_dir"] = snap_idr
+                    out_idr_tal.parent.mkdir(parents=True, exist_ok=True)
                     r_idr = esys_java.call("idr_tal", p_call, timeout_s=120.0, mutating=(im == "restore_live"))
                     if im == "backup_live" and isinstance(r_idr, dict) and r_idr.get("ok") and is_valid_vin(ctx.vin):
                         try:
@@ -801,6 +854,19 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     ),
                     prefix="idr_tal",
                 )
+            if dry_run is True:
+                return _bounded(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "idr_mode": im,
+                        "live_executed": False,
+                        "params_preview": idr_p,
+                        "note": f"Dry-run preview for offline IDR '{im}'. Pass dry_run=False (or omit dry_run) to execute.",
+                    },
+                    prefix="idr_tal",
+                )
+            out_idr_tal.parent.mkdir(parents=True, exist_ok=True)
             return _bounded(esys_java.call("idr_tal", idr_p, timeout_s=120.0), prefix="idr_tal")
 
         # Live E-Sys batch -talcalculation defaults to dry_run=True; offline PSdZ Java calc defaults to dry_run=False
@@ -878,8 +944,8 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         kis_tmp_svt: Path | None = None
         kis_excluded_info: list[dict[str, Any]] = []
         eff_exclude_ecus = list(exclude_ecus_hex or [])
+        kis_clean: list[str] = []
         if kis_exclude_ecus_hex:
-            kis_clean: list[str] = []
             for raw_k in kis_exclude_ecus_hex:
                 sk = str(raw_k or "").strip()
                 if not sk:
@@ -894,18 +960,19 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 if hx not in kis_clean:
                     kis_clean.append(hx)
             if kis_clean:
-                kis_tmp_svt = cfg.paths.exports_dir / f"_kis_excl_svt_{unique_tag()}.xml"
-                try:
-                    kis_ed = edit_svt_xml(svt_ist_xml_path, kis_tmp_svt, remove_ecus_hex=kis_clean)
-                    eff_svt_ist_for_kis = str(kis_tmp_svt)
-                    kis_excluded_info = kis_ed.get("ecus_removed") or []
-                    for kc in kis_clean:
-                        if kc not in eff_exclude_ecus:
-                            eff_exclude_ecus.append(kc)
-                except Exception as exc:
-                    if kis_tmp_svt.exists():
-                        kis_tmp_svt.unlink(missing_ok=True)
-                    return err_response("ERR_INVALID_XML", f"KIS Exclusion SVT preprocessing failed: {exc}")
+                for kc in kis_clean:
+                    if kc not in eff_exclude_ecus:
+                        eff_exclude_ecus.append(kc)
+                if not dry_run:
+                    kis_tmp_svt = cfg.paths.exports_dir / f"_kis_excl_svt_{unique_tag()}.xml"
+                    try:
+                        kis_ed = edit_svt_xml(svt_ist_xml_path, kis_tmp_svt, remove_ecus_hex=kis_clean)
+                        eff_svt_ist_for_kis = str(kis_tmp_svt)
+                        kis_excluded_info = kis_ed.get("ecus_removed") or []
+                    except Exception as exc:
+                        if kis_tmp_svt.exists():
+                            kis_tmp_svt.unlink(missing_ok=True)
+                        return err_response("ERR_INVALID_XML", f"KIS Exclusion SVT preprocessing failed: {exc}")
 
         params: dict[str, Any] = {
             "fa_file": fa_xml_path,
@@ -927,6 +994,19 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
             params["exclude_ecus_hex"] = eff_exclude_ecus
         if include_ecus_hex is not None:
             params["include_ecus_hex"] = include_ecus_hex
+
+        if dry_run:
+            preview: dict[str, Any] = {
+                "ok": True,
+                "dry_run": True,
+                "mode": "offline_psdz_java",
+                "live_executed": False,
+                "params_preview": params,
+                "note": "Dry-run preview for offline SVT/TAL calculation. Pass dry_run=False (or omit dry_run) to execute.",
+            }
+            if kis_clean:
+                preview["kis_exclude_ecus_hex"] = kis_clean
+            return _bounded(preview, prefix="svt_tal_calc")
 
         try:
             res = esys_java.call("calculate_svt_tal", params, timeout_s=180.0)

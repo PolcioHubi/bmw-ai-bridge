@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import re
 import sqlite3
+import xml.etree.ElementTree as ET
 from typing import Any
 
 from ...file_io import atomic_write_bytes, atomic_write_text
@@ -19,7 +20,7 @@ from .parsers import (
     parse_fault_hex_query,
     parse_pinout_table,
 )
-from .svg import inspect_svg_xml
+from .svg import inspect_svg_xml, sanitize_svg_bytes, sanitize_svg_xml
 from .vin import decode_vin_offline_record
 from .xml_decode import (
     _ENGINE_CODE_RE,
@@ -311,7 +312,18 @@ class IstaKnowledgeBase(IstaDbBase):
         if export_raw:
             ext = ".svg" if is_svg_doc else ".xml"
             out_p = self.cfg.paths.exports_dir / f"ista_{meta['doc_type'].lower()}_{safe_id}{ext}"
-            atomic_write_text(out_p, xml_text, encoding="utf-8")
+            if is_svg_doc:
+                try:
+                    raw_to_write = sanitize_svg_xml(xml_text)
+                except (ET.ParseError, ValueError) as exc:
+                    return {
+                        "ok": False,
+                        "doc_id": str(doc_id_clean),
+                        "error": f"SVG document '{doc_id_clean}' failed sanitization: {exc}",
+                    }
+            else:
+                raw_to_write = xml_text
+            atomic_write_text(out_p, raw_to_write, encoding="utf-8")
             exported_path = str(out_p)
 
         do_media = bool(export_streams or export_media)
@@ -362,12 +374,17 @@ class IstaKnowledgeBase(IstaDbBase):
                     if len(exported_media) >= media_cap:
                         break
                     svg_body = m_svg.group(0)
-                    sz = len(svg_body.encode("utf-8"))
+                    try:
+                        svg_clean = sanitize_svg_xml(svg_body)
+                    except (ET.ParseError, ValueError) as exc:
+                        media_errors.append({"ref": f"inline_svg_{idx}", "error": f"SVG sanitization failed: {exc}"})
+                        continue
+                    sz = len(svg_clean.encode("utf-8"))
                     if total_exported_bytes + sz > max_total_media_bytes:
                         media_budget_exceeded = True
                         break
                     svg_p = media_dir / f"inline_{idx}.svg"
-                    atomic_write_text(svg_p, svg_body, encoding="utf-8")
+                    atomic_write_text(svg_p, svg_clean, encoding="utf-8")
                     total_exported_bytes += sz
                     exported_media.append(
                         {
@@ -397,6 +414,12 @@ class IstaKnowledgeBase(IstaDbBase):
                         raw_img = base64.b64decode(re.sub(r"\s+", "", m_b64.group(2)), validate=True)
                         if not raw_img:
                             continue
+                        if ext_b == ".svg":
+                            try:
+                                raw_img = sanitize_svg_bytes(raw_img)
+                            except (ET.ParseError, ValueError) as exc:
+                                media_errors.append({"ref": f"embedded_{idx}", "error": f"SVG sanitization failed: {exc}"})
+                                continue
                         if total_exported_bytes + len(raw_img) > max_total_media_bytes:
                             media_budget_exceeded = True
                             break
@@ -417,22 +440,28 @@ class IstaKnowledgeBase(IstaDbBase):
 
             # 4. If the document itself is an SVG wiring/component diagram and export_raw was False, export it once as media
             if (not media_budget_exceeded) and len(exported_media) < media_cap and is_svg_doc and not exported_path:
-                sz = len(xml_text.encode("utf-8"))
-                if total_exported_bytes + sz <= max_total_media_bytes:
-                    svg_p = media_dir / f"diagram_{safe_id}.svg"
-                    atomic_write_text(svg_p, xml_text, encoding="utf-8")
-                    total_exported_bytes += sz
-                    exported_media.append(
-                        {
-                            "kind": "document_svg",
-                            "ref": doc_id_clean,
-                            "extension": ".svg",
-                            "size_bytes": sz,
-                            "path": str(svg_p),
-                        }
-                    )
-                else:
-                    media_budget_exceeded = True
+                try:
+                    svg_doc_clean = sanitize_svg_xml(xml_text)
+                except (ET.ParseError, ValueError) as exc:
+                    media_errors.append({"ref": doc_id_clean, "error": f"SVG sanitization failed: {exc}"})
+                    svg_doc_clean = ""
+                if svg_doc_clean:
+                    sz = len(svg_doc_clean.encode("utf-8"))
+                    if total_exported_bytes + sz <= max_total_media_bytes:
+                        svg_p = media_dir / f"diagram_{safe_id}.svg"
+                        atomic_write_text(svg_p, svg_doc_clean, encoding="utf-8")
+                        total_exported_bytes += sz
+                        exported_media.append(
+                            {
+                                "kind": "document_svg",
+                                "ref": doc_id_clean,
+                                "extension": ".svg",
+                                "size_bytes": sz,
+                                "path": str(svg_p),
+                            }
+                        )
+                    else:
+                        media_budget_exceeded = True
 
         out: dict[str, Any] = {
             "ok": True,

@@ -16,7 +16,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from ..arbiter import VehicleBusArbiter
+from ..arbiter import UnresolvedExecutionError, VehicleBusArbiter
 from ..cheatsheets import CheatsheetCatalog
 from ..clients.ista_client import IstaDotNetClient
 from ..clients.ista_kb import IstaKnowledgeBase
@@ -146,6 +146,58 @@ def create_ui_app(
     _shutdown_flag = threading.Event()
     _shutdown_holder: dict[str, Any] = {"ev": None, "loop": None}
 
+    def _pre_live_guard(cmd: str, _params: dict[str, Any]) -> None:
+        unres = eff_arbiter.get_unresolved_operation()
+        arb_st = eff_arbiter.status(check_external=False)
+        corrupt_err = str(arb_st.get("state_corrupt_error") or "").strip()
+        if (isinstance(unres, dict) and unres.get("active")) or corrupt_err:
+            op_name = str((unres.get("operation") if isinstance(unres, dict) else "") or "corrupt_bus_state")
+            detail = corrupt_err or str((unres.get("reason") if isinstance(unres, dict) else "") or "unresolved bus state")
+            raise UnresolvedExecutionError(
+                f"Vehicle bus is LATCHED or CORRUPT ({op_name}: {detail}). "
+                f"Refusing UI live 'ista_net:{cmd}' before worker dispatch.",
+                latch=unres if isinstance(unres, dict) else None,
+                operation=f"ui_ista_net:{cmd}",
+            )
+
+    def _on_unresolved_hook(cmd: str, params: dict[str, Any], res: dict[str, Any]) -> None:
+        pid_raw = res.get("pid") if isinstance(res, dict) else None
+        pid_int = int(pid_raw) if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) and pid_raw > 0 else None
+        proc_name = str((res.get("process_name") if isinstance(res, dict) else None) or "BmwIstaBridge.exe").strip() or "BmwIstaBridge.exe"
+        vin_val = str((params.get("vin") if isinstance(params, dict) else None) or "").strip().upper()
+        if not vin_val:
+            try:
+                vin_val = str((eff_arbiter.last_vehicle() or {}).get("vin") or "").strip().upper()
+            except Exception:
+                vin_val = ""
+        err_code = (
+            res.get("error_code_str")
+            or (
+                res.get("error_code")
+                if isinstance(res.get("error_code"), str) and str(res.get("error_code")).strip()
+                else "ERR_EXECUTION_STATE_UNKNOWN"
+            )
+            if isinstance(res, dict)
+            else "ERR_EXECUTION_STATE_UNKNOWN"
+        )
+        reason = str(
+            ((res.get("error_text") or res.get("error")) if isinstance(res, dict) else "")
+            or f"UI live 'ista_net:{cmd}' returned unresolved execution state."
+        )
+        latch = eff_arbiter.mark_unresolved_operation(
+            operation=f"ui_ista_net:{cmd}",
+            owner="ediabas",
+            process_name=proc_name,
+            pid=pid_int,
+            vin=vin_val,
+            error_code=str(err_code),
+            reason=reason,
+        )
+        if isinstance(res, dict):
+            res["bus_latched_unresolved"] = bool(latch.get("persisted"))
+            res["unresolved_operation"] = latch
+            res["ok"] = False
+
     def _get_ista_net() -> IstaDotNetClient:
         with _ista_net_lock:
             if _shutdown_flag.is_set():
@@ -154,6 +206,9 @@ def create_ui_app(
             if client is None:
                 client_cls = _resolve_ista_dotnet_cls()
                 client = client_cls(cfg)
+                setter = getattr(client, "set_bus_guard", None)
+                if callable(setter):
+                    setter(_pre_live_guard, _on_unresolved_hook)
                 _ista_net_holder["client"] = client
             assert client is not None
             return client

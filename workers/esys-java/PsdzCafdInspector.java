@@ -262,8 +262,8 @@ final class PsdzCafdInspector {
         }
         // Uses readXmlFileSafely for validateSafePath, 64MB cap, UTF-16 BOM, XML encoding, and UTF-8 -> ISO-8859-1 fallback
         String content = PsdzPathXmlUtils.stripBom(PsdzPathXmlUtils.readXmlFileSafely(ncdFile));
-        // XXE defense: PSdZ SecureCoding.deserializeNcd uses unhardened JAXB for Coding 2/3 XML NCDs!
-        if (content.trim().startsWith("<")) {
+        // XXE defense: PSdZ SecureCoding.deserializeNcd dispatches non-"S" (non-Motorola-S) content to unhardened JAXB XML parsing!
+        if (!content.trim().startsWith("S")) {
             PsdzPathXmlUtils.parseXmlSafely(content);
         }
         NCD ncd = PsdzSessionManager.secureCoding.deserializeNcd(content);

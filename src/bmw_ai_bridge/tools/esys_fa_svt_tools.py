@@ -18,6 +18,7 @@ from ..orchestrator import (
     GuardedPlanSpec,
     LiveExecutionGrant,
     ResolvedExecutionContext,
+    _assert_no_symlink_or_junction,
     extract_series_from_fa as _extract_series_from_fa,
 )
 from ..safety import (
@@ -35,6 +36,32 @@ from ..server_helpers import (
     _stage_nhtsa_safe_fa_for_vcm_write,
 )
 from .context import ServerContext
+
+
+def _validate_input_file_path(raw: str, label: str) -> tuple[str, str] | None:
+    """Validates a required input file path BEFORE any filesystem probe or XML parse."""
+    s = str(raw or "")
+    if not s or not s.strip():
+        return ("ERR_INVALID_INPUT", f"{label} must not be empty or whitespace")
+    if "\0" in s or "\r" in s or "\n" in s:
+        return ("ERR_INVALID_INPUT", f"Invalid {label}: {raw!r}")
+    norm_s = s.strip().replace("/", "\\")
+    if norm_s.startswith("\\\\"):
+        return ("ERR_INVALID_INPUT", f"Refusing UNC/device path {label}: {raw!r}")
+    colon_tail = (
+        norm_s[2:]
+        if (len(norm_s) >= 3 and norm_s[0].isalpha() and norm_s[1] == ":" and norm_s[2] == "\\")
+        else norm_s
+    )
+    if ":" in colon_tail:
+        return ("ERR_INVALID_INPUT", f"Refusing NTFS ADS/colon path {label}: {raw!r}")
+    try:
+        _assert_no_symlink_or_junction(Path(s), label)
+    except OSError as exc:
+        return ("ERR_INVALID_INPUT", str(exc))
+    if not Path(s).is_file():
+        return ("ERR_FILE_NOT_FOUND", f"{label} not found: {raw}")
+    return None
 
 
 def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
@@ -86,9 +113,10 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 "ERR_INVALID_INPUT",
                 f"Invalid vin '{vin}': must be a valid 17-character BMW VIN (alphanumeric, no I/O/Q).",
             )
+        fa_path_err = _validate_input_file_path(fa_xml_path, "FA XML")
+        if fa_path_err is not None:
+            return err_response(fa_path_err[0], fa_path_err[1])
         src = Path(fa_xml_path)
-        if not src.exists():
-            return err_response("ERR_FILE_NOT_FOUND", f"FA XML not found: {src}")
 
         fa_ns = "http://bmw.com/2005/psdz.data.fa"
         ET.register_namespace("fa", fa_ns)

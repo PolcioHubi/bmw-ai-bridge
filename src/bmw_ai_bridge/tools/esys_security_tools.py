@@ -146,6 +146,105 @@ def _validate_2610_security_lifecycle_args(
     return None
 
 
+_DISALLOWED_SECONDARY_CMDS = (
+    (ALLOWED_BATCH_COMMANDS - {"-help", "-?"})
+    | SERVER_BATCH_COMMANDS
+    | {"-server", "-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
+)
+
+
+def _validate_opt_paths(paths: list[tuple[str, str]], *, exports_dir: Path | None = None) -> str | None:
+    """Validates non-empty path params with _assert_no_symlink_or_junction BEFORE any filesystem/target probe."""
+    for raw, label in paths:
+        if not raw:
+            continue
+        s = str(raw)
+        if not s.strip():
+            return f"Invalid {label}: must not be whitespace-only"
+        try:
+            p = Path(s)
+            _assert_no_symlink_or_junction(p, label)
+            if exports_dir is not None and not p.is_absolute():
+                _assert_no_symlink_or_junction(exports_dir / p, label)
+        except OSError as exc:
+            return str(exc)
+    return None
+
+
+def _validate_extra_arg_tokens(extras: list[str]) -> str | None:
+    """Rejects NUL/control chars, UNC / mixed-slash UNC, and NTFS ADS tokens in extra_args before any filesystem probe."""
+    for tok in extras:
+        s = str(tok or "")
+        if "\0" in s or "\r" in s or "\n" in s:
+            return f"Invalid control/NUL character in extra_args token: {tok!r}"
+        st = s.strip()
+        if not st or st.startswith("-"):
+            continue
+        norm = st.replace("/", "\\")
+        if norm.startswith("\\\\"):
+            return f"Refusing UNC/device path in extra_args: {tok!r}"
+        colon_tail = (
+            norm[2:] if (len(norm) >= 3 and norm[0].isalpha() and norm[1] == ":" and norm[2] == "\\") else norm
+        )
+        if ":" in colon_tail:
+            return f"Refusing NTFS ADS/colon path in extra_args: {tok!r}"
+    return None
+
+
+def _check_raw_out_arg(extras: list[str], out_idx: int, exports_dir: Path, label: str) -> str | None:
+    """Runs _assert_no_symlink_or_junction on raw '-out' (and exports_dir / raw when relative) BEFORE path resolution."""
+    if out_idx + 1 >= len(extras):
+        return f"Missing output path after '-out' for {label}"
+    raw_out = str(extras[out_idx + 1] or "").strip()
+    if not raw_out or raw_out.startswith("-"):
+        return f"Missing or invalid output path after '-out' for {label}: {raw_out!r}"
+    try:
+        raw_p = Path(raw_out)
+        _assert_no_symlink_or_junction(raw_p, f"{label} '-out' path")
+        if not raw_p.is_absolute():
+            _assert_no_symlink_or_junction(exports_dir / raw_p, f"{label} '-out' path")
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+def _infer_batch_target_ecus(cmd_lower: str, extras: list[str], protected_dmes: list[str]) -> list[str]:
+    """Infers scoped ECU targets from -diagaddress; fails closed to protected_dmes for vehicle-wide/unparseable args."""
+    has_svt = any(str(a or "").strip().lower() == "-svt" for a in extras)
+    explicit: list[str] = []
+    unparseable = False
+    i = 0
+    while i < len(extras):
+        if str(extras[i] or "").strip().lower() == "-diagaddress":
+            if i + 1 >= len(extras):
+                unparseable = True
+                i += 1
+                continue
+            sub_toks = [t for t in re.split(r"[,;=:\s]+", str(extras[i + 1] or "").strip()) if t]
+            if not sub_toks:
+                unparseable = True
+            for sub_tok in sub_toks:
+                nt = normalize_ecu_hex(sub_tok)
+                if not nt:
+                    unparseable = True
+                elif nt not in explicit:
+                    explicit.append(nt)
+            i += 2
+        else:
+            i += 1
+    single_scoped = (
+        (cmd_lower in {"-deletesecuretoken", "-clearsecuretoken"} and not has_svt)
+        or (cmd_lower == "-writeecucertificatecrl" and len(explicit) == 1)
+    )
+    targets = list(explicit) if (explicit and not unparseable and single_scoped) else list(protected_dmes)
+    for raw_tok in (str(a) for a in extras):
+        for sub_tok in re.split(r"[,;=:\s]+", raw_tok):
+            nt = normalize_ecu_hex(sub_tok)
+            if nt in protected_dmes and nt not in targets:
+                targets.append(nt)
+    return targets
+
+
 def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
     cfg = ctx.cfg
     orch = ctx.orch
@@ -188,6 +287,10 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             if application_number and application_number.strip():
                 return _json({"ok": True, "action": "describe", "fsc": lookup_fsc_description(application_number, upgrade_index)})
             return _json({"ok": True, "action": "describe", "count": len(FSC_DESCRIPTIONS), "fsc_descriptions": FSC_DESCRIPTIONS})
+
+        fsc_p_err = _validate_opt_paths([(fa_xml_path, "fa_xml_path"), (fsc_file_path, "fsc_file_path")])
+        if fsc_p_err:
+            return err_response("ERR_INVALID_INPUT", fsc_p_err)
 
         eff_vin, eff_v, eff_rpm, eff_ip = _resolve_live_ctx(arbiter, vin=vin, voltage_v=voltage_v, rpm=rpm, enet_ip=enet_ip, interface=interface)
         eff_proj, eff_vinfo = _resolve_esys_target(arbiter, project=project, vehicle_info=vehicle_info, fa_xml_path=fa_xml_path, vin=eff_vin, psdzdata_dir=cfg.paths.psdzdata_dir, backups_dir=cfg.paths.backups_dir, safety=safety)
@@ -406,18 +509,19 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 extra={"blocked_by_safety": True},
             )
 
-        disallowed_secondary_cmds = (
-            (ALLOWED_BATCH_COMMANDS - {"-help", "-?"})
-            | SERVER_BATCH_COMMANDS
-            | {"-server", "-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
-        )
-        secondary_hits = [fl for fl in extra_flags_lower if fl in disallowed_secondary_cmds]
+        secondary_hits = [fl for fl in extra_flags_lower if fl in _DISALLOWED_SECONDARY_CMDS]
         if secondary_hits:
             return err_response(
                 "ERR_SAFETY_BLOCKED",
                 f"Secondary E-Sys batch/server command flag(s) {secondary_hits} are blocked in extra_args; invoke each command via its dedicated tool or primary batch_command.",
                 extra={"blocked_by_safety": True, "blocked_flags": secondary_hits},
             )
+        adv_p_err = _validate_opt_paths([(fa_xml_path, "fa_xml_path"), (svt_xml_path, "svt_xml_path")])
+        if adv_p_err:
+            return err_response("ERR_INVALID_INPUT", adv_p_err)
+        adv_tok_err = _validate_extra_arg_tokens(extras)
+        if adv_tok_err:
+            return err_response("ERR_INVALID_INPUT", adv_tok_err)
         # Fail-closed allowlist of benign auxiliary option flags permitted on read-only E-Sys batch commands.
         # Any other flag in extra_args (e.g. -code, -write*, -clear*, -set, unknown flags) is treated as mutating!
         ro_lower = {c.lower() for c in READ_ONLY_BATCH_COMMANDS}
@@ -502,6 +606,8 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     extra={"esys_server_connection_open": True, "server_check": chk, "close_connection": close_res},
                 )
         if lc == "server_check":
+            if dry_run:
+                return _json(esys_cli.run_batch(["-check"], use_server=True, dry_run=True, timeout_s=30))
             # Snapshot session generation BEFORE running -check/process scan so a concurrent server_open can NEVER be clobbered!
             gen_before = arbiter.get_esys_server_session_generation()
             res = esys_cli.run_batch(["-check"], use_server=True, dry_run=False, timeout_s=30)
@@ -510,43 +616,23 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 if absent:
                     arbiter.set_esys_server_connection(False, expected_generation=gen_before)
             return _json(res)
-        if lc == "server_stop":
+        if lc in ("server_stop", "server_close"):
+            flag_sc = "-stop" if lc == "server_stop" else "-closeconnection"
             if dry_run:
-                res = esys_cli.run_batch(["-stop"], use_server=True, dry_run=True, timeout_s=30)
+                res = esys_cli.run_batch([flag_sc], use_server=True, dry_run=True, timeout_s=30)
             else:
-                with arbiter.acquire("esys", "esys_server_stop", use_esys_server=True):
-                    res = esys_cli.run_batch(["-stop"], use_server=True, dry_run=False, timeout_s=30)
-                    should_clear = bool(res.get("ok"))
-                    if not should_clear and res.get("exit_code") == 3:
-                        absent, _ = _esys_server_process_confirmed_absent()
-                        should_clear = absent
-                    if should_clear:
-                        if not arbiter.set_esys_server_connection(False):
-                            return err_response(
-                                "ERR_STATE_PERSIST_FAILED",
-                                "E-Sys server stop completed, but failed to persist cleared session state to disk.",
-                                extra={"execution": res, "esys_server_connection_open": True},
-                            )
-            safety.write_audit("esys_ecu_advanced", {"cmd": "server_stop", "dry_run": dry_run, "ok": res.get("ok")})
-            return _json(res)
-        if lc == "server_close":
-            if dry_run:
-                res = esys_cli.run_batch(["-closeconnection"], use_server=True, dry_run=True, timeout_s=30)
-            else:
-                with arbiter.acquire("esys", "esys_server_close", use_esys_server=True):
-                    res = esys_cli.run_batch(["-closeconnection"], use_server=True, dry_run=False, timeout_s=30)
-                    should_clear = bool(res.get("ok"))
-                    if not should_clear and res.get("exit_code") == 3:
-                        absent, _ = _esys_server_process_confirmed_absent()
-                        should_clear = absent
-                    if should_clear:
-                        if not arbiter.set_esys_server_connection(False):
-                            return err_response(
-                                "ERR_STATE_PERSIST_FAILED",
-                                "E-Sys server -closeconnection succeeded, but failed to persist cleared session state to disk; bus lock remains active.",
-                                extra={"execution": res, "esys_server_connection_open": True},
-                            )
-            safety.write_audit("esys_ecu_advanced", {"cmd": "server_close", "dry_run": dry_run, "ok": res.get("ok")})
+                with arbiter.acquire("esys", f"esys_{lc}", use_esys_server=True):
+                    res = esys_cli.run_batch([flag_sc], use_server=True, dry_run=False, timeout_s=30)
+                    should_clear = bool(res.get("ok")) or (
+                        res.get("exit_code") == 3 and _esys_server_process_confirmed_absent()[0]
+                    )
+                    if should_clear and not arbiter.set_esys_server_connection(False):
+                        return err_response(
+                            "ERR_STATE_PERSIST_FAILED",
+                            f"E-Sys server {flag_sc} completed, but failed to persist cleared session state to disk; bus lock remains active.",
+                            extra={"execution": res, "esys_server_connection_open": True},
+                        )
+            safety.write_audit("esys_ecu_advanced", {"cmd": lc, "dry_run": dry_run, "ok": res.get("ok")})
             return _json(res)
         if lc == "server_abort_tal":
             srv_sess = arbiter.get_esys_server_session()
@@ -886,6 +972,9 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 out_indices_n = [i for i, a in enumerate(extras) if str(a or "").strip().lower() == "-out"]
                 if len(out_indices_n) != 1:
                     return err_response("ERR_INVALID_INPUT", "ncd_to_fwl_batch accepts at most one '-out <dir>' argument.")
+                raw_out_err = _check_raw_out_arg(extras, out_indices_n[0], cfg.paths.exports_dir, "ncd_to_fwl_batch")
+                if raw_out_err:
+                    return err_response("ERR_INVALID_INPUT", raw_out_err)
                 out_ncd_err = _validate_batch_output_args(extras, cfg.paths.exports_dir)
                 if out_ncd_err:
                     return err_response("ERR_INVALID_INPUT", out_ncd_err)
@@ -943,6 +1032,9 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             out_indices = [i for i, a in enumerate(extras) if str(a or "").strip().lower() == "-out"]
             if len(out_indices) != 1:
                 return err_response("ERR_SAFETY_BLOCKED", "pdx_edit (-pdxEdit) requires an explicit '-out <path>' inside exports_dir so the source PDX is NEVER mutated in-place.", extra={"blocked_by_safety": True})
+            raw_pe_out_err = _check_raw_out_arg(extras, out_indices[0], cfg.paths.exports_dir, "pdx_edit")
+            if raw_pe_out_err:
+                return err_response("ERR_INVALID_INPUT", raw_pe_out_err)
             out_pe_err = _validate_batch_output_args(extras, cfg.paths.exports_dir)
             if out_pe_err:
                 return err_response("ERR_INVALID_INPUT", out_pe_err)
@@ -1031,49 +1123,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             )
             if sec26_err is not None:
                 return err_response(sec26_err[0], sec26_err[1])
-            protected_dmes = _protected_dme_addrs(cfg)
-            # Strict allowlist of mutating E-Sys commands verified to actually scope execution via -diagaddress
-            # (-deletesecuretoken/-clearsecuretoken ONLY when -svt is NOT also passed;
-            #  -writeecucertificatecrl strictly targets the single mandatory -diagaddress ECU).
-            # All other mutating/lifecycle commands operate vehicle-wide or per-SVT/tokenset -> protect DME 0x12/0x13!
-            ecu_scoped_allowlist = {"-deletesecuretoken", "-clearsecuretoken"}
-            has_svt_flag = "-svt" in extra_flags_lower
-            explicit_targets: list[str] = []
-            has_unparseable_diag_tok = False
-            idx_e = 0
-            while idx_e < len(extras):
-                flag_low = str(extras[idx_e] or "").strip().lower()
-                if flag_low == "-diagaddress":
-                    if idx_e + 1 >= len(extras):
-                        has_unparseable_diag_tok = True
-                        idx_e += 1
-                        continue
-                    raw_da_val = str(extras[idx_e + 1] or "").strip()
-                    sub_toks = [t for t in re.split(r"[,;=:\s]+", raw_da_val) if t]
-                    if not sub_toks:
-                        has_unparseable_diag_tok = True
-                    for sub_tok in sub_toks:
-                        nt = normalize_ecu_hex(sub_tok)
-                        if not nt:
-                            has_unparseable_diag_tok = True
-                        elif nt not in explicit_targets:
-                            explicit_targets.append(nt)
-                    idx_e += 2
-                else:
-                    idx_e += 1
-            adv_single_ecu_scoped = (
-                (cmd_lower in ecu_scoped_allowlist and not has_svt_flag)
-                or (cmd_lower == "-writeecucertificatecrl" and len(explicit_targets) == 1)
-            )
-            if not adv_single_ecu_scoped or has_unparseable_diag_tok or not explicit_targets:
-                inferred_targets: list[str] = list(protected_dmes)
-            else:
-                inferred_targets = list(explicit_targets)
-            for raw_tok in (str(a) for a in extras):
-                for sub_tok in re.split(r"[,;=:\s]+", str(raw_tok or "")):
-                    norm_t = normalize_ecu_hex(sub_tok)
-                    if norm_t in protected_dmes and norm_t not in inferred_targets:
-                        inferred_targets.append(norm_t)
+            inferred_targets = _infer_batch_target_ecus(cmd_lower, extras, _protected_dme_addrs(cfg))
 
             adv_artifacts = _collect_existing_artifact_paths(
                 extras,
@@ -1217,18 +1267,8 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
     ) -> str:
         """First-class BMW Secure Diagnostics manager (PSdZ + E-Sys 23.10–26.10+ + offline SFA Token descriptions): `action='describe_sfa'` (offline SFA Feature ID lookup); `action='status'` (SecOC, IPsec, MACsec, ACL, SFA with human-readable descriptions, ECU modes/UIDs, CA/CRL certs `cert_ca`/`cert_crl`, NCD2 qualification `ncd_qual`, Service 29); `action='kds_check'` (read-only PSdZ KDS component protection/refurbish check + optional `read_kds_data`); `action='token_request'` (legal offline ProgrammingTokenManagement request export); `action='batch_read'`; `action='lifecycle'` (guarded `security_lifecycle` operations requiring >=13.2V, live measured telemetry, DME protection, Golden Backup & `confirm_plan_hash`)."""
         live_status_sections = [
-            "secoc",
-            "ipsec",
-            "macsec",
-            "acl",
-            "features",
-            "token_import",
-            "ecu_uid",
-            "cert_ca",
-            "cert_crl",
-            "ecu_mode",
-            "sfa",
-            "ncd_qual",
+            "secoc", "ipsec", "macsec", "acl", "features", "token_import",
+            "ecu_uid", "cert_ca", "cert_crl", "ecu_mode", "sfa", "ncd_qual",
         ]
         valid_live_sections = set(live_status_sections) | {"all"}
         act = (action or "status").strip().lower()
@@ -1237,18 +1277,20 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 return _json({"ok": True, "action": "describe_sfa", "sfa": lookup_sfa_description(operation)})
             return _json({"ok": True, "action": "describe_sfa", "count": len(SFA_TOKEN_DESCRIPTIONS), "sfa_descriptions": SFA_TOKEN_DESCRIPTIONS})
 
+        sec_p_err = _validate_opt_paths([
+            (fa_xml_path, "fa_xml_path"), (tal_xml_path, "tal_xml_path"),
+            (svt_ist_xml_path, "svt_ist_xml_path"), (svt_soll_xml_path, "svt_soll_xml_path"),
+        ]) or _validate_opt_paths([(out_token_file, "out_token_file")], exports_dir=cfg.paths.exports_dir)
+        if sec_p_err:
+            return err_response("ERR_INVALID_INPUT", sec_p_err)
+
         eff_vin, eff_v, eff_rpm, eff_ip = _resolve_live_ctx(arbiter, vin=vin, voltage_v=voltage_v, rpm=rpm, enet_ip=enet_ip, interface=interface)
         eff_proj, eff_vinfo = _resolve_esys_target(arbiter, project=project, vehicle_info=vehicle_info, fa_xml_path=fa_xml_path, vin=eff_vin, psdzdata_dir=cfg.paths.psdzdata_dir, backups_dir=cfg.paths.backups_dir, safety=safety)
 
         if act == "kds_check":
             kds_p = _build_psdz_live_params(
-                interface=interface,
-                enet_ip=eff_ip,
-                project=eff_proj,
-                vehicle_info=eff_vinfo,
-                vin=eff_vin,
-                sp25=kds_sp25,
-                quick_check=True,
+                interface=interface, enet_ip=eff_ip, project=eff_proj, vehicle_info=eff_vinfo,
+                vin=eff_vin, sp25=kds_sp25, quick_check=True,
             )
             if read_kds_data:
                 kds_p["read_kds_data"] = True
@@ -1256,21 +1298,12 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 kds_p["kds_id"] = kds_id
             if dry_run:
                 return _json({
-                    "ok": True,
-                    "dry_run": True,
-                    "action": "kds_check",
-                    "live_executed": False,
-                    "params": kds_p,
+                    "ok": True, "dry_run": True, "action": "kds_check", "live_executed": False, "params": kds_p,
                     "next_step": "Pass dry_run=False to execute live PSdZ KDS component protection check against the vehicle.",
                 })
             res = orch.execute_readonly(
-                owner="esys",
-                operation="esys_kds_check",
-                interface=interface,
-                target_ip=eff_ip,
-                vin=eff_vin,
-                use_esys_server=False,
-                fn=lambda: esys_java.call("live_kds_check", kds_p, timeout_s=120.0),
+                owner="esys", operation="esys_kds_check", interface=interface, target_ip=eff_ip, vin=eff_vin,
+                use_esys_server=False, fn=lambda: esys_java.call("live_kds_check", kds_p, timeout_s=120.0),
             )
             safety.write_audit("esys_secure_diagnostics", {"action": "kds_check", "vin": eff_vin, "ok": res.get("ok")})
             return _bounded(res, prefix="kds_check")
@@ -1284,48 +1317,34 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     return err_response("ERR_INVALID_INPUT", str(ve))
             else:
                 out_tok = str(exports_root / f"prog_token_req_{unique_tag()}.json")
-            Path(out_tok).parent.mkdir(parents=True, exist_ok=True)
             if ecu_uids:
-                res = esys_java.call(
-                    "live_programming_token_request",
-                    {"mode": "protection_token_offline", "ecu_uids": ecu_uids, "out_file": out_tok},
-                    timeout_s=60.0,
-                )
-                return _json(res)
+                off_p = {"mode": "protection_token_offline", "ecu_uids": ecu_uids, "out_file": out_tok}
+                if dry_run:
+                    return _json({
+                        "ok": True, "dry_run": True, "action": "token_request", "live_executed": False, "params": off_p,
+                        "next_step": "Pass dry_run=False to execute offline PSdZ protection token request.",
+                    })
+                Path(out_tok).parent.mkdir(parents=True, exist_ok=True)
+                return _json(esys_java.call("live_programming_token_request", off_p, timeout_s=60.0))
             if not (eff_vin and tal_xml_path and svt_ist_xml_path and svt_soll_xml_path):
                 return err_response(
                     "ERR_INVALID_INPUT",
                     "Provide ecu_uids (for offline protection_token_offline) OR vin + tal_xml_path + svt_ist_xml_path + svt_soll_xml_path (for live programming_tokens).",
                 )
             tok_p = _build_psdz_live_params(
-                interface=interface,
-                enet_ip=eff_ip,
-                project=eff_proj,
-                vehicle_info=eff_vinfo,
-                vin=eff_vin,
-                mode="programming_tokens",
-                tal_file=tal_xml_path,
-                svt_ist_file=svt_ist_xml_path,
-                svt_soll_file=svt_soll_xml_path,
-                out_file=out_tok,
+                interface=interface, enet_ip=eff_ip, project=eff_proj, vehicle_info=eff_vinfo, vin=eff_vin,
+                mode="programming_tokens", tal_file=tal_xml_path, svt_ist_file=svt_ist_xml_path,
+                svt_soll_file=svt_soll_xml_path, out_file=out_tok,
             )
             if dry_run:
                 return _json({
-                    "ok": True,
-                    "dry_run": True,
-                    "action": "token_request",
-                    "live_executed": False,
-                    "params": tok_p,
+                    "ok": True, "dry_run": True, "action": "token_request", "live_executed": False, "params": tok_p,
                     "next_step": "Pass dry_run=False to execute live PSdZ programming token request against the vehicle.",
                 })
+            Path(out_tok).parent.mkdir(parents=True, exist_ok=True)
             res = orch.execute_readonly(
-                owner="esys",
-                operation="esys_prog_token_req",
-                interface=interface,
-                target_ip=eff_ip,
-                vin=eff_vin,
-                use_esys_server=False,
-                fn=lambda: esys_java.call("live_programming_token_request", tok_p, timeout_s=120.0),
+                owner="esys", operation="esys_prog_token_req", interface=interface, target_ip=eff_ip, vin=eff_vin,
+                use_esys_server=False, fn=lambda: esys_java.call("live_programming_token_request", tok_p, timeout_s=120.0),
             )
             return _bounded(res, prefix="token_request")
 
@@ -1532,18 +1551,16 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
         op_key = (operation or "").strip().lower()
         extras = list(extra_args or [])
         extra_flags_lower = [a.strip().lower() for a in extras if isinstance(a, str) and a.strip().startswith("-")]
-        disallowed_sec_cmds = (
-            (ALLOWED_BATCH_COMMANDS - {"-help", "-?"})
-            | SERVER_BATCH_COMMANDS
-            | {"-server", "-talexecution", "-swtaction", "-writevcmmaster", "-writevcmbackup"}
-        )
-        sec_secondary_hits = [fl for fl in extra_flags_lower if fl in disallowed_sec_cmds]
+        sec_secondary_hits = [fl for fl in extra_flags_lower if fl in _DISALLOWED_SECONDARY_CMDS]
         if sec_secondary_hits:
             return err_response(
                 "ERR_SAFETY_BLOCKED",
                 f"Blocked forbidden/secondary E-Sys command flag(s) in extra_args: {sec_secondary_hits}.",
                 extra={"blocked_by_safety": True, "blocked_flags": sec_secondary_hits},
             )
+        sec_tok_err = _validate_extra_arg_tokens(extras)
+        if sec_tok_err:
+            return err_response("ERR_INVALID_INPUT", sec_tok_err)
         sec_out_err = _validate_batch_output_args(extras, cfg.paths.exports_dir)
         if sec_out_err:
             return err_response("ERR_INVALID_INPUT", sec_out_err)
@@ -1708,45 +1725,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             if fa_xml_path and Path(fa_xml_path).exists():
                 life_artifacts["fa_xml"] = fa_xml_path
 
-            life_protected = _protected_dme_addrs(cfg)
-            life_scoped_allowlist = {"-deletesecuretoken", "-clearsecuretoken"}
-            life_has_svt = any(str(a or "").strip().lower() == "-svt" for a in extras)
-            life_explicit_targets: list[str] = []
-            life_has_unparseable_diag = False
-            idx_l = 0
-            while idx_l < len(extras):
-                if str(extras[idx_l] or "").strip().lower() == "-diagaddress":
-                    if idx_l + 1 >= len(extras):
-                        life_has_unparseable_diag = True
-                        idx_l += 1
-                        continue
-                    raw_da_l = str(extras[idx_l + 1] or "").strip()
-                    sub_toks_l = [t for t in re.split(r"[,;=:\s]+", raw_da_l) if t]
-                    if not sub_toks_l:
-                        life_has_unparseable_diag = True
-                    for sub_tok in sub_toks_l:
-                        nt = normalize_ecu_hex(sub_tok)
-                        if not nt:
-                            life_has_unparseable_diag = True
-                        elif nt not in life_explicit_targets:
-                            life_explicit_targets.append(nt)
-                    idx_l += 2
-                else:
-                    idx_l += 1
-            life_single_ecu_scoped = (
-                (cmd.lower() in life_scoped_allowlist and not life_has_svt)
-                or (cmd.lower() == "-writeecucertificatecrl" and len(life_explicit_targets) == 1)
-            )
-            life_targets = (
-                list(life_explicit_targets)
-                if (life_explicit_targets and not life_has_unparseable_diag and life_single_ecu_scoped)
-                else list(life_protected)
-            )
-            for raw_tok in (str(a) for a in extras):
-                for sub_tok in re.split(r"[,;=:\s]+", raw_tok):
-                    nt = normalize_ecu_hex(sub_tok)
-                    if nt in life_protected and nt not in life_targets:
-                        life_targets.append(nt)
+            life_targets = _infer_batch_target_ecus(cmd.lower(), extras, _protected_dme_addrs(cfg))
 
             spec = GuardedPlanSpec(
                 audit_event="esys_secure_diagnostics",

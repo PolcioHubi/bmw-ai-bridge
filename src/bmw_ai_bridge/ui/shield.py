@@ -20,7 +20,7 @@ def check_ai_priority_shield(
     now = time.time()
     arb_st = arbiter_status if isinstance(arbiter_status, dict) else arbiter.status(check_external=True)
     ai_st = live_state if isinstance(live_state, dict) else event_bus.read_live_state()
-    if "external_bus_state" not in arb_st:
+    if not isinstance(arb_st.get("external_bus_state"), dict):
         try:
             ext_fresh = arbiter.external_bus_state()
             arb_st = {**arb_st, "external_bus_state": ext_fresh}
@@ -48,9 +48,11 @@ def check_ai_priority_shield(
         }
 
     ext = arb_st.get("external_bus_state")
-    if isinstance(ext, dict) and str(ext.get("state") or "").strip().lower() != "clear":
-        procs = ", ".join(ext.get("processes") or []) or "zewnętrzne narzędzie BMW"
-        procs_en = ", ".join(ext.get("processes") or []) or "external BMW tool"
+    if not isinstance(ext, dict) or str(ext.get("state") or "").strip().lower() != "clear":
+        raw_procs_obj = ext.get("processes") if isinstance(ext, dict) else None
+        raw_procs: list[Any] = raw_procs_obj if isinstance(raw_procs_obj, list) else []
+        procs = ", ".join(str(p) for p in raw_procs if p) or "zewnętrzne narzędzie BMW"
+        procs_en = ", ".join(str(p) for p in raw_procs if p) or "external BMW tool"
         return {
             "live_polling_allowed": False,
             "shield_state": "EXTERNAL_BMW_TOOL",

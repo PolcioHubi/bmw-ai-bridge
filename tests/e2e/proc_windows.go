@@ -13,9 +13,9 @@ func configureProcessGroup(cmd *exec.Cmd) {
 }
 
 func terminateProcessGroup(cmd *exec.Cmd) {
-	if cmd.Process != nil {
-		_ = exec.Command("taskkill", "/T", "/PID", fmt.Sprintf("%d", cmd.Process.Pid)).Run()
-	}
+	// Console Python processes ignore WM_CLOSE sent by `taskkill /T` without `/F`,
+	// causing a 5s teardown stall per test. Terminate the process tree directly.
+	killProcessGroup(cmd)
 }
 
 func killProcessGroup(cmd *exec.Cmd) {

@@ -118,6 +118,16 @@ func startUI(t *testing.T, uiLanguage string, seedEvents bool, extraArgs ...stri
 		"--port", fmt.Sprintf("%d", port),
 		"--ui-language", uiLanguage,
 	}
+	hasDataDir := false
+	for _, a := range extraArgs {
+		if a == "--data-dir" || strings.HasPrefix(a, "--data-dir=") {
+			hasDataDir = true
+			break
+		}
+	}
+	if !hasDataDir {
+		args = append(args, "--data-dir", t.TempDir())
+	}
 	if seedEvents {
 		args = append(args, "--seed-events")
 	}
@@ -180,7 +190,11 @@ func startUI(t *testing.T, uiLanguage string, seedEvents bool, extraArgs ...stri
 
 	t.Cleanup(func() {
 		if cmd.Process != nil {
-			terminateProcessGroup(cmd)
+			if runtime.GOOS == "windows" {
+				killProcessGroup(cmd)
+			} else {
+				terminateProcessGroup(cmd)
+			}
 			select {
 			case <-exited:
 			case <-time.After(5 * time.Second):

@@ -106,7 +106,7 @@ def _split_java_prop_kv(line: str) -> tuple[str, str] | None:
         while j < n and st[j] in (" ", "\t", "\f"):
             j += 1
     raw_v = st[j:]
-    k = _unescape_java_prop(raw_k).strip()
+    k = _unescape_java_prop(raw_k)
     v = _unescape_java_prop(raw_v).strip()
     if not k:
         return None
@@ -418,8 +418,13 @@ def _validate_properties_target_binding(
             exact_props[k_raw] = v_raw
         target_variants: dict[str, list[tuple[str, str]]] = {}
         for k_exact, val in exact_props.items():
-            ku = k_exact.upper()
+            ku = k_exact.strip().upper()
             if ku in ("URL", "GATEWAY_VIN", "VIN", "CONNECTION"):
+                if k_exact != k_exact.strip():
+                    return (
+                        f"Properties file '{p.name}' uses whitespace-padded target key {k_exact!r} for '{ku}'; "
+                        "refusing execution (fail-closed)."
+                    )
                 target_variants.setdefault(ku, []).append((k_exact, val))
         for ku, variants in target_variants.items():
             if len(variants) > 1:
@@ -507,7 +512,7 @@ def _validate_properties_target_binding(
                     f"Properties file '{p.name}' uses unsupported CONNECTION='{file_conn_mode}'; "
                     "refusing unbound AUTODETECT execution."
                 )
-    if require_bound_target and (exp_host or exp_vin) and not (saw_verified_url or saw_verified_vin):
+    if require_bound_target and not (saw_verified_url or saw_verified_vin):
         return (
             "Properties configuration for standalone live command omits explicit verified URL or GATEWAY_VIN "
             f"(expected_ip='{exp_host}', expected_vin='{exp_vin}'); refusing unbound AUTODETECT execution."
@@ -548,10 +553,11 @@ def _resolve_safe_export_path(
     s = str(raw_path or "").strip()
     if not s:
         raise ValueError("Output path must not be empty")
-    if "\x00" in s or s.startswith(("\\\\", "//")):
+    norm_s = s.replace("/", "\\")
+    if "\x00" in s or norm_s.startswith("\\\\"):
         raise ValueError(f"UNC/device/NUL path is not allowed: {raw_path!r}")
-    colon_start = 2 if (len(s) >= 2 and s[1] == ":" and s[0].isalpha()) else 0
-    if ":" in s[colon_start:]:
+    colon_start = 2 if (len(norm_s) >= 3 and norm_s[0].isalpha() and norm_s[1] == ":" and norm_s[2] == "\\") else 0
+    if ":" in norm_s[colon_start:]:
         raise ValueError(f"NTFS Alternate Data Stream (':') is not allowed: {raw_path!r}")
     bad_dev = _has_windows_reserved_device_component(s)
     if bad_dev is not None:

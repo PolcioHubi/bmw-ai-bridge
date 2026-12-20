@@ -1383,6 +1383,9 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     f"ENET DISCOVERY vs ECU VIN MISMATCH: discovery={disc_hr_vin} vs ECU={verified_audit_vin}",
                 )
             if disc_ecu_vin_mismatch or aud_vin_mismatch:
+                audit["vin"] = ""
+                audit["vin_verified"] = False
+                audit["vin_mismatch"] = True
                 arbiter.clear_vehicle_context()
             if req_hr_vin_hint and verified_audit_vin and not aud_vin_mismatch:
                 aud_vin_ok = (

@@ -551,7 +551,6 @@ def enrich_fa_decode(
     """Adds offline OpenCAFDMap SA option titles, typekey decode, option-window validation, and FP enrichment to FA payloads."""
     if not store.available or not isinstance(res, dict):
         return res
-    store._ensure_meta()
     sa_titles: dict[str, dict[str, str]] = {}
     raw_std_fa = res.get("standard_fa")
     std_fa_sub: dict[str, Any] = raw_std_fa if isinstance(raw_std_fa, dict) else {}
@@ -605,6 +604,7 @@ def enrich_fa_decode(
     ser_candidates = [
         str(series_hint or "").strip(),
         tk_info.get("main_series") if tk_info else "",
+        tk_info.get("series") if tk_info else "",
         edited_std_fa_sub.get("main_series"),
         edited_std_fa_sub.get("series"),
         res.get("main_series"),
@@ -614,6 +614,7 @@ def enrich_fa_decode(
     ]
     ser_str = ""
     with store._lock:
+        store._ensure_meta()
         for cand in ser_candidates:
             resolved_ser = store._resolve_series_table_key_locked(str(cand or ""))
             if resolved_ser:

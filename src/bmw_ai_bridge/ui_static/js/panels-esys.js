@@ -11,7 +11,13 @@
     const gen = (state.esysOverviewGen = (state.esysOverviewGen || 0) + 1);
     const data = await fetchJson("/api/esys/overview");
     if (gen !== state.esysOverviewGen) return;
-    if (!data.ok) return;
+    if (!data.ok) {
+      const errMsg = data.error || L("Nie udało się wczytać danych E-Sys.", "Failed to load E-Sys overview.");
+      $("#svt-source").textContent = L("Błąd odczytu", "Read error");
+      $("#svt-tree-container").innerHTML = `<div class="empty-box" style="color:var(--danger);"><p>${esc(L(`Błąd ładowania przeglądu E-Sys: ${errMsg}`, `Failed to load E-Sys overview: ${errMsg}`))}</p></div>`;
+      $("#ocm-badge").textContent = L("Błąd", "Error");
+      return;
+    }
     state.esysLoaded = true;
     state.esysData = data;
     state.csLast = null;
@@ -70,14 +76,17 @@
       <table class="grid-table">
         <thead><tr><th>${esc(L("ECU i CAFD", "ECU & CAFD"))}</th><th>${esc(L("Opis kodowania", "Coding Description"))}</th><th>${esc(L("Źródło", "Source"))}</th><th>${esc(L("Parametry FDL", "FDL Parameters"))}</th></tr></thead>
         <tbody>
-          ${entries.slice(0, 150).map((e) => `
+          ${entries.slice(0, 150).map((e) => {
+            const skippedCnt = e.skipped_functions ?? e.skipped_functions_count ?? 1;
+            return `
             <tr>
-              <td class="mono"><span class="tag tag-accent">${esc(e.ecu_name || e.ecu || "ECU")}</span>${e.incomplete ? ` <span class="tag tag-warn" title="${esc(L(`Pominięto ${e.skipped_functions_count || 1} funkcji`, `Skipped ${e.skipped_functions_count || 1} functions`))}">${esc(L("Niepełny", "Incomplete"))}</span>` : ""}<div style="font-size:11.5px;color:var(--fg-muted);margin-top:3px;">${esc(e.cafd_id || e.caf_id || "")}</div></td>
+              <td class="mono"><span class="tag tag-accent">${esc(e.ecu_name || e.ecu || "ECU")}</span>${e.incomplete ? ` <span class="tag tag-warn" title="${esc(L(`Pominięto ${skippedCnt} funkcji`, `Skipped ${skippedCnt} functions`))}">${esc(L("Niepełny", "Incomplete"))}</span>` : ""}<div style="font-size:11.5px;color:var(--fg-muted);margin-top:3px;">${esc(e.cafd_id || e.caf_id || "")}</div></td>
               <td style="font-weight:500;">${esc(e.description || e.name || "")}</td>
               <td style="font-size:12px;color:var(--fg-secondary);">${esc(e.author || "")}<div class="mono" style="font-size:11px;color:var(--fg-muted);">${esc(e.source_file || e.file || "")}</div></td>
               <td class="mono" style="font-size:11.5px;">${(e.patches || []).slice(0, 4).map((p) => `${esc(p.function_name || p.function || p.did_hex || "")} = ${esc(p.option_name || p.value_hex || p.value || "")}`).join("<br/>")}</td>
             </tr>
-          `).join("")}
+          `;
+          }).join("")}
         </tbody>
       </table>
     `;

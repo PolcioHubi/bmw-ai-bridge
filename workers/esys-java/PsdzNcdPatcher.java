@@ -841,6 +841,38 @@ final class PsdzNcdPatcher {
         );
     }
 
+    private static boolean isBaseNcdSigned(NCD baseNcd, int signBlockAddr) {
+        if (baseNcd == null) {
+            return false;
+        }
+        if (PsdzCafdInspector.isAdvancedCodingNcd(baseNcd)) {
+            return baseNcd.isSigned();
+        }
+        if (signBlockAddr == 0 || baseNcd.getUserDataCoding1() == null) {
+            return false;
+        }
+        for (NCD.Coding1NcdEntry entry : baseNcd.getUserDataCoding1()) {
+            if (entry == null || entry.getBlockAddress() != signBlockAddr) {
+                continue;
+            }
+            byte[] data = entry.getUserData();
+            if (data == null || data.length == 0) {
+                continue;
+            }
+            boolean allZero = true;
+            boolean allFf = true;
+            for (byte b : data) {
+                int v = b & 0xFF;
+                if (v != 0x00) allZero = false;
+                if (v != 0xFF) allFf = false;
+                if (!allZero && !allFf) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /**
      * Single Source of Truth post-patch NCD finalization shared by handlePatchNcd and handlePatchFdl:
      * fail-closed CPS update, BTLD/SVT signing (RT-3), stale Coding 1 signature wiping, SubCVN, atomic write & response.
@@ -884,7 +916,7 @@ final class PsdzNcdPatcher {
         boolean signed = false;
         String btldTarget = PsdzPathXmlUtils.optString(req, "btld");
         String svtFile = PsdzPathXmlUtils.optString(req, "svt_file");
-        boolean baseWasSigned = baseNcd != null && baseNcd.isSigned();
+        boolean baseWasSigned = isBaseNcdSigned(baseNcd, signBlockAddr);
         boolean requireSigned = PsdzPathXmlUtils.optBool(req, "require_signed",
             baseWasSigned || (btldTarget != null && !btldTarget.isBlank()) || (svtFile != null && !svtFile.isBlank()));
         String signError = null;

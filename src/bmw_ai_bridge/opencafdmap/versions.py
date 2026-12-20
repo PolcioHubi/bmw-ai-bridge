@@ -43,8 +43,41 @@ def _parse_strict_bool(raw: Any, field_name: str, entry_idx: int) -> bool:
     raise ValueError(f"Entry #{entry_idx}: {field_name} must be a boolean (got {raw!r}).")
 
 
+_MIN_VERSION_TRIPLET: tuple[int, int, int] = (0, 0, 0)
+_MAX_VERSION_TRIPLET: tuple[int, int, int] = (999, 999, 999)
+
+
+def _is_ascii_digits(s: str) -> bool:
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _parse_version_endpoint(raw: str, *, is_upper: bool) -> tuple[int, int, int] | None:
+    m_tri = _EXACT_TRIPLET_RE.fullmatch(raw)
+    if m_tri:
+        return (int(m_tri.group(1)), int(m_tri.group(2)), int(m_tri.group(3)))
+    if _is_ascii_digits(raw) and len(raw) <= 3:
+        maj = int(raw)
+        return (maj, 999, 999) if is_upper else (maj, 0, 0)
+    return None
+
+
+def _parse_version_token_interval(tok: str) -> tuple[tuple[int, int, int], tuple[int, int, int]] | None:
+    if not _VER_TOKEN_RE.fullmatch(tok):
+        return None
+    if "-" in tok:
+        lo_s, hi_s = tok.split("-", 1)
+        lo = _parse_version_endpoint(lo_s, is_upper=False) if lo_s else _MIN_VERSION_TRIPLET
+        hi = _parse_version_endpoint(hi_s, is_upper=True) if hi_s else _MAX_VERSION_TRIPLET
+    else:
+        lo = _parse_version_endpoint(tok, is_upper=False)
+        hi = _parse_version_endpoint(tok, is_upper=True)
+    if lo is None or hi is None:
+        return None
+    return lo, hi
+
+
 def validate_versions_spec(spec: str) -> str:
-    """Validates and normalizes OpenCAFDMap 9th-column `versions` spec (e.g. '062-', '-052', '052-061', '062_010_106')."""
+    """Validates and normalizes OpenCAFDMap 9th-column `versions` spec (e.g. '062-', '-052', '052-061', '062_010_106', '006_037_003-006_064_014')."""
     raw = (spec or "").strip()
     if not raw:
         return ""
@@ -55,21 +88,19 @@ def validate_versions_spec(spec: str) -> str:
             f"Invalid OpenCAFDMap versions spec '{spec}': empty or separator-only version token."
         )
     for tok in tokens:
-        if not _VER_TOKEN_RE.fullmatch(tok):
+        interval = _parse_version_token_interval(tok)
+        if interval is None:
             raise ValueError(
-                f"Invalid OpenCAFDMap versions token '{tok}'. Expected e.g. '062-', '-052', '052-061', or '062_010_106'."
+                f"Invalid OpenCAFDMap versions token '{tok}'. "
+                "Expected e.g. '062-', '-052', '052-061', '062_010_106', or '006_037_003-006_064_014'."
             )
-        if "-" in tok and not tok.startswith("-") and not tok.endswith("-"):
+        lo, hi = interval
+        if lo > hi:
             lo_s, hi_s = tok.split("-", 1)
-            if lo_s.isdigit() and hi_s.isdigit() and int(lo_s) > int(hi_s):
-                raise ValueError(
-                    f"Invalid OpenCAFDMap versions range '{tok}': lower bound {lo_s} > upper bound {hi_s}."
-                )
+            raise ValueError(
+                f"Invalid OpenCAFDMap versions range '{tok}': lower bound {lo_s} > upper bound {hi_s}."
+            )
     return ",".join(tokens)
-
-
-def _is_ascii_digits(s: str) -> bool:
-    return bool(s) and s.isascii() and s.isdigit()
 
 
 def _parse_int_pair(st: Any, en: Any) -> tuple[int, int] | None:
@@ -81,6 +112,24 @@ def _parse_int_pair(st: Any, en: Any) -> tuple[int, int] | None:
         return None
 
 
+def _parse_version_spec_items(spec: str) -> list[tuple[tuple[int, int, int], tuple[int, int, int]]]:
+    """Parses OpenCAFDMap version spec tokens into inclusive ((lo_maj, lo_sub, lo_pat), (hi_maj, hi_sub, hi_pat)) intervals."""
+    intervals: list[tuple[tuple[int, int, int], tuple[int, int, int]]] = []
+    for tok in (spec or "").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        interval = _parse_version_token_interval(tok)
+        if interval is not None and interval[0] <= interval[1]:
+            intervals.append(interval)
+    return intervals
+
+
+def _parse_version_ranges(spec: str) -> list[tuple[int, int]]:
+    """Parses OpenCAFDMap version spec tokens into inclusive (lo_maj, hi_maj) main-version intervals."""
+    return [(lo[0], hi[0]) for lo, hi in _parse_version_spec_items(spec)]
+
+
 def version_matches_spec(caf_version: tuple[int, int, int] | None, spec: str) -> bool:
     """Checks whether `caf_version` matches an OpenCAFDMap 9th-column `versions` specification."""
     raw = (spec or "").strip()
@@ -88,75 +137,10 @@ def version_matches_spec(caf_version: tuple[int, int, int] | None, spec: str) ->
         return True
     if caf_version is None:
         return False
-    main_v = caf_version[0]
-    for tok in (t.strip() for t in raw.split(",") if t.strip()):
-        if "_" in tok:
-            parts = tok.split("_")
-            if len(parts) == 3 and all(_is_ascii_digits(p) for p in parts):
-                if caf_version == (int(parts[0]), int(parts[1]), int(parts[2])):
-                    return True
-        elif tok.startswith("-") and _is_ascii_digits(tok[1:]):
-            if main_v <= int(tok[1:]):
-                return True
-        elif tok.endswith("-") and _is_ascii_digits(tok[:-1]):
-            if main_v >= int(tok[:-1]):
-                return True
-        elif "-" in tok:
-            lo_s, hi_s = tok.split("-", 1)
-            if _is_ascii_digits(lo_s) and _is_ascii_digits(hi_s) and int(lo_s) <= main_v <= int(hi_s):
-                return True
-        elif _is_ascii_digits(tok):
-            if main_v == int(tok):
-                return True
+    for lo, hi in _parse_version_spec_items(raw):
+        if lo <= caf_version <= hi:
+            return True
     return False
-
-
-def _parse_version_ranges(spec: str) -> list[tuple[int, int]]:
-    """Parses OpenCAFDMap version spec tokens into inclusive (lo, hi) integer main-version intervals."""
-    ranges: list[tuple[int, int]] = []
-    for tok in (spec or "").split(","):
-        tok = tok.strip()
-        if not tok:
-            continue
-        m_tri = _EXACT_TRIPLET_RE.fullmatch(tok)
-        if m_tri:
-            maj = int(m_tri.group(1))
-            ranges.append((maj, maj))
-        elif tok.startswith("-") and _is_ascii_digits(tok[1:]):
-            ranges.append((0, int(tok[1:])))
-        elif tok.endswith("-") and _is_ascii_digits(tok[:-1]):
-            ranges.append((int(tok[:-1]), 999999))
-        elif "-" in tok:
-            lo_s, hi_s = tok.split("-", 1)
-            if _is_ascii_digits(lo_s) and _is_ascii_digits(hi_s):
-                ranges.append((int(lo_s), int(hi_s)))
-        elif _is_ascii_digits(tok):
-            v = int(tok)
-            ranges.append((v, v))
-    return ranges
-
-
-def _parse_version_spec_items(spec: str) -> list[tuple[str, Any]]:
-    items: list[tuple[str, Any]] = []
-    for tok in (spec or "").split(","):
-        tok = tok.strip()
-        if not tok:
-            continue
-        m_tri = _EXACT_TRIPLET_RE.fullmatch(tok)
-        if m_tri:
-            items.append(("exact", (int(m_tri.group(1)), int(m_tri.group(2)), int(m_tri.group(3)))))
-        elif tok.startswith("-") and _is_ascii_digits(tok[1:]):
-            items.append(("range", (0, int(tok[1:]))))
-        elif tok.endswith("-") and _is_ascii_digits(tok[:-1]):
-            items.append(("range", (int(tok[:-1]), 999999)))
-        elif "-" in tok:
-            lo_s, hi_s = tok.split("-", 1)
-            if _is_ascii_digits(lo_s) and _is_ascii_digits(hi_s):
-                items.append(("range", (int(lo_s), int(hi_s))))
-        elif _is_ascii_digits(tok):
-            v = int(tok)
-            items.append(("range", (v, v)))
-    return items
 
 
 def version_specs_overlap(spec_a: str, spec_b: str) -> bool:
@@ -167,20 +151,10 @@ def version_specs_overlap(spec_a: str, spec_b: str) -> bool:
     ib = _parse_version_spec_items(spec_b)
     if not ia or not ib:
         return False
-    for ka, va in ia:
-        for kb, vb in ib:
-            if ka == "exact" and kb == "exact":
-                if va == vb:
-                    return True
-            elif ka == "exact" and kb == "range":
-                if vb[0] <= va[0] <= vb[1]:
-                    return True
-            elif ka == "range" and kb == "exact":
-                if va[0] <= vb[0] <= va[1]:
-                    return True
-            else:
-                if va[0] <= vb[1] and vb[0] <= va[1]:
-                    return True
+    for a_lo, a_hi in ia:
+        for b_lo, b_hi in ib:
+            if a_lo <= b_hi and b_lo <= a_hi:
+                return True
     return False
 
 

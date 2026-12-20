@@ -364,7 +364,7 @@ def _is_confirmed_non_hybrid_single_dme_ice(vin_str: str, tci: dict[str, Any]) -
     if not mdl_l:
         return False
     if re.search(
-        r"(?:edrive|phev|hybrid|electric|iperformance|\bi[34578x]\b|(?:cooper|countryman|clubman|aceman)\s+s\s*e\b|\bm?\d{2,3}x?l?e\b)",
+        r"(?:edrive|phev|hybrid|electric|iperformance|\bi[34578x]\b|(?:cooper|countryman|clubman|aceman)\s+s\s*e\b|(?:[xs]drive|\bm?)\d{2,3}x?l?e\b)",
         mdl_l,
     ):
         return False

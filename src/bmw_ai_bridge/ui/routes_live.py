@@ -388,79 +388,128 @@ def build_live_routes(ctx: LiveRouteContext) -> list[Route]:
                 skipped_channels: list[str] = []
                 budget_exceeded = False
                 loop_deadline = time.monotonic() + 18.0
-                for idx_it, it in enumerate(validated_items):
-                    if time.monotonic() >= loop_deadline:
-                        budget_exceeded = True
-                        skipped_channels = [str(x["label"]) for x in validated_items[idx_it:]]
-                        break
-                    sh_it = check_ai_priority_shield(cfg, eff_arbiter, eff_event_bus, arbiter_status=_arbiter_status_cached_external())
-                    if not sh_it["live_polling_allowed"]:
-                        return 409, {"ok": False, "error_code": "ERR_AI_PRIORITY_YIELD", "error": sh_it["reason_pl"], "error_en": sh_it["reason_en"], "shield": sh_it, "readings": readings, "scalars": scalars}
+                yield_resp: tuple[int, dict[str, Any]] | None = None
+                unres_resp: tuple[int, dict[str, Any]] | None = None
+                with eff_arbiter.acquire(
+                    "ediabas",
+                    "ui_live_gauges_ro",
+                    interface=interface,
+                    target_ip=eff_enet_ip,
+                    timeout_s=0.15,
+                ):
                     try:
-                        with eff_arbiter.acquire(
-                            "ediabas",
-                            "ui_live_gauges_ro",
-                            interface=interface,
-                            target_ip=eff_enet_ip,
-                            timeout_s=0.15,
-                        ):
-                            ran_ediabas_job = True
-                            rd = client.call(
-                                "ediabas_job",
-                                {
-                                    "sgbd": it["sgbd"],
-                                    "job": it["job"],
-                                    "args": it["args"],
-                                    "interface": interface,
-                                    "remote_host": eff_enet_ip,
-                                    "timeout_ms": 3000,
-                                },
-                                timeout_s=4.0,
-                            )
-                            readings[it["label"]] = rd
-                            scalars[it["label"]] = _extract_scalar_reading(
-                                rd,
-                                prefer_key=it.get("prefer_key", ""),
-                                label=it["label"],
-                            )
-                            if is_unresolved_response(rd):
-                                latched_unresolved = True
-                                pid_val = rd.get("pid")
-                                raw_unres_ec = rd.get("error_code_str") or (
-                                    rd.get("error_code") if isinstance(rd.get("error_code"), str) and str(rd.get("error_code")).strip() else "ERR_EXECUTION_STATE_UNKNOWN"
-                                )
-                                raw_unres_err = rd.get("error_text") or rd.get("error") or "Read-only UI live gauge poll entered UNKNOWN state"
-                                eff_arbiter.mark_unresolved_operation(
-                                    operation=f"ui_live_{it['sgbd']}_{it['job']}",
-                                    owner="ediabas",
-                                    process_name=str(rd.get("process_name") or "BmwIstaBridge.exe"),
-                                    pid=int(pid_val) if isinstance(pid_val, int) and not isinstance(pid_val, bool) and pid_val > 0 else None,
-                                    vin=eff_vin_hint,
-                                    error_code=str(raw_unres_ec),
-                                    reason=str(raw_unres_err),
-                                )
-                                return 503, {
-                                    "ok": False,
-                                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                                    "bus_latched_unresolved": True,
-                                    "error": "EDIABAS job returned UNKNOWN/process_left_running; bus latched safely.",
-                                    "readings": readings,
-                                    "scalars": scalars,
-                                }
-                            if idx_it + 1 < len(validated_items) and time.monotonic() >= loop_deadline:
+                        for idx_it, it in enumerate(validated_items):
+                            if time.monotonic() >= loop_deadline:
                                 budget_exceeded = True
-                                skipped_channels = [str(x["label"]) for x in validated_items[idx_it + 1 :]]
+                                skipped_channels = [str(x["label"]) for x in validated_items[idx_it:]]
                                 break
-                    except BusConflictError:
-                        raise
-                    except Exception as ch_exc:
-                        # Isolate per-channel timeout/exception so earlier valid channels are preserved (#292)
-                        readings[it["label"]] = {"ok": False, "error": f"{type(ch_exc).__name__}: {ch_exc}"}
-                        scalars[it["label"]] = {"ok": False, "value": None, "unit": "", "key": "", "error": f"{type(ch_exc).__name__}: {ch_exc}"}
-                        if idx_it + 1 < len(validated_items) and time.monotonic() >= loop_deadline:
-                            budget_exceeded = True
-                            skipped_channels = [str(x["label"]) for x in validated_items[idx_it + 1 :]]
-                            break
+                            # Yield to AI / external BMW tools / esys_server within 1 channel (<=3s) without
+                            # triggering self-`locked` from our own active `ui_live_gauges_ro` lease.
+                            ai_it = eff_event_bus.read_live_state()
+                            arb_it = _arbiter_status_cached_external()
+                            arb_it_unself = {**arb_it, "locked": False, "owner": ""}
+                            sh_it = check_ai_priority_shield(
+                                cfg,
+                                eff_arbiter,
+                                eff_event_bus,
+                                arbiter_status=arb_it_unself,
+                                live_state=ai_it,
+                            )
+                            if not sh_it["live_polling_allowed"]:
+                                yield_resp = (
+                                    409,
+                                    {
+                                        "ok": False,
+                                        "error_code": "ERR_AI_PRIORITY_YIELD",
+                                        "error": sh_it["reason_pl"],
+                                        "error_en": sh_it["reason_en"],
+                                        "shield": sh_it,
+                                        "readings": readings,
+                                        "scalars": scalars,
+                                    },
+                                )
+                                break
+                            try:
+                                ran_ediabas_job = True
+                                rd = client.call(
+                                    "ediabas_job",
+                                    {
+                                        "sgbd": it["sgbd"],
+                                        "job": it["job"],
+                                        "args": it["args"],
+                                        "interface": interface,
+                                        "remote_host": eff_enet_ip,
+                                        "timeout_ms": 3000,
+                                    },
+                                    timeout_s=4.0,
+                                )
+                                readings[it["label"]] = rd
+                                scalars[it["label"]] = _extract_scalar_reading(
+                                    rd,
+                                    prefer_key=it.get("prefer_key", ""),
+                                    label=it["label"],
+                                )
+                                if is_unresolved_response(rd):
+                                    latched_unresolved = True
+                                    pid_val = rd.get("pid")
+                                    raw_unres_ec = rd.get("error_code_str") or (
+                                        rd.get("error_code") if isinstance(rd.get("error_code"), str) and str(rd.get("error_code")).strip() else "ERR_EXECUTION_STATE_UNKNOWN"
+                                    )
+                                    raw_unres_err = rd.get("error_text") or rd.get("error") or "Read-only UI live gauge poll entered UNKNOWN state"
+                                    eff_arbiter.mark_unresolved_operation(
+                                        operation=f"ui_live_{it['sgbd']}_{it['job']}",
+                                        owner="ediabas",
+                                        process_name=str(rd.get("process_name") or "BmwIstaBridge.exe"),
+                                        pid=int(pid_val) if isinstance(pid_val, int) and not isinstance(pid_val, bool) and pid_val > 0 else None,
+                                        vin=eff_vin_hint,
+                                        error_code=str(raw_unres_ec),
+                                        reason=str(raw_unres_err),
+                                    )
+                                    unres_resp = (
+                                        503,
+                                        {
+                                            "ok": False,
+                                            "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                                            "bus_latched_unresolved": True,
+                                            "error": "EDIABAS job returned UNKNOWN/process_left_running; bus latched safely.",
+                                            "readings": readings,
+                                            "scalars": scalars,
+                                        },
+                                    )
+                                    break
+                                if idx_it + 1 < len(validated_items) and time.monotonic() >= loop_deadline:
+                                    budget_exceeded = True
+                                    skipped_channels = [str(x["label"]) for x in validated_items[idx_it + 1 :]]
+                                    break
+                            except BusConflictError:
+                                raise
+                            except Exception as ch_exc:
+                                # Isolate per-channel timeout/exception so earlier valid channels are preserved (#292)
+                                readings[it["label"]] = {"ok": False, "error": f"{type(ch_exc).__name__}: {ch_exc}"}
+                                scalars[it["label"]] = {"ok": False, "value": None, "unit": "", "key": "", "error": f"{type(ch_exc).__name__}: {ch_exc}"}
+                                if idx_it + 1 < len(validated_items) and time.monotonic() >= loop_deadline:
+                                    budget_exceeded = True
+                                    skipped_channels = [str(x["label"]) for x in validated_items[idx_it + 1 :]]
+                                    break
+                    finally:
+                        # Immediately warm-release HSFZ TCP 6801 / COM handle BEFORE releasing the arbiter mutex
+                        # so MCP/AI never gets blocked by an open UI socket/COM port!
+                        if _owns_ista_net and ran_ediabas_job and not latched_unresolved and client is not None:
+                            released = False
+                            try:
+                                if hasattr(client, "release_ediabas_session"):
+                                    released = bool(client.release_ediabas_session())
+                            except Exception:
+                                released = False
+                            if not released and hasattr(client, "release_enet_session"):
+                                try:
+                                    client.release_enet_session()
+                                except Exception:
+                                    pass
+                if yield_resp is not None:
+                    return yield_resp
+                if unres_resp is not None:
+                    return unres_resp
                 ok_channels = sum(
                     1
                     for lbl, r in readings.items()
@@ -553,22 +602,7 @@ def build_live_routes(ctx: LiveRouteContext) -> list[Route]:
             except Exception as exc:
                 return 502, {"ok": False, "error_code": "ERR_LIVE_READ_FAILED", "error": f"{type(exc).__name__}: {exc}"}
             finally:
-                # Immediately warm-release HSFZ TCP 6801 / COM handle so MCP/AI never gets blocked by an idle UI worker
-                try:
-                    if _owns_ista_net and ran_ediabas_job and not latched_unresolved and client is not None:
-                        released = False
-                        try:
-                            if hasattr(client, "release_ediabas_session"):
-                                released = bool(client.release_ediabas_session())
-                        except Exception:
-                            released = False
-                        if not released and hasattr(client, "release_enet_session"):
-                            try:
-                                client.release_enet_session()
-                            except Exception:
-                                pass
-                finally:
-                    _live_poll_lock.release()
+                _live_poll_lock.release()
 
         status_code, payload = await asyncio.to_thread(_poll_once)
         return JSONResponse(_sanitize_json_strict(payload), status_code=status_code)

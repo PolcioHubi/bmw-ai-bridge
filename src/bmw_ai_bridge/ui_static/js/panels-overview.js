@@ -7,6 +7,11 @@
   const C = (window.BmwCockpit = window.BmwCockpit || {});
   const { state, $, esc, L, pickNarration, fmtTime, fetchJson, renderIstaDocRow, switchTab } = C;
 
+  function isPdfUrl(url) {
+    const clean = String(url || "").split(/[?#]/, 1)[0].trim().toLowerCase();
+    return clean.endsWith(".pdf");
+  }
+
   function applyStateSnapshot(st, { repaint = false } = {}) {
     if (!st || !st.ok) return;
     state.latest = st;
@@ -140,6 +145,10 @@
       C.updateInstrument("inst-volt", vctx.voltage_v ?? null, 10, 15.5, 2);
       C.updateInstrument("inst-rpm", vctx.rpm ?? null, 0, 7500, 0);
       C.updateInstrument("inst-speed", vctx.vehicle_speed_kmh ?? null, 0, 280, 0);
+      if (!state.samples || state.samples.length === 0) {
+        C.updateInstrument("inst-boost", null, -0.8, 2.2, 2);
+        C.updateInstrument("inst-temp", null, 40, 140, 0);
+      }
     }
 
     // Safety & Arbiter view
@@ -286,12 +295,21 @@
         const fname = af.media_filename || `ista_stream_${af.stream_id}.svg`;
         const sUrl = `/api/media/${encodeURIComponent(fname)}`;
         const capTxt = afTitle || `Stream ${af.stream_id || fname}`;
-        body.innerHTML = `
-          <button class="media-item" type="button" style="width:100%;" data-media-url="${esc(sUrl)}" data-media-cap="${esc(capTxt)}">
-            <img src="${esc(sUrl)}" alt="${esc(capTxt)}" style="height:260px;" />
-          </button>
-        `;
-        C.wireMediaClicks(body);
+        if (isPdfUrl(sUrl)) {
+          body.innerHTML = `
+            <a class="media-item" href="${esc(sUrl)}" target="_blank" rel="noopener noreferrer" style="width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:18px;text-decoration:none;">
+              <span class="tag tag-accent">PDF</span>
+              <span class="media-label">${esc(L(`Otwórz PDF: ${capTxt}`, `Open PDF: ${capTxt}`))}</span>
+            </a>
+          `;
+        } else {
+          body.innerHTML = `
+            <button class="media-item" type="button" style="width:100%;" data-media-url="${esc(sUrl)}" data-media-cap="${esc(capTxt)}">
+              <img src="${esc(sUrl)}" alt="${esc(capTxt)}" style="height:260px;" />
+            </button>
+          `;
+          C.wireMediaClicks(body);
+        }
       } else if (af.query) {
         body.innerHTML = `<div class="empty-box"><p>${esc(L(`Wyszukiwanie schematów SSP dla „${af.query}”...`, `Searching SSP diagrams for “${af.query}”...`))}</p></div>`;
         const data = await fetchJson(`/api/ista/search?info_type=SSP&q=${encodeURIComponent(af.query)}&limit=8`);
@@ -375,6 +393,9 @@
     $("#shield-text").textContent = noSse
       ? L("Status magistrali nieznany (brak SSE)", "Bus status unknown (no SSE)")
       : L("Status magistrali nieznany", "Bus status unknown");
+    sp.title = noSse
+      ? L("Utracono połączenie ze strumieniem SSE — nie można potwierdzić stanu magistrali.", "Lost connection to the SSE stream — vehicle bus state cannot be confirmed.")
+      : L("Nie udało się odczytać stanu magistrali z serwera UI.", "Failed to read vehicle bus state from the UI server.");
   }
 
   Object.assign(C, {

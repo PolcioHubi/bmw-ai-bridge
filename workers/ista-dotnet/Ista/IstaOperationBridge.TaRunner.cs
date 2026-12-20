@@ -266,7 +266,7 @@ namespace BmwIstaBridge
                                     ["killed_read_only_timeout"] = false,
                                     ["pid"] = pid,
                                     ["process_name"] = "TestAutomation.exe",
-                                    ["error"] = $"Read-only TestAutomation.exe timed out after {clampedSec}s and could NOT be confirmed terminated."
+                                    ["error"] = $"Read-only TestAutomation.exe timed out after {clampedSec}s and its process tree could NOT be confirmed terminated."
                                 };
                             }
                             return new Dictionary<string, object>
@@ -607,6 +607,17 @@ namespace BmwIstaBridge
 
         private static bool KillProcessTree(Process proc)
         {
+            try
+            {
+                if (proc.HasExited)
+                    return true;
+            }
+            catch
+            {
+                return false;
+            }
+
+            bool treeKilled = false;
             string taskkillExe = Path.Combine(Environment.SystemDirectory, "taskkill.exe");
             try
             {
@@ -625,13 +636,27 @@ namespace BmwIstaBridge
                     {
                         var outDrain = killer.StandardOutput.ReadToEndAsync();
                         var errDrain = killer.StandardError.ReadToEndAsync();
-                        killer.WaitForExit(5000);
+                        bool killerExited = killer.WaitForExit(5000);
+                        if (!killerExited)
+                        {
+                            try { killer.Kill(); } catch { }
+                            try { killer.WaitForExit(1000); } catch { }
+                            treeKilled = false;
+                        }
+                        else
+                        {
+                            treeKilled = killer.ExitCode == 0 || killer.ExitCode == 128;
+                        }
                         try { outDrain.Wait(500); errDrain.Wait(500); } catch { }
                     }
                 }
             }
-            catch { }
+            catch
+            {
+                treeKilled = false;
+            }
 
+            bool parentExited = false;
             try
             {
                 if (!proc.HasExited) proc.Kill();
@@ -640,12 +665,14 @@ namespace BmwIstaBridge
 
             try
             {
-                return proc.HasExited || proc.WaitForExit(3000);
+                parentExited = proc.HasExited || proc.WaitForExit(3000);
             }
             catch
             {
-                return false;
+                parentExited = false;
             }
+
+            return treeKilled && parentExited;
         }
     }
 }

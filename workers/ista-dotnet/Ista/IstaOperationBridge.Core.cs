@@ -306,14 +306,24 @@ namespace BmwIstaBridge
             }
         }
 
-        internal bool IsPathUnderAllowedWriteRoots(string rawPath)
+        private List<string> GetAllowedReadResultRoots()
+        {
+            var roots = GetAllowedWriteRoots();
+            if (!string.IsNullOrWhiteSpace(_istaHome))
+            {
+                roots.Add(ExpandLongPathPreserveReparse(Path.Combine(_istaHome, "Print")));
+            }
+            return roots;
+        }
+
+        private static bool IsPathUnderAllowedRoots(string rawPath, IEnumerable<string> allowedRoots)
         {
             try
             {
                 if (!IsDriveRootedPath(rawPath) || HasUnsafePathSyntax(rawPath))
                     return false;
                 string full = ExpandLongPathPreserveReparse(rawPath);
-                foreach (var root in GetAllowedWriteRoots())
+                foreach (var root in allowedRoots)
                 {
                     if (string.IsNullOrWhiteSpace(root)) continue;
                     if (full.Equals(root, StringComparison.OrdinalIgnoreCase) ||
@@ -328,6 +338,16 @@ namespace BmwIstaBridge
             {
                 return false;
             }
+        }
+
+        internal bool IsPathUnderAllowedWriteRoots(string rawPath)
+        {
+            return IsPathUnderAllowedRoots(rawPath, GetAllowedWriteRoots());
+        }
+
+        internal bool IsPathUnderAllowedReadResultRoots(string rawPath)
+        {
+            return IsPathUnderAllowedRoots(rawPath, GetAllowedReadResultRoots());
         }
 
         private static string GetIspiDataDir()

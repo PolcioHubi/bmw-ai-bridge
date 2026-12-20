@@ -363,20 +363,35 @@ class ExecutionOrchestrator:
     ) -> dict[str, Any]:
         """Builds a complete, tamper-evident canonical plan payload binding ALL execution parameters & file SHA-256s."""
         artifacts: dict[str, Any] = {}
+        live_snapshot_phase = snapshot_paths is not None or snapshot_lists is not None
         snap_map = snapshot_paths or {}
         snap_list_map = snapshot_lists or {}
         for key in sorted(spec.artifact_paths):
             val = spec.artifact_paths[key]
             if isinstance(val, list):
                 cleaned = [str(x) for x in val if str(x)]
-                snapped = snap_list_map.get(key)
-                if snapped and len(snapped) == len(cleaned):
+                if not cleaned:
+                    artifacts[key] = []
+                elif live_snapshot_phase:
+                    snapped = snap_list_map.get(key)
+                    if snapped is None or len(snapped) != len(cleaned) or any(not sp for sp in snapped):
+                        raise OSError(
+                            f"Missing or mismatched artifact snapshot list for '{key}' during live execution."
+                        )
                     artifacts[key] = [{"path": p, "sha256": safe_file_sha(sp)} for p, sp in zip(cleaned, snapped)]
                 else:
                     artifacts[key] = [{"path": p, "sha256": safe_file_sha(p)} for p in cleaned]
             elif val:
                 p_str = str(val)
-                hash_target = snap_map.get(key, p_str)
+                if live_snapshot_phase:
+                    snapped_single = snap_map.get(key)
+                    if not snapped_single:
+                        raise OSError(
+                            f"Missing artifact snapshot for '{key}' ({p_str}) during live execution."
+                        )
+                    hash_target = snapped_single
+                else:
+                    hash_target = p_str
                 artifacts[key] = {"path": p_str, "sha256": safe_file_sha(hash_target)}
 
         return {

@@ -227,7 +227,7 @@ def _extract_doc_meta(xml_text: str) -> dict[str, str]:
     head_raw = xml_text[:1800]
     head_no_comments = re.sub(r"<!--.*?-->", " ", head_raw, flags=re.DOTALL)
     head_no_pi = re.sub(
-        r"<\?.*?\?>|<!DOCTYPE\b(?:\[[^\]]*\]|[^>])*>",
+        r"<\?.*?\?>|<!DOCTYPE\b(?:\[[^\]]*\]|[^>\[])*>",
         " ",
         head_no_comments,
         flags=re.IGNORECASE | re.DOTALL,

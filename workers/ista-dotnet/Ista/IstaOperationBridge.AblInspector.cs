@@ -411,24 +411,30 @@ namespace BmwIstaBridge
                         }
                     }
 
-                    if (File.Exists(taExe))
+                    var taActionSet = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string fileName in new[] { "TestAutomation.exe", "TestAutomationCore.dll", "TestAutomation.Core.dll" })
                     {
+                        string candidatePath = string.Equals(fileName, "TestAutomation.exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(taExe)
+                            ? taExe
+                            : Path.Combine(istaReleaseDir, fileName);
+                        if (!File.Exists(candidatePath)) continue;
                         try
                         {
-                            var taAsm = Assembly.ReflectionOnlyLoadFrom(taExe);
+                            var taAsm = Assembly.ReflectionOnlyLoadFrom(candidatePath);
                             IEnumerable<Type> loadedTypes;
                             try { loadedTypes = taAsm.GetTypes(); }
-                            catch (ReflectionTypeLoadException rtle) { loadedTypes = rtle.Types.Where(t => t != null); }
-                            foreach (var t in loadedTypes.Where(x => x.Name.EndsWith("Action", StringComparison.Ordinal) && !x.IsAbstract).OrderBy(x => x.Name))
+                            catch (ReflectionTypeLoadException rtle) { loadedTypes = (rtle.Types ?? new Type[0]).Where(t => t != null); }
+                            foreach (var t in loadedTypes.Where(x => x != null && x.Name.EndsWith("Action", StringComparison.Ordinal) && !x.IsAbstract))
                             {
-                                taActions.Add(t.Name);
+                                taActionSet.Add(t.Name);
                             }
                         }
                         catch (Exception ex)
                         {
-                            errors.Add("TestAutomation: " + ex.Message);
+                            errors.Add($"{fileName}: {ex.Message}");
                         }
                     }
+                    taActions.AddRange(taActionSet);
                 }
                 finally
                 {

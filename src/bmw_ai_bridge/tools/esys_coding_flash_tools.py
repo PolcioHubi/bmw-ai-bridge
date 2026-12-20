@@ -22,6 +22,7 @@ from ..orchestrator import (
     GuardedPlanSpec,
     LiveExecutionGrant,
     ResolvedExecutionContext,
+    _assert_no_symlink_or_junction,
 )
 from ..safety import (
     extract_cafd_id_and_version,
@@ -44,6 +45,34 @@ from ..server_helpers import (
     _validate_ncd_files_for_ecu,
 )
 from .context import ServerContext
+
+
+def _validate_input_file_path(raw: str, label: str, *, required: bool = True) -> tuple[str, str] | None:
+    """Validates a required or optional input file path BEFORE any filesystem probe or XML parse."""
+    s = str(raw or "")
+    if not s:
+        return ("ERR_INVALID_INPUT", f"{label} must not be empty") if required else None
+    if not s.strip():
+        return ("ERR_INVALID_INPUT", f"{label} must not be empty or whitespace")
+    if "\0" in s or "\r" in s or "\n" in s:
+        return ("ERR_INVALID_INPUT", f"Invalid {label}: {raw!r}")
+    norm_s = s.strip().replace("/", "\\")
+    if norm_s.startswith("\\\\"):
+        return ("ERR_INVALID_INPUT", f"Refusing UNC/device path {label}: {raw!r}")
+    colon_tail = (
+        norm_s[2:]
+        if (len(norm_s) >= 3 and norm_s[0].isalpha() and norm_s[1] == ":" and norm_s[2] == "\\")
+        else norm_s
+    )
+    if ":" in colon_tail:
+        return ("ERR_INVALID_INPUT", f"Refusing NTFS ADS/colon path {label}: {raw!r}")
+    try:
+        _assert_no_symlink_or_junction(Path(s), label)
+    except OSError as exc:
+        return ("ERR_INVALID_INPUT", str(exc))
+    if not Path(s).is_file():
+        return ("ERR_FILE_NOT_FOUND", f"{label} not found: {raw}")
+    return None
 
 
 def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
@@ -87,17 +116,19 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             return err_response("ERR_INVALID_INPUT", f"Unknown coding_type '{coding_type}'. Valid: 'fa', 'shipment', 'ncd'.")
         if eff_type == "ncd" and not ncd_paths:
             return err_response("ERR_INVALID_INPUT", "ncd_paths must be non-empty when coding_type='ncd'")
-        if not Path(fa_xml_path).exists():
-            return err_response("ERR_FILE_NOT_FOUND", f"fa_xml_path not found: {fa_xml_path}")
-        if not Path(svt_xml_path).exists():
-            return err_response("ERR_FILE_NOT_FOUND", f"svt_xml_path not found: {svt_xml_path}")
-        if svt_soll_xml_path and not Path(svt_soll_xml_path).exists():
-            return err_response("ERR_FILE_NOT_FOUND", f"svt_soll_xml_path not found: {svt_soll_xml_path}")
-        if tal_xml_path and not Path(tal_xml_path).exists():
-            return err_response("ERR_FILE_NOT_FOUND", f"tal_xml_path not found: {tal_xml_path}")
+        for raw_p, lbl, req in (
+            (fa_xml_path, "fa_xml_path", True),
+            (svt_xml_path, "svt_xml_path", True),
+            (svt_soll_xml_path, "svt_soll_xml_path", False),
+            (tal_xml_path, "tal_xml_path", False),
+        ):
+            p_err = _validate_input_file_path(raw_p, lbl, required=req)
+            if p_err is not None:
+                return err_response(p_err[0], p_err[1])
         for np in ncd_paths or []:
-            if not Path(np).exists():
-                return err_response("ERR_FILE_NOT_FOUND", f"ncd file not found: {np}")
+            np_err = _validate_input_file_path(np, "ncd file", required=True)
+            if np_err is not None:
+                return err_response(np_err[0], np_err[1])
 
         eff_svt_soll = svt_soll_xml_path or svt_xml_path
         if ncd_paths:
@@ -479,12 +510,14 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
         dry_run: bool = True,
     ) -> str:
         """Execute headless E-Sys 23.10–26.10+ TAL flashing across ANY BMW series with XSD-valid `TAL_FILTER`, mandatory DME 0x12 & 0x13 protection, mandatory SHA-256 content-bound `confirm_plan_hash` on live flash, and full granular flash controls."""
-        if not Path(tal_xml_path).exists():
-            return err_response("ERR_FILE_NOT_FOUND", f"tal_xml_path not found: {tal_xml_path}")
-        if not Path(fa_xml_path).exists():
-            return err_response("ERR_FILE_NOT_FOUND", f"fa_xml_path not found: {fa_xml_path}")
-        if not Path(svt_soll_xml_path).exists():
-            return err_response("ERR_FILE_NOT_FOUND", f"svt_soll_xml_path not found: {svt_soll_xml_path}")
+        for raw_p, lbl in (
+            (tal_xml_path, "tal_xml_path"),
+            (fa_xml_path, "fa_xml_path"),
+            (svt_soll_xml_path, "svt_soll_xml_path"),
+        ):
+            p_err = _validate_input_file_path(raw_p, lbl, required=True)
+            if p_err is not None:
+                return err_response(p_err[0], p_err[1])
         eff_tal_coding_type = (coding_type or "fa").strip().lower()
         if eff_tal_coding_type == "fdl":
             eff_tal_coding_type = "ncd"
@@ -500,8 +533,9 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                     "coding_type='ncd' requires non-empty ncd_paths (E-Sys 25.10 throws EsysAppException C547 without NCD_LIST).",
                 )
             for raw_tal_ncd in ncd_paths:
-                if not Path(raw_tal_ncd).is_file():
-                    return err_response("ERR_FILE_NOT_FOUND", f"ncd file not found: {raw_tal_ncd}")
+                ncd_p_err = _validate_input_file_path(raw_tal_ncd, "ncd file", required=True)
+                if ncd_p_err is not None:
+                    return err_response(ncd_p_err[0], ncd_p_err[1])
             # Validate NCD files against SVT_soll ECUs that actually carry CAFDs (normalizing ECU hex, ESYS-01)
             svt_soll_p = Path(svt_soll_xml_path)
             raw_tal_ecus = _extract_ecus_from_svt(svt_soll_p)

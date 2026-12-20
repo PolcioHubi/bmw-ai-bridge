@@ -3,6 +3,7 @@ package e2e
 import (
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -244,21 +245,27 @@ func TestLanguagePersistsAcrossReload(t *testing.T) {
 	// Reload while holding /api/state so we deterministically observe <html lang> immediately after
 	// HTML parsing (inline <head> script) before async boot() resolves server state.
 	releaseState := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseState) })
+	}
+	defer release()
 	if err := b.page.Route("**/api/state*", func(route playwright.Route) {
 		<-releaseState
 		_ = route.Continue()
 	}); err != nil {
 		t.Fatalf("route /api/state: %v", err)
 	}
+	defer func() { _ = b.page.Unroute("**/api/state*") }()
 	if _, err := b.page.Goto(srv.baseURL+"/", playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 		Timeout:   playwright.Float(30000),
 	}); err != nil {
-		close(releaseState)
+		release()
 		t.Fatalf("reload: %v", err)
 	}
 	earlyLang := b.evalString(t, `() => document.documentElement.lang`)
-	close(releaseState)
+	release()
 	_ = b.page.Unroute("**/api/state*")
 	if earlyLang != "en" {
 		t.Errorf("<html lang> was %q immediately after DOMContentLoaded, want \"en\": the language must be resolved before first paint, not in boot()", earlyLang)
@@ -396,33 +403,74 @@ func TestI18nDictionaryIntegrity(t *testing.T) {
 	b := newBrowser(t)
 	b.openPL(t, srv)
 
-	// Every DOM key must actually change the node it is attached to. This is the check that catches
-	// a key present in both dictionaries but misspelled relative to the attribute.
-	missing := b.evalStrings(t, `() => {
-      const attrs = ['data-i18n', 'data-i18n-placeholder', 'data-i18n-title', 'data-i18n-aria'];
-      const keys = new Set();
-      for (const a of attrs) {
-        document.querySelectorAll('[' + a + ']').forEach((el) => keys.add(a + '=' + el.getAttribute(a)));
+	// Verify UI_I18N.pl and UI_I18N.en key parity and validate all four data-i18n* attributes
+	// directly against the shipped runtime dictionary inside the browser page.
+	issues := b.evalStrings(t, `() => {
+      const i18n = window.BmwCockpit && window.BmwCockpit.UI_I18N;
+      if (!i18n || !i18n.pl || !i18n.en) {
+        return ['window.BmwCockpit.UI_I18N.pl/en is not available'];
       }
-      return Array.from(keys);
+      const errs = [];
+      const plKeys = new Set(Object.keys(i18n.pl));
+      const enKeys = new Set(Object.keys(i18n.en));
+      for (const k of plKeys) {
+        if (!enKeys.has(k)) errs.push('missing in UI_I18N.en: ' + k);
+        if (typeof i18n.pl[k] !== 'string' || !i18n.pl[k].trim()) errs.push('empty UI_I18N.pl: ' + k);
+      }
+      for (const k of enKeys) {
+        if (!plKeys.has(k)) errs.push('missing in UI_I18N.pl: ' + k);
+        if (typeof i18n.en[k] !== 'string' || !i18n.en[k].trim()) errs.push('empty UI_I18N.en: ' + k);
+      }
+      const attrs = ['data-i18n', 'data-i18n-placeholder', 'data-i18n-title', 'data-i18n-aria'];
+      let attrCount = 0;
+      for (const a of attrs) {
+        document.querySelectorAll('[' + a + ']').forEach((el) => {
+          attrCount++;
+          const key = (el.getAttribute(a) || '').trim();
+          if (!key) {
+            errs.push('empty attribute value for ' + a);
+            return;
+          }
+          if (!plKeys.has(key)) errs.push(a + '=' + key + ' missing in UI_I18N.pl');
+          if (!enKeys.has(key)) errs.push(a + '=' + key + ' missing in UI_I18N.en');
+        });
+      }
+      if (attrCount === 0) {
+        errs.push('no data-i18n* attributes found in the document at all');
+      }
+      return errs;
     }`)
-	if len(missing) == 0 {
-		t.Fatal("no data-i18n attributes found in the document at all")
+	if len(issues) > 0 {
+		t.Fatalf("i18n dictionary / DOM integrity violations:\n  %s", strings.Join(issues, "\n  "))
 	}
 
-	// Switch languages and require that every data-i18n node's text actually changed or is
-	// intentionally identical across languages (product nouns like "E-Sys Offline", "TypeKeys").
+	// Switch languages and require that every data-i18n* node is localized without Polish remnants.
 	before := b.evalStrings(t, `() => Array.from(document.querySelectorAll('[data-i18n]'))
       .map((el) => el.getAttribute('data-i18n') + '=' + el.textContent.trim())`)
 	b.selectLang(t, "en")
 	after := b.evalStrings(t, `() => Array.from(document.querySelectorAll('[data-i18n]'))
       .map((el) => el.getAttribute('data-i18n') + '=' + el.textContent.trim())`)
+	afterAttrs := b.evalStrings(t, `() => {
+      const out = [];
+      const pairs = [
+        ['data-i18n-placeholder', 'placeholder'],
+        ['data-i18n-title', 'title'],
+        ['data-i18n-aria', 'aria-label'],
+      ];
+      for (const [dataAttr, domAttr] of pairs) {
+        document.querySelectorAll('[' + dataAttr + ']').forEach((el) => {
+          out.push(dataAttr + '=' + el.getAttribute(dataAttr) + ' :: ' + (el.getAttribute(domAttr) || ''));
+        });
+      }
+      return out;
+    }`)
 
 	if len(before) != len(after) {
 		t.Fatalf("data-i18n node count changed across language switch: %d -> %d", len(before), len(after))
 	}
 	// A key whose EN text still carries Polish means the dictionary entry was never filled in.
 	assertNoPolish(t, "data-i18n nodes after EN switch", after)
+	assertNoPolish(t, "data-i18n-* attributes after EN switch", afterAttrs)
 
 	unchanged := 0
 	for i := range before {

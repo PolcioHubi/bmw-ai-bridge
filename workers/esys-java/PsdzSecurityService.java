@@ -60,6 +60,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Live BMW security diagnostics ({@code live_secure_diagnostics} — SecOC, IPsec, MACsec, ACL,
@@ -1048,7 +1050,7 @@ final class PsdzSecurityService {
                 kdsOk = explicitQuickSucceeded || (readKdsData && explicitKdsDataSucceeded);
             } else if (quickCheck && !dedupIds.isEmpty()) {
                 kdsOk = anyQuickSucceeded || (readKdsData && anyKdsDataSucceeded);
-            } else if (readKdsData && kdsDataUnsupported && !quickCheck) {
+            } else if (readKdsData && kdsDataUnsupported) {
                 kdsOk = false;
             } else if (readKdsData && explicitKid != null) {
                 kdsOk = explicitKdsDataSucceeded;
@@ -1301,33 +1303,35 @@ final class PsdzSecurityService {
             throw new RuntimeException(PsdzPathXmlUtils.compactErrorMessage(t), t);
         }
 
+        if (rawResult == null) {
+            throw new IllegalStateException("Logic.generateSweListForProgrammingProtection returned null");
+        }
+
         List<Map<String, Object>> ecuList = new ArrayList<>();
         List<String> sweList = new ArrayList<>();
         byte[] sweBytes = null;
-        if (rawResult != null) {
-            Object ecusObj = PsdzPathXmlUtils.invokeOptionalNoArg(rawResult, "getProgrammingProtectionEcus");
-            if (ecusObj instanceof Iterable<?>) {
-                for (Object item : (Iterable<?>) ecusObj) {
-                    if (item == null) continue;
-                    ECUIdentifierCto cid = (item instanceof ECUIdentifierCto) ? (ECUIdentifierCto) item : null;
-                    Map<String, Object> em = new LinkedHashMap<>();
-                    em.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
-                    em.put("base_variant", cid != null ? cid.getBaseVariant() : item.toString());
-                    ecuList.add(em);
+        Object ecusObj = PsdzPathXmlUtils.invokeOptionalNoArg(rawResult, "getProgrammingProtectionEcus");
+        if (ecusObj instanceof Iterable<?>) {
+            for (Object item : (Iterable<?>) ecusObj) {
+                if (item == null) continue;
+                ECUIdentifierCto cid = (item instanceof ECUIdentifierCto) ? (ECUIdentifierCto) item : null;
+                Map<String, Object> em = new LinkedHashMap<>();
+                em.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
+                em.put("base_variant", cid != null ? cid.getBaseVariant() : item.toString());
+                ecuList.add(em);
+            }
+        }
+        Object swesObj = PsdzPathXmlUtils.invokeOptionalNoArg(rawResult, "getSWEList");
+        if (swesObj instanceof Iterable<?>) {
+            for (Object s : (Iterable<?>) swesObj) {
+                if (s != null) {
+                    sweList.add(s.toString());
                 }
             }
-            Object swesObj = PsdzPathXmlUtils.invokeOptionalNoArg(rawResult, "getSWEList");
-            if (swesObj instanceof Iterable<?>) {
-                for (Object s : (Iterable<?>) swesObj) {
-                    if (s != null) {
-                        sweList.add(s.toString());
-                    }
-                }
-            }
-            Object bytesObj = PsdzPathXmlUtils.invokeOptionalNoArg(rawResult, "getSWEListAsBytes");
-            if (bytesObj instanceof byte[]) {
-                sweBytes = (byte[]) bytesObj;
-            }
+        }
+        Object bytesObj = PsdzPathXmlUtils.invokeOptionalNoArg(rawResult, "getSWEListAsBytes");
+        if (bytesObj instanceof byte[]) {
+            sweBytes = (byte[]) bytesObj;
         }
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -1379,18 +1383,58 @@ final class PsdzSecurityService {
         return out;
     }
 
+    private static final Pattern SWE_TECH_ID_CANONICAL =
+        Pattern.compile("^[a-z0-9]{3,4}-[0-9a-f]{8}\\.[0-9]{3}\\.[0-9]{3}\\.[0-9]{3}$");
+    private static final Pattern SWE_TECH_ID_FLEXIBLE =
+        Pattern.compile("^([a-z0-9]{3,4})[-_]([0-9a-f]{8})(?:[-_.]|\\.[a-z0-9]{1,8}\\.)([0-9]{3})[._]([0-9]{3})[._]([0-9]{3})$");
+
+    private static String normalizeSweTechnicalId(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException("technical_ids entries must be non-empty SWE technical ID strings");
+        }
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        if (s.contains("..") || s.indexOf('/') >= 0 || s.indexOf('\\') >= 0 || s.indexOf(':') >= 0) {
+            throw new IllegalArgumentException("Invalid SWE technical ID (path characters not allowed): '" + raw + "'");
+        }
+        String normalized;
+        if (SWE_TECH_ID_CANONICAL.matcher(s).matches()) {
+            normalized = s;
+        } else {
+            Matcher m = SWE_TECH_ID_FLEXIBLE.matcher(s);
+            if (!m.matches()) {
+                throw new IllegalArgumentException(
+                    "Invalid SWE technical ID '" + raw + "'. Expected <prefix>-<8hex>.<3d>.<3d>.<3d> or standard SGBMID/SWE filename form."
+                );
+            }
+            normalized = m.group(1) + "-" + m.group(2) + "." + m.group(3) + "." + m.group(4) + "." + m.group(5);
+        }
+        if (!SWE_TECH_ID_CANONICAL.matcher(normalized).matches()) {
+            throw new IllegalArgumentException("Normalized SWE technical ID failed strict validation: '" + raw + "'");
+        }
+        return normalized;
+    }
+
     static Map<String, Object> handleFindSweFiles(JsonObject req) throws Exception {
         List<String> technicalIds = PsdzPathXmlUtils.optStringList(req, "technical_ids");
         if (technicalIds.isEmpty()) {
             throw new IllegalArgumentException("technical_ids (non-empty list of SWE technical ID strings) is required");
         }
+        List<String> normalizedIds = new ArrayList<>(technicalIds.size());
+        for (String tid : technicalIds) {
+            normalizedIds.add(normalizeSweTechnicalId(tid));
+        }
+
         String basePath = PsdzPathXmlUtils.optString(req, "base_path");
         String resolvedBasePath;
         if (basePath == null || basePath.isBlank()) {
             if (PsdzSessionManager.cfg == null || PsdzSessionManager.cfg.getRootDirectory() == null) {
                 throw new IllegalStateException("PSdZ root directory is not configured and base_path was not provided.");
             }
-            resolvedBasePath = PsdzSessionManager.cfg.getRootDirectory().toPath().toRealPath().toString();
+            Path root = PsdzSessionManager.cfg.getRootDirectory().toPath().toRealPath();
+            if (!Files.isDirectory(root.resolve("swe")) && Files.isDirectory(root.resolve("psdzdata").resolve("swe"))) {
+                root = root.resolve("psdzdata").toRealPath();
+            }
+            resolvedBasePath = root.toString();
         } else {
             String safeBase = PsdzPathXmlUtils.validateSafePath(basePath, false);
             Path rawPath;
@@ -1440,7 +1484,7 @@ final class PsdzSecurityService {
                 fileSearchSvc,
                 "requestSweFilePaths",
                 new Class<?>[] { String.class, List.class },
-                resolvedBasePath, technicalIds
+                resolvedBasePath, normalizedIds
             );
         } catch (Exception ex) {
             throw ex;
@@ -1458,10 +1502,27 @@ final class PsdzSecurityService {
             null
         );
 
+        boolean allOk = rawRes != null && !filesById.isEmpty() && searchErrors.isEmpty();
+        boolean partialOk = rawRes != null && !filesById.isEmpty() && !searchErrors.isEmpty();
+
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("ok", true);
+        out.put("ok", allOk);
+        out.put("partial_ok", partialOk);
+        if (!allOk) {
+            String errMsg;
+            if (rawRes == null) {
+                errMsg = "FileSearch.requestSweFilePaths returned null";
+            } else if (!searchErrors.isEmpty()) {
+                errMsg = partialOk
+                    ? ("SWE file search partially succeeded with " + searchErrors.size() + " error(s)")
+                    : ("SWE file search failed with " + searchErrors.size() + " error(s)");
+            } else {
+                errMsg = "No SWE files found for requested technical_ids";
+            }
+            out.put("error", errMsg);
+        }
         out.put("base_path", resolvedBasePath);
-        out.put("requested_count", technicalIds.size());
+        out.put("requested_count", normalizedIds.size());
         out.put("found_count", filesById.size());
         out.put("matches", matches);
         out.put("files_by_id", filesById);

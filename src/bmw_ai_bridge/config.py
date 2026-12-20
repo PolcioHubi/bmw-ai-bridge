@@ -211,9 +211,31 @@ class SafetyConfig:
             bval = getattr(self, bname)
             if not isinstance(bval, bool):
                 raise ValueError(f"safety.{bname} must be a boolean (true/false), got {bval!r}")
-        if not isinstance(self.bus_mutex_name, str) or not self.bus_mutex_name.strip():
+        if not isinstance(self.bus_mutex_name, str):
             raise ValueError("safety.bus_mutex_name must be a non-empty string (cannot disable cross-process bus mutex)")
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.bus_mutex_name):
+            raise ValueError(f"safety.bus_mutex_name contains illegal control characters: {self.bus_mutex_name!r}")
         self.bus_mutex_name = self.bus_mutex_name.strip()
+        if not self.bus_mutex_name:
+            raise ValueError("safety.bus_mutex_name must be a non-empty string (cannot disable cross-process bus mutex)")
+        if len(self.bus_mutex_name) > 240:
+            raise ValueError(
+                f"safety.bus_mutex_name exceeds maximum length of 240 characters (got {len(self.bus_mutex_name)})"
+            )
+        mutex_body = self.bus_mutex_name
+        for _prefix in ("Global\\", "Local\\"):
+            if mutex_body.startswith(_prefix):
+                mutex_body = mutex_body[len(_prefix) :]
+                break
+        if not mutex_body:
+            raise ValueError(
+                f"safety.bus_mutex_name must include a non-empty object name after namespace prefix: {self.bus_mutex_name!r}"
+            )
+        if "\\" in mutex_body:
+            raise ValueError(
+                "safety.bus_mutex_name must not contain '\\' in the object name body "
+                f"(only an optional 'Global\\' or 'Local\\' prefix is allowed): {self.bus_mutex_name!r}"
+            )
         if not isinstance(self.bus_state_file, str):
             raise ValueError(f"safety.bus_state_file must be a string, got {self.bus_state_file!r}")
         if any(ord(c) < 32 or ord(c) == 127 for c in self.bus_state_file):

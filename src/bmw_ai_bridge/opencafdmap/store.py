@@ -5,6 +5,7 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -185,7 +186,7 @@ class OpenCafdMapStore:
                                                 existing["kind"] = kind
                                             if classes and "classes" not in existing:
                                                 existing["classes"] = classes
-                    except (OSError, EOFError, gzip.BadGzipFile):
+                    except (OSError, EOFError, gzip.BadGzipFile, zlib.error):
                         pass
 
                 # 3. data/ecu_cafd.tsv & data/ecu_extra.tsv
@@ -223,7 +224,7 @@ class OpenCafdMapStore:
                                     codes = {c.strip().upper() for c in parts[2].split() if c.strip()}
                                     if ser and kind and codes:
                                         self._series_codes.setdefault(ser, {}).setdefault(kind, set()).update(codes)
-                    except (OSError, EOFError, gzip.BadGzipFile):
+                    except (OSError, EOFError, gzip.BadGzipFile, zlib.error):
                         pass
 
                 # 5. data/fa/typekeys.tsv.gz
@@ -248,18 +249,18 @@ class OpenCafdMapStore:
                                             row[col] = parts[idx].strip()
                                     if row:
                                         self._typekeys[tk] = row
-                    except (OSError, EOFError, gzip.BadGzipFile):
+                    except (OSError, EOFError, gzip.BadGzipFile, zlib.error):
                         pass
 
             self._meta_loaded = True
 
     def lookup_sa(self, code: str) -> dict[str, str] | None:
-        self._ensure_meta()
         c = (code or "").strip().upper().lstrip("$+-")
         if not c:
             return None
         norm = _norm_opt_code(c)
         with self._lock:
+            self._ensure_meta()
             if c in self._sa_codes:
                 return dict(self._sa_codes[c])
             if norm and norm in self._sa_codes:
@@ -267,16 +268,16 @@ class OpenCafdMapStore:
             return None
 
     def lookup_typekey(self, typekey: str) -> dict[str, str] | None:
-        self._ensure_meta()
         tk = (typekey or "").strip().upper()
         with self._lock:
+            self._ensure_meta()
             row = self._typekeys.get(tk)
             return dict(row) if row else None
 
     def lookup_ecu_for_cafd(self, caf_id: str) -> list[str]:
-        self._ensure_meta()
         cid = extract_cafd_id(caf_id)
         with self._lock:
+            self._ensure_meta()
             return list(self._ecu_by_cafd.get(cid, []))
 
     def _resolve_series_table_key_locked(self, series: str) -> str:
@@ -307,8 +308,8 @@ class OpenCafdMapStore:
 
     def check_code_for_series(self, series: str, code: str, kind: str = "SA") -> bool | None:
         """Checks whether `code` is listed for `series` (`SA`, `E`, `HO`, `TK`). Returns None if series unknown."""
-        self._ensure_meta()
         with self._lock:
+            self._ensure_meta()
             ser = self._resolve_series_table_key_locked(series)
             if not ser:
                 return None
@@ -323,12 +324,12 @@ class OpenCafdMapStore:
 
     def annotate_rule_sa_titles(self, series_rules: dict[str, Any] | str) -> dict[str, str]:
         """Extracts referenced SA codes from CAFD `series_rules` and maps them to offline English titles."""
-        self._ensure_meta()
         text = " ".join(str(v) for v in series_rules.values()) if isinstance(series_rules, dict) else str(series_rules or "")
         if not text:
             return {}
         found: dict[str, str] = {}
         with self._lock:
+            self._ensure_meta()
             for m in _RULE_SA_RE.finditer(text):
                 code = m.group(1).upper()
                 if code not in found:
@@ -439,7 +440,7 @@ class OpenCafdMapStore:
                         cid = extract_cafd_id(root.get("cafdId", "") or xml_p.stem)
                         if cid:
                             self._xml_by_cafd.setdefault(cid, []).append(xml_p)
-                    except (ET.ParseError, OSError, UnicodeError):
+                    except (ET.ParseError, OSError, UnicodeError, LookupError):
                         continue
             self._xml_indexed = True
 
@@ -516,7 +517,7 @@ class OpenCafdMapStore:
                             target_vals.setdefault((addr, lhash, st, en, mk, vh), name)
                         if collect_field_index:
                             field_val_sets.setdefault((addr, st, en, mk, vh), set()).add(name)
-        except (OSError, EOFError, gzip.BadGzipFile):
+        except (OSError, EOFError, gzip.BadGzipFile, zlib.error):
             pass
 
         unamb_fns = {k: next(iter(v)) for k, v in field_fn_sets.items() if len(v) == 1}
@@ -721,7 +722,7 @@ class OpenCafdMapStore:
                             lbl = (val_el.get("label", "") or "").strip()
                             if addr and vh and lbl and not is_trimmed_option_name(lbl):
                                 tbl.xml_vals.setdefault((addr, st, en, mk, vh), NameHit(lbl, "contributed_xml", True))
-            except (ET.ParseError, OSError, UnicodeError):
+            except (ET.ParseError, OSError, UnicodeError, LookupError):
                 continue
 
         # 4. Transferred (realigned E-Sys Plus) TSV.GZ — strictly exact layout_hash, NEVER field-match!
@@ -1290,15 +1291,20 @@ class OpenCafdMapStore:
         """Returns lightweight health/inventory statistics for `bridge_doctor` and MCP resources."""
         if not self.available:
             return {"available": False, "root_dir": str(self.root_dir)}
-        self._ensure_meta()
         names_dir = self.root_dir / "names"
         ver_dir = names_dir / "versioned"
         bmw_cnt = self._count_untrimmed_packs("bmw")
         tr_cnt = self._count_untrimmed_packs("transferred")
         names_cnt = len(list(names_dir.rglob("*.tsv"))) if names_dir.is_dir() else 0
         ver_cnt = len(list(ver_dir.glob("*.tsv"))) if ver_dir.is_dir() else 0
-        custom_cnt = len(self._read_my_names_rows())
         cs_xml_cnt = len(list(self.cheatsheets_dir.glob("*.xml"))) if (self.cheatsheets_dir and self.cheatsheets_dir.is_dir()) else 0
+        with self._lock:
+            self._ensure_meta()
+            custom_cnt = len(self._read_my_names_rows())
+            sa_titles_cnt = len(self._sa_codes)
+            typekeys_cnt = len(self._typekeys)
+            ecu_cafd_cnt = len(self._ecu_by_cafd)
+            series_fa_cnt = len(self._series_codes)
         return {
             "available": True,
             "root_dir": str(self.root_dir),
@@ -1308,10 +1314,10 @@ class OpenCafdMapStore:
             "versioned_tsv_files": ver_cnt,
             "custom_names_count": custom_cnt,
             "cheatsheet_xml_files": cs_xml_cnt,
-            "sa_titles_count": len(self._sa_codes),
-            "typekeys_count": len(self._typekeys),
-            "ecu_cafd_mappings": len(self._ecu_by_cafd),
-            "series_fa_tables": len(self._series_codes),
+            "sa_titles_count": sa_titles_cnt,
+            "typekeys_count": typekeys_cnt,
+            "ecu_cafd_mappings": ecu_cafd_cnt,
+            "series_fa_tables": series_fa_cnt,
             "dtc_index_available": self.dtc_index_available,
             "fa_options_available": self._fa_options.available,
             "fp_decoder_available": self._fp_decoder.available,

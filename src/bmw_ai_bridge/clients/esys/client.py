@@ -23,7 +23,7 @@ from .constants import (
     _unique_tag,
     _validate_batch_args,
 )
-from .properties import EsysPropertiesMixin, _prop_path
+from .properties import EsysPropertiesMixin, _resolve_safe_local_path
 from .tal_filter import build_tal_filter_xml as _build_tal_filter_xml
 
 _ESYS_SERVER_START_LOCK = threading.Lock()
@@ -146,13 +146,31 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 supported = None
 
         if supported is None:
-            psdz_api_jar = esys_home / "lib" / "PsdZ" / "psdz-api.jar"
-            if psdz_api_jar.is_file():
+            psdz_dir = esys_home / "lib" / "PsdZ"
+            api_candidates: list[Path] = []
+            if psdz_dir.is_dir():
+                exact_api = psdz_dir / "psdz-api.jar"
+                if exact_api.is_file():
+                    api_candidates.append(exact_api)
+                api_candidates.extend(
+                    p for p in sorted(psdz_dir.glob("psdz-api*.jar")) if p != exact_api and p.is_file()
+                )
+            for api_jar in api_candidates:
                 try:
-                    with zipfile.ZipFile(psdz_api_jar, "r") as zf:
+                    with zipfile.ZipFile(api_jar, "r") as zf:
                         supported = b"sfaDeploy" in zf.read("xsd/psdz/talfilter.xsd")
-                except (OSError, zipfile.BadZipFile, KeyError):
+                        break
+                except (
+                    OSError,
+                    zipfile.BadZipFile,
+                    zipfile.LargeZipFile,
+                    KeyError,
+                    zlib.error,
+                    EOFError,
+                    RuntimeError,
+                ):
                     supported = None
+                    continue
 
         result = True if supported is None else supported
         self._sfa_deploy_filter_cache[cache_key] = result
@@ -166,33 +184,43 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         if cached is not None:
             return cached
 
-        supported = False
-        core_jar = esys_home / "lib" / "esysCore.jar"
-        if core_jar.is_file():
-            try:
-                with zipfile.ZipFile(core_jar, "r") as zf:
-                    names = set(zf.namelist())
-                    probe_entries: list[str] = [
-                        name
-                        for name in (
-                            "com/bmw/esys/domain/batch/BatchAction.class",
-                            "com/bmw/esys/domain/batch/BatchParameters.class",
-                        )
-                        if name in names
-                    ]
-                    if not probe_entries:
-                        probe_entries = [
+        actions = self._load_esys_core_capabilities()[0]
+        supported = bool(actions is not None and "readvcmvpc" in actions)
+        if not supported:
+            core_jar = esys_home / "lib" / "esysCore.jar"
+            if core_jar.is_file():
+                try:
+                    with zipfile.ZipFile(core_jar, "r") as zf:
+                        names = set(zf.namelist())
+                        probe_entries: list[str] = [
                             name
-                            for name in names
-                            if name.endswith(("BatchAction.class", "BatchParameters.class"))
+                            for name in (
+                                "com/bmw/esys/domain/batch/BatchAction.class",
+                                "com/bmw/esys/domain/batch/BatchParameters.class",
+                            )
+                            if name in names
                         ]
-                    for entry in probe_entries:
-                        data = zf.read(entry)
-                        if b"VCM_READ_VPC" in data or b"-readVcmVpc" in data:
-                            supported = True
-                            break
-            except (OSError, zipfile.BadZipFile, KeyError):
-                supported = False
+                        if not probe_entries:
+                            probe_entries = [
+                                name
+                                for name in names
+                                if name.endswith(("BatchAction.class", "BatchParameters.class"))
+                            ]
+                        for entry in probe_entries:
+                            data = zf.read(entry)
+                            if b"VCM_READ_VPC" in data or b"readVcmVpc" in data:
+                                supported = True
+                                break
+                except (
+                    OSError,
+                    zipfile.BadZipFile,
+                    zipfile.LargeZipFile,
+                    KeyError,
+                    zlib.error,
+                    EOFError,
+                    RuntimeError,
+                ):
+                    supported = False
 
         self._read_vcm_vpc_cache[cache_key] = supported
         return supported
@@ -480,14 +508,12 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         if prop_clean:
             if prop_clean.startswith("-"):
                 raise ValueError(f"Invalid prop_file (leading '-' flag injection rejected): {prop_file!r}")
-            _prop_path(prop_clean)
-            extra_cli += ["-prop", str(Path(prop_clean).resolve())]
+            extra_cli += ["-prop", _resolve_safe_local_path(prop_clean)]
         proxy_clean = str(proxy_file or "").strip()
         if proxy_clean:
             if proxy_clean.startswith("-"):
                 raise ValueError(f"Invalid proxy_file (leading '-' flag injection rejected): {proxy_file!r}")
-            _prop_path(proxy_clean)
-            extra_cli += ["-setProxy", str(Path(proxy_clean).resolve())]
+            extra_cli += ["-setProxy", _resolve_safe_local_path(proxy_clean)]
         _validate_batch_args(extra_cli)
         bat = self.cfg.paths.esys_bat
         if not bat.exists():
@@ -568,6 +594,10 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
     ) -> dict[str, Any]:
         # Always validate batch arguments FIRST (even if E-Sys.bat is absent on this machine)
         _validate_batch_args(args)
+        while args and str(args[0]).strip().lower() == "-server":
+            use_server = True
+            args = list(args[1:])
+            _validate_batch_args(args)
         unsupported_err = self._unsupported_batch_action_error(args, use_server=use_server, dry_run=dry_run)
         if unsupported_err is not None:
             return unsupported_err
@@ -616,7 +646,9 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             elif len(args) >= 2:
                 try:
                     t_txt = Path(str(args[1])).read_text(encoding="utf-8", errors="replace")
-                    if re.search(r"(?im)^\s*CONNECTION\s*=", t_txt) or re.search(r"(?im)^\s*TAL_TYPE\s*=\s*idr(?:backup|restore)\b", t_txt):
+                    if re.search(r"(?im)^\s*CONNECTION(?:\s*[=:]|\s+)\s*\S", t_txt) or re.search(
+                        r"(?im)^\s*TAL_TYPE(?:\s*[=:]|\s+)\s*idr(?:backup|restore)\b", t_txt
+                    ):
                         talcalc_is_live = True
                 except OSError:
                     talcalc_is_live = True  # fail-closed if properties file unreadable
@@ -657,6 +689,10 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
     ) -> dict[str, Any]:
         # Always validate batch arguments FIRST (even if E-Sys.bat is absent on this machine)
         _validate_batch_args(args)
+        while args and str(args[0]).strip().lower() == "-server":
+            use_server = True
+            args = list(args[1:])
+            _validate_batch_args(args)
         unsupported_err = self._unsupported_batch_action_error(args, use_server=use_server, dry_run=dry_run)
         if unsupported_err is not None:
             return unsupported_err
@@ -750,8 +786,15 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                         with self._managed_server_lock:
                             if self._managed_server_proc is not None and self._managed_server_proc.poll() is None:
                                 mut_srv_pid = self._managed_server_proc.pid
-                    eff_pid = mut_srv_pid if (use_server and mut_srv_pid) else getattr(proc, "pid", None)
-                    eff_proc_name = "java.exe" if (use_server and mut_srv_pid) else "E-Sys.bat"
+                    if use_server and mut_srv_pid:
+                        eff_pid: int | None = mut_srv_pid
+                        eff_proc_name = "java.exe"
+                    elif use_server and proc.poll() is not None:
+                        eff_pid = None
+                        eff_proc_name = "java.exe"
+                    else:
+                        eff_pid = getattr(proc, "pid", None)
+                        eff_proc_name = "E-Sys.bat"
                     self._on_unresolved_hook(
                         str(args[0]).strip().lower() if args else "esys_batch",
                         {"args": list(args), "use_server": use_server, "mutating": True},
@@ -820,8 +863,15 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                         with self._managed_server_lock:
                             if self._managed_server_proc is not None and self._managed_server_proc.poll() is None:
                                 intr_srv_pid = self._managed_server_proc.pid
-                    eff_pid = intr_srv_pid if server_still_running and intr_srv_pid else getattr(proc, "pid", None)
-                    eff_proc_name = "java.exe" if (server_still_running and intr_srv_pid) else "E-Sys.bat"
+                    if server_still_running and intr_srv_pid:
+                        eff_pid = intr_srv_pid
+                        eff_proc_name = "java.exe"
+                    elif server_still_running and proc.poll() is not None:
+                        eff_pid = None
+                        eff_proc_name = "java.exe"
+                    else:
+                        eff_pid = getattr(proc, "pid", None)
+                        eff_proc_name = "E-Sys.bat"
                     err_msg = (
                         f"Interrupted during live E-Sys -server batch ({type(exc).__name__}: {exc}); killing the thin CLI forwarder "
                         "does not stop the persistent E-Sys Batch Server JVM on the vehicle bus."
@@ -865,7 +915,15 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                     with self._managed_server_lock:
                         if self._managed_server_proc is not None and self._managed_server_proc.poll() is None:
                             managed_srv_pid = self._managed_server_proc.pid
-                eff_pid = managed_srv_pid if server_still_running and managed_srv_pid else proc.pid
+                if server_still_running and managed_srv_pid:
+                    eff_pid = managed_srv_pid
+                    eff_proc_name = "java.exe"
+                elif server_still_running and proc.poll() is not None:
+                    eff_pid = None
+                    eff_proc_name = "java.exe"
+                else:
+                    eff_pid = proc.pid
+                    eff_proc_name = "E-Sys.bat"
                 res_unk: dict[str, Any] = {
                     "ok": False,
                     "timed_out": True,
@@ -873,7 +931,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                     "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
                     "process_left_running": True,
                     "pid": eff_pid,
-                    "process_name": "java.exe" if (server_still_running and managed_srv_pid) else "E-Sys.bat",
+                    "process_name": eff_proc_name,
                     "error": (
                         f"Mutating E-Sys command timed out after {timeout_s}s. Process (PID {proc.pid}) was NOT "
                         "terminated to avoid interrupting an active ECU write/flash. Execution state is UNKNOWN: "

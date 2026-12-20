@@ -14,6 +14,7 @@ from ..mcp_helpers import (
     json_dumps as _json,
     unique_tag,
 )
+from ..orchestrator import _assert_no_symlink_or_junction
 from ..presets import ALL_SERVICE_PROCEDURES, F48_UKL2_PRGS
 from ..safety import extract_fa_xml_vin, validate_fa_svt_vin_binding
 from ..server_helpers import _fresh_vehicle_ctx
@@ -379,9 +380,16 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     ) -> str:
         """Calculate a programming measures plan (SVT_soll + structured TAL summary + DME 0x12 alert) using shared ISTA/E-Sys PSdZ data_swi, saving XMLs to exports_dir."""
         # Cross-validate FA.xml vs SVT_ist.xml VINs (fail-closed on cross-vehicle mismatch!)
-        if not Path(fa_xml_path).is_file():
+        fa_p = Path(fa_xml_path)
+        svt_p = Path(svt_ist_xml_path)
+        try:
+            _assert_no_symlink_or_junction(fa_p, "fa_xml_path")
+            _assert_no_symlink_or_junction(svt_p, "svt_ist_xml_path")
+        except OSError as exc:
+            return err_response("ERR_INVALID_INPUT", str(exc))
+        if not fa_p.is_file():
             return err_response("ERR_FILE_NOT_FOUND", f"fa_xml_path not found: {fa_xml_path}")
-        if not Path(svt_ist_xml_path).is_file():
+        if not svt_p.is_file():
             return err_response("ERR_FILE_NOT_FOUND", f"svt_ist_xml_path not found: {svt_ist_xml_path}")
         fa_mp_vin = extract_fa_xml_vin(Path(fa_xml_path))
         _, mp_vin_err = validate_fa_svt_vin_binding(

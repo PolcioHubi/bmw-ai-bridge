@@ -821,6 +821,8 @@ class IstaDotNetClient(BusGuardMixin):
                                 msg.setdefault("error", msg["protocol_error"])
                             if explicit_iface and (msg.get("ok") is True or msg.get("api_ok") is True):
                                 self._last_ediabas_dcan = dcan
+                            elif dcan and cmd == "ediabas_end" and msg.get("ok") is True:
+                                self._last_ediabas_dcan = False
                             if dcan:
                                 msg.setdefault(
                                     "ediabas_worker",

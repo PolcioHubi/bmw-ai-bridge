@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..file_io import (
+    atomic_write_bytes,
     atomic_write_xml,
     cross_process_file_lock as _cheatsheet_file_lock,
     resolve_safe_child_path,
@@ -206,13 +207,20 @@ class CheatsheetCatalog:
 
         # Serialize full read-modify-write-verify cycle under thread + cross-process lock (#149)
         with self._lock, _cheatsheet_file_lock(target_path.with_suffix(".xml.lock")):
-            prev_file_bytes: bytes | None = target_path.read_bytes() if target_path.exists() else None
+            prev_file_bytes: bytes | None = None
+            if target_path.exists():
+                existing_size = target_path.stat().st_size
+                if existing_size > _MAX_CHEATSHEET_BYTES:
+                    raise ValueError(
+                        f"Existing cheatsheet XML '{target_path.name}' ({existing_size} bytes) exceeds {_MAX_CHEATSHEET_BYTES} byte safety limit."
+                    )
+                prev_file_bytes = target_path.read_bytes()
             # Load existing XML tree or create a fresh <FDL> document
             if target_path.exists() and eff_mode != "overwrite_file":
                 try:
                     tree = ET.parse(target_path)
                     root = tree.getroot()
-                except ET.ParseError as exc:
+                except (ET.ParseError, LookupError, UnicodeError) as exc:
                     raise ValueError(f"Existing cheatsheet XML '{target_path.name}' is malformed and cannot be edited: {exc}") from exc
             else:
                 root = ET.Element("FDL")
@@ -310,7 +318,7 @@ class CheatsheetCatalog:
             if created_entry is None:
                 # Roll back file on disk if round-trip verification failed (#638)
                 if prev_file_bytes is not None:
-                    target_path.write_bytes(prev_file_bytes)
+                    atomic_write_bytes(target_path, prev_file_bytes)
                 else:
                     target_path.unlink(missing_ok=True)
                 raise RuntimeError(
@@ -349,8 +357,16 @@ class CheatsheetCatalog:
                 return self._delete_entry_locked(xml_path, target_entry, cheat_id)
 
     def _delete_entry_locked(self, xml_path: Path, target_entry: CheatsheetEntry, cheat_id: str) -> dict[str, Any]:
-        tree = ET.parse(xml_path)
-        root = tree.getroot()
+        existing_size = xml_path.stat().st_size
+        if existing_size > _MAX_CHEATSHEET_BYTES:
+            raise ValueError(
+                f"Existing cheatsheet XML '{xml_path.name}' ({existing_size} bytes) exceeds {_MAX_CHEATSHEET_BYTES} byte safety limit."
+            )
+        try:
+            tree = ET.parse(xml_path)
+            root = tree.getroot()
+        except (ET.ParseError, LookupError, UnicodeError) as exc:
+            raise ValueError(f"Existing cheatsheet XML '{xml_path.name}' is malformed and cannot be edited: {exc}") from exc
         parent_map = {child: parent for parent in root.iter() for child in parent}
         file_slug = safe_filename_slug(xml_path.stem, max_len=32).lower()
         removed = False

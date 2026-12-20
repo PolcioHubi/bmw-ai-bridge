@@ -516,7 +516,11 @@ final class PsdzPathXmlUtils {
 
     static String stripBom(String s) {
         if (s == null) return "";
-        return s.startsWith("\uFEFF") ? s.substring(1) : s;
+        int i = 0;
+        while (i < s.length() && s.charAt(i) == '\uFEFF') {
+            i++;
+        }
+        return i > 0 ? s.substring(i) : s;
     }
 
     static String normalizeEcuHex(String raw) {

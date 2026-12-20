@@ -265,14 +265,21 @@ class EsysJavaWorkerClient(BusGuardMixin):
         if explicit_mutating:
             return True
         p = params or {}
-        if cmd == "live_secure_diagnostics":
-            # EsysPsdzWorker defaults perform_auth_service29 to true when omitted; only pure status without auth/unlock is RO.
+        mode_lower = str(p.get("mode") or "").strip().lower()
+        is_live_idr = cmd == "idr_tal" and mode_lower.endswith("_live")
+        if cmd == "idr_tal" and mode_lower == "restore_live":
+            return True
+        if cmd.startswith("live_") or is_live_idr:
             if bool(p.get("unlock_gateway")):
                 return True
+            if bool(p.get("perform_auth_service29")):
+                return True
+            if p.get("perform_auth_service29") is None and bool(p.get("perform_auth29")):
+                return True
+        if cmd == "live_secure_diagnostics":
+            # EsysPsdzWorker defaults perform_auth_service29 to true when omitted; only pure status without auth/unlock is RO.
             if p.get("perform_auth_service29") is not False:
                 return True
-        if cmd == "idr_tal" and str(p.get("mode") or "").strip().lower() == "restore_live":
-            return True
         return False
 
     def call(
@@ -332,6 +339,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                     "svt_file", "svt_ist_file", "svt_soll_file", "svt_file_a", "svt_file_b",
                     "ncd_file", "ncd_file_a", "ncd_file_b", "out_ncd_file", "fwl_file",
                     "tal_file", "tal_filter_file", "out_tal_file", "backup_dir", "out_dir", "out_file",
+                    "base_path",
                 ):
                     raw_pv = norm_params.get(pk)
                     if isinstance(raw_pv, str) and raw_pv.strip():
@@ -341,7 +349,12 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                 norm_params[pk] = str(Path(s_pv).resolve())
                             except OSError:
                                 pass
-                for pk in ("target", "caf"):
+                ambiguous_path_keys: tuple[str, ...] = (
+                    ("target", "caf")
+                    if cmd in ("decrypt_caf", "inspect_caf", "decode_blocks")
+                    else ("caf",)
+                )
+                for pk in ambiguous_path_keys:
                     raw_pv = norm_params.get(pk)
                     if isinstance(raw_pv, str) and raw_pv.strip():
                         s_pv = raw_pv.strip()

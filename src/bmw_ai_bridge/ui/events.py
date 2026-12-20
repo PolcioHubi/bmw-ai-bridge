@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any
 
 from .narrator import (
-    LIVE_BUS_TOOLS,
     _extract_snapshot_dtcs,
     _sanitize_kwargs_preview,
+    is_live_bus_event,
     narrate_mcp_event,
 )
 
@@ -380,20 +380,22 @@ class McpUiEventBus:
                         pass
 
             # Preserve unexpired pending_plan_* across multi-PID writers unless explicitly cleared by matching hash
-            ex_plan_prefix = str(existing.get("pending_plan_hash_prefix") or "").strip()
+            ex_plan_prefix = str(existing.get("pending_plan_hash_prefix") or "").strip().lower()
             try:
                 ex_plan_until = _strict_finite_float(existing.get("pending_plan_until"))
             except (TypeError, ValueError):
                 ex_plan_until = 0.0
-            cur_plan_prefix = str(merged.get("pending_plan_hash_prefix") or "").strip()
+            cur_plan_prefix = str(merged.get("pending_plan_hash_prefix") or "").strip().lower()
+            merged["pending_plan_hash_prefix"] = cur_plan_prefix
             try:
                 cur_plan_until = _strict_finite_float(merged.get("pending_plan_until"))
             except (TypeError, ValueError):
                 cur_plan_until = 0.0
+            norm_clear_prefix = str(clear_pending_plan_prefix or "").strip().lower()
             cleared_existing = bool(
-                len(clear_pending_plan_prefix) >= 12
+                len(norm_clear_prefix) >= 12
                 and len(ex_plan_prefix) >= 12
-                and clear_pending_plan_prefix[:12] == ex_plan_prefix[:12]
+                and norm_clear_prefix[:12] == ex_plan_prefix[:12]
             )
             if not cur_plan_prefix and ex_plan_prefix and ex_plan_until > now and not cleared_existing:
                 merged["pending_plan_hash_prefix"] = ex_plan_prefix
@@ -439,7 +441,7 @@ class McpUiEventBus:
         now = time.time()
         try:
             narr = narrate_mcp_event(tool_name, kwargs, stage="start")
-            is_live_bus = tool_name in LIVE_BUS_TOOLS
+            is_live_bus = is_live_bus_event(tool_name, kwargs)
             with self._lock:
                 self._inflight[call_id] = {
                     "tool": tool_name,
@@ -505,7 +507,7 @@ class McpUiEventBus:
                 self._tool_call_count += 1
 
                 narr = narrate_mcp_event(tool_name, kwargs, stage="end", result=parsed, duration_ms=dur_ms)
-                is_live_bus = tool_name in LIVE_BUS_TOOLS
+                is_live_bus = is_live_bus_event(tool_name, kwargs)
 
                 # Track pending plan_hash (engages Coding/Flash Shield in UI; honor full TTL & match plan_hash on clear, #48)
                 clear_plan_prefix = ""
@@ -514,22 +516,27 @@ class McpUiEventBus:
                         ttl = _strict_finite_float(parsed.get("plan_ttl_seconds") or 180.0)
                     except (TypeError, ValueError):
                         ttl = 180.0
-                    self._pending_plan_hash_prefix = str(parsed["plan_hash"])[:12]
+                    self._pending_plan_hash_prefix = str(parsed["plan_hash"]).strip().lower()[:12]
                     self._pending_plan_until = now + max(ttl, 30.0)
                     self._pending_plan_tool = tool_name
                 elif kwargs.get("dry_run") is False and kwargs.get("confirm_plan_hash"):
-                    submitted_h = str(kwargs.get("confirm_plan_hash") or "").strip()
+                    submitted_h = str(kwargs.get("confirm_plan_hash") or "").strip().lower()
                     err_code_u = str(parsed.get("error_code") or "").strip().upper()
                     plan_rejected = bool(parsed.get("blocked_by_safety")) or err_code_u in (
                         "ERR_INVALID_PLAN_HASH",
                         "ERR_PLAN_HASH_MISMATCH",
                         "ERR_SAFETY_BLOCKED",
+                        "ERR_BUS_CONFLICT",
+                        "ERR_INVALID_INPUT",
+                        "ERR_FILE_NOT_FOUND",
+                        "ERR_PERMISSION_DENIED",
+                        "ERR_INVALID_XML",
                     )
                     if len(submitted_h) >= 12 and (parsed.get("ok") is True or not plan_rejected):
                         clear_plan_prefix = submitted_h[:12]
                         matches_pending = bool(
                             len(self._pending_plan_hash_prefix) >= 12
-                            and clear_plan_prefix == self._pending_plan_hash_prefix[:12]
+                            and clear_plan_prefix == self._pending_plan_hash_prefix.strip().lower()[:12]
                         )
                         if matches_pending:
                             self._pending_plan_hash_prefix = ""

@@ -247,20 +247,54 @@ def _read_ista_config_settings(config_path: Path) -> dict[str, str]:
     return out
 
 
+def _safe_iterdir(directory: Path) -> list[Path]:
+    """Lists direct children of `directory`, returning [] when missing or unreadable."""
+    try:
+        if not directory.is_dir():
+            return []
+        return list(directory.iterdir())
+    except OSError:
+        return []
+
+
+def _safe_glob(directory: Path, pattern: str) -> list[Path]:
+    """Globs `pattern` under `directory`, returning [] when missing or unreadable."""
+    try:
+        if not directory.is_dir():
+            return []
+        return list(directory.glob(pattern))
+    except OSError:
+        return []
+
+
+def _find_psdz_lib_dir(esys_home: Path) -> Path | None:
+    """Resolves `esys_home/lib/PsdZ`, falling back to a case-insensitive 'psdz' subdir under `lib`."""
+    lib_dir = esys_home / "lib"
+    psdz_dir = lib_dir / "PsdZ"
+    try:
+        if psdz_dir.is_dir():
+            return psdz_dir
+    except OSError:
+        return None
+    for entry in sorted(_safe_iterdir(lib_dir), key=lambda p: p.name.lower()):
+        try:
+            if entry.is_dir() and entry.name.lower() == "psdz":
+                return entry
+        except OSError:
+            continue
+    return None
+
+
 def _find_file_ci(directory: Path, names: tuple[str, ...]) -> Path:
     """Finds the first existing file matching any candidate casing in `directory`, falling back to `directory / names[0]`."""
     for name in names:
         cand = directory / name
         if cand.is_file():
             return cand
-    if directory.is_dir():
-        wanted = {n.lower() for n in names}
-        try:
-            for entry in directory.iterdir():
-                if entry.is_file() and entry.name.lower() in wanted:
-                    return entry
-        except OSError:
-            pass
+    wanted = {n.lower() for n in names}
+    for entry in _safe_iterdir(directory):
+        if entry.is_file() and entry.name.lower() in wanted:
+            return entry
     return directory / names[0]
 
 
@@ -349,37 +383,22 @@ def _inspect_psdz_api_class_major(esys_home: Path) -> int | None:
     Returns the JVM class file major version (e.g. 52 for E-Sys 23.10/25.10,
     61 for E-Sys 26.10.01) or None if unavailable/unreadable.
     """
-    lib_dir = esys_home / "lib"
-    psdz_dir = lib_dir / "PsdZ"
-    if not psdz_dir.is_dir():
-        psdz_dir_alt: Path | None = None
-        if lib_dir.is_dir():
-            try:
-                for entry in sorted(lib_dir.iterdir(), key=lambda p: p.name.lower()):
-                    if entry.is_dir() and entry.name.lower() == "psdz":
-                        psdz_dir_alt = entry
-                        break
-            except OSError:
-                return None
-        if psdz_dir_alt is None:
-            return None
-        psdz_dir = psdz_dir_alt
+    psdz_dir = _find_psdz_lib_dir(esys_home)
+    if psdz_dir is None:
+        return None
 
     jar_path = psdz_dir / "psdz-api.jar"
     if not jar_path.is_file():
-        try:
-            candidates = sorted(
-                (
-                    p
-                    for p in psdz_dir.iterdir()
-                    if p.is_file()
-                    and p.name.lower().startswith("psdz-api")
-                    and p.suffix.lower() == ".jar"
-                ),
-                key=lambda p: (0 if p.name.lower() == "psdz-api.jar" else 1, p.name.lower(), p.name),
-            )
-        except OSError:
-            return None
+        candidates = sorted(
+            (
+                p
+                for p in _safe_iterdir(psdz_dir)
+                if p.is_file()
+                and p.name.lower().startswith("psdz-api")
+                and p.suffix.lower() == ".jar"
+            ),
+            key=lambda p: (0 if p.name.lower() == "psdz-api.jar" else 1, p.name.lower(), p.name),
+        )
         if not candidates:
             return None
         jar_path = candidates[0]
@@ -595,8 +614,8 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
 
     # 1. E-Sys (23.10-26.10+)
     esys_bat = cfg.paths.esys_bat
-    psdz_dir = cfg.paths.esys_home / "lib" / "PsdZ"
-    psdz_jars = [p for p in psdz_dir.iterdir() if p.is_file() and p.suffix.lower() == ".jar"] if psdz_dir.is_dir() else []
+    psdz_dir = _find_psdz_lib_dir(cfg.paths.esys_home)
+    psdz_jars = [p for p in _safe_iterdir(psdz_dir) if p.is_file() and p.suffix.lower() == ".jar"] if psdz_dir is not None else []
     psdz_api_major = _inspect_psdz_api_class_major(cfg.paths.esys_home)
     esys_min_java_major = max(11, psdz_api_major - 44) if psdz_api_major is not None else 11
     add(
@@ -615,8 +634,8 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     psdzdata = cfg.paths.psdzdata_dir
     ms_dir = psdzdata / "mainseries"
     kiswb_dir = psdzdata / "kiswb"
-    installed_mainseries = sorted(d.name for d in ms_dir.iterdir() if d.is_dir()) if ms_dir.is_dir() else []
-    installed_kiswb = sorted(d.name for d in kiswb_dir.iterdir() if d.is_dir()) if kiswb_dir.is_dir() else []
+    installed_mainseries = sorted(d.name for d in _safe_iterdir(ms_dir) if d.is_dir())
+    installed_kiswb = sorted(d.name for d in _safe_iterdir(kiswb_dir) if d.is_dir())
     cafd_dir = psdzdata / "swe" / "cafd"
     swfl_dir = psdzdata / "swe" / "swfl"
     swe_cafd = _dir_has_any_file(cafd_dir, name_prefix="cafd_")
@@ -690,7 +709,7 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         else:
             dbs[db] = None
             db_valid[db] = False
-    leftover_xzw = list(cfg.paths.ista_sqlitedbs.glob("*_xzw_*")) if cfg.paths.ista_sqlitedbs.is_dir() else []
+    leftover_xzw = _safe_glob(cfg.paths.ista_sqlitedbs, "*_xzw_*")
     ista_gui_ok = _is_valid_pe_exe(ista_gui)
     ista_gui_arch = _read_pe_arch(ista_gui)
     worker_arch = _read_pe_arch(cfg.workers.ista_dotnet_exe)
@@ -747,31 +766,57 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     )
 
     # 4. ISTA Registry & ISPIDATA (fall back to WOW6432Node, ISTAGUI.exe PE FileVersion & ISTAGUI.exe.config for standalone installs)
-    reg_install = _read_reg_value(_HKLM, r"SOFTWARE\BMWGroup\ISPI\ISTA", "InstallLocation") or _read_reg_value(
-        _HKLM, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\ISTA", "InstallLocation"
-    )
-    reg_ver = _read_reg_value(_HKLM, r"SOFTWARE\BMWGroup\ISPI\ISTA", "ProductVersion") or _read_reg_value(
-        _HKLM, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\ISTA", "ProductVersion"
-    )
-    reg_prog = _read_reg_value(_HKLM, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.Enabled") or _read_reg_value(
-        _HKLM, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.Enabled"
-    )
-    reg_psdz = _read_reg_value(_HKLM, r"SOFTWARE\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath") or _read_reg_value(
-        _HKLM, r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath"
-    )
-    ispidata = os.environ.get("ISPIDATA") or _read_reg_value(
-        _HKLM, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "ISPIDATA"
-    )
-    reg_install_matches = False
-    if reg_install:
+    _hive_native = r"SOFTWARE\BMWGroup\ISPI"
+    _hive_wow64 = r"SOFTWARE\WOW6432Node\BMWGroup\ISPI"
+
+    def _matches_ista_home(candidate: str | None) -> bool:
+        if not candidate:
+            return False
         try:
-            reg_install_matches = os.path.normcase(os.path.normpath(str(Path(reg_install).resolve()))) == os.path.normcase(
+            return os.path.normcase(os.path.normpath(str(Path(candidate).resolve()))) == os.path.normcase(
                 os.path.normpath(str(cfg.paths.ista_home.resolve()))
             )
         except OSError:
-            reg_install_matches = os.path.normcase(os.path.normpath(reg_install)) == os.path.normcase(
+            return os.path.normcase(os.path.normpath(candidate)) == os.path.normcase(
                 os.path.normpath(str(cfg.paths.ista_home))
             )
+
+    reg_install_native = _read_reg_value(_HKLM, rf"{_hive_native}\ISTA", "InstallLocation")
+    reg_install_wow64 = _read_reg_value(_HKLM, rf"{_hive_wow64}\ISTA", "InstallLocation")
+    native_matches = _matches_ista_home(reg_install_native)
+    wow64_matches = _matches_ista_home(reg_install_wow64)
+
+    if native_matches and wow64_matches:
+        primary_hive, alt_hive = (_hive_wow64, _hive_native) if ista_gui_arch == "x86" else (_hive_native, _hive_wow64)
+    elif wow64_matches:
+        primary_hive, alt_hive = _hive_wow64, _hive_native
+    elif native_matches:
+        primary_hive, alt_hive = _hive_native, _hive_wow64
+    elif ista_gui_arch == "x86":
+        primary_hive, alt_hive = _hive_wow64, _hive_native
+    elif reg_install_wow64 and not reg_install_native:
+        primary_hive, alt_hive = _hive_wow64, _hive_native
+    else:
+        primary_hive, alt_hive = _hive_native, _hive_wow64
+
+    reg_install_by_hive = {
+        _hive_native: reg_install_native,
+        _hive_wow64: reg_install_wow64,
+    }
+    reg_install = reg_install_by_hive[primary_hive] or reg_install_by_hive[alt_hive]
+    reg_ver = _read_reg_value(_HKLM, rf"{primary_hive}\ISTA", "ProductVersion") or _read_reg_value(
+        _HKLM, rf"{alt_hive}\ISTA", "ProductVersion"
+    )
+    reg_prog = _read_reg_value(
+        _HKLM, rf"{primary_hive}\Rheingold", "BMW.Rheingold.Programming.Enabled"
+    ) or _read_reg_value(_HKLM, rf"{alt_hive}\Rheingold", "BMW.Rheingold.Programming.Enabled")
+    reg_psdz = _read_reg_value(
+        _HKLM, rf"{primary_hive}\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath"
+    ) or _read_reg_value(_HKLM, rf"{alt_hive}\Rheingold", "BMW.Rheingold.Programming.PsdzDataPath")
+    ispidata = os.environ.get("ISPIDATA") or _read_reg_value(
+        _HKLM, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "ISPIDATA"
+    )
+    reg_install_matches = native_matches or wow64_matches
     pe_file_ver = _read_pe_file_version(ista_gui) if ista_gui_ok else None
     ista_cfg_settings = _read_ista_config_settings(cfg.paths.ista_release_bin / "ISTAGUI.exe.config")
     cfg_prog = ista_cfg_settings.get("BMW.Rheingold.Programming.Enabled")
@@ -908,9 +953,10 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     ediabaslib_api32_ok = (ediabaslib_dir / "api32.dll").is_file() or (ediabaslib_dir / "Api32.dll").is_file()
     is_x86_target = worker_arch == "x86" or (worker_arch is None and ista_gui_arch == "x86")
     dcan_ready = (ediabaslib_api32_ok or obd32_ok) if is_x86_target else ediabaslib_api64_ok
-    prg_count = sum(1 for p in cfg.paths.ediabas_ecu.iterdir() if p.is_file() and p.suffix.lower() == ".prg") if cfg.paths.ediabas_ecu.is_dir() else 0
-    grp_count = sum(1 for p in cfg.paths.ediabas_ecu.iterdir() if p.is_file() and p.suffix.lower() == ".grp") if cfg.paths.ediabas_ecu.is_dir() else 0
-    tm_count = sum(1 for p in cfg.paths.ista_testmodules.iterdir() if p.is_file() and p.suffix.lower() == ".dll") if cfg.paths.ista_testmodules.is_dir() else 0
+    ecu_entries = _safe_iterdir(cfg.paths.ediabas_ecu)
+    prg_count = sum(1 for p in ecu_entries if p.is_file() and p.suffix.lower() == ".prg")
+    grp_count = sum(1 for p in ecu_entries if p.is_file() and p.suffix.lower() == ".grp")
+    tm_count = sum(1 for p in _safe_iterdir(cfg.paths.ista_testmodules) if p.is_file() and p.suffix.lower() == ".dll")
     ediabas_detail: dict[str, Any] = {
         "api64_dll": str(api64_eff),
         "api64_exists": api64_ok,

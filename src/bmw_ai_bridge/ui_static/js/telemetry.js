@@ -272,10 +272,10 @@
         const uSpd = String(speedObj.unit || "").trim().toLowerCase();
         speedKmh = (uSpd === "m/s" || uSpd === "mps") ? rawSpd * 3.6 : (uSpd === "mph" ? rawSpd * 1.60934 : rawSpd);
       }
-      // Actual boost only (exclude boost_target / soll, #281) + unit normalization kPa/hPa/mbar -> bar (#285)
+      // Actual boost only (exclude boost_target / soll / deviation, #281) + unit normalization kPa/hPa/mbar -> bar (#285)
       const boostObj = findObjFiltered(
         ["boost_actual", "boost", "lade"],
-        ["target", "soll", "setpoint", "desired", "wunsch", "req"],
+        ["target", "soll", "setpoint", "desired", "wunsch", "req", "deviation", "abweich", "diff"],
       );
       let boostBar = null;
       if (boostObj) {

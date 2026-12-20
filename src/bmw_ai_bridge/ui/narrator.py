@@ -46,6 +46,15 @@ HIGH_RISK_MUTATING_TOOLS: frozenset[str] = frozenset({
 })
 
 
+def is_live_bus_event(tool_name: str, kwargs: dict[str, Any] | None = None) -> bool:
+    """Returns True when an MCP tool invocation actively communicates with the vehicle bus."""
+    t = (tool_name or "").strip()
+    if t in LIVE_BUS_TOOLS:
+        return True
+    kw = kwargs if isinstance(kwargs, dict) else {}
+    return t == "esys_kis_explorer" and str(kw.get("action") or "").strip().lower() == "live_ecu_health"
+
+
 def _extract_snapshot_dtcs(parsed: dict[str, Any]) -> list[dict[str, Any]]:
     raw = parsed.get("faults_summary") or parsed.get("dtcs")
     if isinstance(raw, list):
@@ -356,20 +365,28 @@ def narrate_mcp_event(
             detail_pl = "Podgląd / generowanie zmodyfikowanego pliku NCD bez zapisu do auta."
             detail_en = "Previewing / generating a modified NCD file without writing to the vehicle."
     elif t in ("esys_diff_compare", "esys_coding_plan_diff", "esys_kis_explorer"):
-        phase = "CODING_PREP"
-        badge = "DIFF / E-SYS"
-        title_pl = {
-            "esys_diff_compare": f"Porównywanie zmian przed/po ({kw.get('mode') or 'diff'})",
-            "esys_coding_plan_diff": "Obliczanie różnic planu kodowania (VO/FA vs aktualne NCD)",
-            "esys_kis_explorer": "Analiza bazy PSdZ KIS / I-Level / SWE",
-        }[t]
-        title_en = {
-            "esys_diff_compare": f"Comparing before/after changes ({kw.get('mode') or 'diff'})",
-            "esys_coding_plan_diff": "Computing coding plan diff (VO/FA vs current NCD)",
-            "esys_kis_explorer": "Inspecting PSdZ KIS / I-Level / SWE database",
-        }[t]
-        detail_pl = "Analiza offline plików E-Sys."
-        detail_en = "Offline E-Sys file analysis."
+        if t == "esys_kis_explorer" and str(kw.get("action") or "").strip().lower() == "live_ecu_health":
+            phase = "DIAGNOSIS"
+            badge = "LIVE / KIS"
+            title_pl = f"Odczyt live zdrowia ECU przez PSdZ / KIS{f' ({ecu})' if ecu else ''}"
+            title_en = f"Reading live ECU health via PSdZ / KIS{f' ({ecu})' if ecu else ''}"
+            detail_pl = "Aktywny odczyt stanu ECU i danych SWE/KIS bezpośrednio z magistrali pojazdu."
+            detail_en = "Active live read of ECU health and SWE/KIS data directly from the vehicle bus."
+        else:
+            phase = "CODING_PREP"
+            badge = "DIFF / E-SYS"
+            title_pl = {
+                "esys_diff_compare": f"Porównywanie zmian przed/po ({kw.get('mode') or 'diff'})",
+                "esys_coding_plan_diff": "Obliczanie różnic planu kodowania (VO/FA vs aktualne NCD)",
+                "esys_kis_explorer": "Analiza bazy PSdZ KIS / I-Level / SWE",
+            }[t]
+            title_en = {
+                "esys_diff_compare": f"Comparing before/after changes ({kw.get('mode') or 'diff'})",
+                "esys_coding_plan_diff": "Computing coding plan diff (VO/FA vs current NCD)",
+                "esys_kis_explorer": "Inspecting PSdZ KIS / I-Level / SWE database",
+            }[t]
+            detail_pl = "Analiza offline plików E-Sys."
+            detail_en = "Offline E-Sys file analysis."
         if t == "esys_diff_compare" and stage == "end" and res.get("ok"):
             raw_diffs = res.get("diffs") or res.get("differences")
             norm_diffs: list[dict[str, Any]] = []

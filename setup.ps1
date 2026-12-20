@@ -81,7 +81,7 @@ function Resolve-AbsolutePath([string]$RawPath, [string]$BaseDir = "") {
         if ($driveRoot) {
             $trimmed = Join-Path $driveRoot $trimmed.TrimStart('\', '/')
         }
-    } elseif ($trimmed -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)') {
+    } elseif ($trimmed -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2})') {
         $trimmed = Join-Path $rootBase $trimmed
     }
     return [System.IO.Path]::GetFullPath($trimmed)
@@ -560,7 +560,8 @@ function Find-SystemPython {
                 }
             } catch { }
         }
-        $pyLauncher = (Get-Command py -ErrorAction SilentlyContinue).Source
+        $pyCmd = Get-Command py -ErrorAction SilentlyContinue
+        $pyLauncher = if ($pyCmd) { $pyCmd.Source } else { "" }
         if ($pyLauncher) {
             try {
                 $pyRaw = & $pyLauncher -3 -c "import sys; print(sys.executable if (sys.version_info >= (3,11) and sys.maxsize > 2**32) else '')" 2>$null
@@ -615,7 +616,8 @@ if (-not $JavaHomeExplicit -and (-not (Test-Java11Plus (Join-Path $JavaHome "bin
 if (-not $SkipBuild) {
     Write-Step "3/5 Building native C# (.NET 4.8 $buildWorkerArch) and Java (PSdZ, JDK $buildMinJavaMajor+) workers..."
 
-    $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source
+    $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+    $dotnet = if ($dotnetCmd) { $dotnetCmd.Source } else { "" }
     $hasDotnetSdk = $false
     if ($dotnet) {
         $prevEap = $ErrorActionPreference
@@ -829,9 +831,19 @@ tester_usage_code = ""
 programming_use_case = ""
 "@
     New-Item -ItemType Directory -Force -Path (Split-Path $cfgPath -Parent) | Out-Null
-    $tmpCfgPath = "$cfgPath.tmp"
-    [System.IO.File]::WriteAllText($tmpCfgPath, $toml, (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmpCfgPath -Destination $cfgPath -Force
+    $tmpCfgPath = "$cfgPath.tmp.$PID.$([Guid]::NewGuid().ToString('N').Substring(0,6))"
+    try {
+        [System.IO.File]::WriteAllText($tmpCfgPath, $toml, (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
+            [System.IO.File]::Replace($tmpCfgPath, $cfgPath, $null)
+        } else {
+            [System.IO.File]::Move($tmpCfgPath, $cfgPath)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmpCfgPath -PathType Leaf) {
+            Remove-Item -LiteralPath $tmpCfgPath -Force -ErrorAction SilentlyContinue
+        }
+    }
     Write-Ok "Wrote $cfgPath"
 }
 

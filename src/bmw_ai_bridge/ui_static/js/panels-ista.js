@@ -10,13 +10,28 @@
   // Native <dialog> Media Viewer (zero broken <img> in initial DOM)
   const mediaDialog = $("#media-dialog");
 
+  function isPdfUrl(url) {
+    const clean = String(url || "").split(/[?#]/, 1)[0].trim().toLowerCase();
+    return clean.endsWith(".pdf");
+  }
+
   function openMediaDialog(url, caption) {
     const stage = $("#media-dialog-stage");
     stage.innerHTML = "";
-    const img = document.createElement("img");
-    img.src = url;
-    img.alt = caption || L("Ilustracja ISTA+", "ISTA+ illustration");
-    stage.appendChild(img);
+    if (isPdfUrl(url)) {
+      const link = document.createElement("a");
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.className = "btn btn-primary";
+      link.textContent = L("Otwórz dokument PDF w nowej karcie", "Open PDF document in a new tab");
+      stage.appendChild(link);
+    } else {
+      const img = document.createElement("img");
+      img.src = url;
+      img.alt = caption || L("Ilustracja ISTA+", "ISTA+ illustration");
+      stage.appendChild(img);
+    }
     $("#media-dialog-cap").textContent = caption || L("Podgląd grafiki ISTA+", "ISTA+ image preview");
     mediaDialog.showModal();
   }
@@ -51,6 +66,7 @@
       return `<div class="empty-box"><p>${esc(L(`Brak wyników w lokalnej bazie ISTA+: ${data?.error || "nie znaleziono"}.`, `No results in the local ISTA+ database: ${data?.error || "not found"}.`))}</p></div>`;
     }
     const faults = data.fault_matches || data.faults || [];
+    const ocmHits = Array.isArray(data.opencafdmap_dtc_hits) ? data.opencafdmap_dtc_hits : [];
     const docs = data.related_documents || data.documents || data.results || [];
     let html = "";
     if (faults.length) {
@@ -62,6 +78,21 @@
           ${f.explanation || f.repair_note ? `<div class="list-row-snippet">${esc(f.explanation || f.repair_note)}</div>` : ""}
         </div>
       `).join("");
+    }
+    if (ocmHits.length) {
+      html += `<h3>${esc(L(`Katalog OpenCAFDMap DTC (${ocmHits.length})`, `OpenCAFDMap DTC catalog (${ocmHits.length})`))}</h3>`;
+      html += ocmHits.slice(0, compact ? 5 : 20).map((h) => {
+        const modLabel = [h.module_en, h.module_de && h.module_de !== h.module_en ? h.module_de : ""].filter(Boolean).join(" / ");
+        const descEn = h.primary_en || "";
+        const descDe = h.primary_de && h.primary_de !== descEn ? h.primary_de : "";
+        const descText = [descEn, descDe].filter(Boolean).join(" — ");
+        return `
+        <div class="list-row" style="cursor:default;">
+          <div class="list-row-title mono">${esc(h.code || data.fault_hex || "")}${h.ecu_addr ? ` <span class="tag tag-accent">${esc(h.ecu_addr)}</span>` : ""} ${esc(modLabel)}</div>
+          ${descText ? `<div class="list-row-snippet">${esc(descText)}</div>` : ""}
+        </div>
+      `;
+      }).join("");
     }
     if (docs.length) {
       html += `<h3>${esc(L(`Powiązane dokumenty i procedury (${docs.length})`, `Related documents and procedures (${docs.length})`))}</h3>`;
@@ -90,14 +121,25 @@
 
     const mediaHtml = media.length
       ? `
-        <h3>${esc(L(`Ilustracje krok po kroku (${media.length}). Kliknij, aby powiększyć.`, `Step-by-step illustrations (${media.length}). Click to enlarge.`))}</h3>
+        <h3>${esc(L(`Ilustracje i załączniki (${media.length}). Kliknij, aby otworzyć.`, `Illustrations & attachments (${media.length}). Click to open.`))}</h3>
         <div class="media-grid">
-          ${media.map((m, idx) => `
-            <button class="media-item" type="button" data-media-url="${esc(m.url)}" data-media-cap="${esc(data.title || data.doc_id)} (${esc(L(`Ilustracja ${idx + 1}`, `Illustration ${idx + 1}`))})">
-              <img src="${esc(m.url)}" alt="${esc(L(`Ilustracja ${idx + 1}`, `Illustration ${idx + 1}`))}" />
-              <span class="media-label">${esc(L(`Ilustracja ${idx + 1}`, `Illustration ${idx + 1}`))}</span>
-            </button>
-          `).join("")}
+          ${media.map((m, idx) => {
+            if (isPdfUrl(m.url)) {
+              const pdfLabel = L(`Załącznik PDF ${idx + 1}`, `PDF Attachment ${idx + 1}`);
+              return `
+                <a class="media-item" href="${esc(m.url)}" target="_blank" rel="noopener noreferrer" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:14px;text-decoration:none;">
+                  <span class="tag tag-accent">PDF</span>
+                  <span class="media-label">${esc(pdfLabel)}</span>
+                </a>
+              `;
+            }
+            return `
+              <button class="media-item" type="button" data-media-url="${esc(m.url)}" data-media-cap="${esc(data.title || data.doc_id)} (${esc(L(`Ilustracja ${idx + 1}`, `Illustration ${idx + 1}`))})">
+                <img src="${esc(m.url)}" alt="${esc(L(`Ilustracja ${idx + 1}`, `Illustration ${idx + 1}`))}" />
+                <span class="media-label">${esc(L(`Ilustracja ${idx + 1}`, `Illustration ${idx + 1}`))}</span>
+              </button>
+            `;
+          }).join("")}
         </div>
       `
       : "";
@@ -248,7 +290,9 @@
         return;
       }
       const docs = data.related_documents || data.documents || data.results || [];
-      $("#ista-results-count").textContent = String(docs.length || (data.fault_matches || []).length);
+      const faultMatches = data.fault_matches || data.faults || [];
+      const ocmHits = Array.isArray(data.opencafdmap_dtc_hits) ? data.opencafdmap_dtc_hits : [];
+      $("#ista-results-count").textContent = String(docs.length + faultMatches.length + ocmHits.length);
       listEl.innerHTML = buildFaultHtml(data, false);
       wireDocOpenClicks(listEl);
       $("#ista-doc-title").textContent = L(`Błąd DTC ${q.toUpperCase()}`, `DTC fault ${q.toUpperCase()}`);
@@ -292,6 +336,10 @@
       viewerEl.innerHTML = `<div class="empty-box"><p>${esc(L("Wybierz wpis po lewej, aby wyświetlić pełny dokument z momentami i ilustracjami.", "Pick an entry on the left to display the full document with torques and illustrations."))}</p></div>`;
       return;
     }
+
+    $("#svg-controls").classList.add("hidden");
+    $("#ista-doc-title").textContent = L("Podgląd dokumentu", "Document preview");
+    viewerEl.innerHTML = `<div class="empty-box"><p>${esc(L("Wybierz dokument z listy po lewej. Ilustracje naprawcze otwierają się w powiększeniu, a schematy SSP obsługują zoom rolką i przeciąganie.", "Pick a document from the list on the left. Repair illustrations open zoomed, and SSP diagrams support scroll-wheel zoom and drag."))}</p></div>`;
 
     if (data.ok === false || (data._http_status && data._http_status >= 400)) {
       $("#ista-results-count").textContent = "0";

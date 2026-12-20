@@ -133,7 +133,7 @@ namespace BmwIstaBridge
                     ["status"] = "error"
                 };
             }
-            if (explicitDir && !IsPathUnderAllowedWriteRoots(targetDir))
+            if (explicitDir && !IsPathUnderAllowedReadResultRoots(targetDir))
             {
                 return new Dictionary<string, object>
                 {
@@ -254,11 +254,31 @@ namespace BmwIstaBridge
                 }
             }
 
-            // Only fall back to global ISTA protocols directory when caller omitted resultDir
-            string protoDir = Path.Combine(GetIspiDataDir(), "BMW", "ISPI", "data", "protocols", "ISTA");
-            if (!explicitDir && candidatePaths.Count == 0 && Directory.Exists(protoDir))
+            // Only fall back to global ISTA protocols directory and standalone <ista_home>\Print when caller omitted resultDir
+            if (!explicitDir && candidatePaths.Count == 0)
             {
-                candidatePaths.AddRange(SafeWalkFiles(protoDir, "*.*", true)
+                var fallbackDirs = new List<string>
+                {
+                    Path.Combine(GetIspiDataDir(), "BMW", "ISPI", "data", "protocols", "ISTA")
+                };
+                if (!string.IsNullOrWhiteSpace(_istaHome))
+                {
+                    string standalonePrintDir = Path.Combine(_istaHome, "Print");
+                    if (!string.Equals(standalonePrintDir, fallbackDirs[0], StringComparison.OrdinalIgnoreCase))
+                        fallbackDirs.Add(standalonePrintDir);
+                }
+                var fallbackFiles = new List<string>();
+                var seenFallback = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var dir in fallbackDirs)
+                {
+                    if (!Directory.Exists(dir)) continue;
+                    foreach (var p in SafeWalkFiles(dir, "*.*", true))
+                    {
+                        if (seenFallback.Add(p))
+                            fallbackFiles.Add(p);
+                    }
+                }
+                candidatePaths.AddRange(fallbackFiles
                     .OrderByDescending(p => { try { return File.GetLastWriteTimeUtc(p); } catch { return DateTime.MinValue; } })
                     .Take(5));
             }
@@ -550,7 +570,7 @@ namespace BmwIstaBridge
                         }
                     }
                 }
-                else if (lower == "error" || lower == "exception" || lower == "servicefailure")
+                else if (lower == "error" || lower == "errors" || lower == "exception" || lower == "exceptions" || lower == "servicefailure" || lower == "servicefailures")
                 {
                     var xsiNs = XNamespace.Get("http://www.w3.org/2001/XMLSchema-instance");
                     var xsiNil = el.Attribute(xsiNs + "nil");

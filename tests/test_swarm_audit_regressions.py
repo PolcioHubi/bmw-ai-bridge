@@ -657,6 +657,14 @@ def test_csharp_worker_ta_shadow_keys_dups_vehiclesavepath_and_path_hygiene(tmp_
     if os.name != "nt" or not cfg.workers.ista_dotnet_exe.is_file():
         pytest.skip(f"C# worker binary not present: {cfg.workers.ista_dotnet_exe}")
 
+    ta_exe = cfg.paths.ista_home / "TesterGUI" / "bin" / "Release" / "TestAutomation.exe"
+    if not ta_exe.is_file():
+        fake_ista = tmp_path / "fake_ista"
+        fake_rel = fake_ista / "TesterGUI" / "bin" / "Release"
+        fake_rel.mkdir(parents=True, exist_ok=True)
+        (fake_rel / "TestAutomation.exe").write_bytes(b"MZ")
+        cfg.paths.ista_home = fake_ista
+
     client = IstaDotNetClient(cfg)
     try:
         safe_res_dir = str(cfg.paths.exports_dir / "safe_ta_res")
@@ -721,6 +729,10 @@ def test_csharp_worker_ta_shadow_keys_dups_vehiclesavepath_and_path_hygiene(tmp_
         for dry_flag in (True, False):
             r3 = client.call("ista_test_automation", {"config_json_path": str(cfg_shadow_dir), "dry_run": dry_flag}, timeout_s=15.0)
             assert r3.get("ok") is False, (dry_flag, r3)
+            assert (
+                r3.get("blocked_by_safety") is True
+                or r3.get("error_code") in ("ERR_SAFETY_BLOCKED", "ERR_WORKER_SAFETY_BLOCKED")
+            ), (dry_flag, r3)
 
         # 4. Duplicate "Configuration" JSON keys (blocked in BOTH dry_run=True and dry_run=False)
         cfg_dup_key = cfg.paths.exports_dir / "ta_dup_cfg_key.json"
@@ -735,6 +747,10 @@ def test_csharp_worker_ta_shadow_keys_dups_vehiclesavepath_and_path_hygiene(tmp_
         for dry_flag in (True, False):
             r4 = client.call("ista_test_automation", {"config_json_path": str(cfg_dup_key), "dry_run": dry_flag}, timeout_s=15.0)
             assert r4.get("ok") is False, (dry_flag, r4)
+            assert (
+                r4.get("blocked_by_safety") is True
+                or r4.get("error_code") in ("ERR_SAFETY_BLOCKED", "ERR_WORKER_SAFETY_BLOCKED")
+            ), (dry_flag, r4)
 
         # 5. VehicleRequestAction VehicleSavePath outside allowed write roots (dry_run=True & dry_run=False)
         cfg_vsp = cfg.paths.exports_dir / "ta_vehiclesavepath.json"
@@ -755,13 +771,17 @@ def test_csharp_worker_ta_shadow_keys_dups_vehiclesavepath_and_path_hygiene(tmp_
         for dry_flag in (True, False):
             r5 = client.call("ista_test_automation", {"config_json_path": str(cfg_vsp), "dry_run": dry_flag}, timeout_s=15.0)
             assert r5.get("ok") is False, (dry_flag, r5)
+            assert (
+                r5.get("blocked_by_safety") is True
+                or r5.get("error_code") in ("ERR_SAFETY_BLOCKED", "ERR_WORKER_SAFETY_BLOCKED")
+            ), (dry_flag, r5)
 
         # 6. ista_build_ta_config rejects Windows reserved device names NUL.json / CON.json
         for dev_name in ("NUL.json", "CON.json"):
             r_dev = client.call(
                 "ista_build_ta_config",
                 {
-                    "workflow": "vehicle_test",
+                    "workflow": "vin_ident_and_test",
                     "vin": VIN_SYNTH,
                     "enet_ip": IP_SYNTH,
                     "interface": "ENET",
@@ -771,6 +791,8 @@ def test_csharp_worker_ta_shadow_keys_dups_vehiclesavepath_and_path_hygiene(tmp_
                 timeout_s=15.0,
             )
             assert r_dev.get("ok") is False, (dev_name, r_dev)
+            err_dev = str(r_dev.get("error") or "").lower()
+            assert "unsafe path" in err_dev or "reserved" in err_dev, (dev_name, r_dev)
 
         # 7. ista_parse_ta_result rejects leading newline control character
         res_dir_real = cfg.paths.exports_dir / "ta_res_nl"

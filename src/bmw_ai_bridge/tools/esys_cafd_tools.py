@@ -35,6 +35,7 @@ from ..opencafdmap import (
     norm_did_addr as _ocm_norm_did,
     norm_mask_bin as _ocm_norm_mask_bin,
 )
+from ..orchestrator import _assert_no_symlink_or_junction
 from ..presets import F48_CODING_PRESETS
 from ..server_helpers import (
     _resolve_esys_target,
@@ -298,18 +299,23 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         if m == "list_targets":
             return _json(esys_java.call("list_targets"))
         if m == "read_ncd_live":
-            if not svt_xml_path:
+            if not svt_xml_path or not str(svt_xml_path).strip():
                 return err_response("ERR_INVALID_INPUT", "svt_xml_path is required for mode='read_ncd_live'")
             if str(svt_xml_path).strip().startswith("-"):
                 return err_response("ERR_INVALID_INPUT", f"Invalid svt_xml_path (leading '-' rejected): {svt_xml_path!r}")
+            try:
+                _assert_no_symlink_or_junction(Path(svt_xml_path), "svt_xml_path")
+            except OSError as exc:
+                return err_response("ERR_INVALID_INPUT", str(exc))
             if not Path(svt_xml_path).is_file():
                 return err_response("ERR_FILE_NOT_FOUND", f"svt_xml_path not found: {svt_xml_path}")
+            resolved_svt_path = str(Path(svt_xml_path).resolve())
             eff_vin, _, _, eff_ip = _resolve_live_ctx(arbiter, vin=vin, enet_ip=enet_ip, interface=interface)
             eff_proj, eff_vinfo = _resolve_esys_target(arbiter, project=project, vehicle_info=vehicle_info, fa_xml_path=fa_xml_path, vin=eff_vin, psdzdata_dir=cfg.paths.psdzdata_dir, backups_dir=cfg.paths.backups_dir, safety=safety)
             out_dir = cfg.paths.exports_dir / f"ncd_read_{unique_tag()}"
             out_dir.mkdir(parents=True, exist_ok=True)
             conn_cfg: Path | None = None
-            read_args = ["-readNcd", svt_xml_path]
+            read_args = ["-readNcd", resolved_svt_path]
             if not use_server:
                 conn_cfg = esys_cli.write_connection_config(
                     project=eff_proj, vehicle_info=eff_vinfo, interface=interface, enet_ip=eff_ip, vin=eff_vin,
@@ -919,6 +925,11 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                                     up["mask"] = eff_mask
                                 if src_p.get("memory_layout"):
                                     up["memory_layout"] = src_p["memory_layout"]
+                                eff_schema = ap.get("coding_schema") or src_p.get("coding_schema")
+                                if eff_schema:
+                                    up["coding_schema"] = eff_schema
+                                if src_p.get("ncd_data_type"):
+                                    up["ncd_data_type"] = src_p["ncd_data_type"]
                                 fn_n = str(ap.get("function") or ap.get("function_name") or "").strip()
                                 if _ocm_is_trimmed_name(fn_n) and src_p.get("function_name") and not _ocm_is_trimmed_name(src_p.get("function_name")):
                                     fn_n = str(src_p["function_name"]).strip()

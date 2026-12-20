@@ -142,9 +142,27 @@
     rerenderLocalizedPanels();
   }
 
+  let sseBootTimer = null;
+  let sseRetryTimer = null;
+  let sseRetryAttempts = 0;
+  let pageHidden = false;
+
+  function clearSseTimers() {
+    if (sseBootTimer !== null) {
+      clearTimeout(sseBootTimer);
+      sseBootTimer = null;
+    }
+    if (sseRetryTimer !== null) {
+      clearTimeout(sseRetryTimer);
+      sseRetryTimer = null;
+    }
+  }
+
   function connectSse() {
+    clearSseTimers();
     if (state.sseSource) {
       try { state.sseSource.close(); } catch (_) {}
+      state.sseSource = null;
     }
     state.sseState = "connecting";
     renderSseStatus();
@@ -153,6 +171,7 @@
     es.addEventListener("state", (ev) => {
       try {
         const parsed = JSON.parse(ev.data);
+        sseRetryAttempts = 0;
         state.sseState = "connected";
         state.bootStateFailed = false;
         renderSseStatus();
@@ -160,9 +179,17 @@
       } catch (_) {}
     });
     es.onerror = () => {
+      if (state.sseSource !== es) return;
       state.sseState = "error";
       renderSseStatus();
       renderUnknownBusShield(true);
+      if (es.readyState === EventSource.CLOSED && !pageHidden) {
+        state.sseSource = null;
+        const delayMs = Math.min(30000, 1000 * Math.pow(2, Math.min(sseRetryAttempts, 5)));
+        sseRetryAttempts += 1;
+        clearSseTimers();
+        sseRetryTimer = setTimeout(connectSse, delayMs);
+      }
     };
   }
 
@@ -217,9 +244,18 @@
 
     window.addEventListener("resize", drawAllCharts);
     window.addEventListener("pagehide", () => {
+      pageHidden = true;
+      clearSseTimers();
       if (state.sseSource) {
         try { state.sseSource.close(); } catch (_) {}
         state.sseSource = null;
+      }
+    });
+    window.addEventListener("pageshow", (e) => {
+      pageHidden = false;
+      if (e.persisted && !state.sseSource) {
+        sseRetryAttempts = 0;
+        connectSse();
       }
     });
   }
@@ -245,7 +281,12 @@
       renderUnknownBusShield(false);
     }
     drawAllCharts();
-    setTimeout(connectSse, 1200);
+    if (!pageHidden) {
+      sseBootTimer = setTimeout(() => {
+        sseBootTimer = null;
+        connectSse();
+      }, 1200);
+    }
   }
 
   Object.assign(C, {

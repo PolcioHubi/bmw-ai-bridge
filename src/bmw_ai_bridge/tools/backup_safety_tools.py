@@ -25,7 +25,10 @@ from ..mcp_helpers import (
     json_dumps as _json,
     unique_tag,
 )
-from ..orchestrator import extract_series_from_fa as _extract_series_from_fa
+from ..orchestrator import (
+    _assert_no_symlink_or_junction,
+    extract_series_from_fa as _extract_series_from_fa,
+)
 from ..presets import UNIVERSAL_SCAN_GROUPS
 from ..safety import (
     OperationRisk,
@@ -95,7 +98,12 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
             return err_response("ERR_INVALID_INPUT", f"Invalid VIN '{vin}' (must be 17 alphanumeric characters)")
 
         if offline_fa_xml:
-            if not Path(offline_fa_xml).exists():
+            fa_cand = Path(offline_fa_xml)
+            try:
+                _assert_no_symlink_or_junction(fa_cand, "offline_fa_xml")
+            except OSError as exc:
+                return err_response("ERR_INVALID_INPUT", str(exc))
+            if not fa_cand.exists():
                 return err_response("ERR_FILE_NOT_FOUND", f"offline_fa_xml not found: {offline_fa_xml}")
             try:
                 fa_root = ET.parse(offline_fa_xml).getroot()
@@ -126,7 +134,12 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                     f"offline_fa_xml vinLong '{fa_vin}' does NOT match requested backup VIN '{vin_clean}' — aborted to prevent cross-vehicle backup corruption.",
                 )
         if offline_svt_xml:
-            if not Path(offline_svt_xml).exists():
+            svt_cand = Path(offline_svt_xml)
+            try:
+                _assert_no_symlink_or_junction(svt_cand, "offline_svt_xml")
+            except OSError as exc:
+                return err_response("ERR_INVALID_INPUT", str(exc))
+            if not svt_cand.exists():
                 return err_response("ERR_FILE_NOT_FOUND", f"offline_svt_xml not found: {offline_svt_xml}")
             try:
                 svt_root = ET.parse(offline_svt_xml).getroot()
@@ -838,6 +851,12 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                     extra={"vin": vin_clean},
                 )
             return _json({"ok": True, "vin": vin_clean, "count": len(items), "backups": items})
+
+        if backup_dir and act in ("verify", "rollback_plan"):
+            try:
+                _assert_no_symlink_or_junction(Path(backup_dir), "backup_dir")
+            except OSError as exc:
+                return err_response("ERR_INVALID_INPUT", str(exc))
 
         if act == "verify":
             bdir = Path(backup_dir) if backup_dir else safety.find_latest_backup(vin_clean)

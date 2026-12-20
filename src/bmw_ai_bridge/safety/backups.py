@@ -225,13 +225,20 @@ class BackupVerifier:
                         "Local backup HMAC key is missing in data_dir (cannot verify signature of a relocated/external backup without its original host key)."
                     )
                 else:
-                    expected_hmac = self._compute_manifest_hmac(data, key_override=existing_key)
-                    if hmac.compare_digest(claimed_hmac.encode("utf-8"), expected_hmac.encode("utf-8")):
-                        provenance_ok = True
-                    else:
-                        hash_errors.append(
-                            "Golden Backup manifest provenance HMAC mismatch (manifest was tampered with or fabricated outside vehicle_snapshot_backup)."
+                    try:
+                        expected_hmac = self._compute_manifest_hmac(data, key_override=existing_key)
+                        hmac_matches = hmac.compare_digest(
+                            claimed_hmac.encode("utf-8"), expected_hmac.encode("utf-8")
                         )
+                    except (UnicodeEncodeError, ValueError, TypeError) as hmac_err:
+                        hash_errors.append(f"Golden Backup manifest HMAC verification failed: {hmac_err}")
+                    else:
+                        if hmac_matches:
+                            provenance_ok = True
+                        else:
+                            hash_errors.append(
+                                "Golden Backup manifest provenance HMAC mismatch (manifest was tampered with or fabricated outside vehicle_snapshot_backup)."
+                            )
 
         backup_root_resolved = backup_dir.resolve()
         root_res_nc = os.path.normcase(str(backup_root_resolved))
@@ -550,7 +557,7 @@ class BackupVerifier:
         for c in raw_dirs:
             try:
                 verified_pairs.append((c, do_verify(c, expected_vin=vin_clean)))
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, UnicodeError) as exc:
                 verified_pairs.append((
                     c,
                     {

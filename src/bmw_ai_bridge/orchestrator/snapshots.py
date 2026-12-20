@@ -159,8 +159,7 @@ def snapshot_file_artifacts(
                 src = Path(raw_item)
                 _assert_no_symlink_or_junction(src, "artifact path")
                 if not src.exists():
-                    out_list.append(raw_item)
-                    continue
+                    raise OSError(f"Artifact path does not exist or is unsupported: {raw_item}")
                 slot_dir = stage_dir / f"{key_idx}_{safe_key}_{idx_f}"
                 if src.is_file():
                     slot_dir.mkdir(parents=True, exist_ok=True)
@@ -174,15 +173,17 @@ def snapshot_file_artifacts(
                     out_list.append(str(dst_dir))
                     path_map[raw_item] = str(dst_dir)
                 else:
-                    out_list.append(raw_item)
+                    raise OSError(f"Artifact path does not exist or is unsupported: {raw_item}")
             if out_list:
                 snap_lists[key] = out_list
             continue
         raw_s = str(val)
+        if not raw_s:
+            continue
         src = Path(raw_s)
         _assert_no_symlink_or_junction(src, "artifact path")
         if not src.exists():
-            continue
+            raise OSError(f"Artifact path does not exist or is unsupported: {raw_s}")
         slot_dir = stage_dir / f"{key_idx}_{safe_key}"
         if src.is_file():
             slot_dir.mkdir(parents=True, exist_ok=True)
@@ -195,6 +196,8 @@ def snapshot_file_artifacts(
             _snapshot_dir_recursive(src, dst_dir)
             snaps[key] = str(dst_dir)
             path_map[raw_s] = str(dst_dir)
+        else:
+            raise OSError(f"Artifact path does not exist or is unsupported: {raw_s}")
     return snaps, snap_lists, path_map
 
 

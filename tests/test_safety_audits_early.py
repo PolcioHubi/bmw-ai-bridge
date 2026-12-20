@@ -1966,8 +1966,14 @@ def test_grok_csharp_java_python_deep_security_regressions(cfg, tmp_path, monkey
         # 2c. P1: NTFS ADS & path traversal rejected in ista_build_ta_config!
         r_ads = cli.call("ista_build_ta_config", {"workflow": "vin_lookup_offline", "out_config_path": r"C:\Temp\somefile.dll:payload.json"})
         assert r_ads["ok"] is False and ("ADS" in str(r_ads.get("error", "")) or "Alternate" in str(r_ads.get("error", ""))), r_ads
-        r_trav = cli.call("ista_build_ta_config", {"workflow": "vin_lookup_offline", "out_config_path": r"..\..\outside\evil.json"})
-        assert r_trav["ok"] is False, r_trav
+        r_trav = cli.call(
+            "ista_build_ta_config",
+            {"workflow": "vin_lookup_offline", "vin": "WBA5R1C07LFH12345", "out_config_path": r"..\..\outside\evil.json"},
+        )
+        err_trav = str(r_trav.get("error", "")).lower()
+        assert r_trav["ok"] is False and (
+            "unsafe path" in err_trav or "drive-rooted" in err_trav or "exports directory" in err_trav
+        ), r_trav
 
         # 2d. P1: ista_parse_ta_result parses JSON arrays (ecus, dtcs, errors) — never drops ArrayList!
         rep_dir = tmp_path / "ta_json_report"
@@ -2211,8 +2217,14 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
         assert r_unc_parse["ok"] is False and "Unsafe path syntax" in str(r_unc_parse.get("error") or ""), r_unc_parse
 
         # C# ista_build_ta_config rejects arbitrary outside path (e.g. C:\outside_evil.json)
-        r_out_root = cli.call("ista_build_ta_config", {"workflow": "vin_lookup_offline", "out_config_path": r"C:\outside_evil.json"})
-        assert r_out_root["ok"] is False, r_out_root
+        r_out_root = cli.call(
+            "ista_build_ta_config",
+            {"workflow": "vin_lookup_offline", "vin": "WBA5R1C07LFH12345", "out_config_path": r"C:\outside_evil.json"},
+        )
+        err_out_root = str(r_out_root.get("error", "")).lower()
+        assert r_out_root["ok"] is False and (
+            "drive-rooted" in err_out_root or "exports directory" in err_out_root
+        ), r_out_root
 
         # C# ista_parse_ta_result fails when explicit result_dir does not exist
         r_missing_dir = cli.call("ista_parse_ta_result", {"result_dir": str(tmp_path / "does_not_exist_dir")})

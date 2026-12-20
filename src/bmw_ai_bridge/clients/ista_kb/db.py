@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 import weakref
+import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 from ...cafd_norm import parse_strict_int
 from ...config import BridgeConfig
 from ...file_io import atomic_write_bytes
+from .svg import sanitize_svg_bytes
 from .xml_decode import (
     _assess_model_validity,
     _decode_xml_payload,
@@ -59,7 +61,7 @@ class IstaDbBase:
         self.cfg = cfg
         self._local = threading.local()
         self._conn_lock = threading.Lock()
-        self._all_conns: list[tuple[int, sqlite3.Connection]] = []
+        self._all_conns: list[tuple[weakref.ref[threading.Thread], sqlite3.Connection]] = []
         ref = weakref.ref(self)
 
         def _atexit_close() -> None:
@@ -118,26 +120,25 @@ class IstaDbBase:
                 except Exception:
                     pass
                 with self._conn_lock:
-                    self._all_conns = [(tid, c) for (tid, c) in self._all_conns if c is not con]
+                    self._all_conns = [(tref, c) for (tref, c) in self._all_conns if c is not con]
 
         con = _open_ro(path)
         conns[key] = con
-        cur_tid = threading.get_ident()
+        cur_tref: weakref.ref[threading.Thread] = weakref.ref(threading.current_thread())
         with self._conn_lock:
             # Prune connections belonging to terminated threads so long-running pools never leak SQLite FDs
             if len(self._all_conns) > 16:
-                alive_tids = {t.ident for t in threading.enumerate()}
-                kept: list[tuple[int, sqlite3.Connection]] = []
-                for tid, old_c in self._all_conns:
-                    if tid in alive_tids:
-                        kept.append((tid, old_c))
+                kept: list[tuple[weakref.ref[threading.Thread], sqlite3.Connection]] = []
+                for tref, old_c in self._all_conns:
+                    if (t := tref()) is not None and t.is_alive():
+                        kept.append((tref, old_c))
                     else:
                         try:
                             old_c.close()
                         except Exception:
                             pass
                 self._all_conns = kept
-            self._all_conns.append((cur_tid, con))
+            self._all_conns.append((cur_tref, con))
         return con
 
     def close(self) -> None:
@@ -587,6 +588,24 @@ class IstaDbBase:
             ext = ".xml"
         elif b"begmf" in head_low:
             ext = ".cgm"
+
+        if ext == ".svg":
+            try:
+                raw = sanitize_svg_bytes(raw)
+            except (ET.ParseError, ValueError) as exc:
+                return {
+                    "ok": False,
+                    "stream_id": sid_int,
+                    "error": f"Stream ID {sid_int} SVG sanitization failed: {exc}",
+                }
+            if max_bytes is not None and len(raw) > max_bytes:
+                return {
+                    "ok": False,
+                    "stream_id": sid_int,
+                    "budget_exceeded": True,
+                    "size_bytes": len(raw),
+                    "error": f"Stream ID {sid_int} ({len(raw)} bytes) exceeds remaining media budget ({max_bytes} bytes).",
+                }
 
         target_dir = out_dir or self.cfg.paths.exports_dir
         out_p = target_dir / f"ista_stream_{sid_int}{ext}"

@@ -35,24 +35,38 @@ def _prop_val(val: str, *, field_name: str = "property") -> str:
     return "".join(out)
 
 
-def _prop_path(p: str | Path, *, reject_semicolon: bool = False) -> str:
+def _resolve_safe_local_path(p: str | Path, *, reject_semicolon: bool = False) -> str:
+    """Validates and resolves a local path once (rejecting UNC/device/NUL/CR/LF, NTFS ADS ':', and unresolvable paths)."""
     raw = str(p or "").strip()
     if not raw:
         return ""
     norm_raw = raw.replace("/", "\\")
     if norm_raw.startswith("\\\\") or "\x00" in raw:
         raise ValueError(f"UNC/device/NUL path is not allowed in E-Sys .properties: {raw!r}")
+    if any(ch in raw for ch in ("\r", "\n")):
+        raise ValueError(f"Illegal newline/NUL character in E-Sys path: {raw!r}")
     colon_start = 2 if (len(norm_raw) >= 2 and norm_raw[1] == ":" and norm_raw[0].isalpha()) else 0
     if ":" in norm_raw[colon_start:]:
         raise ValueError(f"NTFS Alternate Data Stream (':') is not allowed in E-Sys .properties: {raw!r}")
     try:
         resolved = str(Path(raw).resolve())
-    except OSError:
-        resolved = raw
-    if resolved.replace("/", "\\").startswith("\\\\"):
+    except OSError as exc:
+        raise ValueError(f"Cannot safely resolve path for E-Sys .properties: {raw!r}") from exc
+    norm_res = resolved.replace("/", "\\")
+    if norm_res.startswith("\\\\") or "\x00" in resolved:
         raise ValueError(f"Resolved UNC/device path is not allowed in E-Sys .properties: {resolved!r}")
+    res_colon_start = 2 if (len(norm_res) >= 2 and norm_res[1] == ":" and norm_res[0].isalpha()) else 0
+    if ":" in norm_res[res_colon_start:]:
+        raise ValueError(f"Resolved NTFS Alternate Data Stream (':') is not allowed in E-Sys .properties: {resolved!r}")
     if reject_semicolon and ";" in resolved:
         raise ValueError(f"Semicolon ';' is not allowed in E-Sys list path: {resolved!r}")
+    return resolved
+
+
+def _prop_path(p: str | Path, *, reject_semicolon: bool = False) -> str:
+    resolved = _resolve_safe_local_path(p, reject_semicolon=reject_semicolon)
+    if not resolved:
+        return ""
     return _prop_val(resolved.replace("\\", "/"), field_name="path")
 
 
