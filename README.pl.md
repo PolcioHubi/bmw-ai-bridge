@@ -213,7 +213,7 @@ Uruchom `bmw_ai_bridge.cli ui` i otwórz `http://127.0.0.1:8765` (przełącznik 
 | **E-Sys `25.10` (`25.10.03`)** | Zulu JDK 11 (64-bit, `psdz-api` v52) | **Zweryfikowana** *(żywe BMW F48 + worker + CLI)* | Wersja bazowa; pełna obsługa FA/SVT/VCM/CAFD/NCD/TAL/FSC/SecOC/IPsec/CERT; flagi tylko z 26.10 czysto blokowane pre-flightem |
 | **E-Sys `24.04.00`** | Zulu JDK 11 (64-bit, `psdz-api` v52) | **Zweryfikowana** *(live worker + JAR/XSD sim)* | Pełny worker PSdZ + klasyczne komendy batch (`-readVcmVcp`, `-addTLSCertificate`, `-service29Csr`); `<sfaDeploy>` i właściwości 25.10+ pomijane automatycznie |
 | **E-Sys `23.10.00`** | Zulu JDK 11 (64-bit, `psdz-api` v52) | **Zweryfikowana** *(live worker + CLI sim)* | Pełny worker PSdZ + batch; `<sfaDeploy>` XSD oraz flagi 25.10+/26.10+ czysto odcinane pre-flightem |
-| **E-Sys `22.x`** | JDK 11 (64-bit) | **Nieprzetestowana (planowana)** | Ta sama generacja PSdZ 5.x — duża szansa zgodności lub drobnych poprawek; raporty z `setup.ps1`/`doctor` mile widziane |
+| **E-Sys `22.06`** *(oraz `22.x`)* | Zulu JDK 11 (64-bit, `psdz-api` v52; potwierdzone też przez społeczność na JDK 21) | **Zweryfikowana** *(live worker + CLI sim + społeczność)* | Pełna obsługa rdzeniowa workera PSdZ i batch (`info`, `list_targets`, `inspect_caf`, `kis_lookup`, kodowanie/SVT/TAL/VCM/SFA/FSC); API wyłącznie z E-Sys 23+/25+/26+ (`SecureDiagnostics` / SecOC / `FileSearch`) czysto izolowane refleksją i pre-flightem |
 | **E-Sys `3.x` (`3.27–3.40`)** | 32-bit Java 8 / stare PSdZ 4.x | **Brak wsparcia w workerze PSdZ** | Starsza generacja (brak `SecureCoding` / NCD 2.0 / SFA / batch servera). `setup.ps1` czysto pomija workera Java, a ISTA+, EDIABAS, telemetria, Web UI i offline OpenCAFDMap działają normalnie |
 
 ### Macierz zgodności ISTA+ i EDIABAS
@@ -222,6 +222,7 @@ Uruchom `bmw_ai_bridge.cli ui` i otwórz `http://127.0.0.1:8765` (przełącznik 
 |---|---|---|---|
 | **ISTA+ `4.62.11`** + **EDIABAS `7.7.3`** | 64-bit x64 (`api64.dll` + `EdiabasLib`) | **Zweryfikowana** *(żywe BMW F48 + 88 GB KB + worker)* | Wersja bazowa; pełne `SQLiteDBs` + `ConWoyDb`, 23 437 ABL, 1 433 `.prg`, `TestAutomation` (23 akcje), ENET/ICOM/D-CAN |
 | **ISTA+ `4.39.20.24455` Standalone** + **EDIABAS `7.3.0`** | 32-bit x86 (`api32.dll` + natywne `OBD32.dll`) | **Zweryfikowana** *(live x86 worker sim)* | `setup.ps1` sam wykrywa bitowość PE `ISTAGUI.exe` i kompiluje workera x86 (`bin\Release\x86\BmwIstaBridge.exe`); obsługuje `RheingoldDatabaseSQLiteConnector.dll`, `SQLite.Interop.dll` x86, natywne `OBD32.dll` D-CAN, relatywne `Logs`/`Print` i dynamiczne akcje `TestAutomation` (`GenerateVehicleReportAction`) |
+| **ISTA+ `4.57.21`** + **EDIABAS `api64`** | 64-bit x64 | **Potwierdzona przez społeczność** *(warsztat `doctor` OK)* | Potwierdzona w działającym warsztacie BMW (`TestAutomation` OK, 22 635 ABL, 2 038 `.prg` / 511 `.grp`, F020) |
 | **ISTA+ `4.57.30` – `4.61.40`** *(Standalone i ISPI)* | 64-bit x64 | **Planowana / testy społeczności** | Ta sama linia x64 `.NET 4.8` / `SQLiteDBs` (`ConWoyDb.sqlite` opcjonalne); docelowe wersje: `4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30` |
 
 Jeśli na Twojej wersji E-Sys lub ISTA+ pojawi się błąd budowania albo uruchomienia, otwórz **[zgłoszenie Version Support](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new?template=version_support.md)** z tekstowym logiem błędu i plikiem `compat_report.txt` z szablonu (**nigdy nie wrzucaj własnościowych plików BMW `.jar`, `.dll`, `.exe` ani `.sqlite`**).
@@ -231,10 +232,10 @@ Jeśli na Twojej wersji E-Sys lub ISTA+ pojawi się błąd budowania albo urucho
 ## Roadmapa
 
 - [x] Pełny modułowy refaktor SRP w Pythonie, Java 11, C# .NET 4.8, Kokpicie UI i testach (`v0.3.0`, 0 plików > 1 800 linii).
-- [x] Wielofalowe audyty bezpieczeństwa, IPC, parserów, ISTA+ KB oraz workerów natywnych (`287/287` testów na zielono).
+- [x] Wielofalowe audyty bezpieczeństwa, IPC, parserów, ISTA+ KB oraz workerów natywnych (`289/289` testów na zielono).
 - [ ] Weryfikacja zapisu kodowania na żywo (`dry_run=False`) na BMW F48 z podłączonym prostownikiem/zasilaczem.
 - [ ] Testy terenowe na kolejnych seriach BMW (E/F/G/U/I) oraz sprzęcie D-CAN dzięki zgłoszeniom społeczności.
-- [ ] Potwierdzenie zgodności z pozostałą planowaną macierzą ISTA+ (`4.57`–`4.61`) (wszystkie 4 E-Sys `23.10`/`24.04`/`25.10`/`26.10` oraz ISTA+ `4.39.20` + `4.62.11` zweryfikowane).
+- [ ] Potwierdzenie zgodności z pozostałą planowaną macierzą ISTA+ (`4.57`–`4.61`) (wszystkie 5 E-Sys `22.06`/`23.10`/`24.04`/`25.10`/`26.10` oraz ISTA+ `4.39.20` + `4.62.11` zweryfikowane; `4.57.21` potwierdzona przez społeczność).
 - [ ] Rozbudowa presetów modelowych obok uniwersalnych presetów `.grp` i F48.
 
 ---

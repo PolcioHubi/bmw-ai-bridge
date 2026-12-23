@@ -1,6 +1,6 @@
 # AGENTS.md — Multi-Agent & Multi-Contributor Collaboration Guide
 
-This repository (`bmw-ai-bridge`, v0.3.3) is a native Windows x64 AI MCP server for BMW E-Sys 23.10–26.10 / PSdZData 4.62, ISTA+ 4.39–4.62 (x86/x64), and EDIABAS 7.3.0 / 7.7.3. Following the Wave 1–4 enterprise modularization, it is organized under strict Single Responsibility Principle (SRP) boundaries:
+This repository (`bmw-ai-bridge`, v0.3.4) is a native Windows x64 AI MCP server for BMW E-Sys 22.06–26.10 / PSdZData 4.62, ISTA+ 4.39–4.62 (x86/x64), and EDIABAS 7.3.0 / 7.7.3. Following the Wave 1–4 enterprise modularization, it is organized under strict Single Responsibility Principle (SRP) boundaries:
 
 - **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, 95 `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
 - **Zero-Write Web UI Cockpit** (`src/bmw_ai_bridge/ui/`, thin facades `ui_server.py` / `ui_events.py`, `ui_static/`): Local `127.0.0.1:8765` bilingual (PL / EN) SSE read-only companion dashboard with 8 backend Python modules, 9 modular CSP-safe JS files (`ui_static/js/`), and 4 modular CSS stylesheets (`ui_static/css/`).

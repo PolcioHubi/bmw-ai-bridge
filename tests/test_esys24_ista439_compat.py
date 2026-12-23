@@ -1041,3 +1041,65 @@ class TestLiveSimulationBugfixes:
         assert res["ok"] is True
         assert res["dry_run"] is True
         assert popen_called is False
+
+
+class TestEsys2206Compat:
+    def test_esys_2206_version_and_capability_gating(self, tmp_path: Path) -> None:
+        cfg = _make_bridge_config(tmp_path / "work_2206")
+        _write_esys_core_jar(
+            cfg.paths.esys_home,
+            impl_version="22.06",
+            batch_actions=(
+                "talcalculation",
+                "talexecution",
+                "readVcmMaster",
+                "readncd",
+                "readStatusProxy",
+            ),
+            batch_parameters=(
+                "talcalculation",
+                "talexecution",
+                "readVcmMaster",
+                "readncd",
+                "readStatusProxy",
+            ),
+            batch_properties=("PROJECT", "VEHICLEINFO", "CONNECTION", "SVT_IST", "SVT_SOLL", "TAL", "FA"),
+        )
+        cli = EsysClient(cfg)
+        assert cli.installed_esys_version() == "22.06"
+        for supported in ("-talcalculation", "-talexecution", "-readVcmMaster", "-readncd", "-readStatusProxy"):
+            assert cli.supports_batch_action(supported) is True, f"Expected {supported} supported on 22.06"
+        for gated in ("-updateSvt", "-readCrl", "-readMACsecStatus", "-listSweVersions", "-readEcuUid", "-generateSvtTarget"):
+            assert cli.supports_batch_action(gated) is False, f"Expected {gated} gated on 22.06"
+
+        calc_txt = cli.write_tal_calculation_config(
+            svt_ist_path=tmp_path / "svt_ist.xml",
+            svt_soll_path=tmp_path / "svt_soll.xml",
+            generated_tal_path=tmp_path / "tal.xml",
+            include_connection=False,
+        ).read_text(encoding="utf-8")
+        assert "ENFORCE_UDS_FLASH" not in calc_txt
+        assert "SEPARATE_RESET_FROM_CODING" not in calc_txt
+
+    def test_java_worker_sources_have_no_hard_esys23_or_gson286_compile_deps(self) -> None:
+        java_dir = Path(__file__).resolve().parents[1] / "workers" / "esys-java"
+        java_files = sorted(java_dir.glob("*.java"))
+        assert len(java_files) >= 10
+        forbidden_tokens = (
+            "import com.bmw.psdz.api.SecureDiagnostics;",
+            "import com.bmw.psdz.api.data.certificate.SecOcStateCto;",
+            "import com.bmw.psdz.api.data.certificate.SecOcStateResultCto;",
+            "import com.bmw.psdz.api.data.certificate.IpSecStateResultCto;",
+            "import com.bmw.psdz.api.data.certificate.MACsecEcuStateResultCto;",
+            "import com.bmw.psdz.api.data.certificate.AclEcuStateResultCto;",
+            "import com.bmw.psdz.api.data.certificate.BasicSecurityFeaturesResultCto;",
+            "import com.bmw.psdz.api.data.certificate.SecureTokenImportStatusCto;",
+            "import com.bmw.psdz.api.data.to.ProgrammingTokensResultCto;",
+            "JsonParser.parseString(",
+            "line.getSmacTransferStart()",
+            "line.getSmacTransferStatus()",
+        )
+        for jf in java_files:
+            src = jf.read_text(encoding="utf-8")
+            for tok in forbidden_tokens:
+                assert tok not in src, f"{jf.name} has E-Sys 22.06-incompatible hard reference: {tok}"

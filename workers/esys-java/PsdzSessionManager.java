@@ -5,7 +5,7 @@ import com.bmw.psdz.api.Connections;
 import com.bmw.psdz.api.Logic;
 import com.bmw.psdz.api.MessageLocalizer;
 import com.bmw.psdz.api.SecureCoding;
-import com.bmw.psdz.api.SecureDiagnostics;
+import com.bmw.psdz.api.Service;
 import com.bmw.psdz.api.ServiceLocator;
 import com.bmw.psdz.api.VCM;
 import com.bmw.psdz.api.VehicleId;
@@ -471,13 +471,18 @@ final class PsdzSessionManager {
         LiveConnContext ctx = new LiveConnContext();
         ctx.gatewayUri = rawUri;
         ctx.iface = normIface;
-        // E-Sys 25.10 PSdZ enforces Auth Service 0x29 callback handler unless suppressed for non-SecOC29 / standard ENET sessions
+        // E-Sys 23+/25+ PSdZ enforces Auth Service 0x29 callback handler unless suppressed for non-SecOC29 / standard ENET sessions
         try {
-            SecureDiagnostics secDiag = ServiceLocator.locate(SecureDiagnostics.class);
+            Class<? extends Service> secDiagCls = Class.forName("com.bmw.psdz.api.SecureDiagnostics").asSubclass(Service.class);
+            Object secDiag = ServiceLocator.locate(secDiagCls);
             if (secDiag != null) {
-                secDiag.suppressTlsAndAuthService29(!enableAuth29);
+                PsdzPathXmlUtils.invokeMethod(secDiag, "suppressTlsAndAuthService29", new Class<?>[] { boolean.class }, !enableAuth29);
             } else if (enableAuth29) {
                 throw new IllegalStateException("PSdZ SecureDiagnostics service is unavailable; cannot perform Auth Service 0x29 / gateway unlock.");
+            }
+        } catch (ClassNotFoundException cnfe) {
+            if (enableAuth29) {
+                throw new IllegalStateException("PSdZ SecureDiagnostics API is not available in installed E-Sys version (requires E-Sys 23+).", cnfe);
             }
         } catch (Throwable t) {
             if (enableAuth29) {

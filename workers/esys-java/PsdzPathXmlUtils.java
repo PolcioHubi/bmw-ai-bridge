@@ -339,11 +339,7 @@ final class PsdzPathXmlUtils {
 
     @SuppressWarnings("deprecation")
     static JsonElement parseJsonCompat(String raw) {
-        try {
-            return JsonParser.parseString(raw);
-        } catch (NoSuchMethodError oldGson) {
-            return new JsonParser().parse(raw);
-        }
+        return new JsonParser().parse(raw);
     }
 
     static int parseHexOrInt(String s, int fallback) {

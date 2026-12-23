@@ -213,7 +213,7 @@ Run `bmw_ai_bridge.cli ui` and open `http://127.0.0.1:8765` (instant **PL / EN**
 | **E-Sys `25.10` (`25.10.03`)** | Zulu JDK 11 (64-bit, `psdz-api` v52) | **Verified** *(live BMW F48 + worker + CLI)* | Reference version; full FA/SVT/VCM/CAFD/NCD/TAL/FSC/SecOC/IPsec/CERT support; 26.10-only flags cleanly gated pre-flight |
 | **E-Sys `24.04.00`** | Zulu JDK 11 (64-bit, `psdz-api` v52) | **Verified** *(live worker + JAR/XSD sim)* | Full PSdZ worker + classic batch support (`-readVcmVcp`, `-addTLSCertificate`, `-service29Csr`); `<sfaDeploy>` & 25.10+ properties auto-omitted |
 | **E-Sys `23.10.00`** | Zulu JDK 11 (64-bit, `psdz-api` v52) | **Verified** *(live worker + CLI sim)* | Full PSdZ worker + batch support; `<sfaDeploy>` XSD & 25.10+/26.10+ flags auto-gated cleanly |
-| **E-Sys `22.x`** | JDK 11 (64-bit) | **Untested (planned)** | Same PSdZ 5.x generation — likely compatible or minor patches away; `setup.ps1`/`doctor` reports welcome |
+| **E-Sys `22.06`** *(and `22.x`)* | Zulu JDK 11 (64-bit, `psdz-api` v52; also community-tested on JDK 21) | **Verified** *(live worker + CLI sim + community)* | Full core PSdZ worker + batch support (`info`, `list_targets`, `inspect_caf`, `kis_lookup`, coding/SVT/TAL/VCM/SFA/FSC); E-Sys 23+/25+/26+-only APIs (`SecureDiagnostics` / SecOC / `FileSearch`) cleanly reflected & gated pre-flight |
 | **E-Sys `3.x` (`3.27–3.40`)** | 32-bit Java 8 / legacy PSdZ 4.x | **Not supported in PSdZ worker** | Much older architecture (no `SecureCoding` / NCD 2.0 / SFA / batch server). `setup.ps1` cleanly skips the Java worker while ISTA+, EDIABAS, telemetry, Web UI, and offline OpenCAFDMap still work |
 
 ### ISTA+ & EDIABAS Compatibility Matrix
@@ -222,6 +222,7 @@ Run `bmw_ai_bridge.cli ui` and open `http://127.0.0.1:8765` (instant **PL / EN**
 |---|---|---|---|
 | **ISTA+ `4.62.11`** + **EDIABAS `7.7.3`** | 64-bit x64 (`api64.dll` + `EdiabasLib`) | **Verified** *(live BMW F48 + 88 GB KB + worker)* | Reference version; full `SQLiteDBs` + `ConWoyDb`, 23,437 ABLs, 1,433 `.prg`, `TestAutomation` (23 actions), ENET/ICOM/D-CAN |
 | **ISTA+ `4.39.20.24455` Standalone** + **EDIABAS `7.3.0`** | 32-bit x86 (`api32.dll` + native `OBD32.dll`) | **Verified** *(live x86 worker sim)* | `setup.ps1` auto-detects `ISTAGUI.exe` PE bitness and builds the x86 worker (`bin\Release\x86\BmwIstaBridge.exe`); supports `RheingoldDatabaseSQLiteConnector.dll`, `SQLite.Interop.dll` x86, native `OBD32.dll` D-CAN, relative `Logs`/`Print`, and dynamic `TestAutomation` (`GenerateVehicleReportAction`) |
+| **ISTA+ `4.57.21`** + **EDIABAS `api64`** | 64-bit x64 | **Community-reported** *(workshop `doctor` OK)* | Confirmed healthy by an active BMW workshop (`TestAutomation` OK, 22,635 ABLs, 2,038 `.prg` / 511 `.grp`, F020) |
 | **ISTA+ `4.57.30` – `4.61.40`** *(Standalone & ISPI)* | 64-bit x64 | **Planned / community testing** | Same x64 `.NET 4.8` / `SQLiteDBs` line (`ConWoyDb.sqlite` optional); target versions: `4.61.40`, `4.61.30`, `4.61.20`, `4.61.12`, `4.60.40`, `4.60.30`, `4.60.20`, `4.60.13`, `4.59.12`, `4.58.41`, `4.58.32`, `4.57.30` |
 
 If your E-Sys or ISTA+ version hits a build or runtime issue, open a **[Version Support Issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues/new?template=version_support.md)** with the plain-text error log and `compat_report.txt` from the template (**never upload proprietary BMW `.jar`, `.dll`, `.exe`, or `.sqlite` files**).
@@ -231,10 +232,10 @@ If your E-Sys or ISTA+ version hits a build or runtime issue, open a **[Version 
 ## Roadmap
 
 - [x] Full modular SRP refactor across Python, Java 11, C# .NET 4.8, Cockpit UI, and tests (`v0.3.0`, 0 files > 1,800 lines).
-- [x] Multi-wave adversarial audits and fixes across safety, IPC, parsers, ISTA+ KB, and native workers (`287/287` tests passing).
+- [x] Multi-wave adversarial audits and fixes across safety, IPC, parsers, ISTA+ KB, and native workers (`289/289` tests passing).
 - [ ] Live ECU coding write verification (`dry_run=False`) on BMW F48 with external battery maintainer.
 - [ ] Field verification on additional BMW chassis (E/F/G/U/I) and D-CAN hardware via community testing.
-- [ ] Confirm compatibility across the remaining planned ISTA+ (`4.57`–`4.61`) matrix (all 4 E-Sys `23.10`/`24.04`/`25.10`/`26.10` and ISTA+ `4.39.20` + `4.62.11` verified).
+- [ ] Confirm compatibility across the remaining planned ISTA+ (`4.57`–`4.61`) matrix (all 5 E-Sys `22.06`/`23.10`/`24.04`/`25.10`/`26.10` and ISTA+ `4.39.20` + `4.62.11` verified; `4.57.21` community-reported).
 - [ ] Expand model-specific preset packs beyond universal `.grp` presets and F48.
 
 ---

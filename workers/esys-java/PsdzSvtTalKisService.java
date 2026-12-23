@@ -240,8 +240,10 @@ final class PsdzSvtTalKisService {
                 collectTalCategory(line.getEcuActivate(), "ECU_ACTIVATE", categories, sgbmids);
                 collectTalCategory(line.getEcuPoll(), "ECU_POLL", categories, sgbmids);
                 collectTalCategory(line.getEcuMirrorDeploy(), "ECU_MIRROR_DEPLOY", categories, sgbmids);
-                collectTalCategory(line.getSmacTransferStart(), "SMAC_TRANSFER_START", categories, sgbmids);
-                collectTalCategory(line.getSmacTransferStatus(), "SMAC_TRANSFER_STATUS", categories, sgbmids);
+                Object smacStart = PsdzPathXmlUtils.invokeOptionalNoArg(line, "getSmacTransferStart");
+                if (smacStart instanceof TACategory) collectTalCategory((TACategory) smacStart, "SMAC_TRANSFER_START", categories, sgbmids);
+                Object smacStatus = PsdzPathXmlUtils.invokeOptionalNoArg(line, "getSmacTransferStatus");
+                if (smacStatus instanceof TACategory) collectTalCategory((TACategory) smacStatus, "SMAC_TRANSFER_STATUS", categories, sgbmids);
 
                 if (categories.isEmpty() && line.getTACategories() != null && line.getTACategories() != TACategories.UNKNOWN) {
                     categories.add(line.getTACategories().name());

@@ -20,8 +20,6 @@ import com.bmw.psdz.api.data.StandardSVT;
 import com.bmw.psdz.api.data.TargetSelector;
 import com.bmw.psdz.api.data.caf.NCD;
 import com.bmw.psdz.api.data.certificate.GenericFailureResponse;
-import com.bmw.psdz.api.data.certificate.SecOcStateCto;
-import com.bmw.psdz.api.data.certificate.SecOcStateResultCto;
 import com.bmw.psdz.api.data.ecu.DiagAddress;
 import com.bmw.psdz.api.data.ecu.ECU;
 import com.bmw.psdz.api.data.ecu.ECUContextInfo;
@@ -851,36 +849,50 @@ final class PsdzLiveVehicleService {
             try {
                 if (svtObj != null && !ecuIdCtos.isEmpty()) {
                     SecurityManagement secMgmt = ServiceLocator.locate(SecurityManagement.class);
-                    GenericPsdzResult<SecOcStateResultCto> secRes = secMgmt.readSecOcState(conn, svtObj, ecuIdCtos);
-                    if (secRes != null && secRes.getResultObject() != null) {
-                        SecOcStateResultCto sr = secRes.getResultObject();
-                        List<Map<String, Object>> secList = new ArrayList<>();
-                        if (sr.getSecOcStateMap() != null) {
-                            for (Map.Entry<ECUIdentifierCto, SecOcStateCto> e : sr.getSecOcStateMap().entrySet()) {
-                                ECUIdentifierCto cid = e.getKey();
-                                SecOcStateCto st = e.getValue();
-                                if (st == null) continue;
-                                Map<String, Object> sm = new LinkedHashMap<>();
-                                sm.put("diag_addr", cid != null && cid.getDiagAddress() != null
-                                    ? PsdzPathXmlUtils.normalizeEcuHex(cid.getDiagAddress().getOffsetAsHex()) : null);
-                                sm.put("base_variant", cid != null ? cid.getBaseVariant() : null);
-                                sm.put("secoc_status", PsdzPathXmlUtils.readSecOcStatus(st));
-                                sm.put("lcs_one_status", PsdzPathXmlUtils.enumName(st.getLcsOneCurrentStatus()));
-                                sm.put("keypack_status_hex", PsdzPathXmlUtils.bytesToHex(st.getKeypackStatus()));
-                                sm.put("keypack_creation_time_hex", PsdzPathXmlUtils.bytesToHex(st.getKeypackCreationTimeStatus()));
-                                sm.put("response_status_hex", PsdzPathXmlUtils.bytesToHex(st.getResponseStatus()));
-                                sm.put("unknown_status", PsdzPathXmlUtils.enumName(st.getEcuUnknownStatus()));
-                                secList.add(sm);
+                    if (secMgmt != null && PsdzPathXmlUtils.hasMethod(secMgmt, "readSecOcState", Connection.class, SVT.class, Set.class)) {
+                        Object secRes = PsdzPathXmlUtils.invokeMethod(
+                            secMgmt, "readSecOcState",
+                            new Class<?>[] { Connection.class, SVT.class, Set.class },
+                            conn, svtObj, ecuIdCtos
+                        );
+                        Object sr = PsdzPathXmlUtils.invokeOptionalNoArg(secRes, "getResultObject");
+                        if (sr != null) {
+                            List<Map<String, Object>> secList = new ArrayList<>();
+                            Object mapObj = PsdzPathXmlUtils.invokeOptionalNoArg(sr, "getSecOcStateMap");
+                            if (mapObj instanceof Map<?, ?>) {
+                                for (Map.Entry<?, ?> e : ((Map<?, ?>) mapObj).entrySet()) {
+                                    ECUIdentifierCto cid = (e.getKey() instanceof ECUIdentifierCto) ? (ECUIdentifierCto) e.getKey() : null;
+                                    Object st = e.getValue();
+                                    if (st == null) continue;
+                                    Map<String, Object> sm = new LinkedHashMap<>();
+                                    sm.put("diag_addr", cid != null && cid.getDiagAddress() != null
+                                        ? PsdzPathXmlUtils.normalizeEcuHex(cid.getDiagAddress().getOffsetAsHex()) : null);
+                                    sm.put("base_variant", cid != null ? cid.getBaseVariant() : null);
+                                    sm.put("secoc_status", PsdzPathXmlUtils.readSecOcStatus(st));
+                                    sm.put("lcs_one_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getLcsOneCurrentStatus")));
+                                    Object kp = PsdzPathXmlUtils.invokeOptionalNoArg(st, "getKeypackStatus");
+                                    sm.put("keypack_status_hex", kp instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) kp) : null);
+                                    Object kpt = PsdzPathXmlUtils.invokeOptionalNoArg(st, "getKeypackCreationTimeStatus");
+                                    sm.put("keypack_creation_time_hex", kpt instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) kpt) : null);
+                                    Object rs = PsdzPathXmlUtils.invokeOptionalNoArg(st, "getResponseStatus");
+                                    sm.put("response_status_hex", rs instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) rs) : null);
+                                    sm.put("unknown_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getEcuUnknownStatus")));
+                                    secList.add(sm);
+                                }
+                            }
+                            List<Map<String, Object>> secFailures = PsdzSessionManager.formatEcuFailuresRaw(
+                                PsdzPathXmlUtils.invokeOptionalNoArg(sr, "getFailures"), localizer
+                            );
+                            Map<String, Object> secOut = new LinkedHashMap<>();
+                            secOut.put("ecus", secList);
+                            secOut.put("failures", secFailures);
+                            out.put("secoc_state", secOut);
+                            if (!secFailures.isEmpty()) {
+                                errors.put("secoc_state_failures", secFailures.size() + " ECU failure(s)");
                             }
                         }
-                        List<Map<String, Object>> secFailures = PsdzSessionManager.formatEcuFailures(sr.getFailures(), localizer);
-                        Map<String, Object> secOut = new LinkedHashMap<>();
-                        secOut.put("ecus", secList);
-                        secOut.put("failures", secFailures);
-                        out.put("secoc_state", secOut);
-                        if (!secFailures.isEmpty()) {
-                            errors.put("secoc_state_failures", secFailures.size() + " ECU failure(s)");
-                        }
+                    } else if (secMgmt != null) {
+                        errors.put("secoc_state", "readSecOcState is not supported in installed E-Sys version.");
                     }
                 }
             } catch (Throwable t) {

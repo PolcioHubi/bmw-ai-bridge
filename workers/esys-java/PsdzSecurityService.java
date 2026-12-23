@@ -4,24 +4,12 @@ import com.bmw.psdz.api.Logic;
 import com.bmw.psdz.api.MessageLocalizer;
 import com.bmw.psdz.api.ProgrammingTokenManagement;
 import com.bmw.psdz.api.SecureCoding;
-import com.bmw.psdz.api.SecureDiagnostics;
 import com.bmw.psdz.api.SecureEcuModesAndFeatureActivation;
 import com.bmw.psdz.api.SecurityManagement;
 import com.bmw.psdz.api.Service;
 import com.bmw.psdz.api.ServiceLocator;
 import com.bmw.psdz.api.data.SVT;
 import com.bmw.psdz.api.data.VIN;
-import com.bmw.psdz.api.data.certificate.AclEcuStateCodeEto;
-import com.bmw.psdz.api.data.certificate.AclEcuStateResultCto;
-import com.bmw.psdz.api.data.certificate.BasicSecurityFeaturesCto;
-import com.bmw.psdz.api.data.certificate.BasicSecurityFeaturesResultCto;
-import com.bmw.psdz.api.data.certificate.IpSecStateCodeEto;
-import com.bmw.psdz.api.data.certificate.IpSecStateResultCto;
-import com.bmw.psdz.api.data.certificate.MACsecEcuStateCodeEto;
-import com.bmw.psdz.api.data.certificate.MACsecEcuStateResultCto;
-import com.bmw.psdz.api.data.certificate.SecOcStateCto;
-import com.bmw.psdz.api.data.certificate.SecOcStateResultCto;
-import com.bmw.psdz.api.data.certificate.SecureTokenImportStatusCto;
 import com.bmw.psdz.api.data.ecu.ECU;
 import com.bmw.psdz.api.data.ecu.ECUIdentifier;
 import com.bmw.psdz.api.data.kds.KdsClientsForRefurbishResultCto;
@@ -42,7 +30,6 @@ import com.bmw.psdz.api.data.to.DiscoverFeatureStatusResultCto;
 import com.bmw.psdz.api.data.to.FeatureStatusTo;
 import com.bmw.psdz.api.data.to.GenericPsdzResult;
 import com.bmw.psdz.api.data.to.ProgrammingTokenCto;
-import com.bmw.psdz.api.data.to.ProgrammingTokensResultCto;
 import com.bmw.psdz.api.data.to.ecu.DiagAddressCto;
 import com.bmw.psdz.api.data.to.ecu.ECUIdentifierCto;
 import com.google.gson.JsonObject;
@@ -180,7 +167,13 @@ final class PsdzSecurityService {
             boolean authOk = true;
             boolean unlockOk = !doUnlockGw;
             if (performAuth29 || doUnlockGw) {
-                SecureDiagnostics secDiag = ServiceLocator.locate(SecureDiagnostics.class);
+                Object secDiag;
+                try {
+                    Class<? extends Service> secDiagCls = Class.forName("com.bmw.psdz.api.SecureDiagnostics").asSubclass(Service.class);
+                    secDiag = ServiceLocator.locate(secDiagCls);
+                } catch (ClassNotFoundException cnfe) {
+                    throw new IllegalStateException("PSdZ SecureDiagnostics API is not available in installed E-Sys version (requires E-Sys 23+).", cnfe);
+                }
                 if (secDiag == null) {
                     throw new IllegalStateException("PSdZ SecureDiagnostics service is unavailable.");
                 }
@@ -276,30 +269,45 @@ final class PsdzSecurityService {
             if (sections.contains("secoc") && secMgmt != null && svtObj != null && !ecuIdCtos.isEmpty()) {
                 Map<String, Object> secocOut = new LinkedHashMap<>();
                 try {
-                    GenericPsdzResult<SecOcStateResultCto> r = secMgmt.readSecOcState(conn, svtObj, ecuIdCtos);
-                    if (r != null && r.getResultObject() != null) {
-                        List<Map<String, Object>> list = new ArrayList<>();
-                        if (r.getResultObject().getSecOcStateMap() != null) {
-                            for (Map.Entry<ECUIdentifierCto, SecOcStateCto> e : r.getResultObject().getSecOcStateMap().entrySet()) {
-                                if (e.getValue() == null) continue;
-                                Map<String, Object> m = new LinkedHashMap<>();
-                                m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(e.getKey()));
-                                m.put("base_variant", e.getKey() != null ? e.getKey().getBaseVariant() : null);
-                                m.put("secoc_status", PsdzPathXmlUtils.readSecOcStatus(e.getValue()));
-                                m.put("lcs_one_status", PsdzPathXmlUtils.enumName(e.getValue().getLcsOneCurrentStatus()));
-                                m.put("keypack_status_hex", PsdzPathXmlUtils.bytesToHex(e.getValue().getKeypackStatus()));
-                                list.add(m);
+                    if (PsdzPathXmlUtils.hasMethod(secMgmt, "readSecOcState", Connection.class, SVT.class, Set.class)) {
+                        Object r = PsdzPathXmlUtils.invokeMethod(
+                            secMgmt, "readSecOcState",
+                            new Class<?>[] { Connection.class, SVT.class, Set.class },
+                            conn, svtObj, ecuIdCtos
+                        );
+                        Object resObj = PsdzPathXmlUtils.invokeOptionalNoArg(r, "getResultObject");
+                        if (resObj != null) {
+                            List<Map<String, Object>> list = new ArrayList<>();
+                            Object mapObj = PsdzPathXmlUtils.invokeOptionalNoArg(resObj, "getSecOcStateMap");
+                            if (mapObj instanceof Map<?, ?>) {
+                                for (Map.Entry<?, ?> e : ((Map<?, ?>) mapObj).entrySet()) {
+                                    Object st = e.getValue();
+                                    if (st == null) continue;
+                                    ECUIdentifierCto cid = (e.getKey() instanceof ECUIdentifierCto) ? (ECUIdentifierCto) e.getKey() : null;
+                                    Map<String, Object> m = new LinkedHashMap<>();
+                                    m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
+                                    m.put("base_variant", cid != null ? cid.getBaseVariant() : null);
+                                    m.put("secoc_status", PsdzPathXmlUtils.readSecOcStatus(st));
+                                    m.put("lcs_one_status", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(st, "getLcsOneCurrentStatus")));
+                                    Object kp = PsdzPathXmlUtils.invokeOptionalNoArg(st, "getKeypackStatus");
+                                    m.put("keypack_status_hex", kp instanceof byte[] ? PsdzPathXmlUtils.bytesToHex((byte[]) kp) : null);
+                                    list.add(m);
+                                }
+                            }
+                            List<Map<String, Object>> stFail = PsdzSessionManager.formatEcuFailuresRaw(
+                                PsdzPathXmlUtils.invokeOptionalNoArg(resObj, "getFailures"), localizer
+                            );
+                            secocOut.put("state", list);
+                            secocOut.put("state_failures", stFail);
+                            if (!stFail.isEmpty()) {
+                                errors.put("secoc_state_failures", stFail.size() + " ECU failure(s)");
+                            }
+                            if (!list.isEmpty()) {
+                                anyData = true;
                             }
                         }
-                        List<Map<String, Object>> stFail = PsdzSessionManager.formatEcuFailures(r.getResultObject().getFailures(), localizer);
-                        secocOut.put("state", list);
-                        secocOut.put("state_failures", stFail);
-                        if (!stFail.isEmpty()) {
-                            errors.put("secoc_state_failures", stFail.size() + " ECU failure(s)");
-                        }
-                        if (!list.isEmpty()) {
-                            anyData = true;
-                        }
+                    } else {
+                        errors.put("secoc_state", "readSecOcState is not supported in installed E-Sys version.");
                     }
                 } catch (Throwable t) {
                     errors.put("secoc_state", PsdzPathXmlUtils.compactErrorMessage(t));
@@ -355,29 +363,42 @@ final class PsdzSecurityService {
 
             if (sections.contains("ipsec") && secMgmt != null && svtObj != null && !ecuIdCtos.isEmpty()) {
                 try {
-                    GenericPsdzResult<IpSecStateResultCto> r = secMgmt.readIpSecStateECUs(conn, svtObj, ecuIdCtos);
-                    if (r != null && r.getResultObject() != null) {
-                        List<Map<String, Object>> list = new ArrayList<>();
-                        if (r.getResultObject().getIpSecSuccessEcus() != null) {
-                            for (Map.Entry<ECUIdentifierCto, IpSecStateCodeEto> e : r.getResultObject().getIpSecSuccessEcus().entrySet()) {
-                                Map<String, Object> m = new LinkedHashMap<>();
-                                m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(e.getKey()));
-                                m.put("base_variant", e.getKey() != null ? e.getKey().getBaseVariant() : null);
-                                m.put("ipsec_state", PsdzPathXmlUtils.enumName(e.getValue()));
-                                list.add(m);
+                    if (PsdzPathXmlUtils.hasMethod(secMgmt, "readIpSecStateECUs", Connection.class, SVT.class, Set.class)) {
+                        Object r = PsdzPathXmlUtils.invokeMethod(
+                            secMgmt, "readIpSecStateECUs",
+                            new Class<?>[] { Connection.class, SVT.class, Set.class },
+                            conn, svtObj, ecuIdCtos
+                        );
+                        Object resObj = PsdzPathXmlUtils.invokeOptionalNoArg(r, "getResultObject");
+                        if (resObj != null) {
+                            List<Map<String, Object>> list = new ArrayList<>();
+                            Object mapObj = PsdzPathXmlUtils.invokeOptionalNoArg(resObj, "getIpSecSuccessEcus");
+                            if (mapObj instanceof Map<?, ?>) {
+                                for (Map.Entry<?, ?> e : ((Map<?, ?>) mapObj).entrySet()) {
+                                    ECUIdentifierCto cid = (e.getKey() instanceof ECUIdentifierCto) ? (ECUIdentifierCto) e.getKey() : null;
+                                    Map<String, Object> m = new LinkedHashMap<>();
+                                    m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
+                                    m.put("base_variant", cid != null ? cid.getBaseVariant() : null);
+                                    m.put("ipsec_state", PsdzPathXmlUtils.enumName(e.getValue()));
+                                    list.add(m);
+                                }
+                            }
+                            List<Map<String, Object>> ipFail = PsdzSessionManager.formatEcuFailuresRaw(
+                                PsdzPathXmlUtils.invokeOptionalNoArg(resObj, "getEcuSecFailureEcus"), localizer
+                            );
+                            Map<String, Object> ipOut = new LinkedHashMap<>();
+                            ipOut.put("ecus", list);
+                            ipOut.put("failures", ipFail);
+                            out.put("ipsec", ipOut);
+                            if (!ipFail.isEmpty()) {
+                                errors.put("ipsec_failures", ipFail.size() + " ECU failure(s)");
+                            }
+                            if (!list.isEmpty()) {
+                                anyData = true;
                             }
                         }
-                        List<Map<String, Object>> ipFail = PsdzSessionManager.formatEcuFailures(r.getResultObject().getEcuSecFailureEcus(), localizer);
-                        Map<String, Object> ipOut = new LinkedHashMap<>();
-                        ipOut.put("ecus", list);
-                        ipOut.put("failures", ipFail);
-                        out.put("ipsec", ipOut);
-                        if (!ipFail.isEmpty()) {
-                            errors.put("ipsec_failures", ipFail.size() + " ECU failure(s)");
-                        }
-                        if (!list.isEmpty()) {
-                            anyData = true;
-                        }
+                    } else {
+                        errors.put("ipsec", "readIpSecStateECUs is not supported in installed E-Sys version.");
                     }
                 } catch (Throwable t) {
                     errors.put("ipsec", PsdzPathXmlUtils.compactErrorMessage(t));
@@ -386,29 +407,42 @@ final class PsdzSecurityService {
 
             if (sections.contains("macsec") && secMgmt != null && !ecuIdCtos.isEmpty()) {
                 try {
-                    GenericPsdzResult<MACsecEcuStateResultCto> r = secMgmt.readMACsecStateECUs(conn, ecuIdCtos);
-                    if (r != null && r.getResultObject() != null) {
-                        List<Map<String, Object>> list = new ArrayList<>();
-                        if (r.getResultObject().getMACsecSuccessEcus() != null) {
-                            for (Map.Entry<ECUIdentifierCto, MACsecEcuStateCodeEto> e : r.getResultObject().getMACsecSuccessEcus().entrySet()) {
-                                Map<String, Object> m = new LinkedHashMap<>();
-                                m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(e.getKey()));
-                                m.put("base_variant", e.getKey() != null ? e.getKey().getBaseVariant() : null);
-                                m.put("macsec_state", PsdzPathXmlUtils.enumName(e.getValue()));
-                                list.add(m);
+                    if (PsdzPathXmlUtils.hasMethod(secMgmt, "readMACsecStateECUs", Connection.class, Set.class)) {
+                        Object r = PsdzPathXmlUtils.invokeMethod(
+                            secMgmt, "readMACsecStateECUs",
+                            new Class<?>[] { Connection.class, Set.class },
+                            conn, ecuIdCtos
+                        );
+                        Object resObj = PsdzPathXmlUtils.invokeOptionalNoArg(r, "getResultObject");
+                        if (resObj != null) {
+                            List<Map<String, Object>> list = new ArrayList<>();
+                            Object mapObj = PsdzPathXmlUtils.invokeOptionalNoArg(resObj, "getMACsecSuccessEcus");
+                            if (mapObj instanceof Map<?, ?>) {
+                                for (Map.Entry<?, ?> e : ((Map<?, ?>) mapObj).entrySet()) {
+                                    ECUIdentifierCto cid = (e.getKey() instanceof ECUIdentifierCto) ? (ECUIdentifierCto) e.getKey() : null;
+                                    Map<String, Object> m = new LinkedHashMap<>();
+                                    m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
+                                    m.put("base_variant", cid != null ? cid.getBaseVariant() : null);
+                                    m.put("macsec_state", PsdzPathXmlUtils.enumName(e.getValue()));
+                                    list.add(m);
+                                }
+                            }
+                            List<Map<String, Object>> mcFail = PsdzSessionManager.formatEcuFailuresRaw(
+                                PsdzPathXmlUtils.invokeOptionalNoArg(resObj, "getEcuSecFailureEcus"), localizer
+                            );
+                            Map<String, Object> mcOut = new LinkedHashMap<>();
+                            mcOut.put("ecus", list);
+                            mcOut.put("failures", mcFail);
+                            out.put("macsec", mcOut);
+                            if (!mcFail.isEmpty()) {
+                                errors.put("macsec_failures", mcFail.size() + " ECU failure(s)");
+                            }
+                            if (!list.isEmpty()) {
+                                anyData = true;
                             }
                         }
-                        List<Map<String, Object>> mcFail = PsdzSessionManager.formatEcuFailures(r.getResultObject().getEcuSecFailureEcus(), localizer);
-                        Map<String, Object> mcOut = new LinkedHashMap<>();
-                        mcOut.put("ecus", list);
-                        mcOut.put("failures", mcFail);
-                        out.put("macsec", mcOut);
-                        if (!mcFail.isEmpty()) {
-                            errors.put("macsec_failures", mcFail.size() + " ECU failure(s)");
-                        }
-                        if (!list.isEmpty()) {
-                            anyData = true;
-                        }
+                    } else {
+                        errors.put("macsec", "readMACsecStateECUs is not supported in installed E-Sys version.");
                     }
                 } catch (Throwable t) {
                     errors.put("macsec", PsdzPathXmlUtils.compactErrorMessage(t));
@@ -417,7 +451,7 @@ final class PsdzSecurityService {
 
             if (sections.contains("acl") && secMgmt != null && svtObj != null && !ecuIdCtos.isEmpty()) {
                 try {
-                    Object rawAcl;
+                    Object rawAcl = null;
                     if (PsdzPathXmlUtils.hasMethod(secMgmt, "readAclStateECUs", Connection.class, Set.class, SVT.class)) {
                         rawAcl = PsdzPathXmlUtils.invokeMethod(
                             secMgmt,
@@ -425,30 +459,33 @@ final class PsdzSecurityService {
                             new Class<?>[] { Connection.class, Set.class, SVT.class },
                             conn, ecuIdCtos, svtObj
                         );
-                    } else {
+                    } else if (PsdzPathXmlUtils.hasMethod(secMgmt, "readAclStateECUs", Connection.class, Set.class)) {
                         rawAcl = PsdzPathXmlUtils.invokeMethod(
                             secMgmt,
                             "readAclStateECUs",
                             new Class<?>[] { Connection.class, Set.class },
                             conn, ecuIdCtos
                         );
+                    } else {
+                        errors.put("acl", "readAclStateECUs is not supported in installed E-Sys version.");
                     }
-                    Object aclResObj = (rawAcl instanceof GenericPsdzResult<?>)
-                        ? ((GenericPsdzResult<?>) rawAcl).getResultObject() : null;
-                    AclEcuStateResultCto aclRes = (aclResObj instanceof AclEcuStateResultCto)
-                        ? (AclEcuStateResultCto) aclResObj : null;
+                    Object aclRes = PsdzPathXmlUtils.invokeOptionalNoArg(rawAcl, "getResultObject");
                     if (aclRes != null) {
                         List<Map<String, Object>> list = new ArrayList<>();
-                        if (aclRes.getAclSuccessEcus() != null) {
-                            for (Map.Entry<ECUIdentifierCto, AclEcuStateCodeEto> e : aclRes.getAclSuccessEcus().entrySet()) {
+                        Object mapObj = PsdzPathXmlUtils.invokeOptionalNoArg(aclRes, "getAclSuccessEcus");
+                        if (mapObj instanceof Map<?, ?>) {
+                            for (Map.Entry<?, ?> e : ((Map<?, ?>) mapObj).entrySet()) {
+                                ECUIdentifierCto cid = (e.getKey() instanceof ECUIdentifierCto) ? (ECUIdentifierCto) e.getKey() : null;
                                 Map<String, Object> m = new LinkedHashMap<>();
-                                m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(e.getKey()));
-                                m.put("base_variant", e.getKey() != null ? e.getKey().getBaseVariant() : null);
+                                m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
+                                m.put("base_variant", cid != null ? cid.getBaseVariant() : null);
                                 m.put("acl_state", PsdzPathXmlUtils.enumName(e.getValue()));
                                 list.add(m);
                             }
                         }
-                        List<Map<String, Object>> aclFail = PsdzSessionManager.formatEcuFailures(aclRes.getEcuSecFailureEcus(), localizer);
+                        List<Map<String, Object>> aclFail = PsdzSessionManager.formatEcuFailuresRaw(
+                            PsdzPathXmlUtils.invokeOptionalNoArg(aclRes, "getEcuSecFailureEcus"), localizer
+                        );
                         Map<String, Object> aclOut = new LinkedHashMap<>();
                         aclOut.put("ecus", list);
                         aclOut.put("failures", aclFail);
@@ -467,37 +504,50 @@ final class PsdzSecurityService {
 
             if (sections.contains("features") && secMgmt != null && svtObj != null && !ecuIdCtos.isEmpty()) {
                 try {
-                    GenericPsdzResult<BasicSecurityFeaturesResultCto> r = secMgmt.readEcuBasicSecurityFeatures(conn, svtObj, ecuIdCtos);
-                    if (r != null && r.getResultObject() != null) {
-                        List<Map<String, Object>> list = new ArrayList<>();
-                        if (r.getResultObject().getSecurityFeatures() != null) {
-                            for (Map.Entry<ECUIdentifierCto, BasicSecurityFeaturesCto> e : r.getResultObject().getSecurityFeatures().entrySet()) {
-                                BasicSecurityFeaturesCto f = e.getValue();
-                                if (f == null) continue;
-                                Map<String, Object> m = new LinkedHashMap<>();
-                                m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(e.getKey()));
-                                m.put("base_variant", e.getKey() != null ? e.getKey().getBaseVariant() : null);
-                                m.put("secure_token", PsdzPathXmlUtils.enumName(f.getSecureTokenFeature()));
-                                m.put("cert", PsdzPathXmlUtils.enumName(f.getCertFeature()));
-                                m.put("csr_keylist", PsdzPathXmlUtils.enumName(f.getCsrKeylistFeature()));
-                                m.put("secoc", PsdzPathXmlUtils.enumName(f.getSecOcFeature()));
-                                m.put("ipsec", PsdzPathXmlUtils.enumName(f.getIpSecFeature()));
-                                m.put("macsec", PsdzPathXmlUtils.enumName(f.getMacSecFeature()));
-                                m.put("eap", PsdzPathXmlUtils.enumName(f.getEapFeature()));
-                                list.add(m);
+                    if (PsdzPathXmlUtils.hasMethod(secMgmt, "readEcuBasicSecurityFeatures", Connection.class, SVT.class, Set.class)) {
+                        Object r = PsdzPathXmlUtils.invokeMethod(
+                            secMgmt, "readEcuBasicSecurityFeatures",
+                            new Class<?>[] { Connection.class, SVT.class, Set.class },
+                            conn, svtObj, ecuIdCtos
+                        );
+                        Object resObj = PsdzPathXmlUtils.invokeOptionalNoArg(r, "getResultObject");
+                        if (resObj != null) {
+                            List<Map<String, Object>> list = new ArrayList<>();
+                            Object mapObj = PsdzPathXmlUtils.invokeOptionalNoArg(resObj, "getSecurityFeatures");
+                            if (mapObj instanceof Map<?, ?>) {
+                                for (Map.Entry<?, ?> e : ((Map<?, ?>) mapObj).entrySet()) {
+                                    Object f = e.getValue();
+                                    if (f == null) continue;
+                                    ECUIdentifierCto cid = (e.getKey() instanceof ECUIdentifierCto) ? (ECUIdentifierCto) e.getKey() : null;
+                                    Map<String, Object> m = new LinkedHashMap<>();
+                                    m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
+                                    m.put("base_variant", cid != null ? cid.getBaseVariant() : null);
+                                    m.put("secure_token", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(f, "getSecureTokenFeature")));
+                                    m.put("cert", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(f, "getCertFeature")));
+                                    m.put("csr_keylist", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(f, "getCsrKeylistFeature")));
+                                    m.put("secoc", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(f, "getSecOcFeature")));
+                                    m.put("ipsec", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(f, "getIpSecFeature")));
+                                    m.put("macsec", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(f, "getMacSecFeature")));
+                                    m.put("eap", PsdzPathXmlUtils.enumName(PsdzPathXmlUtils.invokeOptionalNoArg(f, "getEapFeature")));
+                                    list.add(m);
+                                }
+                            }
+                            List<Map<String, Object>> featFail = PsdzSessionManager.formatEcuFailuresRaw(
+                                PsdzPathXmlUtils.invokeOptionalNoArg(resObj, "getFailures"), localizer
+                            );
+                            Map<String, Object> featOut = new LinkedHashMap<>();
+                            featOut.put("ecus", list);
+                            featOut.put("failures", featFail);
+                            out.put("basic_security_features", featOut);
+                            if (!featFail.isEmpty()) {
+                                errors.put("features_failures", featFail.size() + " ECU failure(s)");
+                            }
+                            if (!list.isEmpty()) {
+                                anyData = true;
                             }
                         }
-                        List<Map<String, Object>> featFail = PsdzSessionManager.formatEcuFailures(r.getResultObject().getFailures(), localizer);
-                        Map<String, Object> featOut = new LinkedHashMap<>();
-                        featOut.put("ecus", list);
-                        featOut.put("failures", featFail);
-                        out.put("basic_security_features", featOut);
-                        if (!featFail.isEmpty()) {
-                            errors.put("features_failures", featFail.size() + " ECU failure(s)");
-                        }
-                        if (!list.isEmpty()) {
-                            anyData = true;
-                        }
+                    } else {
+                        errors.put("features", "readEcuBasicSecurityFeatures is not supported in installed E-Sys version.");
                     }
                 } catch (Throwable t) {
                     errors.put("features", PsdzPathXmlUtils.compactErrorMessage(t));
@@ -506,31 +556,43 @@ final class PsdzSecurityService {
 
             if (sections.contains("token_import") && secMgmt != null && svtObj != null && !ecuIdCtos.isEmpty()) {
                 try {
-                    GenericPsdzResult<SecureTokenImportStatusCto> r = secMgmt.readEcuSecureTokenImportStatus(conn, svtObj, ecuIdCtos);
-                    if (r != null && r.getResultObject() != null) {
-                        List<Map<String, Object>> list = new ArrayList<>();
-                        if (r.getResultObject().getImportStatus() != null) {
-                            for (Map.Entry<?, ?> e : r.getResultObject().getImportStatus().entrySet()) {
-                                ECUIdentifierCto cid = (e.getKey() instanceof ECUIdentifierCto)
-                                    ? (ECUIdentifierCto) e.getKey() : null;
-                                Map<String, Object> m = new LinkedHashMap<>();
-                                m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
-                                m.put("base_variant", cid != null ? cid.getBaseVariant() : null);
-                                m.put("import_status", PsdzPathXmlUtils.enumName(e.getValue()));
-                                list.add(m);
+                    if (PsdzPathXmlUtils.hasMethod(secMgmt, "readEcuSecureTokenImportStatus", Connection.class, SVT.class, Set.class)) {
+                        Object r = PsdzPathXmlUtils.invokeMethod(
+                            secMgmt, "readEcuSecureTokenImportStatus",
+                            new Class<?>[] { Connection.class, SVT.class, Set.class },
+                            conn, svtObj, ecuIdCtos
+                        );
+                        Object resObj = PsdzPathXmlUtils.invokeOptionalNoArg(r, "getResultObject");
+                        if (resObj != null) {
+                            List<Map<String, Object>> list = new ArrayList<>();
+                            Object mapObj = PsdzPathXmlUtils.invokeOptionalNoArg(resObj, "getImportStatus");
+                            if (mapObj instanceof Map<?, ?>) {
+                                for (Map.Entry<?, ?> e : ((Map<?, ?>) mapObj).entrySet()) {
+                                    ECUIdentifierCto cid = (e.getKey() instanceof ECUIdentifierCto)
+                                        ? (ECUIdentifierCto) e.getKey() : null;
+                                    Map<String, Object> m = new LinkedHashMap<>();
+                                    m.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(cid));
+                                    m.put("base_variant", cid != null ? cid.getBaseVariant() : null);
+                                    m.put("import_status", PsdzPathXmlUtils.enumName(e.getValue()));
+                                    list.add(m);
+                                }
+                            }
+                            List<Map<String, Object>> tiFail = PsdzSessionManager.formatEcuFailuresRaw(
+                                PsdzPathXmlUtils.invokeOptionalNoArg(resObj, "getFailures"), localizer
+                            );
+                            Map<String, Object> tiOut = new LinkedHashMap<>();
+                            tiOut.put("ecus", list);
+                            tiOut.put("failures", tiFail);
+                            out.put("token_import_status", tiOut);
+                            if (!tiFail.isEmpty()) {
+                                errors.put("token_import_failures", tiFail.size() + " ECU failure(s)");
+                            }
+                            if (!list.isEmpty()) {
+                                anyData = true;
                             }
                         }
-                        List<Map<String, Object>> tiFail = PsdzSessionManager.formatEcuFailures(r.getResultObject().getFailures(), localizer);
-                        Map<String, Object> tiOut = new LinkedHashMap<>();
-                        tiOut.put("ecus", list);
-                        tiOut.put("failures", tiFail);
-                        out.put("token_import_status", tiOut);
-                        if (!tiFail.isEmpty()) {
-                            errors.put("token_import_failures", tiFail.size() + " ECU failure(s)");
-                        }
-                        if (!list.isEmpty()) {
-                            anyData = true;
-                        }
+                    } else {
+                        errors.put("token_import", "readEcuSecureTokenImportStatus is not supported in installed E-Sys version.");
                     }
                 } catch (Throwable t) {
                     errors.put("token_import", PsdzPathXmlUtils.compactErrorMessage(t));
@@ -1103,7 +1165,20 @@ final class PsdzSecurityService {
             File tmpOut = new File(parentDir, "." + outFile.getName() + "." + UUID.randomUUID().toString().replace("-", "").substring(0, 8) + ".tmp");
             boolean wroteFresh = false;
             try {
-                ptm.requestProgrammingProtectionTokenOffline(uidCtos, tmpOut);
+                if (!PsdzPathXmlUtils.hasMethod(ptm, "requestProgrammingProtectionTokenOffline", List.class, File.class)) {
+                    throw new UnsupportedOperationException("requestProgrammingProtectionTokenOffline is not supported in installed E-Sys version (requires E-Sys 23+).");
+                }
+                try {
+                    PsdzPathXmlUtils.invokeMethod(
+                        ptm, "requestProgrammingProtectionTokenOffline",
+                        new Class<?>[] { List.class, File.class },
+                        uidCtos, tmpOut
+                    );
+                } catch (Throwable t) {
+                    if (t instanceof Exception) throw (Exception) t;
+                    if (t instanceof Error) throw (Error) t;
+                    throw new RuntimeException(t);
+                }
                 if (tmpOut.exists() && tmpOut.isFile() && tmpOut.length() > 0) {
                     PsdzPathXmlUtils.moveFileAtomically(tmpOut, outFile);
                     wroteFresh = true;
@@ -1143,8 +1218,21 @@ final class PsdzSecurityService {
         File tmpOut = new File(parentDir, "." + outFile.getName() + "." + UUID.randomUUID().toString().replace("-", "").substring(0, 8) + ".tmp");
         try {
             PsdzSessionManager.verifyLiveVinMatches(conn, vinStr, true);
-            GenericPsdzResult<ProgrammingTokensResultCto> res =
-                ptm.requestProgrammingTokensOfflineWithGenericResult(conn, vinObj, tal, svtIst, svtSoll, tmpOut);
+            if (!PsdzPathXmlUtils.hasMethod(ptm, "requestProgrammingTokensOfflineWithGenericResult", Connection.class, VIN.class, TAL.class, SVT.class, SVT.class, File.class)) {
+                throw new UnsupportedOperationException("requestProgrammingTokensOfflineWithGenericResult is not supported in installed E-Sys version (requires E-Sys 23+).");
+            }
+            Object res;
+            try {
+                res = PsdzPathXmlUtils.invokeMethod(
+                    ptm, "requestProgrammingTokensOfflineWithGenericResult",
+                    new Class<?>[] { Connection.class, VIN.class, TAL.class, SVT.class, SVT.class, File.class },
+                    conn, vinObj, tal, svtIst, svtSoll, tmpOut
+                );
+            } catch (Throwable t) {
+                if (t instanceof Exception) throw (Exception) t;
+                if (t instanceof Error) throw (Error) t;
+                throw new RuntimeException(t);
+            }
             boolean wroteFresh = false;
             if (tmpOut.exists() && tmpOut.isFile() && tmpOut.length() > 0) {
                 PsdzPathXmlUtils.moveFileAtomically(tmpOut, outFile);
@@ -1152,11 +1240,13 @@ final class PsdzSecurityService {
             }
             List<Map<String, Object>> tokList = new ArrayList<>();
             List<Map<String, Object>> failList = new ArrayList<>();
-            if (res != null && res.getResultObject() != null) {
-                ProgrammingTokensResultCto ptr = res.getResultObject();
-                if (ptr.getTokens() != null) {
-                    for (ProgrammingTokenCto tk : ptr.getTokens()) {
-                        if (tk == null) continue;
+            Object ptr = PsdzPathXmlUtils.invokeOptionalNoArg(res, "getResultObject");
+            if (ptr != null) {
+                Object toksObj = PsdzPathXmlUtils.invokeOptionalNoArg(ptr, "getTokens");
+                if (toksObj instanceof Iterable<?>) {
+                    for (Object o : (Iterable<?>) toksObj) {
+                        if (!(o instanceof ProgrammingTokenCto)) continue;
+                        ProgrammingTokenCto tk = (ProgrammingTokenCto) o;
                         Map<String, Object> tm = new LinkedHashMap<>();
                         tm.put("token_version", tk.getTokenVersion());
                         tm.put("diag_addr", PsdzSessionManager.formatEcuCtoAddr(tk.getECUIdentifierCto()));
@@ -1166,9 +1256,11 @@ final class PsdzSecurityService {
                         tokList.add(tm);
                     }
                 }
-                failList = PsdzSessionManager.formatEcuFailures(ptr.getFailures(), localizer);
+                failList = PsdzSessionManager.formatEcuFailuresRaw(
+                    PsdzPathXmlUtils.invokeOptionalNoArg(ptr, "getFailures"), localizer
+                );
             }
-            boolean hasResult = res != null && res.getResultObject() != null;
+            boolean hasResult = ptr != null;
             boolean ok = hasResult && failList.isEmpty() && (!tokList.isEmpty() || wroteFresh);
             boolean partialOk = hasResult && !failList.isEmpty() && (!tokList.isEmpty() || wroteFresh);
             Map<String, Object> out = new LinkedHashMap<>();
