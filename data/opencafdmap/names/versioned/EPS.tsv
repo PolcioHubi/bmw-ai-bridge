@@ -1,2 +1,7 @@
 # cafd_id	address	start	end	mask	value_hex	name	comment	versions
+00001A2F	3011	4	4	11111111b	01	F80	BimmerOSS: CAF selection rules: F80, F82, and F87 M2 CS (1J31/1J32/1J33)	000_002_016
+00001A2F	3011	4	4	11111111b	02	F83	BimmerOSS: CAF selection rules: F83 M4 Cabrio	000_002_016
+00001A2F	3011	4	4	11111111b	03	F87	BimmerOSS: CAF selection rules: F87 M2 (N55); swapped with 04 in 000_002_016	000_002_016
 00001A2F	3011	4	4	11111111b	04	F82GTS	BimmerOSS: E-Sys FDL tree; CAF selection rules also use this value for CS profiles	000_002_016
+00001A2F	3011	4	4	11111111b	05	F8x_LENK	BimmerOSS: CAF selection rules: F80/F82/F83 with K-word LENK	000_002_016
+00001A2F	3011	4	4	11111111b	06	F87_CP	BimmerOSS: CAF selection rules: F87 M2 Competition (S55, 2U71/2U72/2U73/2T73)	000_002_016

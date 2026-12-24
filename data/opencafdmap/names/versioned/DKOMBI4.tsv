@@ -1,0 +1,5 @@
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+# Settings that option 1CR (Remote Engine Start) changes, found through BMW's coding rules (issue #29).
+00004508	3000	103	103	00001000b		HMI_REMOTE_START_ENABLE	BMW's coding rule for this field uses option 1CR (Remote Engine Start); E-Sys Plus's list has this name for it	002-008
+00004508	3000	103	103	00001000b	00	nicht_aktiv		002-008
+00004508	3000	103	103	00001000b	01	aktiv		002-008

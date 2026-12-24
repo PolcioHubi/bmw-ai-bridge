@@ -1,0 +1,16 @@
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+# Settings that option 1CR (Remote Engine Start) changes, found through BMW's coding rules (issue #29).
+000017BC	3020	0	0	01000000b		TCM_REMOTE_START	BMW's coding rule for this field uses option 1CR (Remote Engine Start); E-Sys Plus's list has this name for it	016-104
+000017BC	3020	0	0	01000000b	00	nicht_aktiv		016-104
+000017BC	3020	0	0	01000000b	01	aktiv		016-104
+000017BC	30D0	0	0	00100000b		RCM_ENABLE_REMOTE_ENGINESTART	BMW's coding rule for this field uses option 1CR (Remote Engine Start); E-Sys Plus's list has this name for it	016,103_041-104
+000017BC	30D0	0	0	00100000b	00	nicht_aktiv		016,103_041-104
+000017BC	30D0	0	0	00100000b	01	aktiv		016,103_041-104
+00005FA9	30D0	0	0	00100000b		RCM_ENABLE_REMOTE_ENGINESTART	BMW's coding rule for this field uses option 1CR (Remote Engine Start); E-Sys Plus's list has this name for it	104-105
+00005FA9	30D0	0	0	00100000b	00	nicht_aktiv		104-105
+00005FA9	30D0	0	0	00100000b	01	aktiv		104-105
+00005FA9	3090	16	16	11110000b		VOKO_SHZ_ALHZ	BMW's coding rule for this field uses option 1CR (Remote Engine Start); E-Sys Plus's list has this name for it	105_051_061-105
+00005FA9	3090	16	16	11110000b	00	VOKO_aus		105_051_061-105
+00005FA9	3090	16	16	11110000b	01	VOKO_aktive_FA		105_051_061-105
+00005FA9	3090	16	16	11110000b	03	VOKO_aktive_FA_BF		105_051_061-105
+00005FA9	3090	16	16	11110000b	0F	VOKO_aktive_alle_Sitze		105_051_061-105

@@ -1,0 +1,4 @@
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+# Settings that option 1CR (Remote Engine Start) changes, found through BMW's coding rules (issue #29).
+000051C9	3002	2	2	11111111b		MIN_TANKINHALT_STANDHEIZEN	BMW's coding rule for this field uses option 1CR (Remote Engine Start); E-Sys Plus's list has this name for it	003_008_004-004
+000051C9	3002	2	2	11111111b	0A	10L		003_008_004-004
