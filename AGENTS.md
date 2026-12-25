@@ -1,8 +1,14 @@
-# AGENTS.md — Multi-Agent & Multi-Contributor Collaboration Guide
+# AGENTS.md — Agent & Contributor Guide
 
-This repository (`bmw-ai-bridge`, v0.3.4) is a native Windows x64 AI MCP server for BMW E-Sys 22.06–26.10 / PSdZData 4.62, ISTA+ 4.39–4.62 (x86/x64), and EDIABAS 7.3.0 / 7.7.3. Following the Wave 1–4 enterprise modularization, it is organized under strict Single Responsibility Principle (SRP) boundaries:
+This repository (`bmw-ai-bridge`, v0.3.4) is a native **Windows x64 AI MCP server** for BMW E-Sys 22.06–26.10 / PSdZData 4.62, ISTA+ 4.39–4.62 (x86/x64), and EDIABAS 7.3.0 / 7.7.3. It exposes **exactly 40 MCP tools, 10 resources, and 6 prompts** to MCP clients (Claude Desktop, Cursor, Codex, Antigravity, …) and ships a local **Zero-Write Web UI Cockpit** (`http://127.0.0.1:8765`, PL / EN).
 
-- **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, 95 `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
+- **Stack:** Python 3.11+ · Java 11 PSdZ worker · C# .NET Framework 4.8 x64 worker · Windows x64
+- **License:** PolyForm Noncommercial 1.0.0 (`LICENSE`)
+- **No proprietary BMW files are bundled** — users supply their own E-Sys / PSdZData / ISTA+ / EDIABAS installs.
+
+The repository follows strict Single Responsibility Principle (SRP) boundaries established during the Wave 1–4 enterprise modularization:
+
+- **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, ~95 modular `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
 - **Zero-Write Web UI Cockpit** (`src/bmw_ai_bridge/ui/`, thin facades `ui_server.py` / `ui_events.py`, `ui_static/`): Local `127.0.0.1:8765` bilingual (PL / EN) SSE read-only companion dashboard with 8 backend Python modules, 9 modular CSP-safe JS files (`ui_static/js/`), and 4 modular CSS stylesheets (`ui_static/css/`).
 - **Native Windows x64 Workers**:
   - **C# `.NET Framework 4.8` x64** (`workers/ista-dotnet/`, 15 `.cs` files): `Program.cs` + modular `Safety/` (`WorkerSafetyGuard`, `WorkerAuthHmac`, `TestAutomationClassifier`), `Ediabas/` (`EdiabasBridge.*.cs` partial classes), `Ista/` (`IstaOperationBridge.*.cs` partial classes), and `Db/ConWoyDbBridge.cs`.
@@ -45,16 +51,151 @@ workers/
   esys-java/       (EsysPsdzWorker.java + 9 Psdz*.java service classes)
 
 tests/
-  conftest.py, _matrix_fixtures.py, test_config_validation.py, test_esys_coding_ocm.py,
+  conftest.py, _helpers.py, _matrix_fixtures.py, test_config_validation.py, test_esys_coding_ocm.py,
   test_i18n.py, test_invariants_contracts.py, test_invariants_waves.py, test_mcp_and_core.py,
   test_platform_portability.py, test_safety_audits_{early,mid,late}.py,
   test_swarm_audit_regressions.py, test_ui_and_hil.py, test_ui_audit_regressions.py,
   test_workers_integration.py, e2e/ (*.go, serve_test_ui.py, ci/Containerfile)
 ```
 
+Config & data (not code): `config/bridge.example.toml` (template), `config/bridge.toml` (local, untracked), `src/bmw_ai_bridge/default_bridge.toml` (bundled fallback), `data/` (OpenCAFDMap + community cheat sheets, tracked; runtime outputs ignored).
+
 ---
 
-## 2. SRP Engineering Standard
+## 2. Build, Run & Operate
+
+### 2.1 Prerequisites (Windows target)
+
+| Component | Requirement |
+|---|---|
+| OS | Windows 10 / 11 (64-bit) |
+| Python | 3.11+ (64-bit) |
+| JDK | JDK 11+ (JDK 17+ required at runtime for E-Sys 26.10+) |
+| .NET | .NET SDK 8/9 + .NET Framework 4.8 Developer Pack |
+| BMW software | Local E-Sys, PSdZData, ISTA+, EDIABAS installations |
+
+### 2.2 One-command bootstrap (Windows PowerShell 5.1)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+`setup.ps1` detects local BMW installs, creates `.venv`, builds both native workers (`BmwIstaBridge.exe` + `workers/esys-java/build/*.class`), writes `config/bridge.toml`, runs `doctor`, and prints an MCP client config snippet. Useful flags: `-SkipVenv`, `-SkipBuild`, `-NonInteractive`, `-ForceConfig`, `-EsysHome`, `-IstaHome`, `-Interface`.
+
+### 2.3 Manual dev setup
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -e ".[dev]"
+```
+
+Runtime dependencies are only `mcp`, `pydantic`, `starlette`, `uvicorn` (`pyproject.toml`). On any platform (Linux / macOS / Android Linux userspace) the editable install works the same way with `python3 -m venv .venv` and `.venv/bin/pip install -e ".[dev]"`.
+
+### 2.4 CLI entry points (`bmw_ai_bridge.cli`, also installed as `bmw-bridge`)
+
+```powershell
+# Verify environment, paths, workers, local databases (exit 1 if unhealthy)
+.\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli doctor
+
+# Configure ISTA programming flags, interface mode, data_swi junction
+.\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli setup --interface ENET
+
+# Run the MCP stdio server (what MCP clients launch)
+.\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli serve
+
+# Start the Zero-Write Web UI Cockpit (http://127.0.0.1:8765, PL / EN)
+.\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
+```
+
+All subcommands accept `--config <path>` and emit JSON on failure (`{"ok": false, "error_code": ..., "error": ...}`).
+
+### 2.5 Configuration resolution (`config.py:load_config`)
+
+Resolved in order: explicit `path`/`--config` argument → `BMW_AI_BRIDGE_CONFIG` env var → `<repo>/config/bridge.toml` → `<cwd>/config/bridge.toml` → bundled `default_bridge.toml`. Unknown keys in any section raise `ValueError` naming the file and section. Offline tests leave `BMW_AI_BRIDGE_CONFIG` unset and use the `cfg` fixture / temp configs so they never touch `data/`.
+
+### 2.6 Native worker builds
+
+```powershell
+# C# .NET Framework 4.8 x64 worker (adjust IstaBinDir to your ISTA+ path)
+dotnet build workers\ista-dotnet\BmwIstaBridge.csproj -c Release -p:Platform=x64 -p:IstaBinDir="<ISTA_HOME>\TesterGUI\bin\Release"
+
+# Java 11 PSdZ worker (compiled against the user's E-Sys jars; use an @argfile if the classpath is long)
+$jars = (Get-ChildItem "<ESYS_HOME>\lib" -Recurse -File -Filter "*.jar" | ForEach-Object { $_.FullName }) -join ";"
+$javaFiles = @(Get-ChildItem workers\esys-java -File -Filter "*.java" | Sort-Object Name | ForEach-Object { $_.FullName })
+New-Item -ItemType Directory -Force -Path workers\esys-java\build | Out-Null
+javac --release 11 -proc:none -encoding UTF-8 -cp $jars -d workers\esys-java\build @javaFiles
+```
+
+Compiled artifacts (`bin/`, `obj/`, `build/`, `*.class`) are gitignored — never commit them.
+
+### 2.7 Running tests
+
+```powershell
+# Full suite on Windows (287 tests per README)
+.\.venv\Scripts\pytest.exe -q
+
+# Fast cross-platform subset (Linux / macOS / Windows)
+.\.venv\Scripts\pytest.exe -q tests/test_i18n.py tests/test_config_validation.py tests/test_platform_portability.py
+```
+
+**Off-Windows hosts:** the main Windows suites import `bmw_ai_bridge.server`, which needs Windows hosts (`winreg`, `tasklist`, `BmwIstaBridge.exe`, local config). Only the platform-neutral subset above plus `node --check`, SRP line-count, and `go vet` in `tests/e2e` can run on Linux/macOS. The Go + Playwright browser localization suite (`tests/e2e/`) runs on Linux with Chromium; see `tests/e2e/README.md` and `.github/workflows/ui-localization.yml`.
+
+---
+
+## 3. Coding Conventions
+
+### 3.1 Python (`src/bmw_ai_bridge/**`)
+
+- **Syntax target is Python 3.11** — no 3.12+ f-string nested-quote reuse or backslashes inside f-string expressions.
+- **Typing:** every module starts with `from __future__ import annotations`; public functions carry full annotations. `mypy src` runs with `check_untyped_defs`, `no_implicit_optional`, `warn_unused_ignores`, and `disallow_untyped_defs` + `warn_return_any` on `safety`, `orchestrator`, `arbiter`, `diagnostics`, `mcp_helpers`.
+- **Lint:** `ruff` with `target-version = "py311"`, `line-length = 140`, rules `E9, F63, F7, F82, F841, F401`. Do not add new `noqa`/`type: ignore` unless required and commented.
+- **Tool responses are JSON strings** built from `mcp_helpers`:
+  - errors: `err_response(code, message, remediation=..., extra=...)` — always sets `ok=False`, `error_code`, `error` and never lets `extra` overwrite them;
+  - payloads: `json_dumps(...)` (`allow_nan=False`), `json_bounded(...)` for size caps. Never call bare `json.dumps` on tool output.
+- **Tool registration:** one `register_<domain>_tools(mcp, ctx)` per `tools/<domain>_tools.py`, registered in `tools/__init__.py:register_all_tools` in canonical order. Decorate with `@mcp.tool(annotations=RO_OFFLINE_ANN|RO_LIVE_ANN|WRITE_LOCAL_ANN|MUTATING_VEHICLE_ANN|FLASH_VEHICLE_ANN)` and wrap handlers with `ctx.wrap_tool_errors`. Keep the exact 40-tool surface — add a tool only when asked, and update the invariant tests in the same change.
+- **Fail-closed by default:** write tools default to `dry_run=True` and require `confirm_plan_hash`; telemetry freshness, voltage thresholds, RPM/stationary checks, DME `0x12`/`0x13` lock and arbiter `UNKNOWN` latching must never be weakened. When adding a mutating path, it goes through `SafetyGate` and `VehicleBusArbiter`.
+- **Lazy platform imports:** never `import winreg` (or other Windows-only modules) at module scope. Reads must degrade gracefully; registry writes must fail loudly (see `doctor.py` and `tests/test_platform_portability.py`).
+- **Thin facades:** `clients/*_client.py`, `ui_server.py`, `ui_events.py`, `__init__.py` re-export the public symbols via `__all__` and look up patchable hooks dynamically so `pytest` `monkeypatch` keeps working.
+- **Dependencies:** prefer the standard library and what is already installed. `pyproject.toml` is coordinator-owned — do not add dependencies unless asked.
+- **Comments/docstrings in English**, one-line module docstrings stating the domain; comments explain "why", not "what".
+
+### 3.2 Zero-Write Cockpit UI (`src/bmw_ai_bridge/ui/**`, `ui_static/**`)
+
+- **CSP `default-src 'self'`** — no inline `<script>`, no remote fonts/CDNs; all assets from `ui_static/`.
+- JS modules are `"use strict"` IIFEs registering onto `window.BmwCockpit` (`const C = (window.BmwCockpit = window.BmwCockpit || {})`); `node --check` must pass on `ui_static/app.js`, `ui_static/boot-lang.js`, and every `ui_static/js/*.js`.
+- Escape every interpolated value with `esc()`; never inject unescaped server text into HTML.
+- **Bilingual PL / EN parity:** every user-facing string goes through `L(...)` / `UI_I18N`; zero untagged Polish literals in `ui_static/js/*.js`; PL and EN dictionaries must have identical keys; preserve the `'pickNarration(data.error, data.error_en)'` literal in `app.js` (asserted by `tests/test_i18n.py`).
+- **Read-only side-car:** `ui/**` never imports `server.py`, `tools/`, `server_helpers/`, or `orchestrator/`, never exposes mutating routes. Preserve `"timeout_ms": 3000` in `ui/routes_live.py` live sample calls.
+
+### 3.3 Tests (`tests/**`)
+
+- `pytest` with `testpaths=["tests"]`, `pythonpath=["src"]`; modules start with `from __future__ import annotations` and are named `test_<domain>.py`.
+- Use the `cfg` fixture from `tests/conftest.py`: it redirects `data_dir` and the bus mutex/state file into `tmp_path` so tests never pollute live host state. Never touch `data/`, a real vehicle bus, or the network in unit tests.
+- **Synthetic ISO 3779 VINs only** (17 chars, valid check digit) — never a real owner/customer VIN.
+- Platform-portable tests must stay import-light (touch only the module under test) so they run on Linux and Windows; write subprocess-based guards (see `test_platform_portability.py`) when simulating another platform.
+- Structural invariant tests (`test_i18n.py`, `test_invariants_contracts.py`, `test_platform_portability.py`) are updated in the same change set when files are split, moved, or renamed.
+- New non-trivial logic (branch, loop, parser, safety rule) leaves a small regression test.
+
+### 3.4 Native workers (`workers/**`)
+
+- C#: `.NET Framework 4.8` x64, flat folders `Safety/`, `Ediabas/`, `Ista/`, `Db/`; partial classes per bridge; 0 warnings / 0 errors. Never weaken `Safety/WorkerSafetyGuard.cs`, `Safety/WorkerAuthHmac.cs`, or `Safety/TestAutomationClassifier.cs`.
+- Java: default package, one `Psdz<Domain>.java` service per domain, compiled with `--release 11 -proc:none -encoding UTF-8`, every classfile major version `<= 55`. Never weaken `PsdzSecurityService` / `PsdzLiveVehicleService` VIN verification, `PsdzPathXmlUtils` XXE hardening, atomic writes, or RT-3 fail-closed BTLD signing.
+
+### 3.5 PowerShell 5.1 (`*.ps1`)
+
+- Windows PowerShell 5.1 syntax only: never chain with `&&` or `||`; use `;` and check `$LASTEXITCODE` / `$?`.
+- Pass `-c safe.directory='*'` to `git` in sandboxed or cross-user sessions.
+- All `.ps1` files must parse with 0 AST errors (`setup.ps1`, `scripts/setup-worktrees.ps1`).
+
+### 3.6 Commits
+
+- Small atomic commits scoped strictly to your zone; separate pure structural moves from behavior changes.
+- Stage files explicitly (`git add <file> ...`) — never `git add -A` / `git add .`.
+- English commit messages; never push, tag, or release without explicit user approval.
+
+---
+
+## 4. SRP Engineering Standard
 
 All contributions **must** comply with `.agents/rules/srp-architecture.md` (enforced permanently):
 
@@ -67,7 +208,7 @@ All contributions **must** comply with `.agents/rules/srp-architecture.md` (enfo
 
 ---
 
-## 3. Strict Zone Ownership Matrix
+## 5. Strict Zone Ownership Matrix
 
 Parallel contributors and AI agents **must** operate in strictly disjoint write zones. **Never allow two authors to edit the same file concurrently.**
 
@@ -92,15 +233,9 @@ If a fix in `core-backend` or `workers-native` needs a new regression test in `t
 
 ---
 
-## 4. Git Worktree & Branch Isolation Workflow
+## 6. Git Worktree & Branch Isolation Workflow
 
 Every write zone runs in its own **git worktree** and **branch**, never inside the main repository checkout (`<root>\bmw-ai-bridge`) and never inside another contributor's worktree.
-
-### Windows PowerShell 5.1 Shell Rules
-
-This repository targets **Windows PowerShell 5.1** (`powershell.exe`):
-- **Never** chain commands with `&&` or `||` (unsupported in PowerShell 5.1). Use `;` and check `$LASTEXITCODE` or `$?`.
-- Pass `-c safe.directory='*'` to `git` when running inside sandboxed or cross-user worktree sessions that report dubious ownership.
 
 ### One-Command Worktree Setup (`scripts/setup-worktrees.ps1`)
 
@@ -174,7 +309,7 @@ $py = "$mainRepo\.venv\Scripts\python.exe"
 
 ---
 
-## 5. Inter-Agent Communication & Handoff Protocol
+## 7. Inter-Agent Communication & Handoff Protocol
 
 Swarm agents coordinate on the shared message board with minimal token overhead:
 
@@ -200,7 +335,7 @@ Swarm agents coordinate on the shared message board with minimal token overhead:
 
 ---
 
-## 6. Hard Project Invariants
+## 8. Hard Project Invariants
 
 Every commit merged into `main` must preserve **all** of the following invariants without exception:
 
@@ -272,9 +407,33 @@ if ($rc -ne 0) { exit $rc }
 
 *(For very long E-Sys classpaths exceeding Windows' 32 KB command-line limit, write `javac` flags and `*.java` paths to a temporary `@argfile` as in `setup.ps1` and delete the argfile afterward.)*
 
+### Cross-Platform Gates (run on any Linux / macOS host, including CI)
+
+```sh
+# Python lint, types, and the platform-neutral test subset
+PYTHONPATH=src python3 -m ruff check src tests
+PYTHONPATH=src python3 -m mypy src
+PYTHONPATH=src python3 -m pytest -q tests/test_i18n.py tests/test_config_validation.py tests/test_platform_portability.py
+
+# SRP hard cap (>1800 lines) across production sources
+find src workers -type f \( -name '*.py' -o -name '*.cs' -o -name '*.java' -o -name '*.js' -o -name '*.css' \) \
+  -not -path '*/__pycache__/*' -not -path '*/bin/*' -not -path '*/obj/*' -not -path '*/build/*' \
+  -exec awk 'END { if (NR > 1800) print NR, FILENAME }' {} +
+
+# Cockpit JS syntax
+node --check src/bmw_ai_bridge/ui_static/app.js
+node --check src/bmw_ai_bridge/ui_static/boot-lang.js
+for f in src/bmw_ai_bridge/ui_static/js/*.js; do node --check "$f" || exit 1; done
+
+# Go E2E vet (Windows + Linux targets); run from tests/e2e
+cd tests/e2e && go vet ./... && GOOS=linux GOARCH=amd64 go vet ./...
+```
+
+Unavailable off Windows: `dotnet build` of the .NET 4.8 worker (needs Windows + ISTA+ DLLs), `javac` against E-Sys jars (needs the user's E-Sys install), PowerShell AST validation, and the full `pytest` suite.
+
 ---
 
-## 7. Forbidden Commits
+## 9. Forbidden Commits
 
 **Never** stage or commit any of the following — `@verifier` must reject any branch containing them:
 
