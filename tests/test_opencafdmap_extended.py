@@ -706,6 +706,19 @@ def test_store_ignores_values_upstream_has_no_name_for(tmp_path: Path) -> None:
     assert set(tbl.all_value_names_for_function("3000", "abcd1234", 0, 0, "11111111b")) == {"00"}
 
 
+def test_store_marks_borrowed_esys_plus_names_in_community_tsv_unverified(
+    real_ocm_store: OpenCafdMapStore,
+) -> None:
+    """names/DSC.tsv borrows C_EPBI_Remote_Start from CAFD 00003D72 (E-Sys Plus) -> verified=False."""
+    for cid in ("00007252", "0000AA19"):
+        tbl = real_ocm_store.get_table(cid)
+        assert tbl is not None
+        fn = tbl.resolve_function("3007", "", 0, 0, "10000000b")
+        assert fn is not None and fn.name == "C_EPBI_Remote_Start" and fn.verified is False
+        val = tbl.resolve_value("3007", "", 0, 0, "10000000b", "01")
+        assert val is not None and val.name == "aktiv" and val.verified is False
+
+
 def test_enrich_fa_decode_attaches_option_window_warnings_and_fp_summary(
     real_ocm_store: OpenCafdMapStore,
 ) -> None:

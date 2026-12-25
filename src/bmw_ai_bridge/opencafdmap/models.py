@@ -7,7 +7,10 @@ from dataclasses import dataclass
 _TRIMMED_DOT_RE = re.compile(r"^\.+$")
 _GENERIC_WERT_RE = re.compile(r"^wert[_\s-]*\d+$", re.I)
 _RULE_SA_RE = re.compile(r"(?:\bSA|SALAPA\s*\(\s*)([0-9A-Z]{3})\b", re.I)
-_UNVERIFIED_RE = re.compile(r"(?:\[\s*unverified\s*\]|\bunverified\b)", re.I)
+_UNVERIFIED_RE = re.compile(
+    r"(?:\[\s*unverified\s*\]|\bunverified\b|\bname\s+from\s+cafd\b)",
+    re.I,
+)
 _VER_TRIPLET = r"[0-9]{1,3}_[0-9]{1,3}_[0-9]{1,3}"
 _VER_MAIN = r"[0-9]{1,3}"
 _VER_TOKEN_RE = re.compile(
