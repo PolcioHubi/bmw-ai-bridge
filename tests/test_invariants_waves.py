@@ -1222,7 +1222,7 @@ def test_coding_happy_path_esys2510_contract(tmp_path: Path, monkeypatch: pytest
             vin=ece_vin, fa_xml_path=str(fa_p), svt_xml_path=str(svt_p),
             ecu_diag_hex="0x40", coding_type="ncd", ncd_paths=[str(patched_ncd_path)],
             interface="ENET", enet_ip=IP_A, project="F056", vehicle_info="F056",
-            confirm_vehicle_stationary_pn_brake=True, dry_run=True,
+            confirm_vehicle_stationary_pn_brake=True, verify_after_write=False, dry_run=True,
         ))
         assert r_dry_patched["ok"] is True and r_dry_patched.get("plan_registered") is True, r_dry_patched
         bkp_dir = orch.safety.find_latest_backup(ece_vin)
@@ -1248,7 +1248,7 @@ def test_coding_happy_path_esys2510_contract(tmp_path: Path, monkeypatch: pytest
             vin=ece_vin, fa_xml_path=str(fa_p), svt_xml_path=str(svt_p),
             ecu_diag_hex="0x40", coding_type="ncd", ncd_paths=[str(patched_ncd_path)],
             interface="ENET", enet_ip=IP_A, project="F056", vehicle_info="F056",
-            confirm_vehicle_stationary_pn_brake=True, dry_run=False,
+            confirm_vehicle_stationary_pn_brake=True, verify_after_write=False, dry_run=False,
             confirm_plan_hash=r_dry_patched["plan_hash"],
         ))
         assert r_live_patched["ok"] is True, r_live_patched
@@ -1260,7 +1260,7 @@ def test_coding_happy_path_esys2510_contract(tmp_path: Path, monkeypatch: pytest
             vin=ece_vin, fa_xml_path=str(fa_p), svt_xml_path=str(svt_p),
             ecu_diag_hex="0x40", coding_type="ncd", ncd_paths=[str(backup_ncd_p)],
             interface="ENET", enet_ip=IP_A, project="F056", vehicle_info="F056",
-            confirm_vehicle_stationary_pn_brake=True, dry_run=True,
+            confirm_vehicle_stationary_pn_brake=True, verify_after_write=False, dry_run=True,
         ))
         assert r_dry_bkp["ok"] is True and r_dry_bkp.get("staged_ncd_files"), r_dry_bkp
         assert r_dry_bkp["staged_ncd_files"][0]["canonical_name"] == "00002418_000017be.caf.062_010_112.ncd"
@@ -1268,7 +1268,7 @@ def test_coding_happy_path_esys2510_contract(tmp_path: Path, monkeypatch: pytest
             vin=ece_vin, fa_xml_path=str(fa_p), svt_xml_path=str(svt_p),
             ecu_diag_hex="0x40", coding_type="ncd", ncd_paths=[str(backup_ncd_p)],
             interface="ENET", enet_ip=IP_A, project="F056", vehicle_info="F056",
-            confirm_vehicle_stationary_pn_brake=True, dry_run=False,
+            confirm_vehicle_stationary_pn_brake=True, verify_after_write=False, dry_run=False,
             confirm_plan_hash=r_dry_bkp["plan_hash"],
         ))
         assert r_live_bkp["ok"] is True, r_live_bkp

@@ -541,17 +541,47 @@ class EsysPropertiesMixin:
         if ncd_list:
             clean_ncds = [str(n).strip() for n in ncd_list if str(n or "").strip()]
             if clean_ncds:
+                base_ncd_dir = (
+                    Path(_resolve_safe_local_path(path_ncd, reject_semicolon=True))
+                    if path_ncd
+                    else None
+                )
+
                 def _ncd_item_prop(item: str) -> str:
                     if ";" in item:
                         raise ValueError(f"Semicolon not allowed in NCD_LIST entry: {item!r}")
-                    # Bare filename (no directory/drive): resolve relative to path_ncd if provided, or keep basename (never resolve against arbitrary CWD)
                     p_it = Path(item)
-                    if not p_it.is_absolute() and p_it.parent == Path("."):
-                        if path_ncd:
-                            return _prop_path(str(Path(path_ncd) / item), reject_semicolon=True)
-                        if ":" in item:
-                            raise ValueError(f"NTFS Alternate Data Stream (':') is not allowed in NCD_LIST entry: {item!r}")
-                        return _prop_val(item, field_name="NCD_LIST")
+                    if not p_it.is_absolute():
+                        if base_ncd_dir is not None:
+                            joined = base_ncd_dir / p_it
+                            resolved_joined = Path(_resolve_safe_local_path(joined, reject_semicolon=True))
+                            try:
+                                resolved_joined.relative_to(base_ncd_dir)
+                            except ValueError as exc:
+                                raise ValueError(
+                                    f"Relative NCD_LIST entry {item!r} escapes PATH_NCD '{base_ncd_dir}'."
+                                ) from exc
+                            cwd_p = Path.cwd() / p_it
+                            if cwd_p.is_file() and resolved_joined.is_file():
+                                resolved_cwd = cwd_p.resolve()
+                                if resolved_cwd != resolved_joined:
+                                    try:
+                                        if resolved_cwd.read_bytes() != resolved_joined.read_bytes():
+                                            raise ValueError(
+                                                f"Ambiguous relative NCD_LIST entry {item!r} exists in both CWD "
+                                                f"('{resolved_cwd}') and PATH_NCD ('{resolved_joined}') with different contents; "
+                                                "pass an explicit absolute path."
+                                            )
+                                    except OSError as exc:
+                                        raise ValueError(
+                                            f"Cannot compare colliding relative NCD_LIST entry {item!r}: {exc}"
+                                        ) from exc
+                            if resolved_joined.is_file() or p_it.parent == Path("."):
+                                return _prop_path(str(resolved_joined), reject_semicolon=True)
+                        if p_it.parent == Path("."):
+                            if ":" in item:
+                                raise ValueError(f"NTFS Alternate Data Stream (':') is not allowed in NCD_LIST entry: {item!r}")
+                            return _prop_val(item, field_name="NCD_LIST")
                     return _prop_path(item, reject_semicolon=True)
                 lines.append("NCD_LIST = " + ";".join(_ncd_item_prop(n) for n in clean_ncds))
         if path_ncd:

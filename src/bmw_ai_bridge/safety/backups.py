@@ -443,12 +443,13 @@ class BackupVerifier:
             xml_errors.append(f"Golden Backup is missing required restore artifact(s): {', '.join(missing_core)}.")
 
         # Backup age: the OLDER of manifest created_utc and directory mtime (copy/unzip cannot make an old backup look fresh)
+        now_ts = time.time()
         try:
             dir_mtime = backup_dir.stat().st_mtime
         except OSError as stat_err:
             hash_errors.append(f"Golden Backup directory vanished or became unreadable during verification: {stat_err}")
             dir_mtime = None
-        mtime_age_h = max(0.0, (time.time() - dir_mtime) / 3600.0) if dir_mtime is not None else 0.0
+        mtime_age_h = max(0.0, (now_ts - dir_mtime) / 3600.0) if dir_mtime is not None else 0.0
         created_raw = str(data.get("created_utc") or "").strip()
         created_valid = False
         created_age_h: float | None = None
@@ -457,13 +458,14 @@ class BackupVerifier:
                 c_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
                 if c_dt.tzinfo is None:
                     c_dt = c_dt.replace(tzinfo=timezone.utc)
-                delta_h = (datetime.now(timezone.utc) - c_dt).total_seconds() / 3600.0
+                delta_h = (now_ts - c_dt.timestamp()) / 3600.0
                 if delta_h >= -(5.0 / 60.0):  # reject future timestamps beyond 5 min clock skew
                     created_valid = True
                     created_age_h = max(0.0, delta_h)
             except ValueError:
                 created_valid = False
-        age_hours = round(max(mtime_age_h, created_age_h if created_age_h is not None else 0.0), 2)
+        age_hours_exact = max(mtime_age_h, created_age_h if created_age_h is not None else 0.0)
+        age_hours = round(age_hours_exact, 2)
 
         ok = bool(verified_files) and provenance_ok and not hash_errors and not xml_errors
         is_partial = bool(
@@ -496,6 +498,7 @@ class BackupVerifier:
             "created_utc_valid": created_valid,
             "provenance_ok": provenance_ok,
             "age_hours": age_hours,
+            "age_hours_exact": age_hours_exact,
             "has_fa": has_fa,
             "has_svt": has_svt,
             "has_both_fa_and_svt": has_fa and has_svt,
@@ -572,6 +575,7 @@ class BackupVerifier:
                         "created_utc_valid": False,
                         "provenance_ok": False,
                         "age_hours": 0.0,
+                        "age_hours_exact": 0.0,
                         "has_fa": False,
                         "has_svt": False,
                         "has_both_fa_and_svt": False,
@@ -625,7 +629,8 @@ class BackupVerifier:
                 continue
             if require_valid_created_utc and not info.get("created_utc_valid"):
                 continue
-            if max_age_hours is not None and float(info.get("age_hours", 0.0)) > float(max_age_hours):
+            age_exact = float(info.get("age_hours_exact", info.get("age_hours", 0.0)))
+            if max_age_hours is not None and age_exact > float(max_age_hours):
                 continue
             if require_any_ncd or req_ecus or req_cafd_specs:
                 has_any, missing_ecus, missing_cafds = _evaluate_backup_ncd_coverage(info, req_ecus, req_cafd_specs)

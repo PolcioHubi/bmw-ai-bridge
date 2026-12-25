@@ -116,6 +116,69 @@ def stdout_pump(
             q.put(None)
 
 
+def schedule_detached_stdin_eof(
+    proc: subprocess.Popen[str],
+    writer_thread: threading.Thread,
+    *,
+    reader_thread: threading.Thread | None = None,
+    stderr_file: TextIO | None = None,
+    name: str = "detached-stdin-eof",
+) -> threading.Thread:
+    """Schedules a daemon cleanup thread for a worker detached while its stdin writer was still blocked.
+
+    Waits for `writer_thread` to exit its blocked `write()`/`flush()` call, then safely closes ONLY
+    `proc.stdin` (delivering clean EOF so the detached worker finishes its active command and exits
+    naturally without being killed), drains remaining `proc.stdout` to EOF, and reaps without killing
+    or clearing any UNKNOWN latch.
+    """
+    detached_stdin = getattr(proc, "stdin", None)
+    detached_stdout = getattr(proc, "stdout", None)
+
+    def _deferred_cleanup() -> None:
+        try:
+            writer_thread.join()
+        except Exception:
+            pass
+        if detached_stdin is not None:
+            try:
+                if not getattr(detached_stdin, "closed", False):
+                    detached_stdin.close()
+            except Exception:
+                pass
+        if reader_thread is not None and reader_thread is not threading.current_thread():
+            try:
+                reader_thread.join()
+            except Exception:
+                pass
+        if detached_stdout is not None:
+            try:
+                if not getattr(detached_stdout, "closed", False):
+                    for _ in detached_stdout:
+                        pass
+            except Exception:
+                pass
+            try:
+                if not getattr(detached_stdout, "closed", False):
+                    detached_stdout.close()
+            except Exception:
+                pass
+        try:
+            if proc.poll() is None:
+                proc.wait(timeout=5.0)
+        except Exception:
+            pass
+        if stderr_file is not None:
+            try:
+                if proc.poll() is not None and not getattr(stderr_file, "closed", False):
+                    stderr_file.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_deferred_cleanup, daemon=True, name=name)
+    t.start()
+    return t
+
+
 def make_unknown_state_result(
     error: str,
     *,

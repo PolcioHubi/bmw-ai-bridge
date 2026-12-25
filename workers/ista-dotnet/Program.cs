@@ -300,6 +300,9 @@ namespace BmwIstaBridge
                 {
                     if (string.IsNullOrWhiteSpace(line)) continue;
                     string reqId = "";
+                    string operationLabel = "";
+                    bool mutatingEdiabasCmd = false;
+                    bool mutatingTaCmd = false;
                     // Best-effort pre-extract request id so JSON deserialization errors still echo the matching id (prevents client hang)
                     var idMatch = System.Text.RegularExpressions.Regex.Match(line, @"""id""\s*:\s*""([A-Za-z0-9_-]{1,64})""");
                     if (idMatch.Success)
@@ -321,6 +324,7 @@ namespace BmwIstaBridge
 
                         reqId = GetStr(req, "id");
                         string cmd = GetStr(req, "cmd");
+                        operationLabel = cmd;
                         var p = req.ContainsKey("params") && req["params"] is Dictionary<string, object> pd
                             ? pd
                             : new Dictionary<string, object>();
@@ -386,6 +390,7 @@ namespace BmwIstaBridge
                                     string sgbdArg = GetStr(p, "sgbd");
                                     string jobArg = GetStr(p, "job");
                                     string argsArg = GetStr(p, "args");
+                                    operationLabel = $"ediabas_job:{sgbdArg}.{jobArg}";
                                     var guardErr = safetyGuard.ValidateEdiabasJob(
                                         reqId,
                                         sgbdArg,
@@ -399,14 +404,22 @@ namespace BmwIstaBridge
                                         GetBool(p, "allow_dme_write", false),
                                         ediabas.ActiveInterface,
                                         ediabas.ActiveRemoteHost);
-                                    res = guardErr ?? ediabas.RunJob(
-                                        sgbdArg,
-                                        jobArg,
-                                        argsArg,
-                                        GetStr(p, "result_filter"),
-                                        GetStr(p, "interface", ""),
-                                        GetStr(p, "remote_host", ""),
-                                        GetInt(p, "timeout_ms", 30000));
+                                    if (guardErr == null)
+                                    {
+                                        mutatingEdiabasCmd = WorkerSafetyGuard.IsJobMutating(jobArg);
+                                        res = ediabas.RunJob(
+                                            sgbdArg,
+                                            jobArg,
+                                            argsArg,
+                                            GetStr(p, "result_filter"),
+                                            GetStr(p, "interface", ""),
+                                            GetStr(p, "remote_host", ""),
+                                            GetInt(p, "timeout_ms", 30000));
+                                    }
+                                    else
+                                    {
+                                        res = guardErr;
+                                    }
                                 }
                                 break;
                             case "abl_catalog":
@@ -430,6 +443,10 @@ namespace BmwIstaBridge
                                 {
                                     string cfgPathArg = GetStr(p, "config_json_path");
                                     bool dryRunArg = GetBool(p, "dry_run", true);
+                                    bool hasExpectedVinParam = p.ContainsKey("expected_vin") || p.ContainsKey("vin");
+                                    string expectedVinArg = p.ContainsKey("expected_vin")
+                                        ? GetStr(p, "expected_vin")
+                                        : GetStr(p, "vin");
                                     byte[] verifiedTaBytes;
                                     bool isReadOnlyTa;
                                     var guardErr = safetyGuard.ValidateTestAutomation(
@@ -445,12 +462,22 @@ namespace BmwIstaBridge
                                         GetStr(p, "_expected_config_sha256"),
                                         opBridge.IsPathUnderAllowedWriteRoots,
                                         opBridge.HasUnsafeConfigReparsePoint);
-                                    res = guardErr ?? opBridge.RunTestAutomation(
-                                        cfgPathArg,
-                                        dryRunArg,
-                                        GetInt(p, "timeout_sec", 300),
-                                        verifiedTaBytes,
-                                        isReadOnlyTa);
+                                    if (guardErr == null)
+                                    {
+                                        mutatingTaCmd = !dryRunArg && !isReadOnlyTa;
+                                        res = opBridge.RunTestAutomation(
+                                            cfgPathArg,
+                                            dryRunArg,
+                                            GetInt(p, "timeout_sec", 300),
+                                            verifiedTaBytes,
+                                            isReadOnlyTa,
+                                            expectedVinArg,
+                                            hasExpectedVinParam);
+                                    }
+                                    else
+                                    {
+                                        res = guardErr;
+                                    }
                                 }
                                 break;
                             case "ista_build_ta_config":
@@ -490,20 +517,49 @@ namespace BmwIstaBridge
                         }
 
                         res["id"] = reqId;
-                        if (!TryWriteProto(protoOut, ser, res))
+                        bool mutatingResultExecuted =
+                            (mutatingEdiabasCmd && (res.ContainsKey("api_ok") || res.ContainsKey("elapsed_ms"))) ||
+                            (mutatingTaCmd && res.ContainsKey("exit_code"));
+                        if (!TrySerializeAndWriteResponse(
+                            protoOut,
+                            ser,
+                            res,
+                            reqId,
+                            operationLabel,
+                            forceUnknownOnSerializationError: mutatingResultExecuted || ediabas.HasDetachedBusyHandle,
+                            detachWorker: ediabas.HasDetachedBusyHandle,
+                            processLeftRunning: ediabas.HasDetachedBusyHandle))
+                            break;
+                    }
+                    catch (UnresolvedEdiabasOperationException uex)
+                    {
+                        Console.Error.WriteLine($"[BmwIstaBridge] Unresolved EDIABAS operation for reqId={reqId} op={uex.Operation}: {uex}");
+                        bool busy = uex.HandleDetachedBusy || ediabas.HasDetachedBusyHandle;
+                        if (!TryWriteRawLine(protoOut, BuildMinimalUnknownJson(
+                            reqId,
+                            string.IsNullOrEmpty(uex.Operation) ? operationLabel : uex.Operation,
+                            uex.Message,
+                            busy,
+                            busy)))
                             break;
                     }
                     catch (Exception ex)
                     {
                         Console.Error.WriteLine($"[BmwIstaBridge] Unhandled exception for reqId={reqId}: {ex}");
-                        if (!TryWriteProto(protoOut, ser, new Dictionary<string, object>
+                        if (ediabas.HasDetachedBusyHandle)
                         {
-                            ["id"] = reqId,
-                            ["ok"] = false,
-                            ["error"] = ex.Message,
-                            ["error_type"] = ex.GetType().Name
-                        }))
+                            if (!TryWriteRawLine(protoOut, BuildMinimalUnknownJson(
+                                reqId,
+                                operationLabel,
+                                $"Unhandled exception with active detached APIBUSY handle ({ex.GetType().Name}: {ex.Message})",
+                                detachWorker: true,
+                                processLeftRunning: true)))
+                                break;
+                        }
+                        else if (!TryWriteRawLine(protoOut, BuildMinimalResolvedErrorJson(reqId, ex.Message, ex.GetType().Name)))
+                        {
                             break;
+                        }
                     }
                 }
                 if (!ReferenceEquals(protoOut, Console.Out))
@@ -544,6 +600,139 @@ namespace BmwIstaBridge
                 }
             }
             return true;
+        }
+
+        internal static string EscapeJsonString(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length + 16);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20 || char.IsSurrogate(c))
+                            sb.AppendFormat(CultureInfo.InvariantCulture, "\\u{0:x4}", (int)c);
+                        else
+                            sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        internal static string BuildMinimalUnknownJson(
+            string reqId,
+            string operation,
+            string error,
+            bool detachWorker,
+            bool processLeftRunning)
+        {
+            int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            string safeErr = string.IsNullOrWhiteSpace(error)
+                ? "Post-start result loss; execution state is UNKNOWN."
+                : error;
+            if (safeErr.Length > 1000) safeErr = safeErr.Substring(0, 1000) + "...";
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"id\":\"{0}\",\"ok\":false,\"execution_state\":\"UNKNOWN\",\"unresolved\":true,\"error_code\":\"ERR_EXECUTION_STATE_UNKNOWN\",\"error_code_str\":\"ERR_EXECUTION_STATE_UNKNOWN\",\"pid\":{1},\"process_name\":\"BmwIstaBridge.exe\",\"operation\":\"{2}\",\"detach_worker\":{3},\"process_left_running\":{4},\"error\":\"{5}\"}}",
+                EscapeJsonString(reqId),
+                pid,
+                EscapeJsonString(operation),
+                detachWorker ? "true" : "false",
+                processLeftRunning ? "true" : "false",
+                EscapeJsonString(safeErr));
+        }
+
+        private static string BuildMinimalResolvedErrorJson(string reqId, string error, string errorType)
+        {
+            string safeErr = string.IsNullOrWhiteSpace(error) ? "Unhandled worker error." : error;
+            if (safeErr.Length > 1000) safeErr = safeErr.Substring(0, 1000) + "...";
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"id\":\"{0}\",\"ok\":false,\"error\":\"{1}\",\"error_type\":\"{2}\"}}",
+                EscapeJsonString(reqId),
+                EscapeJsonString(safeErr),
+                EscapeJsonString(errorType));
+        }
+
+        private static bool IsUnresolvedPayload(Dictionary<string, object> res)
+        {
+            if (res == null) return false;
+            if (res.TryGetValue("unresolved", out object u) && u is bool ub && ub) return true;
+            if (res.TryGetValue("detach_worker", out object d) && d is bool db && db) return true;
+            if (res.TryGetValue("process_left_running", out object p) && p is bool pb && pb) return true;
+            if (res.TryGetValue("execution_state", out object es) && es != null &&
+                string.Equals(es.ToString().Trim(), "UNKNOWN", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (res.TryGetValue("error_code", out object ec) && ec != null &&
+                string.Equals(ec.ToString().Trim(), "ERR_EXECUTION_STATE_UNKNOWN", StringComparison.OrdinalIgnoreCase))
+                return true;
+            return false;
+        }
+
+        private static bool TryWriteRawLine(TextWriter protoOut, string line)
+        {
+            try
+            {
+                protoOut.WriteLine(line);
+                protoOut.Flush();
+                return true;
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        internal static bool TrySerializeAndWriteResponse(
+            TextWriter protoOut,
+            JavaScriptSerializer ser,
+            Dictionary<string, object> payload,
+            string reqId,
+            string operation,
+            bool forceUnknownOnSerializationError,
+            bool detachWorker,
+            bool processLeftRunning)
+        {
+            string serialized;
+            try
+            {
+                serialized = ser.Serialize(payload);
+            }
+            catch (Exception serEx)
+            {
+                Console.Error.WriteLine($"[BmwIstaBridge] JSON serialization failed for reqId={reqId} op={operation}: {serEx}");
+                bool isUnresolved = forceUnknownOnSerializationError || IsUnresolvedPayload(payload);
+                if (isUnresolved)
+                {
+                    bool effDetach = detachWorker || (payload != null && payload.TryGetValue("detach_worker", out object dv) && dv is bool db && db);
+                    bool effLeft = processLeftRunning || effDetach || (payload != null && payload.TryGetValue("process_left_running", out object pv) && pv is bool pb && pb);
+                    return TryWriteRawLine(protoOut, BuildMinimalUnknownJson(
+                        reqId,
+                        operation,
+                        $"JSON serialization failed after execution ({serEx.GetType().Name}: {serEx.Message})",
+                        effDetach,
+                        effLeft));
+                }
+                return TryWriteRawLine(protoOut, BuildMinimalResolvedErrorJson(
+                    reqId,
+                    $"JSON serialization failed ({serEx.GetType().Name}: {serEx.Message})",
+                    serEx.GetType().Name));
+            }
+            return TryWriteRawLine(protoOut, serialized);
         }
 
         private static bool TryWriteProto(TextWriter protoOut, JavaScriptSerializer ser, Dictionary<string, object> payload)

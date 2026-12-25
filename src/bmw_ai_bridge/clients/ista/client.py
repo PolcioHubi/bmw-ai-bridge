@@ -22,9 +22,46 @@ from .._worker_ipc import (
     make_unknown_state_result,
     read_log_tail as _read_log_tail,
     rotate_log_if_large as _rotate_log_if_large,
+    schedule_detached_stdin_eof,
     terminate_and_reap_process,
 )
 from .dcan import _DCAN_INTERFACES, list_com_ports
+
+MAX_TA_CONFIG_BYTES = 16 * 1024 * 1024  # 16 MiB cap (synced with C# WorkerSafetyGuard)
+
+
+def read_ta_config_bytes_bounded(
+    path: Path,
+    *,
+    max_bytes: int = MAX_TA_CONFIG_BYTES,
+) -> bytes:
+    """Reads a TestAutomation config file in binary mode capped at `max_bytes + 1` bytes.
+
+    Never reads an unbounded file into memory. Raises `ValueError` immediately if the file
+    exceeds `max_bytes`, and `OSError` if the file cannot be opened/read.
+    """
+    with path.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(
+            f"TestAutomation config file '{path.name}' exceeds {max_bytes} byte (16 MiB) safety limit."
+        )
+    return raw
+
+
+def read_ta_config_text_bounded(
+    path: Path,
+    *,
+    max_bytes: int = MAX_TA_CONFIG_BYTES,
+) -> tuple[bytes, str]:
+    """Reads at most `max_bytes + 1` bytes in binary mode before UTF-8 decoding (handling UTF-8 BOM cleanly).
+
+    Returns `(raw_bytes, decoded_text)` where `raw_bytes` preserves the exact on-disk bytes for SHA-256
+    integrity verification and `decoded_text` strips any leading UTF-8 BOM (`utf-8-sig`).
+    """
+    raw = read_ta_config_bytes_bounded(path, max_bytes=max_bytes)
+    text = raw.decode("utf-8-sig")
+    return raw, text
 
 
 class IstaDotNetClient(BusGuardMixin):
@@ -51,6 +88,7 @@ class IstaDotNetClient(BusGuardMixin):
         # Keep detached live-mutating worker handles referenced so CPython GC never closes proc.stdin mid-write!
         # Tuple: (proc, stderr_file, keep_stdin_open, is_dcan)
         self._detached_procs: list[tuple[subprocess.Popen[str], TextIO | None, bool, bool]] = []
+        self._detached_cleanup_threads: list[threading.Thread] = []
         # Isolated secondary D-CAN worker backed by <ista_home>\EdiabasLib (auto-routed on interface=DCAN/STD:OBD/OBD)
         self._dcan_proc: subprocess.Popen[str] | None = None
         self._dcan_stdout_q: queue.Queue[str | None] | None = None
@@ -571,24 +609,45 @@ class IstaDotNetClient(BusGuardMixin):
                         except OSError:
                             pass
                 exp_cfg_sha = (expected_config_sha256 or "").strip().lower()
-                if cmd == "ista_test_automation" and exp_cfg_sha and not bool(req_params.get("dry_run", True)):
-                    cfg_p_chk = Path(str(req_params.get("config_json_path") or "").strip())
-                    try:
-                        cur_cfg_sha = hashlib.sha256(cfg_p_chk.read_bytes()).hexdigest() if cfg_p_chk.is_file() else ""
-                    except OSError:
-                        cur_cfg_sha = ""
-                    if cur_cfg_sha != exp_cfg_sha:
-                        return {
-                            "ok": False,
-                            "blocked_by_safety": True,
-                            "error_code": "ERR_PLAN_HASH_MISMATCH",
-                            "error": (
-                                "TestAutomation config file changed on disk after approval/validation "
-                                f"(expected sha256={exp_cfg_sha[:12]}..., got {cur_cfg_sha[:12] or 'unreadable'}...); "
-                                "refusing execution (TOCTOU guard)."
-                            ),
-                        }
-                    req_params["_expected_config_sha256"] = exp_cfg_sha
+                ta_cfg_sha = ""
+                if cmd == "ista_test_automation":
+                    raw_cfg_path_s = str(req_params.get("config_json_path") or "").strip()
+                    if raw_cfg_path_s:
+                        cfg_p_chk = Path(raw_cfg_path_s)
+                        if cfg_p_chk.is_file():
+                            try:
+                                ta_raw_bytes, _ta_cfg_text = read_ta_config_text_bounded(cfg_p_chk)
+                            except UnicodeDecodeError as ude:
+                                return {
+                                    "ok": False,
+                                    "blocked_by_safety": True,
+                                    "error_code": "ERR_INVALID_INPUT",
+                                    "error": f"TestAutomation config file '{cfg_p_chk.name}' is not valid UTF-8: {ude}",
+                                }
+                            except ValueError as size_err:
+                                return {
+                                    "ok": False,
+                                    "blocked_by_safety": True,
+                                    "error_code": "ERR_SAFETY_BLOCKED",
+                                    "error": str(size_err),
+                                }
+                            except OSError:
+                                ta_raw_bytes = None
+                            if ta_raw_bytes is not None:
+                                ta_cfg_sha = hashlib.sha256(ta_raw_bytes).hexdigest()
+                    if exp_cfg_sha and not bool(req_params.get("dry_run", True)):
+                        if ta_cfg_sha != exp_cfg_sha:
+                            return {
+                                "ok": False,
+                                "blocked_by_safety": True,
+                                "error_code": "ERR_PLAN_HASH_MISMATCH",
+                                "error": (
+                                    "TestAutomation config file changed on disk after approval/validation "
+                                    f"(expected sha256={exp_cfg_sha[:12]}..., got {ta_cfg_sha[:12] or 'unreadable'}...); "
+                                    "refusing execution (TOCTOU guard)."
+                                ),
+                            }
+                        req_params["_expected_config_sha256"] = exp_cfg_sha
                 if authorize_write:
                     ph_clean = (plan_hash or "").strip().lower()
                     if cmd == "ediabas_job":
@@ -611,15 +670,8 @@ class IstaDotNetClient(BusGuardMixin):
                             f"{'1' if allow_dme_write else '0'}"
                         )
                     elif cmd == "ista_test_automation":
-                        if exp_cfg_sha:
-                            # Sign ONLY the approved plan's config SHA-256 — NEVER re-sign swapped file contents!
-                            cfg_sha = exp_cfg_sha
-                        else:
-                            cfg_p = Path(str(req_params.get("config_json_path") or "").strip())
-                            try:
-                                cfg_sha = hashlib.sha256(cfg_p.read_bytes()).hexdigest() if cfg_p.is_file() else ""
-                            except OSError:
-                                cfg_sha = ""
+                        # Sign ONLY the approved plan's config SHA-256 when provided; otherwise reuse the single bounded read SHA.
+                        cfg_sha = exp_cfg_sha if exp_cfg_sha else ta_cfg_sha
                         scope = f"ista_test_automation|{cfg_sha}|{'1' if allow_mutating_ta else '0'}"
                     else:
                         scope = cmd
@@ -658,6 +710,8 @@ class IstaDotNetClient(BusGuardMixin):
                     wt.join(timeout=max(0.1, total_deadline - time.monotonic()))
                     if wt.is_alive():
                         err_tail = _read_log_tail(log_path, 2048)
+                        detached_reader = self._dcan_reader_thread if dcan else self._reader_thread
+                        detached_stderr = self._dcan_stderr_file if dcan else self._stderr_file
                         # Keep stdin unclosed when detaching a live mutating worker while wt holds BufferedWriter lock
                         try:
                             self._cleanup_handles(
@@ -667,6 +721,17 @@ class IstaDotNetClient(BusGuardMixin):
                             )
                         except TypeError:
                             self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
+                        if authorize_write or proc.poll() is None:
+                            t_eof = schedule_detached_stdin_eof(
+                                proc,
+                                wt,
+                                reader_thread=detached_reader,
+                                stderr_file=detached_stderr,
+                                name="ista-dotnet-dcan-detached-stdin-eof" if dcan else "ista-dotnet-detached-stdin-eof",
+                            )
+                            self._detached_cleanup_threads = [
+                                t for t in self._detached_cleanup_threads if t.is_alive()
+                            ] + [t_eof]
                         if authorize_write or (is_live_cmd and proc.poll() is None):
                             return make_unknown_state_result(
                                 (
@@ -853,14 +918,28 @@ class IstaDotNetClient(BusGuardMixin):
                     if not isinstance(exc, (TimeoutError, RuntimeError)):
                         flat_params = dict(params or {})
                         wt_alive = wt is not None and wt.is_alive()
+                        detached_reader = self._dcan_reader_thread if dcan else self._reader_thread
+                        detached_stderr = self._dcan_stderr_file if dcan else self._stderr_file
+                        defer_stdin_eof = bool(authorize_write and wt_alive)
                         try:
                             self._cleanup_handles(
                                 kill_if_alive=not authorize_write,
                                 dcan=dcan,
-                                close_stdin=not (authorize_write and wt_alive),
+                                close_stdin=not defer_stdin_eof,
                             )
                         except TypeError:
                             self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
+                        if wt is not None and (defer_stdin_eof or (wt_alive and proc.poll() is None)):
+                            t_eof = schedule_detached_stdin_eof(
+                                proc,
+                                wt,
+                                reader_thread=detached_reader,
+                                stderr_file=detached_stderr,
+                                name="ista-dotnet-dcan-detached-stdin-eof" if dcan else "ista-dotnet-detached-stdin-eof",
+                            )
+                            self._detached_cleanup_threads = [
+                                t for t in self._detached_cleanup_threads if t.is_alive()
+                            ] + [t_eof]
                         if authorize_write and self._on_unresolved_hook is not None:
                             self._on_unresolved_hook(
                                 cmd,
@@ -895,22 +974,57 @@ class IstaDotNetClient(BusGuardMixin):
                     raise
             raise RuntimeError(f"BmwIstaBridge failed during '{cmd}': {last_err}")
 
-    def release_ediabas_session(self) -> bool:
-        """Warm-release active EDIABAS handle (__apiEnd) without killing BmwIstaBridge.exe,
-        immediately freeing single-client BMW HSFZ TCP 6801 sockets & K+DCAN COM ports between UI and MCP calls."""
+    def ediabas_end(self) -> dict[str, Any]:
+        """Warm-release active EDIABAS handle (__apiEnd) and return structured close status (B11).
+
+        Returns:
+          - `{"ok": True, "released": False, "not_running": True}` when no worker is running (never an error).
+          - `{"ok": True, "released": bool, "not_running": False}` on clean session release.
+          - `{"ok": False, "execution_state": "UNKNOWN", "bus_latched_unresolved": ..., ...}` when closing hits
+            an unresolved state so callers can attach `session_close` to MCP responses without losing latch status.
+        """
         with self._lock:
             if self._closed:
-                return False
+                return {"ok": True, "released": False, "not_running": True}
+            live_channels: list[tuple[bool, subprocess.Popen[str]]] = []
+            for is_dcan in (False, True):
+                proc = self._dcan_proc if is_dcan else self._proc
+                if proc is not None and proc.poll() is None:
+                    live_channels.append((is_dcan, proc))
+            if not live_channels:
+                return {"ok": True, "released": False, "not_running": True}
             if self._pre_live_guard is not None:
                 try:
                     self._pre_live_guard("ediabas_end", {})
-                except Exception:
-                    return False
+                except Exception as exc:
+                    latch_obj = getattr(exc, "latch", None)
+                    err_code = str(getattr(exc, "error_code", "") or "")
+                    is_unres = (
+                        isinstance(latch_obj, dict)
+                        or err_code == "ERR_EXECUTION_STATE_UNKNOWN"
+                        or "UNKNOWN" in str(exc).upper()
+                    )
+                    blocked: dict[str, Any] = {
+                        "ok": False,
+                        "released": False,
+                        "not_running": False,
+                        "skipped": True,
+                        "error_code": err_code or ("ERR_EXECUTION_STATE_UNKNOWN" if is_unres else "ERR_BUS_GUARD_BLOCKED"),
+                        "error": str(exc),
+                    }
+                    if is_unres:
+                        blocked["execution_state"] = "UNKNOWN"
+                        blocked["bus_latched_unresolved"] = (
+                            bool(latch_obj.get("persisted", True)) if isinstance(latch_obj, dict) else True
+                        )
+                        if isinstance(latch_obj, dict):
+                            blocked["unresolved_operation"] = latch_obj
+                    return blocked
+
             released_any = False
-            for is_dcan in (False, True):
-                proc = self._dcan_proc if is_dcan else self._proc
-                if proc is None or proc.poll() is not None:
-                    continue
+            unresolved_entries: list[dict[str, Any]] = []
+            close_errors: list[str] = []
+            for is_dcan, proc in live_channels:
                 try:
                     res = self._call_unlocked(
                         "ediabas_end",
@@ -922,22 +1036,76 @@ class IstaDotNetClient(BusGuardMixin):
                     if isinstance(res, dict) and self._is_unresolved_result(res):
                         if self._on_unresolved_hook is not None:
                             self._on_unresolved_hook("ediabas_end", {}, res)
+                        entry: dict[str, Any] = {
+                            "ok": False,
+                            "released": released_any,
+                            "not_running": False,
+                            "execution_state": "UNKNOWN",
+                            "error_code": str(res.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
+                            "error": str(res.get("error") or "BmwIstaBridge ediabas_end ended in UNKNOWN state."),
+                            "process_left_running": bool(res.get("process_left_running", proc.poll() is None)),
+                            "pid": res.get("pid", getattr(proc, "pid", None)),
+                            "process_name": str(res.get("process_name") or "BmwIstaBridge.exe"),
+                            "bus_latched_unresolved": bool(res.get("bus_latched_unresolved", False)),
+                        }
+                        for extra_k in (
+                            "unresolved_operation",
+                            "bus_latch_persist_failed",
+                            "bus_latch_error",
+                            "timed_out",
+                        ):
+                            if extra_k in res:
+                                entry[extra_k] = res[extra_k]
+                        unresolved_entries.append(entry)
+                        continue
+                    if isinstance(res, dict) and res.get("ok") is False:
+                        close_errors.append(
+                            str(res.get("error") or res.get("error_code") or "ediabas_end returned ok=False")
+                        )
                         continue
                     if isinstance(res, dict) and res.get("released") is True:
                         released_any = True
                 except Exception as exc:
-                    if proc.poll() is None and self._on_unresolved_hook is not None:
-                        self._on_unresolved_hook(
-                            "ediabas_end",
-                            {},
-                            make_unknown_state_result(
-                                f"BmwIstaBridge failed during ediabas_end ({type(exc).__name__}: {exc}) and worker survived termination.",
-                                process_name="BmwIstaBridge.exe",
-                                pid=getattr(proc, "pid", None),
-                                process_left_running=True,
-                            ),
+                    if proc.poll() is None:
+                        unres = make_unknown_state_result(
+                            f"BmwIstaBridge failed during ediabas_end ({type(exc).__name__}: {exc}) and worker survived termination.",
+                            process_name="BmwIstaBridge.exe",
+                            pid=getattr(proc, "pid", None),
+                            process_left_running=True,
                         )
-            return released_any
+                        if self._on_unresolved_hook is not None:
+                            self._on_unresolved_hook("ediabas_end", {}, unres)
+                        unres["released"] = released_any
+                        unres["not_running"] = False
+                        unres.setdefault("bus_latched_unresolved", False)
+                        unresolved_entries.append(unres)
+                    else:
+                        close_errors.append(f"{type(exc).__name__}: {exc}")
+
+            if unresolved_entries:
+                out_unres = dict(unresolved_entries[0])
+                out_unres["released"] = released_any
+                out_unres["not_running"] = False
+                if len(unresolved_entries) > 1:
+                    out_unres["channels"] = unresolved_entries
+                return out_unres
+            if close_errors:
+                return {
+                    "ok": False,
+                    "released": released_any,
+                    "not_running": False,
+                    "error": "; ".join(close_errors),
+                }
+            return {
+                "ok": True,
+                "released": released_any,
+                "not_running": False,
+            }
+
+    def release_ediabas_session(self) -> bool:
+        """Warm-release active EDIABAS handle (__apiEnd) without killing BmwIstaBridge.exe,
+        immediately freeing single-client BMW HSFZ TCP 6801 sockets & K+DCAN COM ports between UI and MCP calls."""
+        return bool(self.ediabas_end().get("released") is True)
 
     def release_enet_session(self) -> bool:
         """Gracefully close active ENET/ICOM and D-CAN EDIABAS workers so single-client gateways (e.g. F48 BDC 0x10 TCP 6801)

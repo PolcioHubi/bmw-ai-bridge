@@ -393,31 +393,74 @@ final class PsdzNcdPatcher {
         return rebuilt;
     }
 
-    private static SGBMID resolveBtldFromSvt(String svtFile, SGBMID cafSgbmId) throws Exception {
+    static SGBMID resolveBtldFromSvt(String svtFile, SGBMID cafSgbmId) throws Exception {
+        return resolveBtldFromSvt(svtFile, cafSgbmId, null);
+    }
+
+    static SGBMID resolveBtldFromSvt(String svtFile, SGBMID cafSgbmId, String ecuAddrFilter) throws Exception {
         if (svtFile == null || svtFile.isBlank()) return null;
         SVT svt = PsdzSvtTalKisService.loadSvtFromFile(svtFile);
-        List<ECU> ecus = PsdzSvtTalKisService.getSvtEcuList(svt);
-        SGBMID fallbackById = null;
-        for (ECU ecu : ecus) {
+        return resolveBtldFromSvt(svt, cafSgbmId, ecuAddrFilter);
+    }
+
+    static SGBMID resolveBtldFromSvt(SVT svt, SGBMID cafSgbmId, String ecuAddrFilter) {
+        if (svt == null || cafSgbmId == null) return null;
+        String normEcuFilter = (ecuAddrFilter != null && !ecuAddrFilter.isBlank())
+            ? PsdzPathXmlUtils.normalizeEcuHex(ecuAddrFilter) : null;
+        Map<String, SGBMID> exactBtlds = new LinkedHashMap<>();
+        Set<String> exactDetails = new LinkedHashSet<>();
+        Map<String, SGBMID> idBtlds = new LinkedHashMap<>();
+        Set<String> idDetails = new LinkedHashSet<>();
+        for (ECU ecu : PsdzSvtTalKisService.getSvtEcuList(svt)) {
+            String ecuAddr = (ecu != null && ecu.getPrimaryKey() != null && ecu.getPrimaryKey().getDiagAddress() != null)
+                ? PsdzPathXmlUtils.normalizeEcuHex(ecu.getPrimaryKey().getDiagAddress().getOffsetAsHex()) : null;
+            if (normEcuFilter != null && (ecuAddr == null || !normEcuFilter.equalsIgnoreCase(ecuAddr))) {
+                continue;
+            }
             List<SGBMID> sgbms = PsdzSvtTalKisService.getEcuSgbms(svt, ecu);
             boolean exactCaf = false;
             boolean idCaf = false;
-            SGBMID ecuBtld = null;
+            List<SGBMID> ecuBtlds = new ArrayList<>();
             for (SGBMID s : sgbms) {
-                if (s.getProcessClass() == ProcessClass.PC_BTLD && ecuBtld == null) {
-                    ecuBtld = s;
+                if (s == null) continue;
+                if (s.getProcessClass() == ProcessClass.PC_BTLD) {
+                    ecuBtlds.add(s);
                 }
                 if (s.equals(cafSgbmId)) {
                     exactCaf = true;
                 } else if (s.getProcessClass() == ProcessClass.PC_CAFD
-                    && cafSgbmId != null && s.getID() != null && s.getID().equalsIgnoreCase(cafSgbmId.getID())) {
+                    && s.getID() != null && s.getID().equalsIgnoreCase(cafSgbmId.getID())) {
                     idCaf = true;
                 }
             }
-            if (exactCaf && ecuBtld != null) return ecuBtld;
-            if (idCaf && ecuBtld != null && fallbackById == null) fallbackById = ecuBtld;
+            String ecuTag = ecuAddr != null ? ecuAddr : "unknown-ECU";
+            for (SGBMID b : ecuBtlds) {
+                String bk = b.toString().toUpperCase(Locale.ROOT);
+                if (exactCaf) {
+                    exactBtlds.putIfAbsent(bk, b);
+                    exactDetails.add(ecuTag + "->" + b);
+                } else if (idCaf) {
+                    idBtlds.putIfAbsent(bk, b);
+                    idDetails.add(ecuTag + "->" + b);
+                }
+            }
         }
-        return fallbackById;
+        // Prefer exact versioned CAFD match before bare ID fallback; reject ambiguous BTLDs across ECUs (A04)
+        if (exactBtlds.size() == 1) return exactBtlds.values().iterator().next();
+        if (exactBtlds.size() > 1) {
+            throw new IllegalArgumentException(
+                "Ambiguous BTLD in SVT for CAFD " + cafSgbmId + " across multiple ECUs ("
+                + String.join(", ", exactDetails) + "); specify explicit btld or target ecu_addr."
+            );
+        }
+        if (idBtlds.size() == 1) return idBtlds.values().iterator().next();
+        if (idBtlds.size() > 1) {
+            throw new IllegalArgumentException(
+                "Ambiguous BTLD in SVT for CAFD ID " + cafSgbmId + " across multiple ECUs ("
+                + String.join(", ", idDetails) + "); specify explicit btld or target ecu_addr."
+            );
+        }
+        return null;
     }
 
     static Map<String, Object> handleSignNcd(JsonObject req) throws Exception {
@@ -426,13 +469,15 @@ final class PsdzNcdPatcher {
         Document cafDoc = PsdzCafdInspector.loadCafDoc(cafTarget);
 
         String btldTarget = PsdzPathXmlUtils.optString(req, "btld");
+        String ecuAddr = PsdzPathXmlUtils.optString(req, "ecu_addr");
+        if (ecuAddr == null || ecuAddr.isBlank()) ecuAddr = PsdzPathXmlUtils.optString(req, "diag_addr");
         SGBMID btldSgbmId = null;
         if (btldTarget != null && !btldTarget.isBlank()) {
             btldSgbmId = PsdzSessionManager.resolveSgbmId(btldTarget);
         } else {
             String svtFile = PsdzPathXmlUtils.optString(req, "svt_file");
             if (svtFile != null && !svtFile.isBlank()) {
-                btldSgbmId = resolveBtldFromSvt(svtFile, sgbmId);
+                btldSgbmId = resolveBtldFromSvt(svtFile, sgbmId, ecuAddr);
             }
         }
         if (btldSgbmId == null) {
@@ -561,6 +606,8 @@ final class PsdzNcdPatcher {
 
         List<Map<String, Object>> cafGroups = (List<Map<String, Object>>) parsedCaf.get("datagroups");
         List<Map<String, Object>> appliedPatches = new ArrayList<>();
+        PsdzNcdDiffService.BitPatchConflictTracker conflictTracker = new PsdzNcdDiffService.BitPatchConflictTracker();
+        List<Object[]> pendingPatches = new ArrayList<>();
 
         for (int pIdx = 0; pIdx < patchesArr.size(); pIdx++) {
             JsonElement el = patchesArr.get(pIdx);
@@ -579,28 +626,7 @@ final class PsdzNcdPatcher {
             if (fnIndexReq == null) fnIndexReq = PsdzPathXmlUtils.optInt(po, "index");
             Integer startReq = PsdzPathXmlUtils.optInt(po, "start");
             Integer endReq = PsdzPathXmlUtils.optInt(po, "end");
-            JsonElement maskEl = po.get("mask");
-            if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
-                && maskEl.getAsString().trim().isEmpty()) {
-                maskEl = null;
-            }
-            boolean maskFromHexField = false;
-            if (maskEl == null || maskEl.isJsonNull()) {
-                maskEl = po.get("mask_bin");
-                if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
-                    && maskEl.getAsString().trim().isEmpty()) {
-                    maskEl = null;
-                }
-            }
-            if (maskEl == null || maskEl.isJsonNull()) {
-                maskEl = po.get("mask_hex");
-                if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
-                    && maskEl.getAsString().trim().isEmpty()) {
-                    maskEl = null;
-                }
-                maskFromHexField = (maskEl != null && !maskEl.isJsonNull());
-            }
-            BigInteger maskReqBig = PsdzNcdDiffService.parseMaskSpecBigInt(maskEl, maskFromHexField);
+            BigInteger maskReqBig = PsdzNcdDiffService.extractPatchMaskSpec(po);
             boolean hasExplicitCoords = (normDid != null && startReq != null);
             boolean allowTrimmedCoordFallback = PsdzPathXmlUtils.optBool(po, "allow_trimmed_coord_fallback", hasExplicitCoords);
             String optionNameReq = PsdzPathXmlUtils.optString(po, "option_name");
@@ -730,9 +756,6 @@ final class PsdzNcdPatcher {
             }
             String resolvedFnName = (String) matchedFn.get("name");
 
-            String beforeHex = PsdzNcdDiffService.extractFunctionValueHex(blockBytes, start, end, mask, maskBin);
-            String beforeOption = PsdzNcdDiffService.matchOptionName(matchedFn, beforeHex);
-
             String targetValueHex;
             if (optionNameReq != null && !optionNameReq.isBlank()) {
                 if (".".equals(optionNameReq.trim())) {
@@ -765,8 +788,27 @@ final class PsdzNcdPatcher {
                 targetValueHex = valueHexReq.trim();
             }
 
-            PsdzNcdDiffService.patchFunctionValueBytes(blockBytes, start, end, mask, maskBin, targetValueHex);
+            // Detect overlapping bit-coordinate conflicts before applying any mutation (A05)
+            String patchLabel = "patch[" + pIdx + "] (" + didHex + "/" + (resolvedFnName != null ? resolvedFnName : ("#" + matchedFn.get("index"))) + ")";
+            conflictTracker.recordCoding1BytePatch(patchLabel, didHex, start, end, mask, maskBin, targetValueHex);
+            pendingPatches.add(new Object[]{didHex, dgName, matchedFn, blockBytes, start, end, mask, maskBin, resolvedFnName, targetValueHex});
+        }
 
+        for (Object[] pp : pendingPatches) {
+            String didHex = (String) pp[0];
+            String dgName = (String) pp[1];
+            Map<String, Object> matchedFn = (Map<String, Object>) pp[2];
+            byte[] blockBytes = (byte[]) pp[3];
+            int start = (Integer) pp[4];
+            int end = (Integer) pp[5];
+            int mask = (Integer) pp[6];
+            String maskBin = (String) pp[7];
+            String resolvedFnName = (String) pp[8];
+            String targetValueHex = (String) pp[9];
+
+            String beforeHex = PsdzNcdDiffService.extractFunctionValueHex(blockBytes, start, end, mask, maskBin);
+            String beforeOption = PsdzNcdDiffService.matchOptionName(matchedFn, beforeHex);
+            PsdzNcdDiffService.patchFunctionValueBytes(blockBytes, start, end, mask, maskBin, targetValueHex);
             String afterHex = PsdzNcdDiffService.extractFunctionValueHex(blockBytes, start, end, mask, maskBin);
             String afterOption = PsdzNcdDiffService.matchOptionName(matchedFn, afterHex);
 
@@ -933,12 +975,16 @@ final class PsdzNcdPatcher {
                 warnings.add(signError);
             }
         } else if (svtFile != null && !svtFile.isBlank()) {
+            String ecuAddr = PsdzPathXmlUtils.optString(req, "ecu_addr");
+            if (ecuAddr == null || ecuAddr.isBlank()) ecuAddr = PsdzPathXmlUtils.optString(req, "diag_addr");
             try {
-                btldSgbmId = resolveBtldFromSvt(svtFile, sgbmId);
+                btldSgbmId = resolveBtldFromSvt(svtFile, sgbmId, ecuAddr);
                 if (btldSgbmId == null) {
                     signError = "svt_file provided but no matching ECU BTLD found for " + sgbmId + "; NCD left unsigned";
                     warnings.add(signError);
                 }
+            } catch (IllegalArgumentException iae) {
+                throw iae;
             } catch (Throwable t) {
                 signError = "svt_file BTLD lookup failed: " + PsdzPathXmlUtils.compactErrorMessage(t);
                 warnings.add(signError);
@@ -1210,6 +1256,8 @@ final class PsdzNcdPatcher {
         int fdlUnitHexWidth = isWordLayout ? 4 : 2;
 
         List<Map<String, Object>> appliedPatches = new ArrayList<>();
+        PsdzNcdDiffService.BitPatchConflictTracker fdlConflictTracker = new PsdzNcdDiffService.BitPatchConflictTracker();
+        List<Object[]> pendingFdlPatches = new ArrayList<>();
         boolean touchedAsilFunction = false;
         for (int pIdx = 0; pIdx < patchesArr.size(); pIdx++) {
             if (!patchesArr.get(pIdx).isJsonObject()) {
@@ -1234,28 +1282,7 @@ final class PsdzNcdPatcher {
             if (wantIndex == null) wantIndex = PsdzPathXmlUtils.optInt(po, "index");
             Integer wantStart = PsdzPathXmlUtils.optInt(po, "start");
             Integer wantEnd = PsdzPathXmlUtils.optInt(po, "end");
-            JsonElement fdlMaskEl = po.get("mask");
-            if (fdlMaskEl != null && fdlMaskEl.isJsonPrimitive() && fdlMaskEl.getAsJsonPrimitive().isString()
-                && fdlMaskEl.getAsString().trim().isEmpty()) {
-                fdlMaskEl = null;
-            }
-            boolean fdlMaskFromHexField = false;
-            if (fdlMaskEl == null || fdlMaskEl.isJsonNull()) {
-                fdlMaskEl = po.get("mask_bin");
-                if (fdlMaskEl != null && fdlMaskEl.isJsonPrimitive() && fdlMaskEl.getAsJsonPrimitive().isString()
-                    && fdlMaskEl.getAsString().trim().isEmpty()) {
-                    fdlMaskEl = null;
-                }
-            }
-            if (fdlMaskEl == null || fdlMaskEl.isJsonNull()) {
-                fdlMaskEl = po.get("mask_hex");
-                if (fdlMaskEl != null && fdlMaskEl.isJsonPrimitive() && fdlMaskEl.getAsJsonPrimitive().isString()
-                    && fdlMaskEl.getAsString().trim().isEmpty()) {
-                    fdlMaskEl = null;
-                }
-                fdlMaskFromHexField = (fdlMaskEl != null && !fdlMaskEl.isJsonNull());
-            }
-            BigInteger wantMask = PsdzNcdDiffService.parseMaskSpecBigInt(fdlMaskEl, fdlMaskFromHexField);
+            BigInteger wantMask = PsdzNcdDiffService.extractPatchMaskSpec(po);
             boolean hasExplicitFdlCoords = (wantGroupRaw != null && wantStart != null);
             boolean allowTrimmedCoordFallback = PsdzPathXmlUtils.optBool(po, "allow_trimmed_coord_fallback", hasExplicitFdlCoords);
             String wantFnId = PsdzPathXmlUtils.optString(po, "function_id");
@@ -1391,25 +1418,9 @@ final class PsdzNcdPatcher {
                     throw new IllegalArgumentException("Refusing to patch protected signature/TLID block " + matchedRef.groupKey);
                 }
             }
-            Element interpEl = PsdzPathXmlUtils.firstChildElement(matchedFn, "interpretation");
-            if (interpEl == null) {
-                interpEl = nsUri != null ? doc.createElementNS(nsUri, "interpretation") : doc.createElement("interpretation");
-                // Respect XSD <xsd:sequence>: insert <interpretation> immediately after <storageInfo> (or before <defVal>/<condParam>)
-                Element storageEl = PsdzPathXmlUtils.firstChildElement(matchedFn, "storageInfo");
-                Element defValEl = PsdzPathXmlUtils.firstChildElement(matchedFn, "defVal");
-                Element firstCondEl = PsdzPathXmlUtils.firstChildElement(matchedFn, "condParam");
-                if (storageEl != null && storageEl.getNextSibling() != null) {
-                    matchedFn.insertBefore(interpEl, storageEl.getNextSibling());
-                } else if (defValEl != null) {
-                    matchedFn.insertBefore(interpEl, defValEl);
-                } else if (firstCondEl != null) {
-                    matchedFn.insertBefore(interpEl, firstCondEl);
-                } else {
-                    matchedFn.appendChild(interpEl);
-                }
-            }
-            String oldHex = PsdzCafdInspector.extractCondOrInterpHex(interpEl, fnIsCoding23, fdlUnitHexWidth);
-            String oldOpt = PsdzPathXmlUtils.childText(interpEl, "paramName");
+            Element existingInterp = PsdzPathXmlUtils.firstChildElement(matchedFn, "interpretation");
+            String oldHex = existingInterp != null ? PsdzCafdInspector.extractCondOrInterpHex(existingInterp, fnIsCoding23, fdlUnitHexWidth) : null;
+            String oldOpt = existingInterp != null ? PsdzPathXmlUtils.childText(existingInterp, "paramName") : null;
 
             String resolvedHex = null;
             String resolvedOptName = null;
@@ -1468,112 +1479,21 @@ final class PsdzNcdPatcher {
                 resolvedHex = "0" + resolvedHex;
             }
 
-            // CRITICAL: validate value against <storageInfo> bitmask & byte-span BEFORE mutating XML!
-            resolvedHex = PsdzNcdDiffService.validateFdlValueAgainstStorage(matchedFn, interpEl, resolvedHex, isWordLayout, fnIsCoding23);
+            // CRITICAL: validate value against <storageInfo> & check bit-coordinate conflicts BEFORE mutating XML! (A05)
+            String rawResolvedHex = resolvedHex;
+            String validatedHex = PsdzNcdDiffService.validateFdlValueAgainstStorage(matchedFn, existingInterp, resolvedHex, isWordLayout, fnIsCoding23);
+            String fdlPatchLabel = "patch[" + pIdx + "] (" + matchedRef.groupKey + "/" + matchedFn.getAttribute("name") + ")";
+            fdlConflictTracker.recordFdlFunctionPatch(fdlPatchLabel, matchedRef.groupKey, matchedFn, rawResolvedHex, isWordLayout, fnIsCoding23, matchedRef.fnIndex);
+            pendingFdlPatches.add(new Object[]{matchedRef, matchedFn, fnIsCoding23, oldHex, oldOpt, validatedHex, resolvedOptName});
+        }
 
-            // Always ensure <paramName> is first child of <interpretation> (XSD minOccurs=1)
-            Element pnEl = PsdzPathXmlUtils.firstChildElement(interpEl, "paramName");
-            if (pnEl == null) {
-                pnEl = nsUri != null ? doc.createElementNS(nsUri, "paramName") : doc.createElement("paramName");
-                interpEl.insertBefore(pnEl, interpEl.getFirstChild());
-            }
-            pnEl.setTextContent((resolvedOptName != null && !resolvedOptName.isBlank()) ? resolvedOptName : "WERTE");
-
-            if (fnIsCoding23) {
-                // Coding 2/3 schema: <interpretation><paramName>...</paramName><value>HEX</value></interpretation>
-                Element oldVals = PsdzPathXmlUtils.firstChildElement(interpEl, "values");
-                if (oldVals != null) interpEl.removeChild(oldVals);
-                Element valEl = PsdzPathXmlUtils.firstChildElement(interpEl, "value");
-                if (valEl == null) {
-                    valEl = nsUri != null ? doc.createElementNS(nsUri, "value") : doc.createElement("value");
-                    interpEl.appendChild(valEl);
-                }
-                valEl.setTextContent(resolvedHex.toUpperCase(Locale.ROOT));
-            } else {
-                // Coding 1 schema: <interpretation><paramName>...</paramName><values><unitVal position="i">XX</unitVal></values></interpretation>
-                Element valsEl = PsdzPathXmlUtils.firstChildElement(interpEl, "values");
-                if (valsEl == null) {
-                    valsEl = nsUri != null ? doc.createElementNS(nsUri, "values") : doc.createElement("values");
-                    interpEl.appendChild(valsEl);
-                } else {
-                    while (valsEl.hasChildNodes()) {
-                        valsEl.removeChild(valsEl.getFirstChild());
-                    }
-                }
-                byte[] newBytes = PsdzPathXmlUtils.hexToBytes(resolvedHex);
-                if (isWordLayout) {
-                    // ML_WORD layout: each <unitVal> is a 16-bit word (2 bytes, big-endian %04X)
-                    if ((newBytes.length & 1) != 0) {
-                        byte[] padded = new byte[newBytes.length + 1];
-                        System.arraycopy(newBytes, 0, padded, 1, newBytes.length);
-                        newBytes = padded;
-                    }
-                    for (int b = 0; b < newBytes.length; b += 2) {
-                        int word = ((newBytes[b] & 0xFF) << 8) | (newBytes[b + 1] & 0xFF);
-                        Element uv = nsUri != null ? doc.createElementNS(nsUri, "unitVal") : doc.createElement("unitVal");
-                        uv.setAttribute("position", String.valueOf(b / 2));
-                        uv.setTextContent(String.format("%04X", word));
-                        valsEl.appendChild(uv);
-                    }
-                } else {
-                    for (int b = 0; b < newBytes.length; b++) {
-                        Element uv = nsUri != null ? doc.createElementNS(nsUri, "unitVal") : doc.createElement("unitVal");
-                        uv.setAttribute("position", String.valueOf(b));
-                        uv.setTextContent(String.format("%02X", newBytes[b] & 0xFF));
-                        valsEl.appendChild(uv);
-                    }
-                }
-            }
-
-            String afterHex = PsdzCafdInspector.extractCondOrInterpHex(interpEl, fnIsCoding23, fdlUnitHexWidth);
-            if (afterHex == null || afterHex.isBlank()) afterHex = resolvedHex;
-
-            Element recSi = PsdzPathXmlUtils.firstChildElement(matchedFn, "storageInfo");
-            Integer recStart = null;
-            Integer recEnd = null;
-            String recMaskHex = null;
-            String recMaskBin = null;
-            if (recSi != null) {
-                int rSt = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(recSi, "start"), -1);
-                if (rSt >= 0) {
-                    recStart = rSt;
-                    recEnd = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(recSi, "end"), rSt);
-                }
-                String rMs = PsdzPathXmlUtils.childText(recSi, "mask");
-                if (rMs != null && !rMs.isBlank()) {
-                    try {
-                        BigInteger rBi = matchedRef.isCoding23
-                            ? PsdzNcdDiffService.parseCoding23MaskStrict(rMs.trim())
-                            : PsdzNcdDiffService.parseMaskBigIntStrict(rMs.trim());
-                        recMaskHex = PsdzNcdDiffService.formatMaskHexBig(rBi, isWordLayout ? 4 : 2);
-                        recMaskBin = PsdzNcdDiffService.formatMaskBin(rBi, isWordLayout ? 16 : 8);
-                    } catch (IllegalArgumentException ignored) {
-                    }
-                } else if (recStart != null) {
-                    recMaskHex = isWordLayout ? "0xFFFF" : "0xFF";
-                    recMaskBin = isWordLayout ? "1111111111111111b" : "11111111b";
-                }
-            }
-
-            Map<String, Object> rec = new LinkedHashMap<>();
-            rec.put("did_hex", matchedRef.groupKey);
-            rec.put("datagroup", matchedRef.groupName);
-            rec.put("function_name", matchedFn.getAttribute("name"));
-            rec.put("function_index", matchedRef.fnIndex);
-            rec.put("coding_schema", fnIsCoding23 ? "coding23" : "coding1");
-            if (recStart != null) rec.put("start", recStart);
-            if (recEnd != null) rec.put("end", recEnd);
-            if (recMaskHex != null) rec.put("mask_hex", recMaskHex);
-            if (recMaskBin != null) rec.put("mask_bin", recMaskBin);
-            rec.put("before_hex", oldHex);
-            rec.put("before_option", oldOpt);
-            rec.put("after_hex", afterHex);
-            rec.put("after_option", resolvedOptName);
-            rec.put("old_value_hex", oldHex);
-            rec.put("old_option", oldOpt);
-            rec.put("new_value_hex", afterHex);
-            rec.put("new_option", resolvedOptName);
-            appliedPatches.add(rec);
+        for (Object[] pf : pendingFdlPatches) {
+            FdlFunctionRef matchedRef = (FdlFunctionRef) pf[0];
+            appliedPatches.add(PsdzNcdDiffService.applyFdlDomPatchAndRecord(
+                doc, nsUri, matchedRef.groupKey, matchedRef.groupName, matchedRef.fnIndex,
+                (Element) pf[1], (Boolean) pf[2], isWordLayout, fdlUnitHexWidth,
+                (String) pf[3], (String) pf[4], (String) pf[5], (String) pf[6]
+            ));
         }
 
         // 3. Re-parse patched FDL XML into official PSdZ FDL and regenerate NCD!

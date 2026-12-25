@@ -34,14 +34,24 @@ import com.bmw.psdz.api.data.to.GenericPsdzResult;
 import com.bmw.psdz.api.data.to.ecu.DiagAddressCto;
 import com.bmw.psdz.api.data.to.ecu.ECUIdentifierCto;
 import com.bmw.psdz.api.data.versions.SVTVersion;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import org.w3c.dom.Document;
+import org.w3c.dom.NamedNodeMap;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -969,6 +979,333 @@ final class PsdzLiveVehicleService {
         }
     }
 
+    private static final String[] IDR_MANIFEST_NAMES = new String[] {
+        "idr_manifest.json",
+        "idr_backup_manifest.json",
+        "golden_manifest.json",
+    };
+    private static final Set<String> IDR_MANIFEST_NAMES_LOWER = Set.of(
+        "idr_manifest.json",
+        "idr_backup_manifest.json",
+        "golden_manifest.json"
+    );
+    private static final int IDR_MAX_SCAN_FILES = 5000;
+    private static final int IDR_MAX_XML_SCAN = 2000;
+
+    private static boolean isValidVin17(String raw) {
+        if (raw == null) return false;
+        String v = raw.trim().toUpperCase(Locale.ROOT);
+        return v.matches("^[A-HJ-NPR-Z0-9]{17}$") && !v.matches("^(.)\\1{16}$");
+    }
+
+    private static String sha256FileHex(java.nio.file.Path path) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                md.update(buf, 0, n);
+            }
+        }
+        return PsdzPathXmlUtils.bytesToHex(md.digest()).toLowerCase(Locale.ROOT);
+    }
+
+    private static java.nio.file.Path resolveManifestEntryInsideDir(
+        java.nio.file.Path backupDirReal,
+        String rawEntry,
+        boolean allowSnapshotBasenameFallback
+    ) throws Exception {
+        if (rawEntry == null || rawEntry.isBlank()
+            || rawEntry.indexOf('\0') >= 0 || rawEntry.indexOf('\r') >= 0 || rawEntry.indexOf('\n') >= 0) {
+            return null;
+        }
+        java.nio.file.Path rawP = java.nio.file.Paths.get(rawEntry.trim());
+        List<java.nio.file.Path> candidates = new ArrayList<>();
+        if (rawP.isAbsolute()) {
+            candidates.add(rawP.normalize());
+            if (allowSnapshotBasenameFallback && rawP.getFileName() != null) {
+                if (rawP.getParent() != null && rawP.getParent().getFileName() != null
+                    && "ncds".equalsIgnoreCase(rawP.getParent().getFileName().toString())) {
+                    candidates.add(backupDirReal.resolve("ncds").resolve(rawP.getFileName()).normalize());
+                }
+                candidates.add(backupDirReal.resolve(rawP.getFileName()).normalize());
+            }
+        } else {
+            candidates.add(backupDirReal.resolve(rawP).normalize());
+        }
+        for (java.nio.file.Path cand : candidates) {
+            if (!cand.startsWith(backupDirReal)) {
+                continue;
+            }
+            if (!Files.exists(cand, LinkOption.NOFOLLOW_LINKS)) {
+                continue;
+            }
+            // Verify no intermediate segment is a symlink or redirecting reparse point
+            java.nio.file.Path rel = backupDirReal.relativize(cand);
+            java.nio.file.Path cur = backupDirReal;
+            boolean unsafe = false;
+            for (java.nio.file.Path seg : rel) {
+                cur = cur.resolve(seg).normalize();
+                BasicFileAttributes attrs = Files.readAttributes(cur, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (attrs.isSymbolicLink() || (attrs.isOther() && PsdzPathXmlUtils.isRedirectingReparsePoint(cur, cur, attrs))) {
+                    unsafe = true;
+                    break;
+                }
+            }
+            if (unsafe) {
+                return null;
+            }
+            BasicFileAttributes leafAttrs = Files.readAttributes(cand, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!leafAttrs.isRegularFile() || leafAttrs.size() <= 0L) {
+                return null;
+            }
+            return cand;
+        }
+        return null;
+    }
+
+    private static Set<String> extractVinsFromXmlFile(java.nio.file.Path xmlPath) {
+        Set<String> vins = new LinkedHashSet<>();
+        try {
+            String xmlText = PsdzPathXmlUtils.readXmlFileSafely(xmlPath.toAbsolutePath().toString());
+            Document doc = PsdzPathXmlUtils.parseXmlSafely(xmlText);
+            NodeList all = doc.getElementsByTagName("*");
+            for (int i = 0; i < all.getLength(); i++) {
+                Node node = all.item(i);
+                if (node == null) continue;
+                String local = node.getLocalName() != null ? node.getLocalName() : node.getNodeName();
+                if (local != null) {
+                    int colon = local.indexOf(':');
+                    if (colon >= 0) local = local.substring(colon + 1);
+                    String llow = local.toLowerCase(Locale.ROOT);
+                    if ("vin".equals(llow) || "vinlong".equals(llow) || "vin17".equals(llow)
+                        || "vehicleidentificationnumber".equals(llow)) {
+                        String txt = node.getTextContent();
+                        if (isValidVin17(txt)) {
+                            vins.add(txt.trim().toUpperCase(Locale.ROOT));
+                        }
+                    }
+                }
+                NamedNodeMap attrs = node.getAttributes();
+                if (attrs != null) {
+                    for (int j = 0; j < attrs.getLength(); j++) {
+                        Node a = attrs.item(j);
+                        if (a == null) continue;
+                        String an = a.getNodeName();
+                        if (an != null) {
+                            int colon = an.indexOf(':');
+                            if (colon >= 0) an = an.substring(colon + 1);
+                            String alow = an.toLowerCase(Locale.ROOT);
+                            if ("vin".equals(alow) || "vinlong".equals(alow) || "vin17".equals(alow)
+                                || "vehicleidentificationnumber".equals(alow)) {
+                                String av = a.getNodeValue();
+                                if (isValidVin17(av)) {
+                                    vins.add(av.trim().toUpperCase(Locale.ROOT));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Non-FA/SVT XML or unparseable XML — handled fail-closed by manifest requirement
+        }
+        return vins;
+    }
+
+    private static void validateIdrDirForRestore(java.nio.file.Path backupDirReal, String verifiedLiveVin, String backupDirStr) throws Exception {
+        String boundDirVin = null;
+        for (String manName : IDR_MANIFEST_NAMES) {
+            java.nio.file.Path mfPath = backupDirReal.resolve(manName);
+            if (!Files.exists(mfPath, LinkOption.NOFOLLOW_LINKS)) {
+                continue;
+            }
+            BasicFileAttributes mattrs = Files.readAttributes(mfPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            java.nio.file.Path expectedMfReal = backupDirReal.resolve(manName).normalize();
+            if (mattrs.isSymbolicLink() || mattrs.isDirectory()
+                || (mattrs.isOther() && PsdzPathXmlUtils.isRedirectingReparsePoint(mfPath, expectedMfReal, mattrs))) {
+                throw new SecurityException("Refusing symlink/non-regular IDR manifest file: " + manName);
+            }
+            if (mattrs.size() > 1024L * 1024L) {
+                throw new SecurityException("IDR manifest file exceeds 1 MiB safety limit: " + manName);
+            }
+            byte[] rawBytes;
+            try (InputStream in = Files.newInputStream(mfPath, LinkOption.NOFOLLOW_LINKS)) {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int total = 0;
+                int maxBytes = 1024 * 1024;
+                int n;
+                while ((n = in.read(buf, 0, Math.min(buf.length, (maxBytes + 1) - total))) != -1) {
+                    total += n;
+                    if (total > maxBytes) {
+                        throw new SecurityException("IDR manifest file exceeds 1 MiB safety limit: " + manName);
+                    }
+                    baos.write(buf, 0, n);
+                }
+                rawBytes = baos.toByteArray();
+            }
+            String txt = new String(rawBytes, StandardCharsets.UTF_8);
+            JsonElement mel = PsdzPathXmlUtils.parseJsonCompat(txt);
+            if (mel == null || !mel.isJsonObject()) {
+                throw new SecurityException("IDR manifest '" + manName + "' must be a JSON object.");
+            }
+            JsonObject mo = mel.getAsJsonObject();
+            if (mo == null || !mo.has("vin") || mo.get("vin").isJsonNull()
+                || !mo.get("vin").isJsonPrimitive() || !mo.get("vin").getAsJsonPrimitive().isString()) {
+                throw new SecurityException("IDR manifest '" + manName + "' has missing or malformed 'vin' field.");
+            }
+            String mv = mo.get("vin").getAsString().trim().toUpperCase(Locale.ROOT);
+            if (!isValidVin17(mv)) {
+                throw new SecurityException("IDR manifest '" + manName + "' contains invalid 17-char VIN '" + mv + "'.");
+            }
+            if (!mv.equals(verifiedLiveVin)) {
+                throw new SecurityException(
+                    "IDR backup manifest VIN '" + mv + "' does NOT match live vehicle VIN '" + verifiedLiveVin + "' (refusing cross-VIN restore_live)"
+                );
+            }
+            if (mo.has("ok") && mo.get("ok").isJsonPrimitive() && mo.get("ok").getAsJsonPrimitive().isBoolean()
+                && !mo.get("ok").getAsBoolean()) {
+                throw new SecurityException("IDR manifest '" + manName + "' is marked ok=false.");
+            }
+            if (mo.has("status") && !mo.get("status").isJsonNull()) {
+                if (!mo.get("status").isJsonPrimitive() || !mo.get("status").getAsJsonPrimitive().isString()) {
+                    throw new SecurityException("IDR manifest '" + manName + "' has malformed 'status' field.");
+                }
+                String st = mo.get("status").getAsString().trim().toLowerCase(Locale.ROOT);
+                if (!"completed".equals(st)) {
+                    throw new SecurityException(
+                        "IDR manifest '" + manName + "' has status='" + st + "' (requires 'completed' with actual backup data files; TAL-planned directories cannot be restored)."
+                    );
+                }
+            }
+            boolean isGolden = "golden_manifest.json".equalsIgnoreCase(manName);
+            Map<String, String> filesDictMap = new LinkedHashMap<>();
+            if (mo.has("files")) {
+                JsonElement fe = mo.get("files");
+                if (fe != null && fe.isJsonArray()) {
+                    JsonArray arr = fe.getAsJsonArray();
+                    if (arr.size() == 0) {
+                        throw new SecurityException("IDR manifest '" + manName + "' records 0 backup files.");
+                    }
+                    for (JsonElement item : arr) {
+                        if (item == null || !item.isJsonPrimitive() || !item.getAsJsonPrimitive().isString()) {
+                            throw new SecurityException("IDR manifest '" + manName + "' contains invalid file entry.");
+                        }
+                        java.nio.file.Path resolved = resolveManifestEntryInsideDir(backupDirReal, item.getAsString(), false);
+                        if (resolved == null) {
+                            throw new SecurityException("IDR manifest '" + manName + "' references missing or empty backup file '" + item.getAsString() + "'.");
+                        }
+                    }
+                } else if (fe != null && fe.isJsonObject()) {
+                    JsonObject fo = fe.getAsJsonObject();
+                    if (fo.size() == 0) {
+                        throw new SecurityException("IDR manifest '" + manName + "' records 0 backup files.");
+                    }
+                    for (Map.Entry<String, JsonElement> e : fo.entrySet()) {
+                        if (e.getValue() == null || !e.getValue().isJsonPrimitive() || !e.getValue().getAsJsonPrimitive().isString()) {
+                            continue;
+                        }
+                        String rawVal = e.getValue().getAsString();
+                        filesDictMap.put(e.getKey(), rawVal);
+                        java.nio.file.Path resolved = resolveManifestEntryInsideDir(backupDirReal, rawVal, isGolden);
+                        if (resolved == null) {
+                            throw new SecurityException("IDR manifest '" + manName + "' references missing or empty backup file '" + e.getKey() + "'.");
+                        }
+                    }
+                } else {
+                    throw new SecurityException("IDR manifest '" + manName + "' has malformed 'files' field.");
+                }
+            }
+            if (mo.has("sha256")) {
+                JsonElement se = mo.get("sha256");
+                if (se == null || !se.isJsonObject() || se.getAsJsonObject().size() == 0) {
+                    throw new SecurityException("IDR manifest '" + manName + "' has empty or malformed 'sha256' map.");
+                }
+                for (Map.Entry<String, JsonElement> e : se.getAsJsonObject().entrySet()) {
+                    if (e.getValue() == null || !e.getValue().isJsonPrimitive() || !e.getValue().getAsJsonPrimitive().isString()) {
+                        throw new SecurityException("IDR manifest '" + manName + "' has invalid SHA-256 entry for '" + e.getKey() + "'.");
+                    }
+                    String expSha = e.getValue().getAsString().trim().toLowerCase(Locale.ROOT);
+                    if (!expSha.matches("^[0-9a-f]{64}$")) {
+                        throw new SecurityException("IDR manifest '" + manName + "' has malformed SHA-256 digest for '" + e.getKey() + "'.");
+                    }
+                    String refPath = filesDictMap.getOrDefault(e.getKey(), e.getKey());
+                    java.nio.file.Path resolved = resolveManifestEntryInsideDir(backupDirReal, refPath, isGolden);
+                    if (resolved == null) {
+                        throw new SecurityException("IDR manifest '" + manName + "' SHA-256 target '" + e.getKey() + "' is missing or empty.");
+                    }
+                    String actualSha = sha256FileHex(resolved);
+                    if (!actualSha.equals(expSha)) {
+                        throw new SecurityException("IDR manifest '" + manName + "' SHA-256 mismatch for '" + e.getKey() + "'.");
+                    }
+                }
+            }
+            boundDirVin = mv;
+        }
+
+        // Walk backup directory (NOFOLLOW_LINKS): reject symlinks, reject conflicting/foreign VINs in XML files, and require non-empty data files!
+        final int[] totalFiles = new int[] { 0 };
+        final int[] xmlCount = new int[] { 0 };
+        final int[] nonManifestDataFiles = new int[] { 0 };
+        final List<String> foreignXmlVins = new ArrayList<>();
+        Files.walkFileTree(backupDirReal, new SimpleFileVisitor<java.nio.file.Path>() {
+            @Override
+            public FileVisitResult preVisitDirectory(java.nio.file.Path dir, BasicFileAttributes attrs) throws IOException {
+                if (!dir.equals(backupDirReal)) {
+                    if (attrs.isSymbolicLink() || (attrs.isOther() && PsdzPathXmlUtils.isRedirectingReparsePoint(dir, dir, attrs))) {
+                        throw new SecurityException("Refusing symlink/junction inside IDR backup directory: " + dir);
+                    }
+                }
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(java.nio.file.Path file, BasicFileAttributes attrs) throws IOException {
+                if (attrs.isSymbolicLink() || (attrs.isOther() && PsdzPathXmlUtils.isRedirectingReparsePoint(file, file, attrs))) {
+                    throw new SecurityException("Refusing symlink/non-regular file inside IDR backup directory: " + file);
+                }
+                totalFiles[0]++;
+                if (totalFiles[0] > IDR_MAX_SCAN_FILES) {
+                    throw new SecurityException("IDR backup directory '" + backupDirStr + "' contains >" + IDR_MAX_SCAN_FILES + " files; refusing unverified directory.");
+                }
+                String fn = file.getFileName() != null ? file.getFileName().toString() : "";
+                boolean isTopManifest = backupDirReal.equals(file.getParent()) && IDR_MANIFEST_NAMES_LOWER.contains(fn.toLowerCase(Locale.ROOT));
+                if (!isTopManifest && attrs.isRegularFile() && attrs.size() > 0L) {
+                    nonManifestDataFiles[0]++;
+                }
+                if (fn.toLowerCase(Locale.ROOT).endsWith(".xml")) {
+                    xmlCount[0]++;
+                    if (xmlCount[0] > IDR_MAX_XML_SCAN) {
+                        throw new SecurityException("IDR backup directory '" + backupDirStr + "' contains >" + IDR_MAX_XML_SCAN + " XML files; refusing unverified directory.");
+                    }
+                    for (String xv : extractVinsFromXmlFile(file)) {
+                        if (!xv.equals(verifiedLiveVin) && !foreignXmlVins.contains(xv)) {
+                            foreignXmlVins.add(xv);
+                        }
+                    }
+                }
+                return FileVisitResult.CONTINUE;
+            }
+        });
+
+        if (!foreignXmlVins.isEmpty()) {
+            throw new SecurityException(
+                "IDR backup directory '" + backupDirStr + "' contains XML bound to foreign VIN(s) " + foreignXmlVins + " != live vehicle VIN '" + verifiedLiveVin + "'"
+            );
+        }
+        if (boundDirVin == null) {
+            throw new SecurityException(
+                "IDR backup directory '" + backupDirStr + "' lacks a valid manifest (idr_manifest.json / idr_backup_manifest.json / golden_manifest.json) matching '" + verifiedLiveVin + "'"
+            );
+        }
+        if (nonManifestDataFiles[0] <= 0) {
+            throw new SecurityException(
+                "IDR backup directory '" + backupDirStr + "' contains no non-empty backup data files; refusing restore_live."
+            );
+        }
+    }
+
     @SuppressWarnings("deprecation")
     static Map<String, Object> handleIdrTal(JsonObject req) throws Exception {
         String mode = PsdzPathXmlUtils.optString(req, "mode");
@@ -1001,7 +1338,7 @@ final class PsdzLiveVehicleService {
         Idr idr = ServiceLocator.locate(Idr.class);
 
         TAL outTal;
-        String liveBackupVinToManifest = null;
+        String verifiedVinOut = null;
         if ("restore_offline".equals(m)) {
             outTal = idr.generateIDRestoreTAL(backupDir, baseTal, filter);
         } else {
@@ -1012,64 +1349,7 @@ final class PsdzLiveVehicleService {
                 if (verifiedLiveVin == null || !StandardFA.isValidVin(verifiedLiveVin) || verifiedLiveVin.matches("^(.)\\1{16}$")) {
                     throw new SecurityException("Live IDR operation '" + m + "' requires a verified valid 17-char vehicle VIN (got '" + verifiedLiveVin + "').");
                 }
-                // Inspect existing manifests inside backupDir safely (NOFOLLOW_LINKS + 1 MiB cap + strict VIN schema)
-                File idrMan = new File(backupDir, "idr_manifest.json");
-                File gMan = new File(backupDir, "golden_manifest.json");
-                String boundDirVin = null;
-                java.nio.file.Path backupDirReal = backupDir.toPath().toRealPath();
-                for (File mf : new File[] { idrMan, gMan }) {
-                    if (mf != null && Files.exists(mf.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                        java.nio.file.Path mfPath = mf.toPath();
-                        java.nio.file.attribute.BasicFileAttributes mattrs = Files.readAttributes(
-                            mfPath,
-                            java.nio.file.attribute.BasicFileAttributes.class,
-                            LinkOption.NOFOLLOW_LINKS
-                        );
-                        java.nio.file.Path expectedMfReal = backupDirReal.resolve(mf.getName()).normalize();
-                        if (mattrs.isSymbolicLink() || mattrs.isDirectory()
-                            || (mattrs.isOther() && PsdzPathXmlUtils.isRedirectingReparsePoint(mfPath, expectedMfReal, mattrs))) {
-                            throw new SecurityException("Refusing symlink/non-regular IDR manifest file: " + mf.getName());
-                        }
-                        if (mattrs.size() > 1024L * 1024L) {
-                            throw new SecurityException("IDR manifest file exceeds 1 MiB safety limit: " + mf.getName());
-                        }
-                        byte[] rawBytes;
-                        try (InputStream in = Files.newInputStream(mfPath, LinkOption.NOFOLLOW_LINKS)) {
-                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                            byte[] buf = new byte[8192];
-                            int total = 0;
-                            int maxBytes = 1024 * 1024;
-                            int n;
-                            while ((n = in.read(buf, 0, Math.min(buf.length, (maxBytes + 1) - total))) != -1) {
-                                total += n;
-                                if (total > maxBytes) {
-                                    throw new SecurityException("IDR manifest file exceeds 1 MiB safety limit: " + mf.getName());
-                                }
-                                baos.write(buf, 0, n);
-                            }
-                            rawBytes = baos.toByteArray();
-                        }
-                        String txt = new String(rawBytes, StandardCharsets.UTF_8);
-                        JsonElement mel = PsdzPathXmlUtils.parseJsonCompat(txt);
-                        if (mel == null || !mel.isJsonObject()) {
-                            throw new SecurityException("IDR manifest '" + mf.getName() + "' must be a JSON object.");
-                        }
-                        JsonObject mo = mel.getAsJsonObject();
-                        if (mo == null || !mo.has("vin") || mo.get("vin").isJsonNull() || !mo.get("vin").isJsonPrimitive() || !mo.get("vin").getAsJsonPrimitive().isString()) {
-                            throw new SecurityException("IDR manifest '" + mf.getName() + "' has missing or malformed 'vin' field.");
-                        }
-                        String mv = mo.get("vin").getAsString().trim().toUpperCase(Locale.ROOT);
-                        if (!mv.matches("^[A-HJ-NPR-Z0-9]{17}$")) {
-                            throw new SecurityException("IDR manifest '" + mf.getName() + "' contains invalid 17-char VIN '" + mv + "'.");
-                        }
-                        if (!mv.equals(verifiedLiveVin)) {
-                            throw new SecurityException(
-                                "IDR backup manifest VIN '" + mv + "' does NOT match live vehicle VIN '" + verifiedLiveVin + "' (refusing cross-VIN " + m + ")"
-                            );
-                        }
-                        boundDirVin = mv;
-                    }
-                }
+                verifiedVinOut = verifiedLiveVin;
                 // Reject foreign BMW Group VINs anywhere in path components (all BMW Group WMI prefixes, not only 'W'!)
                 String normPath = backupDir.getCanonicalPath().toUpperCase(Locale.ROOT);
                 java.util.regex.Matcher vm = java.util.regex.Pattern.compile(
@@ -1083,29 +1363,21 @@ final class PsdzLiveVehicleService {
                         );
                     }
                 }
+                java.nio.file.Path backupDirReal = backupDir.toPath().toRealPath();
                 if ("restore_live".equals(m)) {
-                    if (boundDirVin == null) {
-                        throw new SecurityException(
-                            "IDR backup directory '" + backupDirStr + "' lacks explicit manifest (idr_manifest.json/golden_manifest.json) matching '" + verifiedLiveVin + "'"
-                        );
-                    }
+                    validateIdrDirForRestore(backupDirReal, verifiedLiveVin, backupDirStr);
                 } else if ("backup_live".equals(m)) {
-                    // Prevent cross-VIN contamination when ANY unmanifested files/subdirs already exist in backupDir!
-                    if (boundDirVin == null) {
-                        String[] existingEntries = backupDir.list();
-                        if (existingEntries == null || existingEntries.length > 0) {
-                            throw new SecurityException(
-                                "Refusing backup_live into non-empty unmanifested directory '" + backupDirStr + "' (could contain files from another vehicle)."
-                            );
-                        }
+                    // Prevent overwriting or re-attributing any existing IDR backup or manifest!
+                    String[] existingEntries = backupDir.list();
+                    if (existingEntries == null || existingEntries.length > 0) {
+                        throw new SecurityException(
+                            "Refusing backup_live into non-empty directory '" + backupDirStr + "' (use a fresh empty directory reserved for this plan)."
+                        );
                     }
                 }
                 outTal = "backup_live".equals(m)
                     ? idr.generateIDBackupTAL(conn, backupDir, baseTal, filter)
                     : idr.generateIDRestoreTAL(conn, backupDir, baseTal, filter);
-                if ("backup_live".equals(m)) {
-                    liveBackupVinToManifest = verifiedLiveVin;
-                }
             } finally {
                 try { conn.close(); } catch (Throwable ignored) {}
             }
@@ -1118,13 +1390,7 @@ final class PsdzLiveVehicleService {
         if (xml == null || xml.isBlank()) {
             throw new IllegalStateException("PSdZ Idr produced TAL with null/empty XML for mode=" + m);
         }
-        if (liveBackupVinToManifest != null) {
-            Map<String, Object> iman = new LinkedHashMap<>();
-            iman.put("vin", liveBackupVinToManifest);
-            iman.put("mode", "backup_live");
-            iman.put("source", "EsysPsdzWorker");
-            PsdzPathXmlUtils.writeStringAtomically(new File(backupDir, "idr_manifest.json"), PsdzPathXmlUtils.GSON.toJson(iman));
-        }
+        // NOTE: Python (single atomic manifest owner) publishes idr_manifest.json with exact status ('tal_planned' vs 'completed') and SHA-256 file inventory.
         String outTalFile = PsdzPathXmlUtils.optString(req, "out_tal_file");
         if (outTalFile != null && !outTalFile.isBlank()) {
             PsdzPathXmlUtils.writeStringAtomically(new File(outTalFile), xml);
@@ -1134,6 +1400,7 @@ final class PsdzLiveVehicleService {
         out.put("ok", true);
         out.put("mode", m);
         out.put("backup_dir", backupDir.getAbsolutePath());
+        if (verifiedVinOut != null) out.put("verified_vin", verifiedVinOut);
         if (outTalFile != null && !outTalFile.isBlank()) out.put("out_tal_file", outTalFile);
         out.putAll(PsdzSvtTalKisService.inspectTalObject(outTal));
         if (PsdzPathXmlUtils.optBool(req, "include_xml", false) && xml != null) {

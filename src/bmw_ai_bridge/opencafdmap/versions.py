@@ -13,6 +13,7 @@ from ..cafd_norm import (
     parse_strict_int,
 )
 from .models import (
+    _EXACT_PAIR_RE,
     _EXACT_TRIPLET_RE,
     _GENERIC_WERT_RE,
     _TRIMMED_DOT_RE,
@@ -55,6 +56,9 @@ def _parse_version_endpoint(raw: str, *, is_upper: bool) -> tuple[int, int, int]
     m_tri = _EXACT_TRIPLET_RE.fullmatch(raw)
     if m_tri:
         return (int(m_tri.group(1)), int(m_tri.group(2)), int(m_tri.group(3)))
+    m_pair = _EXACT_PAIR_RE.fullmatch(raw)
+    if m_pair:
+        return (int(m_pair.group(1)), int(m_pair.group(2)), 999 if is_upper else 0)
     if _is_ascii_digits(raw) and len(raw) <= 3:
         maj = int(raw)
         return (maj, 999, 999) if is_upper else (maj, 0, 0)

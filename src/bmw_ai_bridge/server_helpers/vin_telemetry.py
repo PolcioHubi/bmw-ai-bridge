@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal
 from typing import Any
 
+from ..config import (
+    ELEVATED_VOLTAGE_WARN_V,
+    MAX_SAFE_VOLTAGE_V,
+    MIN_VOLTAGE_FLASH_V,
+)
 from ..safety import is_valid_vin
 
 
@@ -159,8 +165,13 @@ _VOLTAGE_SECONDARY_KL30_RE = re.compile(r"(?:^|_)(?:KL30[BF]|KLEMME_30[BF])(?:_|
 _VOLTAGE_META_SUFFIXES = ("_EINH", "_UNIT", "_TEXT", "_INFO", "_NAME", "_BEZ", "_ID", "_VERSION", "_STATUS")
 
 
+def _scale_decimal_exact(val: float, divisor: str) -> float:
+    """Divides a finite numeric reading by a decimal power without rounding or IEEE-754 scaling drift."""
+    return float(Decimal(str(val)) / Decimal(divisor))
+
+
 def _scale_voltage_candidate(ku: str, val: float, upper_row: dict[str, Any]) -> float | None:
-    """Converts a candidate numeric voltage reading to Volts using its own `_EINH`/`_UNIT` metadata."""
+    """Converts a candidate numeric voltage reading to exact unrounded Volts using its `_EINH`/`_UNIT` metadata."""
     stem = ku[:-5] if ku.endswith("_WERT") else ku
     raw_unit: Any = None
     # Strictly prefer exact stem-paired unit metadata so a neighboring sensor's mV unit never poisons KL30!
@@ -177,41 +188,61 @@ def _scale_voltage_candidate(ku: str, val: float, upper_row: dict[str, Any]) -> 
     if raw_unit is not None:
         u = re.sub(r"\s+", "", str(raw_unit).strip().lower()).replace(",", ".")
         if u:
-            if u in ("mv", "millivolt", "millivolts"):
-                return round(val / 1000.0, 3)
+            if u in ("mv", "millivolt", "millivolts", "0.001v", "1/1000v"):
+                return _scale_decimal_exact(val, "1000")
             if u in ("100mv", "0.1v", "dv", "decivolt", "decivolts", "1/10v"):
-                return round(val / 10.0, 2)
+                return _scale_decimal_exact(val, "10")
             if u in ("10mv", "0.01v", "cv", "centivolt", "centivolts", "1/100v"):
-                return round(val / 100.0, 2)
+                return _scale_decimal_exact(val, "100")
             if u in ("v", "volt", "volts"):
-                return round(val, 2)
+                return float(val)
             # Explicit non-voltage unit (e.g. %, A, Ohm) — fail-closed
             return None
 
     # Unit-less fallback heuristics (only when ECU omitted _EINH/_UNIT)
     if val >= 1000.0:
-        return round(val / 1000.0, 2)
+        return _scale_decimal_exact(val, "1000")
     if 60.0 <= val <= 200.0:
-        return round(val / 10.0, 2)
+        return _scale_decimal_exact(val, "10")
     if 200.0 < val < 1000.0:
-        return round(val / 1000.0, 3)
-    return round(val, 2)
+        return _scale_decimal_exact(val, "1000")
+    return float(val)
 
 
-def _extract_voltage_v(job_res: dict[str, Any]) -> float | None:
-    """Extracts battery/KL30 voltage in Volts with strict KL30/UBATT priority and `_EINH`/`_UNIT` scaling.
+def _select_conservative_voltage(vals: list[float]) -> float | None:
+    """Selects an order-independent, worst-case conservative voltage from equal-rank readings.
+
+    Guarantees neither overvoltage (> MAX_SAFE_VOLTAGE_V) nor undervoltage (< MIN_VOLTAGE_FLASH_V /
+    MIN_VOLTAGE_CODING_V) can be masked by EDIABAS set or field ordering.
+    """
+    if not vals:
+        return None
+    v_min = min(vals)
+    v_max = max(vals)
+    if v_max > MAX_SAFE_VOLTAGE_V:
+        return v_max
+    if v_min < MIN_VOLTAGE_FLASH_V:
+        return v_min
+    if v_max > ELEVATED_VOLTAGE_WARN_V:
+        return v_max
+    return v_min
+
+
+def _extract_voltage_candidates(job_res: dict[str, Any]) -> tuple[float | None, list[float]]:
+    """Extracts `(conservative_volts, sorted_equal_rank_candidates)` with strict KL30/UBATT priority.
 
     Prevents:
     - arbitrary `STAT_SPANNUNG_*` fields (e.g. `STAT_SPANNUNG_SENSOR_WERT`, `STAT_SPANNUNG_KL15_WERT`) beating KL30/UBATT
     - mis-scaling `0.1 V` steps (e.g. raw `132` -> `13.2 V`, never `0.13 V`)
-    - mistaking dead `mV` readings (e.g. raw `13` with `_EINH='mV'` -> `0.013 V`, never `13.0 V`).
+    - mistaking dead `mV` readings (e.g. raw `13` with `_EINH='mV'` -> `0.013 V`, never `13.0 V`)
+    - premature rounding hiding sub-0.01 V threshold violations (e.g. `12.199 V` staying `< 12.2 V`)
+    - EDIABAS set/field ordering masking a lower or overvoltage equal-rank KL30 channel.
     """
     if not isinstance(job_res, dict) or not job_res.get("ok"):
-        return None
+        return None, []
 
-    # Each candidate: (priority_tuple, scaled_volts) — lower priority_tuple wins
     best_rank: tuple[int, int, int, int] | None = None
-    best_volts: float | None = None
+    best_vals: list[float] = []
 
     for row in job_res.get("sets") or []:
         if not isinstance(row, dict):
@@ -250,9 +281,19 @@ def _extract_voltage_v(job_res: dict[str, Any]) -> float | None:
             rank = (tier, sub_tier, 0 if scaled > 0.0 else 1, 0 if ku.endswith("_WERT") else 1)
             if best_rank is None or rank < best_rank:
                 best_rank = rank
-                best_volts = scaled
+                best_vals = [scaled]
+            elif rank == best_rank:
+                best_vals.append(scaled)
 
-    return best_volts
+    if not best_vals:
+        return None, []
+    return _select_conservative_voltage(best_vals), sorted(best_vals)
+
+
+def _extract_voltage_v(job_res: dict[str, Any]) -> float | None:
+    """Extracts exact, order-independent conservative battery/KL30 voltage in Volts."""
+    volts, _ = _extract_voltage_candidates(job_res)
+    return volts
 
 
 _RPM_PRIMARY_HINTS = (

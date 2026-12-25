@@ -1148,6 +1148,9 @@ final class PsdzSecurityService {
         File parentDir = outFile.getParentFile();
 
         ProgrammingTokenManagement ptm = ServiceLocator.locate(ProgrammingTokenManagement.class);
+        if (ptm == null) {
+            throw new IllegalStateException("PSdZ ProgrammingTokenManagement service is unavailable.");
+        }
         MessageLocalizer localizer = PsdzSessionManager.tryLocateLocalizer();
 
         if ("protection_token_offline".equals(m)) {
@@ -1213,14 +1216,15 @@ final class PsdzSecurityService {
             throw new IOException("Failed to create parent directory: " + parentDir.getAbsolutePath());
         }
 
+        if (!PsdzPathXmlUtils.hasMethod(ptm, "requestProgrammingTokensOfflineWithGenericResult", Connection.class, VIN.class, TAL.class, SVT.class, SVT.class, File.class)) {
+            throw new UnsupportedOperationException("requestProgrammingTokensOfflineWithGenericResult is not supported in installed E-Sys version (requires E-Sys 23+).");
+        }
+
         PsdzSessionManager.LiveConnContext ctx = PsdzSessionManager.openPsdzConnection(req);
         Connection conn = ctx.conn;
         File tmpOut = new File(parentDir, "." + outFile.getName() + "." + UUID.randomUUID().toString().replace("-", "").substring(0, 8) + ".tmp");
         try {
             PsdzSessionManager.verifyLiveVinMatches(conn, vinStr, true);
-            if (!PsdzPathXmlUtils.hasMethod(ptm, "requestProgrammingTokensOfflineWithGenericResult", Connection.class, VIN.class, TAL.class, SVT.class, SVT.class, File.class)) {
-                throw new UnsupportedOperationException("requestProgrammingTokensOfflineWithGenericResult is not supported in installed E-Sys version (requires E-Sys 23+).");
-            }
             Object res;
             try {
                 res = PsdzPathXmlUtils.invokeMethod(

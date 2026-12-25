@@ -23,6 +23,11 @@ from bmw_ai_bridge.opencafdmap.fp_decoder import (
     SOURCE_VERIFIED,
     FpCriteriaDecoder,
 )
+from bmw_ai_bridge.opencafdmap.versions import (
+    validate_versions_spec,
+    version_matches_spec,
+    version_specs_overlap,
+)
 from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
 from bmw_ai_bridge.server import create_server
 from bmw_ai_bridge.ui_server import create_ui_app
@@ -690,20 +695,102 @@ def test_store_definitions_untrimmed_fallback_layout(tmp_path: Path) -> None:
 
 
 def test_store_ignores_values_upstream_has_no_name_for(tmp_path: Path) -> None:
-    """Upstream lists every value a field can take; the ones no source names are called '?', which is not a name."""
+    """Upstream lists every entry a field can take; '?' means unnamed across G, F, and V."""
     _write_gz_text(
         tmp_path / "untrimmed" / "transferred" / "0000ABCF.tsv.gz",
         "# kind\taddress\tlayout_hash\tstart\tend\tmask\tvalue_hex\tname\n"
+        "G\t3000\t*\t\t\t\t\t?\n"
         "F\t3000\tabcd1234\t0\t0\t11111111b\t\tSomeFunction\n"
+        "F\t3000\tabcd1234\t1\t1\t11111111b\t\t?\n"
         "V\t3000\tabcd1234\t0\t0\t11111111b\t00\tnicht_aktiv\n"
         "V\t3000\tabcd1234\t0\t0\t11111111b\t8A\t?\n",
     )
     tbl = OpenCafdMapStore(tmp_path).get_table("0000ABCF")
     assert tbl is not None
+    assert tbl.resolve_group("3000", "") is None
+    assert tbl.resolve_function("3000", "abcd1234", 1, 1, "11111111b") is None
     known = tbl.resolve_value("3000", "abcd1234", 0, 0, "11111111b", "00")
     assert known is not None and known.name == "nicht_aktiv" and known.verified is False
     assert tbl.resolve_value("3000", "abcd1234", 0, 0, "11111111b", "8A") is None
     assert set(tbl.all_value_names_for_function("3000", "abcd1234", 0, 0, "11111111b")) == {"00"}
+
+
+def test_version_specs_support_2part_and_mixed_precision_ranges() -> None:
+    for spec in (
+        "105_051_061-105",
+        "003_017-006",
+        "019_132_200-034",
+        "006_028-006",
+        "003_008_004-004",
+        "016,103_041-104",
+        "003_017",
+        "003_017-",
+        "-003_017",
+        "003_017-006_028",
+    ):
+        assert validate_versions_spec(spec) == spec
+
+    # 3-part lower to 1-part upper: 105_051_061-105
+    assert version_matches_spec((105, 51, 60), "105_051_061-105") is False
+    assert version_matches_spec((105, 51, 61), "105_051_061-105") is True
+    assert version_matches_spec((105, 999, 999), "105_051_061-105") is True
+    assert version_matches_spec((106, 0, 0), "105_051_061-105") is False
+
+    # 2-part lower to 1-part upper: 003_017-006
+    assert version_matches_spec((3, 16, 999), "003_017-006") is False
+    assert version_matches_spec((3, 17, 0), "003_017-006") is True
+    assert version_matches_spec((6, 999, 999), "003_017-006") is True
+    assert version_matches_spec((7, 0, 0), "003_017-006") is False
+
+    # Single 2-part token: 003_017 -> (3, 17, 0)..(3, 17, 999)
+    assert version_matches_spec((3, 16, 999), "003_017") is False
+    assert version_matches_spec((3, 17, 0), "003_017") is True
+    assert version_matches_spec((3, 17, 999), "003_017") is True
+    assert version_matches_spec((3, 18, 0), "003_017") is False
+
+    assert version_specs_overlap("003_017-006", "006_028-006") is True
+    assert version_specs_overlap("003_017-003_018", "003_019-004") is False
+
+    # Reversed mixed-precision range must still fail validation
+    with pytest.raises(ValueError, match="lower bound"):
+        validate_versions_spec("105_051_061-104")
+    with pytest.raises(ValueError, match="lower bound"):
+        validate_versions_spec("006_028-006_027")
+
+
+def test_store_real_bdc_fzd2_mixed_precision_and_flm2_inferred_unverified(
+    real_ocm_store: OpenCafdMapStore,
+) -> None:
+    # Real BDC.tsv: 00005FA9 3090 16..16 11110000b VOKO_SHZ_ALHZ (105_051_061-105)
+    bdc_tbl = real_ocm_store.get_table("00005FA9")
+    assert bdc_tbl is not None
+    assert bdc_tbl.resolve_function("3090", "", 16, 16, "11110000b", caf_version=(105, 51, 60)) is None
+    fn_bdc = bdc_tbl.resolve_function("3090", "", 16, 16, "11110000b", caf_version=(105, 51, 61))
+    assert fn_bdc is not None and fn_bdc.name == "VOKO_SHZ_ALHZ" and fn_bdc.source == "community_versioned"
+    val_bdc = bdc_tbl.resolve_value("3090", "", 16, 16, "11110000b", "0F", caf_version=(105, 99, 0))
+    assert val_bdc is not None and val_bdc.name == "VOKO_aktive_alle_Sitze"
+
+    # Real FZD2.tsv: 00001D92 3002 6..6 00100000b DWA Motor Remote (003_017-006)
+    fzd_tbl = real_ocm_store.get_table("00001D92")
+    assert fzd_tbl is not None
+    assert fzd_tbl.resolve_function("3002", "", 6, 6, "00100000b", caf_version=(3, 16, 99)) is None
+    fn_fzd = fzd_tbl.resolve_function("3002", "", 6, 6, "00100000b", caf_version=(3, 17, 0))
+    assert fn_fzd is not None and fn_fzd.name == "DWA Motor Remote" and fn_fzd.source == "community_versioned"
+    val_fzd = fzd_tbl.resolve_value("3002", "", 6, 6, "00100000b", "01", caf_version=(6, 10, 0))
+    assert val_fzd is not None and val_fzd.name == "aktiv"
+
+    # Real FLM2.tsv: CAFD 00006DF0 rows say "inferred for 6DF0" -> verified=False, while 000043AF stays verified=True
+    flm_6df0 = real_ocm_store.get_table("00006DF0")
+    assert flm_6df0 is not None
+    grp_6df0 = flm_6df0.resolve_group("300C", "")
+    assert grp_6df0 is not None and grp_6df0.name == "Matrix1" and grp_6df0.verified is False
+    fn_6df0 = flm_6df0.resolve_function("300A", "", 0, 251, "11111111b")
+    assert fn_6df0 is not None and fn_6df0.name == "Staging1_Data" and fn_6df0.verified is False
+
+    flm_43af = real_ocm_store.get_table("000043AF")
+    assert flm_43af is not None
+    grp_43af = flm_43af.resolve_group("300B", "")
+    assert grp_43af is not None and grp_43af.name == "Matrix1" and grp_43af.verified is True
 
 
 def test_store_marks_borrowed_esys_plus_names_in_community_tsv_unverified(

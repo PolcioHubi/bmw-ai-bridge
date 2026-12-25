@@ -109,7 +109,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
         enet_ip: EnetIpParam = "",
         com_port: ComPortParam = "",
         vin_hint: Annotated[str, Field(description="Optional 17-char VIN hint to select vehicle or pre-populate report.")] = "",
-        scan_mode: Annotated[str, Field(description="ECU scan mode: 'auto', 'groups', 'f48_prg', 'eseries', or 'motorrad'.")] = "auto",
+        scan_mode: Annotated[str, Field(description="ECU scan mode: 'auto', 'groups', 'f48_prg', 'f48_groups', 'eseries', or 'motorrad'.")] = "auto",
         include_psdz_ecu_health: Annotated[bool, Field(description="Also query live PSdZ/E-Sys ECU health and SVT summary.")] = False,
         include_freeze_frames: Annotated[bool, Field(description="Read DTC freeze-frame environmental data for active faults.")] = True,
         include_ecu_serials: Annotated[bool, Field(description="Query per-ECU serial numbers and HW/SW identification.")] = False,

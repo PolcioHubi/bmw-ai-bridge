@@ -163,70 +163,111 @@ class IstaDbBase:
                     pass
             self._all_conns.clear()
 
+    def _attached_xml_dbs(
+        self,
+        *,
+        preferred_db: str = "",
+        extra_db: tuple[str, Path] | None = None,
+    ) -> tuple[tuple[str, Path], ...]:
+        """Returns attached XML SQLite `(label, path)` pairs in deterministic tie-break priority order."""
+        pref = (preferred_db or "").strip().lower()
+        if pref in ("other", "xmlvalueprimitive_other"):
+            raw: list[tuple[str, Path]] = [
+                ("xmlvalueprimitive_OTHER", self.xml_other_path),
+                (self.xml_engb_label, self.xml_engb_path),
+            ]
+        else:
+            raw = [
+                (self.xml_engb_label, self.xml_engb_path),
+                ("xmlvalueprimitive_OTHER", self.xml_other_path),
+            ]
+        if extra_db is not None:
+            raw.append(extra_db)
+        dedup: list[tuple[str, Path]] = []
+        seen_paths: set[str] = set()
+        for lbl, p in raw:
+            key = str(p.resolve()) if p.exists() else str(p)
+            if key not in seen_paths:
+                seen_paths.add(key)
+                dedup.append((lbl, p))
+        return tuple(dedup)
+
+    def _resolve_latest_xml_revision(
+        self,
+        doc_id: str,
+        *,
+        preferred_db: str = "",
+        extra_db: tuple[str, Path] | None = None,
+        db_errors: list[str] | None = None,
+    ) -> tuple[str, sqlite3.Connection, int, int, bool] | None:
+        """Resolves the winning revision of `doc_id` across all attached XML SQLite DBs.
+
+        Within each DB, `_find_latest_revision_state` compares `(modified, rowid)`.
+        Across different SQLite files, `rowid` is NEVER compared: strictly higher `modified` wins;
+        on equal `modified`, a tombstone (`is_live=False`) beats a live row (`is_live=True`);
+        on equal `modified` live ties, DB priority (`<lang>` over `OTHER`, unless `preferred_db`
+        requests `OTHER`) breaks ties deterministically regardless of query order.
+
+        Returns `(db_label, con, rowid, modified, is_live)` or `None` if absent from all DBs.
+        """
+        candidates: list[tuple[int, int, int, str, sqlite3.Connection, int, bool]] = []
+        for idx, (db_label, db_path) in enumerate(
+            self._attached_xml_dbs(preferred_db=preferred_db, extra_db=extra_db)
+        ):
+            if not db_path.exists():
+                continue
+            try:
+                con = self._get_conn(db_path)
+                state = self._find_latest_revision_state(con, doc_id)
+            except sqlite3.DatabaseError as exc:
+                err_msg = f"{db_label}: {exc}"
+                if db_errors is not None and err_msg not in db_errors:
+                    db_errors.append(err_msg)
+                continue
+            if state is None:
+                continue
+            win_rowid, win_mod, is_live = state
+            # Tuple sort key: (modified, tombstone_beats_live, db_priority) — never cross-DB rowid!
+            candidates.append((win_mod, 0 if is_live else 1, -idx, db_label, con, win_rowid, is_live))
+        if not candidates:
+            return None
+        best = max(candidates, key=lambda item: (item[0], item[1], item[2]))
+        return (best[3], best[4], best[5], best[0], best[6])
+
     def _fetch_raw_document(
         self,
         doc_id: str,
         source_db: str = "",
     ) -> tuple[str, str]:
-        """Fetches raw decoded XML text and source DB label by exact `doc_id`."""
+        """Fetches raw decoded XML text and source DB label by exact `doc_id` using unified cross-DB revision resolution."""
         fetch_errs: list[str] = []
         self._local.last_fetch_errors = fetch_errs
         doc_id_clean = str(doc_id or "").replace("\x00", "").strip()
         if not doc_id_clean:
             return "", ""
 
-        src_pref = (source_db or "").strip().lower()
-        if src_pref in ("other", "xmlvalueprimitive_other"):
-            db_order = (
-                ("xmlvalueprimitive_OTHER", self.xml_other_path),
-                (self.xml_engb_label, self.xml_engb_path),
-            )
-        else:
-            db_order = (
-                (self.xml_engb_label, self.xml_engb_path),
-                ("xmlvalueprimitive_OTHER", self.xml_other_path),
-            )
+        resolved = self._resolve_latest_xml_revision(
+            doc_id_clean,
+            preferred_db=source_db,
+            db_errors=fetch_errs,
+        )
+        if resolved is None or not resolved[4]:
+            return "", ""
 
-        # Evaluate newest revision across ALL candidate DBs FIRST so a newer tombstone (deleted=1) in DB #2
-        # can NEVER be resurrected by an older live row in DB #1!
-        max_tombstone_mod: int | None = None
-        live_candidates: list[tuple[int, str, sqlite3.Connection, int, int]] = []
-        for idx, (db_label, db_path) in enumerate(db_order):
-            if not db_path.exists():
-                continue
-            try:
-                con = self._get_conn(db_path)
-                # Fetch lightweight metadata (NO data/compressed_data blobs!) across ALL matching revisions so 51+ versions
-                # always select the true newest active revision without reading multi-MB blobs (#80).
-                latest_state = self._find_latest_revision_state(con, doc_id_clean)
-                if latest_state is None:
-                    continue
-                win_rowid, win_mod, is_live = latest_state
-                if not is_live:
-                    if max_tombstone_mod is None or win_mod > max_tombstone_mod:
-                        max_tombstone_mod = win_mod
-                    continue
-                live_candidates.append((idx, db_label, con, win_rowid, win_mod))
-            except sqlite3.DatabaseError as exc:
-                fetch_errs.append(f"{db_label}: {exc}")
-                continue
-        if not src_pref and len(live_candidates) > 1:
-            live_candidates.sort(key=lambda item: (-item[4], item[0]))
-        for _idx, db_label, con, win_rowid, win_mod in live_candidates:
-            if max_tombstone_mod is not None and win_mod <= max_tombstone_mod:
-                continue
-            try:
-                best = con.execute(
-                    "SELECT data, compressed_data FROM xmlvalueprimitive WHERE rowid = ?",
-                    (win_rowid,),
-                ).fetchone()
-                if best is not None:
-                    xml_text = _decode_xml_payload(best[0], best[1])
-                    if xml_text:
-                        return xml_text, db_label
-            except sqlite3.DatabaseError as exc:
-                fetch_errs.append(f"{db_label}: {exc}")
-                continue
+        db_label, con, win_rowid, _win_mod, _is_live = resolved
+        try:
+            best = con.execute(
+                "SELECT data, compressed_data FROM xmlvalueprimitive WHERE rowid = ?",
+                (win_rowid,),
+            ).fetchone()
+            if best is not None:
+                xml_text = _decode_xml_payload(best[0], best[1])
+                if xml_text:
+                    return xml_text, db_label
+        except sqlite3.DatabaseError as exc:
+            err_msg = f"{db_label}: {exc}"
+            if err_msg not in fetch_errs:
+                fetch_errs.append(err_msg)
         return "", ""
 
     @staticmethod
@@ -277,26 +318,57 @@ class IstaDbBase:
         model_filter: str,
         limit: int,
         db_errors: list[str],
+        source_outcomes: list[tuple[str, bool, int, str, bool]] | None = None,
     ) -> list[dict[str, Any]]:
         """Runs fallback EBO/CON search across OTHER then primary language DB, filtering explicit model mismatches (#396)."""
         out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         for db_p, lbl in (
             (self.xml_other_path, "xmlvalueprimitive_OTHER"),
             (self.xml_engb_path, self.xml_engb_label),
         ):
-            try:
-                hits = self._search_db(db_p, fts_q, want_type=want_type, limit=limit, source_label=lbl)
-            except sqlite3.DatabaseError as exc:
-                db_errors.append(f"{lbl}: {exc}")
+            if not db_p.exists():
                 continue
+            cross_errs: list[str] = []
+            try:
+                hits = self._search_db(
+                    db_p,
+                    fts_q,
+                    want_type=want_type,
+                    limit=limit,
+                    source_label=lbl,
+                    cross_db_errors=cross_errs,
+                )
+            except sqlite3.DatabaseError as exc:
+                err_s = f"{lbl}: {exc}"
+                if err_s not in db_errors:
+                    db_errors.append(err_s)
+                if source_outcomes is not None:
+                    source_outcomes.append((lbl, False, 0, err_s, True))
+                continue
+            for ce in cross_errs:
+                if ce not in db_errors:
+                    db_errors.append(ce)
             if model_filter:
                 hits = [
                     h
                     for h in hits
                     if _assess_model_validity(str(h.get("validity") or ""), h.get("title") or "", model_filter) != "mismatch"
                 ]
-            if hits:
-                out.extend(hits)
+            if source_outcomes is not None:
+                source_outcomes.append((lbl, True, len(hits), "; ".join(cross_errs), bool(cross_errs)))
+            for h in hits:
+                did = str(h.get("doc_id") or "")
+                if did and did not in seen_ids:
+                    seen_ids.add(did)
+                    if cross_errs:
+                        h = dict(h)
+                        h["partial"] = True
+                        w_msg = f"Source '{lbl}' could not verify revisions against all ISTA databases: {'; '.join(cross_errs)}"
+                        h["warnings"] = list(dict.fromkeys(list(h.get("warnings") or []) + [w_msg]))
+                    out.append(h)
+                    if len(out) >= limit:
+                        break
             if len(out) >= limit:
                 break
         return out
@@ -309,6 +381,7 @@ class IstaDbBase:
         want_type: str = "",
         limit: int = 20,
         source_label: str = "",
+        cross_db_errors: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         if not db_path.exists() or not fts_q:
             return []
@@ -318,12 +391,12 @@ class IstaDbBase:
         if want_type in ("TOOL", "INTRO", "HINT"):
             fetch_lim = min(max(lim * 10, 40), 120)
         elif want_type:
-            fetch_lim = min(lim * 3, 60)
+            fetch_lim = min(max(lim * 3, 15), 60)
         else:
-            fetch_lim = min(lim * 2, 50)
+            fetch_lim = min(max(lim * 2, 10), 50)
 
         # Two-phase BM25 query with progressive batch expansion (#22, #388, #389):
-        # Expands candidate window if deleted rows, duplicate revisions, or want_type filtering leave < lim matches.
+        # Expands candidate window if deleted rows, cross-DB tombstones, duplicate revisions, or want_type filtering leave < lim matches.
         by_rowid: dict[int, Any] = {}
         processed_rids: set[int] = set()
         results: list[dict[str, Any]] = []
@@ -362,37 +435,50 @@ class IstaDbBase:
                     row = by_rowid.get(rid)
                     if row is None:
                         continue
-                    _, doc_id, deleted, data_head, cdata, mod_val = row
-                    if str(deleted) not in ("0", "", "None"):
-                        continue
+                    _, doc_id, _deleted, data_head, cdata, _mod_val = row
                     sid = str(doc_id)
                     if sid in seen_ids:
                         continue
-                    # Lightweight metadata check for newer revision or tombstone of this doc_id (#58)
-                    latest_rev = self._find_latest_live_revision(con, sid)
-                    if latest_rev is None:
+                    # Unified cross-DB revision & deletion resolution BEFORE applying `limit` (D07):
+                    # compares `modified` across all attached XML DBs (never comparing cross-DB rowids),
+                    # lets tombstones beat equal/older live rows, and re-verifies query match on the winning revision.
+                    resolved = self._resolve_latest_xml_revision(
+                        sid,
+                        extra_db=(label, db_path),
+                        db_errors=cross_db_errors,
+                    )
+                    if resolved is None or not resolved[4]:
                         seen_ids.add(sid)
                         continue
-                    win_rid, win_mod = latest_rev
-                    if (win_mod, win_rid) > (_safe_int(mod_val, 0), int(rid)):
-                        # Verify the newer active revision still matches the search query (#58)
-                        still_matches = con.execute(
-                            "SELECT 1 FROM xmlvalueprimitive WHERE rowid = ? AND xmlvalueprimitive MATCH ?",
-                            (win_rid, fts_q),
-                        ).fetchone()
-                        if still_matches is None:
+                    win_label, win_con, win_rid, _win_mod, _is_live = resolved
+                    if win_label != label or win_rid != int(rid):
+                        try:
+                            still_matches = win_con.execute(
+                                "SELECT 1 FROM xmlvalueprimitive WHERE rowid = ? AND xmlvalueprimitive MATCH ?",
+                                (win_rid, fts_q),
+                            ).fetchone()
+                            if still_matches is None:
+                                seen_ids.add(sid)
+                                continue
+                            nr = win_con.execute(
+                                "SELECT substr(data, 1, 8000), "
+                                "CASE WHEN data IS NULL OR length(data) = 0 OR trim(substr(data, 1, 256)) = '' THEN compressed_data ELSE NULL END "
+                                "FROM xmlvalueprimitive WHERE rowid = ?",
+                                (win_rid,),
+                            ).fetchone()
+                        except sqlite3.DatabaseError as exc:
+                            err_msg = f"{win_label}: {exc}"
+                            if cross_db_errors is not None and err_msg not in cross_db_errors:
+                                cross_db_errors.append(err_msg)
                             seen_ids.add(sid)
                             continue
-                        nr = con.execute(
-                            "SELECT substr(data, 1, 8000), "
-                            "CASE WHEN data IS NULL OR length(data) = 0 OR trim(substr(data, 1, 256)) = '' THEN compressed_data ELSE NULL END "
-                            "FROM xmlvalueprimitive WHERE rowid = ?",
-                            (win_rid,),
-                        ).fetchone()
-                        if nr is not None:
-                            data_head, cdata = nr[0], nr[1]
+                        if nr is None:
+                            seen_ids.add(sid)
+                            continue
+                        data_head, cdata = nr[0], nr[1]
                     xml_text = _decode_xml_payload(data_head, cdata)
                     if not xml_text:
+                        seen_ids.add(sid)
                         continue
                     meta = _extract_doc_meta(xml_text)
 
@@ -410,10 +496,16 @@ class IstaDbBase:
                             )
                             if not has_tigh_in_head and cdata is None and data_head is not None and len(data_head) >= 8000:
                                 # Long uncompressed doc (including UTF-16 BLOBs) may carry tightening markers past the 8000-byte preview
-                                full_row = con.execute(
-                                    "SELECT data FROM xmlvalueprimitive WHERE rowid = ?",
-                                    (win_rid,),
-                                ).fetchone()
+                                try:
+                                    full_row = win_con.execute(
+                                        "SELECT data FROM xmlvalueprimitive WHERE rowid = ?",
+                                        (win_rid,),
+                                    ).fetchone()
+                                except sqlite3.DatabaseError as exc:
+                                    err_msg = f"{win_label}: {exc}"
+                                    if cross_db_errors is not None and err_msg not in cross_db_errors:
+                                        cross_db_errors.append(err_msg)
+                                    full_row = None
                                 if full_row is not None and full_row[0] is not None:
                                     full_doc_up = _decode_xml_payload(full_row[0], None).upper()
                                     has_tigh_in_head = (
@@ -423,6 +515,7 @@ class IstaDbBase:
                                         or "TIGHTENINGTORQUE" in full_doc_up
                                     )
                             if not has_tigh_in_head:
+                                seen_ids.add(sid)
                                 continue
                         elif want_type == "TD":
                             if (
@@ -431,17 +524,19 @@ class IstaDbBase:
                                 and "TD_OVERVIEW" not in head_up
                                 and "TECHNICALDATA" not in head_up
                             ):
+                                seen_ids.add(sid)
                                 continue
                         elif want_type == "SBS":
                             pass  # Operating fluids span SIT (SI-ENCLOSURE/SERVICEDOCUMENT), TD, REP, INTRO
                         elif meta["doc_type"] != want_type:
+                            seen_ids.add(sid)
                             continue
 
                     seen_ids.add(sid)
                     snippet = _strip_xml_readable(xml_text[:4000])[:280]
                     item: dict[str, Any] = {
                         "doc_id": sid,
-                        "source_db": label,
+                        "source_db": win_label,
                         "doc_type": meta["doc_type"],
                         "root_tag": meta["root_tag"],
                         "title": meta["title"],

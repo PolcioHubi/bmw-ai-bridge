@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from ..clients.esys_client import (
@@ -13,10 +14,10 @@ from ..clients.esys_client import (
     parse_cafd_sgbmid,
 )
 from ..safety import normalize_ecu_hex
-from .svt_fa import (
-    _extract_ecus_from_svt,
-    _extract_svt_cafds_for_ecu,
-    _extract_svt_ecu_cafd_sgbmids,
+from .coding_validation import (
+    NcdEcuBinding,
+    parse_svt_all_ecus,
+    parse_svt_ecu_cafds,
 )
 
 
@@ -114,30 +115,64 @@ def _stage_ncd_files_for_esys(
     *,
     stage_root: Path,
     inside_snapshot_dir: bool = False,
+    allowed_ecus_hex: Sequence[str] | None = None,
+    ncd_bindings: Mapping[str, NcdEcuBinding] | None = None,
 ) -> tuple[list[str], list[dict[str, str]], list[str], str | None]:
     """Ensures every NCD passed to E-Sys 25.10 NCD_LIST matches DomainUtils.createCafdSGBMIDfromNcdFilename().
 
     Files already matching `<8hex>_<8hex>.caf.<m>_<s>_<p>.*` are passed verbatim. Non-matching files
     (e.g. Golden Backup `ECU_40_BDC_BODY_cafd_...ncd` or `CAFD_XXXXXXXX_MMM_SSS_PPP.ncd`) are staged
     under an E-Sys-canonical filename preserving exact bytes.
+
+    Deterministically restricts SVT inspection to allowed target ECU(s) ONLY (never excluded ECUs)
+    and fails closed with ERR_AMBIGUOUS_NCD_ECU when an uncanonical NCD matches multiple allowed ECUs
+    carrying distinct BTLDs/versions regardless of XML ECU ordering (A04).
     """
+    single_ecu_norm = normalize_ecu_hex(ecu_norm_hex)
+    if allowed_ecus_hex is not None:
+        eff_allowed: list[str] | None = sorted(
+            {normalize_ecu_hex(e) for e in allowed_ecus_hex if normalize_ecu_hex(e)}
+        )
+    elif single_ecu_norm:
+        eff_allowed = [single_ecu_norm]
+    else:
+        eff_allowed = None
+
     svt_cafds: list[tuple[str, int, int, int]] = []
     seen_svt: set[tuple[str, int, int, int]] = set()
-    cafd_to_btld: dict[tuple[str, int, int, int], str] = {}
-    svt_btld = ""
+    cafd_to_btlds: dict[tuple[str, int, int, int], set[str]] = {}
+    cafd_to_ecus: dict[tuple[str, int, int, int], list[str]] = {}
+    ecu_cafds: dict[str, list[tuple[str, int, int, int]]] = {}
+    ecu_btlds: dict[str, set[str]] = {}
+
     for sp in svt_paths:
-        if sp and sp.exists():
-            ecu_list_stage = [ecu_norm_hex] if ecu_norm_hex else _extract_ecus_from_svt(sp)
-            for e_h in ecu_list_stage:
-                c_list, b_id = _extract_svt_ecu_cafd_sgbmids(sp, e_h)
-                if b_id and not svt_btld:
-                    svt_btld = b_id
-                for tup in c_list:
-                    if b_id and tup not in cafd_to_btld:
-                        cafd_to_btld[tup] = b_id
-                    if tup not in seen_svt:
-                        seen_svt.add(tup)
-                        svt_cafds.append(tup)
+        if not sp or not sp.exists():
+            continue
+        all_ecus, parse_err = parse_svt_all_ecus(sp)
+        if parse_err is not None:
+            return [], [], [], parse_err
+        ecu_iter = eff_allowed if eff_allowed is not None else sorted(all_ecus.keys())
+        for e_h in ecu_iter:
+            entry = all_ecus.get(e_h)
+            if entry is None:
+                continue
+            b_set = ecu_btlds.setdefault(e_h, set())
+            b_set.update(entry.btlds)
+            e_list = ecu_cafds.setdefault(e_h, [])
+            for tup in entry.cafd_sgbmids:
+                if tup not in e_list:
+                    e_list.append(tup)
+                c_ecus = cafd_to_ecus.setdefault(tup, [])
+                if e_h not in c_ecus:
+                    c_ecus.append(e_h)
+                c_btlds = cafd_to_btlds.setdefault(tup, set())
+                if entry.btlds:
+                    c_btlds.update(entry.btlds)
+                else:
+                    c_btlds.add("")
+                if tup not in seen_svt:
+                    seen_svt.add(tup)
+                    svt_cafds.append(tup)
 
     effective: list[str] = []
     staged: list[dict[str, str]] = []
@@ -157,7 +192,21 @@ def _stage_ncd_files_for_esys(
             effective.append(raw_np)
             continue
 
-        resolved = parse_cafd_sgbmid(p.name)
+        binding = ncd_bindings.get(raw_np) if ncd_bindings is not None else None
+        m_ecu = re.match(r"^(?:0x|ecu[_-])([0-9a-fA-F]{1,2})[_-]", p.name, re.IGNORECASE)
+        explicit_ecu = normalize_ecu_hex(m_ecu.group(1)) if m_ecu else ""
+        if explicit_ecu and eff_allowed is not None and explicit_ecu not in eff_allowed:
+            return (
+                effective,
+                staged,
+                warnings,
+                f"NCD file '{p.name}' indicates ECU 0x{explicit_ecu.upper()}, which is not in allowed ECUs "
+                f"{[f'0x{e.upper()}' for e in eff_allowed]}.",
+            )
+
+        resolved: tuple[str, int, int, int] | None = binding.cafd_sgbmid if binding is not None else None
+        if resolved is None:
+            resolved = parse_cafd_sgbmid(p.name)
         raw_head = b""
         if resolved is None and p.is_file():
             try:
@@ -166,16 +215,31 @@ def _stage_ncd_files_for_esys(
             except OSError:
                 raw_head = b""
 
-        if resolved is None and svt_cafds:
+        pool_ecus = (
+            [binding.ecu_hex]
+            if binding is not None
+            else ([explicit_ecu] if explicit_ecu else (eff_allowed if eff_allowed is not None else sorted(ecu_cafds.keys())))
+        )
+        pool_cafds: list[tuple[str, int, int, int]] = []
+        pool_seen: set[tuple[str, int, int, int]] = set()
+        for e_h in pool_ecus:
+            for tup in ecu_cafds.get(e_h, []):
+                if tup not in pool_seen:
+                    pool_seen.add(tup)
+                    pool_cafds.append(tup)
+        if not pool_cafds and not binding and not explicit_ecu:
+            pool_cafds = list(svt_cafds)
+
+        if resolved is None and pool_cafds:
             hint_id = extract_cafd_id_from_name(p.name)
             if not hint_id and raw_head:
                 hint_id = extract_cafd_id_from_name(_decode_ncd_header_text(raw_head))
             if hint_id:
-                matches = [tup for tup in svt_cafds if tup[0] == hint_id]
+                matches = [tup for tup in pool_cafds if tup[0] == hint_id]
                 if len(matches) == 1:
                     resolved = matches[0]
                 elif len(matches) > 1:
-                    ecu_lbl = f" on ECU 0x{ecu_norm_hex.upper()}" if ecu_norm_hex else ""
+                    ecu_lbl = f" on ECU 0x{single_ecu_norm.upper()}" if single_ecu_norm else ""
                     return (
                         effective,
                         staged,
@@ -188,7 +252,7 @@ def _stage_ncd_files_for_esys(
                     )
             else:
                 # Never blindly rename an unidentifiable NCD to the sole SVT CAFD (RT-2)
-                ecu_lbl = f" for ECU 0x{ecu_norm_hex.upper()}" if ecu_norm_hex else ""
+                ecu_lbl = f" for ECU 0x{single_ecu_norm.upper()}" if single_ecu_norm else ""
                 return (
                     effective,
                     staged,
@@ -209,9 +273,50 @@ def _stage_ncd_files_for_esys(
             effective.append(raw_np)
             continue
 
+        eff_btld = ""
+        if binding is not None:
+            eff_btld = binding.btld8
+        else:
+            if explicit_ecu:
+                cand_btlds = sorted(ecu_btlds.get(explicit_ecu, set()))
+                if len(cand_btlds) > 1:
+                    return (
+                        effective,
+                        staged,
+                        warnings,
+                        f"ERR_AMBIGUOUS_NCD_ECU: ECU 0x{explicit_ecu.upper()} lists multiple distinct BTLDs "
+                        f"{cand_btlds} in SVT for uncanonical NCD '{p.name}'.",
+                    )
+                eff_btld = cand_btlds[0] if cand_btlds else ""
+            else:
+                matched_btlds = sorted(cafd_to_btlds.get(resolved, set()))
+                if len(matched_btlds) > 1:
+                    ecus_desc = ", ".join(
+                        f"0x{e.upper()}(BTLD={','.join(sorted(ecu_btlds.get(e, set()))) or 'NONE'})"
+                        for e in sorted(cafd_to_ecus.get(resolved, []))
+                    )
+                    return (
+                        effective,
+                        staged,
+                        warnings,
+                        f"ERR_AMBIGUOUS_NCD_ECU: Uncanonical NCD file '{p.name}' matches multiple allowed ECUs "
+                        f"with distinct BTLDs ({ecus_desc}); cannot deterministically choose BTLD.",
+                    )
+                if len(matched_btlds) == 1:
+                    eff_btld = matched_btlds[0]
+                elif single_ecu_norm:
+                    single_btlds = sorted(ecu_btlds.get(single_ecu_norm, set()))
+                    if len(single_btlds) > 1:
+                        return (
+                            effective,
+                            staged,
+                            warnings,
+                            f"ERR_AMBIGUOUS_NCD_ECU: ECU 0x{single_ecu_norm.upper()} lists multiple distinct BTLDs "
+                            f"{single_btlds} in SVT for uncanonical NCD '{p.name}'.",
+                        )
+                    eff_btld = single_btlds[0] if single_btlds else ""
+
         cafd8, ma, su, pa = resolved
-        # In multi-ECU TAL runs (ecu_norm_hex == ""), NEVER stamp ECU #1's BTLD onto a different ECU's NCD!
-        eff_btld = cafd_to_btld.get(resolved, svt_btld if ecu_norm_hex else "")
         canon_name = format_esys_ncd_filename(f"cafd_{cafd8}.caf.{ma:03d}_{su:03d}_{pa:03d}", btld=eff_btld)
         assert canon_name is not None
         if inside_snapshot_dir:
@@ -235,25 +340,38 @@ def _validate_ncd_files_for_ecu(
     *,
     require_svt_cafds: bool = False,
 ) -> str | None:
-    """Validates that every NCD file is non-empty and matches target ECU's SVT CAFD ID AND version (RT-2, ESYS-01)."""
+    """Validates that every NCD file is non-empty and positively matches target ECU's parsed SVT CAFD ID AND version (A02, RT-2, ESYS-01)."""
     target_ecu = normalize_ecu_hex(ecu_norm_hex)
+    if not target_ecu:
+        return f"Invalid target ECU diagnostic address: {ecu_norm_hex!r}"
+
     svt_cafds: set[str] = set()
     svt_sgbmids: set[tuple[str, int, int, int]] = set()
-    svt_has_any_svk = False
+    ecu_found_any = False
+    parsed_any_svt = False
     for sp in svt_paths:
-        if sp and sp.exists():
-            svt_cafds |= _extract_svt_cafds_for_ecu(sp, target_ecu)
-            c_tups, _ = _extract_svt_ecu_cafd_sgbmids(sp, target_ecu)
-            svt_sgbmids.update(c_tups)
-            if not svt_has_any_svk:
-                try:
-                    raw_svt = sp.read_text(encoding="utf-8", errors="ignore")
-                    if re.search(r"<(?:[A-Za-z0-9_]+:)?(?:standardSVK|partIdentification|sgbmId|sgbmIds|cafd)\b", raw_svt, re.IGNORECASE):
-                        svt_has_any_svk = True
-                except OSError:
-                    pass
-    if require_svt_cafds and svt_has_any_svk and not svt_sgbmids and not svt_cafds:
-        return f"ECU 0x{target_ecu.upper()} has no CAFD entries in SVT; cannot match NCD file."
+        if not sp:
+            continue
+        if not sp.exists():
+            if require_svt_cafds:
+                return f"SVT XML file not found: {sp}"
+            continue
+        parsed_any_svt = True
+        parsed = parse_svt_ecu_cafds(sp, target_ecu)
+        if parsed.parse_error is not None:
+            return parsed.parse_error
+        if parsed.ecu_found:
+            ecu_found_any = True
+            svt_cafds.update(parsed.cafd_ids)
+            svt_sgbmids.update(parsed.cafd_sgbmids)
+
+    if require_svt_cafds:
+        if not parsed_any_svt:
+            return f"No SVT XML available to verify NCD assignment for ECU 0x{target_ecu.upper()}."
+        if not ecu_found_any:
+            return f"Target ECU 0x{target_ecu.upper()} was NOT found in SVT XML; cannot match NCD file."
+        if not svt_sgbmids and not svt_cafds:
+            return f"ECU 0x{target_ecu.upper()} has no CAFD entries in SVT XML; cannot positively verify NCD file."
 
     for raw_np in ncd_paths:
         p = Path(raw_np)
@@ -277,7 +395,7 @@ def _validate_ncd_files_for_ecu(
                     f"NCD file '{p.name}' indicates ECU 0x{file_ecu.upper()}, which does NOT match target ecu_diag_hex=0x{target_ecu.upper()}."
                 )
 
-        # 2. Extract full (cafd8, main, sub, patch) from BOTH filename and internal binary S0 / ASCII header (RT-2)
+        # 2. Extract full (cafd8, main, sub, patch) from BOTH filename and internal binary S0 / XML / ASCII header (RT-2)
         name_sgbmid = parse_cafd_sgbmid(p.name)
         hdr_sgbmid = _extract_ncd_cafd_sgbmid_from_bytes(data)
         if name_sgbmid is not None and hdr_sgbmid is not None and name_sgbmid != hdr_sgbmid:
@@ -334,8 +452,14 @@ def _validate_ncd_files_for_ecu(
                 if eff_sgbmid not in svt_sgbmids:
                     svt_fmt = sorted(f"{c.upper()}.{ma:03d}_{su:03d}_{pa:03d}" for c, ma, su, pa in svt_sgbmids)
                     got_fmt = f"{eff_sgbmid[0].upper()}.{eff_sgbmid[1]:03d}_{eff_sgbmid[2]:03d}_{eff_sgbmid[3]:03d}"
+                    svt_ids_upper = {c.upper() for c, _, _, _ in svt_sgbmids}
+                    if eff_sgbmid[0].upper() in svt_ids_upper:
+                        return (
+                            f"NCD file '{p.name}' CAFD version {got_fmt} does NOT match target SVT CAFD version for ECU "
+                            f"0x{target_ecu.upper()} ({svt_fmt})."
+                        )
                     return (
-                        f"NCD file '{p.name}' targets CAFD version {got_fmt}, which does NOT match any CAFD version assigned to ECU "
+                        f"NCD file '{p.name}' targets CAFD {got_fmt}, which does NOT match any CAFD assigned to ECU "
                         f"0x{target_ecu.upper()} in SVT ({svt_fmt})."
                     )
                 if svt_cafds and file_cafds and not (file_cafds <= svt_cafds):
@@ -353,14 +477,23 @@ def _validate_ncd_files_for_ecu(
                     f"NCD file '{p.name}' targets CAFD {sorted(file_cafds)}, which does NOT match any CAFD assigned to ECU 0x{target_ecu.upper()} "
                     f"in SVT ({sorted(svt_cafds)})."
                 )
-        elif svt_cafds and not file_cafds:
-            return (
-                f"NCD file '{p.name}' has no identifiable CAFD ID/version in filename or header; refusing to apply unverified NCD "
-                f"to ECU 0x{target_ecu.upper()}."
-            )
-        elif svt_cafds and not (file_cafds <= svt_cafds):
-            return (
-                f"NCD file '{p.name}' targets CAFD {sorted(file_cafds)}, which does NOT match any CAFD assigned to ECU 0x{target_ecu.upper()} "
-                f"in SVT ({sorted(svt_cafds)})."
-            )
+            else:
+                for cid_u in sorted(file_cafds):
+                    matching_vers = [t for t in svt_sgbmids if t[0].upper() == cid_u]
+                    if len(matching_vers) > 1:
+                        return (
+                            f"NCD file '{p.name}' has no version for CAFD {cid_u} and SVT lists multiple versions "
+                            f"on ECU 0x{target_ecu.upper()}."
+                        )
+        elif svt_cafds:
+            if not file_cafds:
+                return (
+                    f"NCD file '{p.name}' has no identifiable CAFD ID/version in filename or header; refusing to apply unverified NCD "
+                    f"to ECU 0x{target_ecu.upper()}."
+                )
+            if not (file_cafds <= svt_cafds):
+                return (
+                    f"NCD file '{p.name}' targets CAFD {sorted(file_cafds)}, which does NOT match any CAFD assigned to ECU 0x{target_ecu.upper()} "
+                    f"in SVT ({sorted(svt_cafds)})."
+                )
     return None

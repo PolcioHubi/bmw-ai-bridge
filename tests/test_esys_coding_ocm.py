@@ -1222,15 +1222,16 @@ def test_wave12_esys_ultra_offline_parity(cfg, tmp_path, monkeypatch):
                 return {"ok": True, "standard_fa": {"series": "F048", "type_key": "HT33", "sa_codes": ["6CP"]}}
             return {"ok": True}
         monkeypatch.setattr(orch.esys_java, "call", _fake_full_bkp_java)
-        monkeypatch.setattr(
-            orch.ista_net,
-            "call",
-            lambda cmd, params=None, **kw: (
-                {"ok": True, "sets": [{}, {"F_ORT_NR": "0x8040B9", "F_ORT_TEXT": "Test DTC"}]}
-                if cmd == "ediabas_job" and (params or {}).get("job") == "FS_LESEN"
-                else {"ok": True}
-            ),
-        )
+        def _fake_full_bkp_ed(cmd, params=None, **kw):
+            params = params or {}
+            if cmd == "ediabas_job":
+                jb = str(params.get("job") or "").upper()
+                if jb in ("STATUS_FAHRGESTELLNUMMER", "C_FG_LESEN", "AIF_LESEN"):
+                    return {"ok": True, "sets": [{"FGNR": vin}]}
+                if jb == "FS_LESEN":
+                    return {"ok": True, "sets": [{}, {"F_ORT_NR": "0x8040B9", "F_ORT_TEXT": "Test DTC"}]}
+            return {"ok": True}
+        monkeypatch.setattr(orch.ista_net, "call", _fake_full_bkp_ed)
         fb_res = json.loads(tools["vehicle_snapshot_backup"].fn(vin=vin, full_backup=True, enet_ip="169.254.1.10"))
         assert fb_res["ok"] is True and fb_res["verification"]["ok"] is True, fb_res
         for req_key in ("fa_xml", "svt_ist_xml", "fp_decoded_json", "isteps_json", "fsc_status_json", "dtc_snapshot_json"):

@@ -1045,11 +1045,35 @@ final class PsdzCafdInspector {
         return m;
     }
 
-    private static String extractUnitValsHex(Element container) {
+    private static final int MAX_UNDECLARED_UNITVAL_UNITS = 4096;
+
+    private static int resolveDeclaredSpanUnits(Element container) {
+        Node cur = container;
+        for (int depth = 0; depth < 3 && cur != null; depth++) {
+            if (cur instanceof Element && "function".equalsIgnoreCase(PsdzPathXmlUtils.localName((Element) cur))) {
+                Element si = PsdzPathXmlUtils.firstChildElement((Element) cur, "storageInfo");
+                if (si == null) return -1;
+                int st = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "start"), -1);
+                int en = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "end"), st);
+                if (st >= 0 && en >= st) {
+                    return (en - st) + 1;
+                }
+                return -1;
+            }
+            cur = cur.getParentNode();
+        }
+        return -1;
+    }
+
+    static String extractUnitValsHex(Element container) {
         return extractUnitValsHex(container, 2);
     }
 
-    private static String extractUnitValsHex(Element container, int unitHexWidth) {
+    static String extractUnitValsHex(Element container, int unitHexWidth) {
+        return extractUnitValsHex(container, unitHexWidth, resolveDeclaredSpanUnits(container));
+    }
+
+    static String extractUnitValsHex(Element container, int unitHexWidth, int maxUnits) {
         if (container == null) return null;
         int w = unitHexWidth >= 4 ? 4 : 2;
         String zeroPad = w == 4 ? "0000" : "00";
@@ -1060,15 +1084,55 @@ final class PsdzCafdInspector {
             if (kids.item(i).getNodeType() != Node.ELEMENT_NODE) continue;
             Element e = (Element) kids.item(i);
             if (!"unitVal".equalsIgnoreCase(PsdzPathXmlUtils.localName(e))) continue;
-            int pos = PsdzPathXmlUtils.parseIntSafe(e.getAttribute("position"), maxPos + 1);
-            String hex = e.getTextContent() != null ? e.getTextContent().trim().toUpperCase(Locale.ROOT) : "";
+            String posAttr = e.getAttribute("position");
+            int pos;
+            if (posAttr != null && !posAttr.isBlank()) {
+                try {
+                    pos = Integer.parseInt(posAttr.trim());
+                } catch (NumberFormatException nfe) {
+                    throw new IllegalArgumentException("Invalid unitVal position attribute: '" + posAttr + "'", nfe);
+                }
+            } else {
+                pos = maxPos + 1;
+            }
+            if (pos < 0) {
+                throw new IllegalArgumentException("Negative unitVal position is invalid: " + pos);
+            }
+            if (maxUnits > 0 && pos >= maxUnits) {
+                throw new IllegalArgumentException(
+                    "unitVal position " + pos + " exceeds declared field width of " + maxUnits + " unit(s)"
+                );
+            }
+            if (maxUnits <= 0 && pos >= MAX_UNDECLARED_UNITVAL_UNITS) {
+                throw new IllegalArgumentException(
+                    "unitVal position " + pos + " exceeds safety limit of " + MAX_UNDECLARED_UNITVAL_UNITS + " unit(s)"
+                );
+            }
+            String rawHex = e.getTextContent() != null ? e.getTextContent().trim() : "";
+            String hex = rawHex.toUpperCase(Locale.ROOT);
             if (hex.startsWith("0X")) hex = hex.substring(2);
+            if (hex.isEmpty() || !hex.matches("^[0-9A-F]+$")) {
+                throw new IllegalArgumentException(
+                    "Invalid hex value in unitVal at position " + pos + ": '" + rawHex + "'"
+                );
+            }
+            if (hex.length() > w) {
+                throw new IllegalArgumentException(
+                    "unitVal hex '" + rawHex + "' at position " + pos + " exceeds unit width of " + w + " hex digit(s)"
+                );
+            }
             while (hex.length() < w) hex = "0" + hex;
+            String prev = ordered.get(pos);
+            if (prev != null && !prev.equals(hex)) {
+                throw new IllegalArgumentException(
+                    "Conflicting duplicate unitVal at position " + pos + ": '" + prev + "' vs '" + hex + "'"
+                );
+            }
             ordered.put(pos, hex);
             if (pos > maxPos) maxPos = pos;
         }
         if (maxPos < 0) return null;
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder((maxPos + 1) * w);
         for (int p = 0; p <= maxPos; p++) {
             sb.append(ordered.getOrDefault(p, zeroPad));
         }

@@ -4,6 +4,7 @@ import base64
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any
 
 from ...file_io import atomic_write_bytes, atomic_write_text
@@ -34,6 +35,211 @@ from .xml_decode import (
     _tag_text,
     _unique_doc_slug,
 )
+
+
+class _SourceAggregator:
+    """Tracks per-source status, errors, warnings, partial state, and model-filter relaxation across multi-source KB queries."""
+
+    def __init__(self) -> None:
+        self.source_status: dict[str, dict[str, Any]] = {}
+        self.source_errors: dict[str, str] = {}
+        self.warnings: list[str] = []
+        self.any_ok: bool = False
+        self.any_failed: bool = False
+        self.any_partial: bool = False
+        self.any_relaxed: bool = False
+
+    def add_warning(self, msg: str) -> None:
+        text = str(msg or "").strip()
+        if text and text not in self.warnings:
+            self.warnings.append(text)
+
+    @staticmethod
+    def tag_record(
+        record: dict[str, Any],
+        *,
+        partial: bool = False,
+        model_filter_relaxed: bool = False,
+        warnings: list[str] | None = None,
+    ) -> dict[str, Any]:
+        item = dict(record)
+        if model_filter_relaxed or item.get("model_filter_relaxed"):
+            item["model_filter_relaxed"] = True
+        if partial or item.get("partial"):
+            item["partial"] = True
+        existing = [str(w).strip() for w in (item.get("warnings") or []) if str(w).strip()]
+        extra = [str(w).strip() for w in (warnings or []) if str(w).strip()]
+        merged_w = list(dict.fromkeys(existing + extra))
+        if merged_w:
+            item["warnings"] = merged_w
+        return item
+
+    def record_subresult(
+        self,
+        source: str,
+        res: dict[str, Any],
+        *,
+        relaxed_override: bool = False,
+        model_filter: str = "",
+        hits_override: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        ok = bool(res.get("ok"))
+        err = str(res.get("error") or "").strip()
+        sub_partial = bool(res.get("partial"))
+        raw_hits = list(hits_override) if hits_override is not None else list(res.get("results") or [])
+        sub_relaxed = bool(res.get("model_filter_relaxed")) or (bool(relaxed_override) and bool(raw_hits))
+        sub_warnings = [str(w).strip() for w in (res.get("warnings") or []) if str(w).strip()]
+        sub_db_errs = [str(e).strip() for e in (res.get("db_errors") or []) if str(e).strip()]
+        sub_src_errs = res.get("source_errors")
+        if isinstance(sub_src_errs, dict):
+            for sk, sv in sub_src_errs.items():
+                if sv:
+                    self.source_errors[f"{source}:{sk}"] = str(sv)
+
+        if ok:
+            self.any_ok = True
+            if sub_partial or sub_db_errs:
+                self.any_partial = True
+                if not err and sub_db_errs:
+                    err = "; ".join(sub_db_errs)
+                if err:
+                    self.source_errors[source] = err
+                for w in sub_warnings:
+                    self.add_warning(w)
+                if not sub_warnings and err:
+                    self.add_warning(f"Source '{source}' returned partial results: {err}")
+        else:
+            self.any_failed = True
+            self.any_partial = True
+            if not err:
+                err = f"Source '{source}' query failed"
+            self.source_errors[source] = err
+            self.add_warning(f"Source '{source}' failed: {err}")
+
+        relax_warn = ""
+        if sub_relaxed:
+            self.any_relaxed = True
+            relax_warn = (
+                f"Source '{source}' relaxed model_filter '{model_filter}' to find fallback matches; verify applicability."
+                if model_filter
+                else f"Source '{source}' used relaxed model filtering; verify applicability."
+            )
+            self.add_warning(relax_warn)
+
+        prev = self.source_status.get(source)
+        if prev is None:
+            self.source_status[source] = {
+                "ok": ok,
+                "count": len(raw_hits) if ok else 0,
+                "error": err,
+                "partial": bool(sub_partial or (not ok)),
+                "model_filter_relaxed": bool(sub_relaxed),
+            }
+        else:
+            prev["ok"] = bool(prev["ok"]) or ok
+            if ok:
+                prev["count"] = int(prev["count"]) + len(raw_hits)
+            if err and err not in str(prev["error"]):
+                prev["error"] = f"{prev['error']}; {err}" if prev["error"] else err
+            prev["partial"] = bool(prev["partial"] or sub_partial or (not ok))
+            prev["model_filter_relaxed"] = bool(prev["model_filter_relaxed"] or sub_relaxed)
+
+        if not ok:
+            return []
+
+        rec_warnings: list[str] = []
+        if sub_partial or sub_db_errs:
+            for w in sub_warnings:
+                if w not in rec_warnings:
+                    rec_warnings.append(w)
+            if not rec_warnings and err:
+                rec_warnings.append(f"Source '{source}' returned partial results: {err}")
+        if relax_warn and relax_warn not in rec_warnings:
+            rec_warnings.append(relax_warn)
+
+        return [
+            self.tag_record(
+                hit,
+                partial=sub_partial or bool(sub_db_errs),
+                model_filter_relaxed=sub_relaxed,
+                warnings=rec_warnings,
+            )
+            for hit in raw_hits
+        ]
+
+    def record_direct(
+        self,
+        source: str,
+        *,
+        ok: bool,
+        count: int,
+        error: str = "",
+        partial: bool = False,
+        model_filter_relaxed: bool = False,
+        warnings: list[str] | None = None,
+    ) -> None:
+        err = str(error or "").strip()
+        if ok:
+            self.any_ok = True
+        else:
+            self.any_failed = True
+            self.any_partial = True
+            if not err:
+                err = f"Source '{source}' query failed"
+        if partial:
+            self.any_partial = True
+        if model_filter_relaxed:
+            self.any_relaxed = True
+        if err:
+            self.source_errors[source] = err
+            if not ok:
+                self.add_warning(f"Source '{source}' failed: {err}")
+            elif partial:
+                self.add_warning(f"Source '{source}' returned partial results: {err}")
+        for w in warnings or ():
+            self.add_warning(w)
+        prev = self.source_status.get(source)
+        if prev is None:
+            self.source_status[source] = {
+                "ok": ok,
+                "count": int(count),
+                "error": err,
+                "partial": bool(partial or (not ok)),
+                "model_filter_relaxed": bool(model_filter_relaxed),
+            }
+        else:
+            prev["ok"] = bool(prev["ok"]) or ok
+            prev["count"] = int(prev["count"]) + int(count)
+            if err and err not in str(prev["error"]):
+                prev["error"] = f"{prev['error']}; {err}" if prev["error"] else err
+            prev["partial"] = bool(prev["partial"] or partial or (not ok))
+            prev["model_filter_relaxed"] = bool(prev["model_filter_relaxed"] or model_filter_relaxed)
+
+    @property
+    def all_failed(self) -> bool:
+        return bool(self.source_status) and not self.any_ok
+
+    @property
+    def is_partial(self) -> bool:
+        return bool(self.any_partial or self.any_failed)
+
+    def first_error(self, fallback: str = "All ISTA KB sources failed") -> str:
+        for err in self.source_errors.values():
+            if err:
+                return err
+        for st in self.source_status.values():
+            if st.get("error"):
+                return str(st["error"])
+        return fallback
+
+    def apply_summary(self, payload: dict[str, Any]) -> dict[str, Any]:
+        payload["partial"] = self.is_partial
+        payload["model_filter_relaxed"] = self.any_relaxed
+        payload["source_status"] = self.source_status
+        payload["warnings"] = list(self.warnings)
+        if self.source_errors:
+            payload["source_errors"] = dict(self.source_errors)
+        return payload
 
 
 class IstaKnowledgeBase(IstaDbBase):
@@ -134,7 +340,11 @@ class IstaKnowledgeBase(IstaDbBase):
             "", "ALL", "SSP", "PIB", "EBO", "CON", "FUB", "FEB", "FKB", "AZD", "TD", "TED", "SBS", "SIT", "SBT", "REP", "TOOL", "INTRO", "HINT",
         }
         if raw_type not in valid_info_types:
-            hint_abl = " For ISTA ABL testmodules, use ista_abl_session(action='catalog')." if raw_type == "ABL" else ""
+            hint_abl = (
+                " For ISTA ABL testmodules, use ista_abl_session(action='search', query=...)."
+                if raw_type == "ABL"
+                else ""
+            )
             return {
                 "ok": False,
                 "error": f"Unsupported ISTA info_type '{info_type}'. Valid: {sorted(t for t in valid_info_types if t)}.{hint_abl}",
@@ -146,64 +356,118 @@ class IstaKnowledgeBase(IstaDbBase):
         tag_clause = INFO_TYPE_FTS_CLAUSE.get(raw_type) or INFO_TYPE_FTS_CLAUSE.get(want_type, "")
         fts_q = f"({base_q}) AND {tag_clause}" if tag_clause else base_q
 
+        agg = _SourceAggregator()
         db_errors: list[str] = []
         results: list[dict[str, Any]] = []
-        if self.xml_engb_path.exists():
+
+        def _query_xml_db(db_path: Path, lbl: str, query_str: str, *, q_want_type: str = want_type) -> list[dict[str, Any]]:
+            if not db_path.exists():
+                return []
+            cross_errs: list[str] = []
             try:
-                results = self._search_db(
-                    self.xml_engb_path,
-                    fts_q,
-                    want_type=want_type,
+                hits = self._search_db(
+                    db_path,
+                    query_str,
+                    want_type=q_want_type,
                     limit=limit,
-                    source_label=self.xml_engb_label,
+                    source_label=lbl,
+                    cross_db_errors=cross_errs,
                 )
             except sqlite3.DatabaseError as exc:
-                db_errors.append(f"{self.xml_engb_label}: {exc}")
+                err_s = f"{lbl}: {exc}"
+                if err_s not in db_errors:
+                    db_errors.append(err_s)
+                agg.record_direct(lbl, ok=False, count=0, error=err_s, partial=True)
+                return []
+            for ce in cross_errs:
+                if ce not in db_errors:
+                    db_errors.append(ce)
+                sib_lbl = ce.split(":", 1)[0].strip()
+                if sib_lbl and sib_lbl != lbl:
+                    agg.record_direct(sib_lbl, ok=False, count=0, error=ce, partial=True)
+            partial_here = bool(cross_errs)
+            err_here = "; ".join(cross_errs)
+            agg.record_direct(lbl, ok=True, count=len(hits), error=err_here, partial=partial_here)
+            if partial_here:
+                warn_msg = f"Source '{lbl}' could not verify revisions against all ISTA databases: {err_here}"
+                return [_SourceAggregator.tag_record(h, partial=True, warnings=[warn_msg]) for h in hits]
+            return hits
 
-        # Fallback/supplement from xmlvalueprimitive_OTHER when primary language DB is missing/corrupt, yielded 0 hits, or for diagram types (#133, #175)
+        if self.xml_engb_path.exists():
+            results = _query_xml_db(self.xml_engb_path, self.xml_engb_label, fts_q)
+
+        # Supplement from xmlvalueprimitive_OTHER when primary language DB is missing/corrupt or returned < limit hits (D07/D08)
         if self.xml_other_path.exists() and (
             not self.xml_engb_path.exists()
             or bool(db_errors)
-            or not results
-            or (want_type in ("EBO", "CON", "SSP") and len(results) < limit)
+            or len(results) < limit
         ):
-            try:
-                seen = {r["doc_id"] for r in results}
-                other_hits = self._search_db(
-                    self.xml_other_path,
-                    fts_q,
-                    want_type=want_type,
-                    limit=limit,
-                    source_label="xmlvalueprimitive_OTHER",
-                )
-                for item in other_hits:
-                    if len(results) >= limit:
-                        break
-                    if item["doc_id"] not in seen:
-                        seen.add(item["doc_id"])
-                        results.append(item)
-            except sqlite3.DatabaseError as exc:
-                db_errors.append(f"xmlvalueprimitive_OTHER: {exc}")
+            seen = {r["doc_id"] for r in results}
+            other_hits = _query_xml_db(self.xml_other_path, "xmlvalueprimitive_OTHER", fts_q)
+            for item in other_hits:
+                if len(results) >= limit:
+                    break
+                if item["doc_id"] not in seen:
+                    seen.add(item["doc_id"])
+                    results.append(item)
 
-        if not results and db_errors and len(db_errors) >= (int(self.xml_engb_path.exists()) + int(self.xml_other_path.exists())):
-            return {
-                "ok": False,
-                "error": f"ISTA SQLite database read failed: {'; '.join(db_errors)}",
-                "query": query,
-                "count": 0,
-                "results": [],
-            }
+        if agg.all_failed:
+            return agg.apply_summary(
+                {
+                    "ok": False,
+                    "error": f"ISTA SQLite database read failed: {'; '.join(db_errors)}",
+                    "db_errors": db_errors,
+                    "query": query,
+                    "count": 0,
+                    "results": [],
+                }
+            )
 
         # For EBO/CON: modern ISTA XML in OTHER rarely embeds chassis codes or English ECU names (only component IDs like A258)
-        model_filter_relaxed = False
         if not results and want_type in ("EBO", "CON") and tag_clause:
+            def _record_ebo_con_fallback(q_fb: str, *, mark_relaxed: bool) -> list[dict[str, Any]]:
+                outcomes: list[tuple[str, bool, int, str, bool]] = []
+                hits_fb = self._search_ebo_con_dbs(
+                    q_fb,
+                    want_type=want_type,
+                    model_filter=model_filter,
+                    limit=limit,
+                    db_errors=db_errors,
+                    source_outcomes=outcomes,
+                )
+                relaxed_applied = bool(mark_relaxed and hits_fb)
+                relax_warn = (
+                    f"Model filter '{model_filter}' was relaxed for {want_type} fallback matching; verify applicability."
+                    if (relaxed_applied and model_filter)
+                    else ("Model filter was relaxed for fallback matching; verify applicability." if relaxed_applied else "")
+                )
+                for lbl, ok_fb, cnt_fb, err_fb, part_fb in outcomes:
+                    agg.record_direct(
+                        lbl,
+                        ok=ok_fb,
+                        count=cnt_fb,
+                        error=err_fb,
+                        partial=part_fb,
+                        model_filter_relaxed=bool(relaxed_applied and cnt_fb > 0),
+                        warnings=[relax_warn] if (relaxed_applied and cnt_fb > 0 and relax_warn) else None,
+                    )
+                if not hits_fb:
+                    return []
+                if relaxed_applied:
+                    return [
+                        _SourceAggregator.tag_record(
+                            h,
+                            model_filter_relaxed=True,
+                            warnings=[relax_warn] if relax_warn else None,
+                        )
+                        for h in hits_fb
+                    ]
+                return hits_fb
+
             if m_fts and q_fts:
                 no_model_q = f"({q_fts}) AND {tag_clause}"
-                hits = self._search_ebo_con_dbs(
-                    no_model_q, want_type=want_type, model_filter=model_filter, limit=limit, db_errors=db_errors
-                )
+                hits = _record_ebo_con_fallback(no_model_q, mark_relaxed=True)
                 if hits:
-                    model_filter_relaxed = True
                     results.extend(hits)
             if not results and q_fts:
                 resolved_ids = self._resolve_component_ids_for_query(query, model_filter=model_filter)
@@ -211,27 +475,14 @@ class IstaKnowledgeBase(IstaDbBase):
                     id_clause = " OR ".join(_fts_sanitize(cid) for cid in resolved_ids if _fts_sanitize(cid))
                     if id_clause:
                         res_q = f"({id_clause}) AND {tag_clause}"
-                        hits = self._search_ebo_con_dbs(
-                            res_q, want_type=want_type, model_filter=model_filter, limit=limit, db_errors=db_errors
-                        )
+                        hits = _record_ebo_con_fallback(res_q, mark_relaxed=bool(model_filter))
                         if hits:
-                            if model_filter:
-                                model_filter_relaxed = True
                             results.extend(hits)
                             fts_q = res_q
 
         # Fallback without strict tag clause ONLY for thematic/non-root info types (like SBS)
-        if not results and tag_clause and want_type == "SBS":
-            try:
-                results = self._search_db(
-                    self.xml_engb_path,
-                    base_q,
-                    want_type=want_type,
-                    limit=limit,
-                    source_label=self.xml_engb_label,
-                )
-            except sqlite3.DatabaseError as exc:
-                db_errors.append(f"{self.xml_engb_label}: {exc}")
+        if not results and tag_clause and want_type == "SBS" and self.xml_engb_path.exists():
+            results = _query_xml_db(self.xml_engb_path, self.xml_engb_label, base_q)
 
         # Deduplicate while preserving BM25 order
         deduped: list[dict[str, Any]] = []
@@ -243,15 +494,17 @@ class IstaKnowledgeBase(IstaDbBase):
                 if len(deduped) >= limit:
                     break
 
-        if not deduped and db_errors:
-            return {
-                "ok": False,
-                "error": f"ISTA SQLite database read failed: {'; '.join(db_errors)}",
-                "db_errors": db_errors,
-                "query": query,
-                "count": 0,
-                "results": [],
-            }
+        if agg.all_failed:
+            return agg.apply_summary(
+                {
+                    "ok": False,
+                    "error": f"ISTA SQLite database read failed: {'; '.join(db_errors)}",
+                    "db_errors": db_errors,
+                    "query": query,
+                    "count": 0,
+                    "results": [],
+                }
+            )
 
         out_res: dict[str, Any] = {
             "ok": True,
@@ -263,11 +516,8 @@ class IstaKnowledgeBase(IstaDbBase):
             "results": deduped,
         }
         if db_errors:
-            out_res["partial"] = True
             out_res["db_errors"] = db_errors
-        if model_filter_relaxed:
-            out_res["model_filter_relaxed"] = True
-        return out_res
+        return agg.apply_summary(out_res)
 
     def get_document(
         self,
@@ -484,6 +734,12 @@ class IstaKnowledgeBase(IstaDbBase):
         }
         if meta["doc_type"] == "PIB":
             out["parsed_pinout"] = parse_pinout_table(xml_text)
+        if fetch_errs:
+            out["partial"] = True
+            out["db_errors"] = fetch_errs
+            out["warnings"] = [
+                f"Could not verify newer revisions/deletions in all ISTA databases: {'; '.join(fetch_errs)}"
+            ]
         return out
 
     def search_wiring_and_pinouts(self, query: str, model_filter: str = "", limit: int = 15) -> dict[str, Any]:
@@ -495,31 +751,39 @@ class IstaKnowledgeBase(IstaDbBase):
         pib = self.search_documents(query, info_type="PIB", model_filter=model_filter, limit=limit)
         con_docs = self.search_documents(query, info_type="CON", model_filter=model_filter, limit=min(limit, 5))
 
-        sub_results = (ssp, pib, con_docs)
-        if all(not r.get("ok") for r in sub_results):
-            return {
-                "ok": False,
-                "error": str(ssp.get("error") or pib.get("error") or con_docs.get("error") or "All wiring searches failed"),
-                "query": query,
-                "model_filter": model_filter,
-                "count": 0,
-                "results": [],
-            }
+        agg = _SourceAggregator()
+        ssp_hits = agg.record_subresult("SSP", ssp, model_filter=model_filter)
+        pib_hits = agg.record_subresult("PIB", pib, model_filter=model_filter)
+        con_hits = agg.record_subresult("CON", con_docs, model_filter=model_filter)
+
+        if agg.all_failed:
+            return agg.apply_summary(
+                {
+                    "ok": False,
+                    "error": agg.first_error("All wiring searches failed"),
+                    "query": query,
+                    "model_filter": model_filter,
+                    "count": 0,
+                    "results": [],
+                }
+            )
 
         seen: set[str] = set()
         merged: list[dict[str, Any]] = []
-        for item in (ssp.get("results") or []) + (pib.get("results") or []) + (con_docs.get("results") or []):
+        for item in ssp_hits + pib_hits + con_hits:
             if item["doc_id"] not in seen:
                 seen.add(item["doc_id"])
                 merged.append(item)
         sliced = merged[:limit]
-        return {
-            "ok": True,
-            "query": query,
-            "model_filter": model_filter,
-            "count": len(sliced),
-            "results": sliced,
-        }
+        return agg.apply_summary(
+            {
+                "ok": True,
+                "query": query,
+                "model_filter": model_filter,
+                "count": len(sliced),
+                "results": sliced,
+            }
+        )
 
     def lookup_fault_in_kb(self, fault_hex: str, model_filter: str = "", limit: int = 15) -> dict[str, Any]:
         """Searches ISTA XML KB by BOTH hex code (e.g. 8041B6, 002B15/2B15, 00002AAF) AND decimal (8405430), prioritizing hex & FEB/FKB first (#528-#530)."""
@@ -530,8 +794,7 @@ class IstaKnowledgeBase(IstaDbBase):
 
         seen_idx: dict[str, int] = {}
         merged: list[dict[str, Any]] = []
-        any_query_ok = False
-        first_query_error = ""
+        agg = _SourceAggregator()
         partial_errors: list[str] = []
 
         def _accept_doc(item: dict[str, Any]) -> bool:
@@ -557,17 +820,28 @@ class IstaKnowledgeBase(IstaDbBase):
             merged.append(item)
             return True
 
-        def _run_search(term: str, *, info_type: str = "", mf: str = "") -> None:
-            nonlocal any_query_ok, first_query_error
+        def _run_search(term: str, *, info_type: str = "", mf: str = "", relaxed: bool = False) -> None:
+            src_name = info_type or "general"
             res = self.search_documents(term, info_type=info_type, model_filter=mf, limit=limit)
+            raw_hits = list(res.get("results") or [])
+            if res.get("ok") and relaxed and model_filter:
+                raw_hits = [
+                    h
+                    for h in raw_hits
+                    if _assess_model_validity(str(h.get("validity") or ""), str(h.get("title") or ""), model_filter) != "mismatch"
+                ]
+            tagged = agg.record_subresult(
+                src_name,
+                res,
+                relaxed_override=bool(relaxed and model_filter and raw_hits),
+                model_filter=model_filter,
+                hits_override=raw_hits if (res.get("ok") and relaxed and model_filter) else None,
+            )
             if res.get("ok"):
-                any_query_ok = True
-                for item in res.get("results") or []:
+                for item in tagged:
                     _accept_doc(item)
             else:
                 err_s = str(res.get("error") or "ISTA KB search failed")
-                if not first_query_error:
-                    first_query_error = err_s
                 if err_s not in partial_errors:
                     partial_errors.append(err_s)
 
@@ -590,7 +864,7 @@ class IstaKnowledgeBase(IstaDbBase):
             for term in terms:
                 if len(merged) >= limit:
                     break
-                _run_search(term, info_type="FEB")
+                _run_search(term, info_type="FEB", relaxed=True)
 
         # 2. Fill remaining slots with general documents
         if len(merged) < limit:
@@ -602,19 +876,21 @@ class IstaKnowledgeBase(IstaDbBase):
             for term in terms:
                 if len(merged) >= limit:
                     break
-                _run_search(term)
+                _run_search(term, relaxed=True)
 
         # Never report ok=True with empty results when every underlying SQLite query errored (e.g. corrupt DB) (#529)
-        if not any_query_ok and first_query_error:
-            return {
-                "ok": False,
-                "error": first_query_error,
-                "fault_hex": display_hex,
-                "fault_decimal": dec_str or None,
-                "model_filter": model_filter,
-                "count": 0,
-                "results": [],
-            }
+        if agg.all_failed:
+            return agg.apply_summary(
+                {
+                    "ok": False,
+                    "error": agg.first_error("ISTA KB search failed"),
+                    "fault_hex": display_hex,
+                    "fault_decimal": dec_str or None,
+                    "model_filter": model_filter,
+                    "count": 0,
+                    "results": [],
+                }
+            )
 
         out_fault: dict[str, Any] = {
             "ok": True,
@@ -625,9 +901,8 @@ class IstaKnowledgeBase(IstaDbBase):
             "results": merged[:limit],
         }
         if partial_errors:
-            out_fault["partial"] = True
             out_fault["partial_errors"] = partial_errors
-        return out_fault
+        return agg.apply_summary(out_fault)
 
     def decode_vin_offline(self, vin: str) -> dict[str, Any]:
         def _ocm_lookup(code: str) -> dict[str, Any] | None:
@@ -691,23 +966,25 @@ class IstaKnowledgeBase(IstaDbBase):
                 if _assess_model_validity(str(h.get("validity") or ""), str(h.get("title") or ""), model_filter) != "mismatch"
             ]
 
-        comp_any_ok = False
-        comp_first_err = ""
+        agg = _SourceAggregator()
 
-        def _comp_search(q_txt: str, *, info_type: str, mf: str = "") -> list[dict[str, Any]]:
-            nonlocal comp_any_ok, comp_first_err
+        def _comp_search(q_txt: str, *, info_type: str, mf: str = "", relaxed: bool = False) -> list[dict[str, Any]]:
             r = self.search_documents(q_txt, info_type=info_type, model_filter=mf, limit=lim)
-            if r.get("ok") is False:
-                if not comp_first_err:
-                    comp_first_err = str(r.get("error") or "ISTA DB query failed")
-                return []
-            comp_any_ok = True
-            return list(r.get("results") or [])
+            if r.get("ok") and relaxed and model_filter:
+                filtered = _filter_relaxed_model(list(r.get("results") or []))
+                return agg.record_subresult(
+                    info_type,
+                    r,
+                    relaxed_override=bool(filtered),
+                    model_filter=model_filter,
+                    hits_override=filtered,
+                )
+            return agg.record_subresult(info_type, r, model_filter=model_filter)
 
         # 1. Wiring diagrams (SSP across ENGB + OTHER)
         wiring_diagrams = _comp_search(comp, info_type="SSP", mf=model_filter)
         if not wiring_diagrams and model_filter:
-            wiring_diagrams = _filter_relaxed_model(_comp_search(comp, info_type="SSP"))
+            wiring_diagrams = _comp_search(comp, info_type="SSP", relaxed=True)
 
         # 2. Pinouts (PIB in ENGB) — prefer the component's OWN pinout sheet first
         pib_candidates: list[dict[str, Any]] = []
@@ -724,6 +1001,8 @@ class IstaKnowledgeBase(IstaDbBase):
         if "*" not in comp and re.match(r"^[A-Z]\d+[A-Za-z]?$", comp) and self.xml_engb_path.exists():
             pib_1b_q = f'("{comp} 1B" AND ({m_fts})) AND "PINASSIGNMENTS"' if m_fts else f'"{comp} 1B" AND "PINASSIGNMENTS"'
             hits_1b: list[dict[str, Any]] = []
+            cross_1b: list[str] = []
+            relaxed_1b = False
             try:
                 hits_1b = self._search_db(
                     self.xml_engb_path,
@@ -731,8 +1010,8 @@ class IstaKnowledgeBase(IstaDbBase):
                     want_type="PIB",
                     limit=lim,
                     source_label=self.xml_engb_label,
+                    cross_db_errors=cross_1b,
                 )
-                comp_any_ok = True
                 if not hits_1b and m_fts:
                     hits_1b = self._search_db(
                         self.xml_engb_path,
@@ -740,20 +1019,51 @@ class IstaKnowledgeBase(IstaDbBase):
                         want_type="PIB",
                         limit=lim,
                         source_label=self.xml_engb_label,
+                        cross_db_errors=cross_1b,
                     )
+                    if hits_1b:
+                        hits_1b = _filter_relaxed_model(hits_1b)
+                        relaxed_1b = bool(hits_1b)
+                warn_1b: list[str] = []
+                if cross_1b:
+                    warn_1b.append(
+                        f"Source 'PIB' could not verify revisions against all ISTA databases: {'; '.join(cross_1b)}"
+                    )
+                if relaxed_1b:
+                    warn_1b.append(
+                        f"Source 'PIB' relaxed model_filter '{model_filter}' to find fallback matches; verify applicability."
+                    )
+                agg.record_direct(
+                    "PIB",
+                    ok=True,
+                    count=len(hits_1b),
+                    error="; ".join(cross_1b),
+                    partial=bool(cross_1b),
+                    model_filter_relaxed=relaxed_1b,
+                    warnings=warn_1b or None,
+                )
+                if relaxed_1b or cross_1b:
+                    hits_1b = [
+                        _SourceAggregator.tag_record(
+                            h,
+                            partial=bool(cross_1b),
+                            model_filter_relaxed=relaxed_1b,
+                            warnings=warn_1b,
+                        )
+                        for h in hits_1b
+                    ]
             except sqlite3.DatabaseError as db_exc:
                 hits_1b = []
-                if not comp_first_err:
-                    comp_first_err = f"xml_engb_db: {db_exc}"
+                agg.record_direct("PIB", ok=False, count=0, error=f"xml_engb_db: {db_exc}", partial=True)
             _add_pibs(hits_1b)
         _add_pibs(_comp_search(comp, info_type="PIB", mf=model_filter))
         if len(pib_candidates) < lim and model_filter:
-            _add_pibs(_comp_search(comp, info_type="PIB"))
+            _add_pibs(_comp_search(comp, info_type="PIB", relaxed=True))
         if not pib_candidates and base_comp != comp:
             if model_filter:
                 _add_pibs(_comp_search(base_comp, info_type="PIB", mf=model_filter))
             if not pib_candidates:
-                _add_pibs(_comp_search(base_comp, info_type="PIB"))
+                _add_pibs(_comp_search(base_comp, info_type="PIB", relaxed=bool(model_filter)))
 
         # Rank own component PIB (title starts with comp/base_comp + model match) above cross-referencing PIBs
         mf_up = (model_filter or "").strip().upper()
@@ -830,13 +1140,10 @@ class IstaKnowledgeBase(IstaDbBase):
                 # #746: If exact connector cards yielded 0 matching pins, fall back to base component ID cards
                 if not found_exact and base_comp != comp:
                     seen_pib_ids = {str(c.get("doc_id") or "") for c in pinouts}
-                    fb_pibs = [
-                        c
-                        for c in _filter_relaxed_model(
-                            _comp_search(base_comp, info_type="PIB", mf=model_filter) or _comp_search(base_comp, info_type="PIB")
-                        )
-                        if str(c.get("doc_id") or "") not in seen_pib_ids
-                    ]
+                    fb_raw = _comp_search(base_comp, info_type="PIB", mf=model_filter)
+                    if not fb_raw and model_filter:
+                        fb_raw = _comp_search(base_comp, info_type="PIB", relaxed=True)
+                    fb_pibs = [c for c in fb_raw if str(c.get("doc_id") or "") not in seen_pib_ids]
                     if fb_pibs:
                         found_exact = _scan_pib_cards_for_exact(fb_pibs)
                 if not matched_pins:
@@ -872,7 +1179,7 @@ class IstaKnowledgeBase(IstaDbBase):
             if model_filter:
                 locations = _comp_search(base_comp, info_type="EBO", mf=model_filter)
             if not locations:
-                locations = _filter_relaxed_model(_comp_search(base_comp, info_type="EBO"))
+                locations = _comp_search(base_comp, info_type="EBO", relaxed=bool(model_filter))
 
         # 4. Connector views (CON / PLUGIMAGE across ENGB + OTHER)
         connector_views = _comp_search(comp, info_type="CON", mf=model_filter)
@@ -880,28 +1187,30 @@ class IstaKnowledgeBase(IstaDbBase):
             if model_filter:
                 connector_views = _comp_search(base_comp, info_type="CON", mf=model_filter)
             if not connector_views:
-                connector_views = _filter_relaxed_model(_comp_search(base_comp, info_type="CON"))
+                connector_views = _comp_search(base_comp, info_type="CON", relaxed=bool(model_filter))
 
         # 5. Functional descriptions (FUB in ENGB)
         functional_descriptions = _comp_search(comp, info_type="FUB", mf=model_filter)
         if not functional_descriptions and model_filter:
-            functional_descriptions = _filter_relaxed_model(_comp_search(comp, info_type="FUB"))
+            functional_descriptions = _comp_search(comp, info_type="FUB", relaxed=True)
         if not functional_descriptions and pinouts:
             # Discover English component name from top PIB title (e.g. 'A258 Body Domain Controller' -> 'Body Domain Controller')
             top_title = pinouts[0].get("title") or ""
             eng_name = re.sub(rf"^{re.escape(base_comp)}\b\s*", "", top_title, flags=re.IGNORECASE).strip()
             if len(eng_name) >= 4:
-                functional_descriptions = _comp_search(eng_name, info_type="FUB", mf=model_filter) or _filter_relaxed_model(
-                    _comp_search(eng_name, info_type="FUB")
-                )
+                functional_descriptions = _comp_search(eng_name, info_type="FUB", mf=model_filter)
+                if not functional_descriptions and model_filter:
+                    functional_descriptions = _comp_search(eng_name, info_type="FUB", relaxed=True)
 
-        if not comp_any_ok and comp_first_err:
-            return {
-                "ok": False,
-                "error": comp_first_err,
-                "component_id": comp,
-                "model_filter": model_filter,
-            }
+        if agg.all_failed:
+            return agg.apply_summary(
+                {
+                    "ok": False,
+                    "error": agg.first_error("All component lookup sources failed"),
+                    "component_id": comp,
+                    "model_filter": model_filter,
+                }
+            )
 
         out_comp: dict[str, Any] = {
             "ok": True,
@@ -931,7 +1240,7 @@ class IstaKnowledgeBase(IstaDbBase):
             )
             if connectors:
                 out_comp["connectors_preview"] = connectors[:12]
-        return out_comp
+        return agg.apply_summary(out_comp)
 
     def inspect_svg_diagram(
         self,
@@ -988,47 +1297,61 @@ class IstaKnowledgeBase(IstaDbBase):
         )
         if missing_err is not None:
             return missing_err
-        model_filter_relaxed = False
-        tq_db_errors: list[str] = []
-        tq_any_ok = False
+        agg = _SourceAggregator()
         search_res = self.search_documents(query, info_type="AZD", model_filter=model_filter, limit=lim)
-        if search_res.get("ok") is False:
-            tq_db_errors.append(str(search_res.get("error") or "ISTA DB query failed"))
-        else:
-            tq_any_ok = True
-        docs = list(search_res.get("results") or [])
+        docs = agg.record_subresult("AZD", search_res, model_filter=model_filter)
         if not docs and model_filter:
-            model_filter_relaxed = True
-            search_res = self.search_documents(query, info_type="AZD", limit=lim)
-            if search_res.get("ok") is False:
-                tq_db_errors.append(str(search_res.get("error") or "ISTA DB query failed"))
-            else:
-                tq_any_ok = True
-            docs = list(search_res.get("results") or [])
+            fb_res = self.search_documents(query, info_type="AZD", limit=lim)
+            docs = agg.record_subresult("AZD", fb_res, relaxed_override=True, model_filter=model_filter)
 
         # Also check standalone <TIGHTENINGTORQUES> tables (fast ~0.01s) if not already at top
         m_fts = _expand_model_filter_fts(model_filter)
         if self.xml_engb_path.exists() and q_fts and not any(d.get("doc_type") == "AZD" for d in docs[:3]):
             tt_q = f'(({q_fts}) AND ({m_fts})) AND "TIGHTENINGTORQUES"' if m_fts else f'({q_fts}) AND "TIGHTENINGTORQUES"'
+            tt_cross_errs: list[str] = []
             try:
-                tt_hits = self._search_db(self.xml_engb_path, tt_q, want_type="AZD", limit=4, source_label=self.xml_engb_label)
-                tq_any_ok = True
+                tt_hits = self._search_db(
+                    self.xml_engb_path,
+                    tt_q,
+                    want_type="AZD",
+                    limit=4,
+                    source_label=self.xml_engb_label,
+                    cross_db_errors=tt_cross_errs,
+                )
+                tt_warn = (
+                    [f"Source 'TIGHTENINGTORQUES' could not verify revisions against all ISTA databases: {'; '.join(tt_cross_errs)}"]
+                    if tt_cross_errs
+                    else None
+                )
+                agg.record_direct(
+                    "TIGHTENINGTORQUES",
+                    ok=True,
+                    count=len(tt_hits),
+                    error="; ".join(tt_cross_errs),
+                    partial=bool(tt_cross_errs),
+                    warnings=tt_warn,
+                )
+                if tt_cross_errs:
+                    tt_hits = [_SourceAggregator.tag_record(h, partial=True, warnings=tt_warn) for h in tt_hits]
             except sqlite3.DatabaseError as db_exc:
                 tt_hits = []
-                tq_db_errors.append(f"xml_engb_db: {db_exc}")
+                agg.record_direct("TIGHTENINGTORQUES", ok=False, count=0, error=f"xml_engb_db: {db_exc}", partial=True)
             if tt_hits:
                 seen_ids = {d["doc_id"] for d in docs}
                 docs = [h for h in tt_hits if h["doc_id"] not in seen_ids] + docs
                 docs = docs[:lim]
-        if not tq_any_ok and tq_db_errors:
-            return {
-                "ok": False,
-                "error": "; ".join(dict.fromkeys(tq_db_errors)),
-                "query": query,
-                "model_filter": model_filter,
-                "count": 0,
-                "torques": [],
-            }
+        if agg.all_failed:
+            return agg.apply_summary(
+                {
+                    "ok": False,
+                    "error": agg.first_error("All torque searches failed"),
+                    "query": query,
+                    "model_filter": model_filter,
+                    "count": 0,
+                    "torques": [],
+                    "documents": [],
+                }
+            )
 
         q_tokens = re.findall(r"[\w-]+", query, flags=re.UNICODE)
         m_tokens = re.findall(r"[\w-]+", model_filter, flags=re.UNICODE)
@@ -1068,6 +1391,12 @@ class IstaKnowledgeBase(IstaDbBase):
             for t in parsed:
                 if doc.get("source_db"):
                     t["source_db"] = doc["source_db"]
+                if doc.get("model_filter_relaxed"):
+                    t["model_filter_relaxed"] = True
+                if doc.get("partial"):
+                    t["partial"] = True
+                if doc.get("warnings"):
+                    t["warnings"] = list(doc["warnings"])
                 # Check BOTH document-level and row-level untruncated validity BEFORE deduplication (#261)
                 if model_filter:
                     row_val = str(t.get("_full_validity") or t.get("validity") or "")
@@ -1120,11 +1449,9 @@ class IstaKnowledgeBase(IstaDbBase):
             "torques": final_torques,
             "documents": docs,
         }
-        if model_filter_relaxed:
-            out_tq["model_filter_relaxed"] = True
         if excluded_other_models:
             out_tq["excluded_other_models_count"] = len(excluded_other_models)
-        return out_tq
+        return agg.apply_summary(out_tq)
 
     def search_fluids_and_specs(
         self,
@@ -1171,24 +1498,54 @@ class IstaKnowledgeBase(IstaDbBase):
 
         m_fts = _expand_model_filter_fts(model_filter)
 
-        fl_db_errors: list[str] = []
-        fl_any_ok = False
+        agg = _SourceAggregator()
 
-        def _safe_search_engb(fts_query: str, *, q_lim: int) -> list[dict[str, Any]]:
-            nonlocal fl_any_ok
+        def _safe_search_source(source_name: str, fts_query: str, *, q_lim: int) -> list[dict[str, Any]]:
             out_rows: list[dict[str, Any]] = []
+            src_errs: list[str] = []
+            src_any_ok = False
             for lbl, dbp in ((self.xml_engb_label, self.xml_engb_path), ("xmlvalueprimitive_OTHER", self.xml_other_path)):
                 if not dbp.exists():
                     continue
+                cross_errs: list[str] = []
                 try:
-                    rows = self._search_db(dbp, fts_query, limit=q_lim, source_label=lbl)
-                    fl_any_ok = True
+                    rows = self._search_db(
+                        dbp,
+                        fts_query,
+                        limit=q_lim,
+                        source_label=lbl,
+                        cross_db_errors=cross_errs,
+                    )
+                    src_any_ok = True
+                    for ce in cross_errs:
+                        if ce not in src_errs:
+                            src_errs.append(ce)
                     out_rows.extend(rows)
                     if len(out_rows) >= q_lim:
                         break
                 except sqlite3.DatabaseError as db_exc:
-                    fl_db_errors.append(f"{lbl}: {db_exc}")
-            return out_rows[:q_lim]
+                    err_s = f"{lbl}: {db_exc}"
+                    if err_s not in src_errs:
+                        src_errs.append(err_s)
+            sliced = out_rows[:q_lim]
+            err_joined = "; ".join(src_errs)
+            partial_src = bool(src_errs)
+            warn_src = (
+                [f"Source '{source_name}' returned partial results: {err_joined}"]
+                if (src_any_ok and partial_src)
+                else None
+            )
+            agg.record_direct(
+                source_name,
+                ok=src_any_ok,
+                count=len(sliced),
+                error=err_joined,
+                partial=partial_src,
+                warnings=warn_src,
+            )
+            if src_any_ok and partial_src:
+                return [_SourceAggregator.tag_record(h, partial=True, warnings=warn_src) for h in sliced]
+            return sliced
 
         # 1. Engine-indexed BMW master fluid bulletins (only rewrite to engine oil Longlife when NOT asking for drivetrain/brake/coolant fluids!)
         q_low = query.lower()
@@ -1205,22 +1562,18 @@ class IstaKnowledgeBase(IstaDbBase):
             eng_clause = " OR ".join(f'"{e}"' for e in engine_fams)
             q_enc = '("Longlife" OR "engine oils" OR "engine oil" OR "Motorenöle" OR "Motoröl")' if is_engine_oil_query else f"({q_fts})"
             enc_fts = f'({q_enc} AND ({eng_clause})) AND "SI-ENCLOSURE"'
-            _add_docs(_safe_search_engb(enc_fts, q_lim=min(lim, 4)))
+            _add_docs(_safe_search_source("SI-ENCLOSURE", enc_fts, q_lim=min(lim, 4)))
             si_fts = f'(({q_fts}) AND ({eng_clause})) AND ("SERVICEDOCUMENT" OR "TECHNICALDATA")'
-            _add_docs(_safe_search_engb(si_fts, q_lim=min(lim, 4)))
+            _add_docs(_safe_search_source("SERVICEDOCUMENT", si_fts, q_lim=min(lim, 4)))
 
         # 2. Operating fluids / SBS with model filter
         sbs_res = self.search_documents(query, info_type="SBS", model_filter=model_filter, limit=min(lim, 8))
-        if sbs_res.get("ok") is False:
-            fl_db_errors.append(str(sbs_res.get("error") or "ISTA DB query failed"))
-        else:
-            fl_any_ok = True
-        _add_docs(sbs_res.get("results") or [])
+        _add_docs(agg.record_subresult("SBS", sbs_res, model_filter=model_filter))
 
         # 3. Technical data (TD / TD_OVERVIEW / TD_GENERAL) with model filter
         td_clause = '("TECHNICALDATA" OR "TECHNISCHEDATEN" OR "TD_OVERVIEW" OR "TD_GENERAL")'
         td_fts = f"(({q_fts}) AND ({m_fts})) AND {td_clause}" if m_fts else f"({q_fts}) AND {td_clause}"
-        _add_docs(_safe_search_engb(td_fts, q_lim=min(lim, 8)))
+        _add_docs(_safe_search_source("TD", td_fts, q_lim=min(lim, 8)))
 
         if not engine_fams and len(merged_docs) < lim:
             si_fts = (
@@ -1228,16 +1581,19 @@ class IstaKnowledgeBase(IstaDbBase):
                 if m_fts
                 else f'({q_fts}) AND ("SI-ENCLOSURE" OR "SERVICEDOCUMENT")'
             )
-            _add_docs(_safe_search_engb(si_fts, q_lim=min(lim, 6)))
-        if not fl_any_ok and fl_db_errors:
-            return {
-                "ok": False,
-                "error": "; ".join(dict.fromkeys(fl_db_errors)),
-                "query": query,
-                "model_filter": model_filter,
-                "count": 0,
-                "specs": [],
-            }
+            _add_docs(_safe_search_source("SI-ENCLOSURE", si_fts, q_lim=min(lim, 6)))
+        if agg.all_failed:
+            return agg.apply_summary(
+                {
+                    "ok": False,
+                    "error": agg.first_error("All fluids/specs searches failed"),
+                    "query": query,
+                    "model_filter": model_filter,
+                    "count": 0,
+                    "specs": [],
+                    "documents": [],
+                }
+            )
 
         # Prioritize SI-ENCLOSURE / SIT and TD docs ahead of generic REP docs
         def _doc_priority(d: dict[str, Any]) -> int:
@@ -1283,6 +1639,12 @@ class IstaKnowledgeBase(IstaDbBase):
                 m_tokens,
             )
             for sp in parsed:
+                if doc.get("model_filter_relaxed"):
+                    sp["model_filter_relaxed"] = True
+                if doc.get("partial"):
+                    sp["partial"] = True
+                if doc.get("warnings"):
+                    sp["warnings"] = list(doc["warnings"])
                 if model_filter:
                     row_val = str(sp.get("_full_validity") or sp.get("validity") or "")
                     row_m_status = (
@@ -1322,4 +1684,4 @@ class IstaKnowledgeBase(IstaDbBase):
         }
         if excluded_other_models:
             out_fl["excluded_other_models_count"] = len(excluded_other_models)
-        return out_fl
+        return agg.apply_summary(out_fl)

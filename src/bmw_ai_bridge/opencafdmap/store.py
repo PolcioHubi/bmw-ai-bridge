@@ -490,8 +490,8 @@ class OpenCafdMapStore:
                     addr = norm_did_addr(cols[1])
                     lhash = cols[2].strip().lower()
                     name = cols[7].strip()
-                    if not addr or not name:
-                        continue
+                    if not addr or not name or name == "?":
+                        continue  # upstream: '?' means this entry exists, but no source names it
                     if kind == "G":
                         target_groups.setdefault((addr, lhash or "*"), name)
                     elif kind == "F":
@@ -505,8 +505,6 @@ class OpenCafdMapStore:
                         if collect_field_index:
                             field_fn_sets.setdefault((addr, st, en, mk), set()).add(name)
                     elif kind == "V":
-                        if name == "?":
-                            continue  # upstream: this value exists, but no source names it
                         try:
                             st, en = int(cols[3]), int(cols[4])
                         except ValueError:

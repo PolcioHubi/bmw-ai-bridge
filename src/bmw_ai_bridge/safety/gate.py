@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
-from ..config import BridgeConfig
+from ..config import (
+    BridgeConfig,
+    ELEVATED_VOLTAGE_WARN_V,
+    MAX_SAFE_VOLTAGE_V,
+    MAX_STATIONARY_SPEED_KMH,
+    MIN_VOLTAGE_CLEAR_FAULTS_V,
+    MIN_VOLTAGE_CODING_V,
+    MIN_VOLTAGE_FLASH_V,
+)
 from .backups import (
     BackupVerifier,
     _backup_sort_key,
@@ -22,11 +31,13 @@ from .validators import (
     _is_finite_number,
     _is_standstill_critical_service,
     extract_cafd_id_and_version,
+    format_voltage_v,
     is_dme_sgbd,
     is_functional_broadcast_sgbd,
     is_valid_sgbd_name,
     is_valid_vin,
     normalize_ecu_hex,
+    normalize_gear_conflict,
 )
 
 
@@ -190,6 +201,7 @@ class SafetyGate:
         engine_running_rpm_window: tuple[float, float] | list[float] | None = None,
         vehicle_speed_kmh: float | None = None,
         gear_position: str = "",
+        gear_conflict: str | None = None,
         has_egs: bool | None = None,
         confirm_vehicle_stationary_pn_brake: bool = False,
         emergency_abort: bool = False,
@@ -301,18 +313,42 @@ class SafetyGate:
         # Voltage threshold + realistic upper/lower bounds (rejects bool/NaN/Inf/mV bugs)
         if risk == "clear_faults":
             if voltage_v is None:
-                blockers.append("Battery voltage unknown; required 10.5-15.8 V before clearing ECU fault memory.")
-                checks.append({"name": "battery_voltage", "ok": False, "min_v": 10.5, "max_v": 15.8, "actual_v": None})
+                blockers.append(
+                    f"Battery voltage unknown; required {MIN_VOLTAGE_CLEAR_FAULTS_V:.1f}-{MAX_SAFE_VOLTAGE_V:.1f} V "
+                    "before clearing ECU fault memory."
+                )
+                checks.append({
+                    "name": "battery_voltage",
+                    "ok": False,
+                    "min_v": MIN_VOLTAGE_CLEAR_FAULTS_V,
+                    "max_v": MAX_SAFE_VOLTAGE_V,
+                    "actual_v": None,
+                })
             elif not _is_finite_number(voltage_v):
                 blockers.append(f"Invalid battery voltage '{voltage_v}'.")
                 checks.append({"name": "battery_voltage", "ok": False, "actual_v": str(voltage_v)})
             else:
                 vf = float(voltage_v)
-                if vf < 10.5 or vf > 15.8:
-                    blockers.append(f"Unsafe battery voltage {vf:.2f} V for clearing faults (safe window: 10.5-15.8 V).")
-                    checks.append({"name": "battery_voltage", "ok": False, "min_v": 10.5, "max_v": 15.8, "actual_v": vf})
+                if vf < MIN_VOLTAGE_CLEAR_FAULTS_V or vf > MAX_SAFE_VOLTAGE_V:
+                    blockers.append(
+                        f"Unsafe battery voltage {format_voltage_v(vf)} V for clearing faults "
+                        f"(safe window: {MIN_VOLTAGE_CLEAR_FAULTS_V:.1f}-{MAX_SAFE_VOLTAGE_V:.1f} V)."
+                    )
+                    checks.append({
+                        "name": "battery_voltage",
+                        "ok": False,
+                        "min_v": MIN_VOLTAGE_CLEAR_FAULTS_V,
+                        "max_v": MAX_SAFE_VOLTAGE_V,
+                        "actual_v": vf,
+                    })
                 else:
-                    checks.append({"name": "battery_voltage", "ok": True, "min_v": 10.5, "max_v": 15.8, "actual_v": vf})
+                    checks.append({
+                        "name": "battery_voltage",
+                        "ok": True,
+                        "min_v": MIN_VOLTAGE_CLEAR_FAULTS_V,
+                        "max_v": MAX_SAFE_VOLTAGE_V,
+                        "actual_v": vf,
+                    })
             if s.require_engine_off:
                 if rpm is None:
                     blockers.append("Engine RPM unknown; engine MUST be OFF (RPM == 0, KL15) before clearing ECU fault memory.")
@@ -323,8 +359,8 @@ class SafetyGate:
                 else:
                     checks.append({"name": "engine_off", "ok": True, "actual_rpm": rpm})
         elif risk in ("coding", "flash", "fsc", "security_lifecycle", "service_actuation"):
-            # Enforce immutable automotive hard floors even if SafetyConfig attributes are mutated after __post_init__
-            hard_floor_v = 12.5 if risk in ("flash", "security_lifecycle") else 11.5
+            # Enforce immutable AGENTS.md §8 hard floors even if SafetyConfig attributes are mutated after __post_init__
+            hard_floor_v = MIN_VOLTAGE_FLASH_V if risk in ("flash", "security_lifecycle") else MIN_VOLTAGE_CODING_V
             cfg_min_v = s.min_voltage_flash_v if risk in ("flash", "security_lifecycle") else s.min_voltage_coding_v
             min_v = max(float(cfg_min_v), hard_floor_v) if _is_finite_number(cfg_min_v) else hard_floor_v
             if voltage_v is None:
@@ -337,24 +373,34 @@ class SafetyGate:
                 checks.append({"name": "battery_voltage", "ok": False, "required_v": min_v, "actual_v": str(voltage_v)})
             else:
                 vf = float(voltage_v)
-                if vf > 15.8 or vf < hard_floor_v:
+                if vf > MAX_SAFE_VOLTAGE_V or vf < hard_floor_v:
                     blockers.append(
-                        f"Unsafe battery voltage {vf:.2f} V for '{risk}' (required >= {min_v:.1f} V, safe operating window {hard_floor_v:.1f}-15.8 V). "
+                        f"Unsafe battery voltage {format_voltage_v(vf)} V for '{risk}' "
+                        f"(required >= {min_v:.1f} V, safe operating window {hard_floor_v:.1f}-{MAX_SAFE_VOLTAGE_V:.1f} V). "
                         "Connect a stabilized power supply (40-50A+ for flashing)."
                     )
-                    checks.append({"name": "battery_voltage", "ok": False, "required_v": min_v, "max_v": 15.8, "actual_v": vf})
+                    checks.append({
+                        "name": "battery_voltage",
+                        "ok": False,
+                        "required_v": min_v,
+                        "max_v": MAX_SAFE_VOLTAGE_V,
+                        "actual_v": vf,
+                    })
                 else:
                     ok_v = vf >= min_v
                     if not ok_v:
                         blockers.append(
-                            f"Battery voltage {vf:.2f} V is below required {min_v:.1f} V for '{risk}'. "
+                            f"Battery voltage {format_voltage_v(vf)} V is below required {min_v:.1f} V for '{risk}'. "
                             "Connect a stabilized power supply (40-50A+ for flashing)."
                         )
-                    elif vf > 15.2:
-                        warnings.append(f"Battery voltage {vf:.2f} V is elevated (> 15.2 V); verify power supply setpoint.")
+                    elif vf > ELEVATED_VOLTAGE_WARN_V:
+                        warnings.append(
+                            f"Battery voltage {format_voltage_v(vf)} V is elevated (> {ELEVATED_VOLTAGE_WARN_V:.1f} V); verify power supply setpoint."
+                        )
                     checks.append({"name": "battery_voltage", "ok": ok_v, "required_v": min_v, "actual_v": vf})
 
         # Engine OFF / BEV standstill check (allow_engine_running ONLY permitted for service_actuation!)
+        gear_conflict_clean = normalize_gear_conflict(gear_conflict)
         is_bev = (drivetrain or "").strip().lower() == "bev"
         eff_allow_running = bool(allow_engine_running) and (risk == "service_actuation")
         if eff_allow_running:
@@ -387,7 +433,7 @@ class SafetyGate:
                         )
                     checks.append({"name": "engine_running_window", "ok": in_win, "window": [lo, hi], "actual_rpm": rpm})
 
-            # 2. Vehicle standstill verification (live speed == 0 & gear P/N when available + explicit P/N & parking brake confirmation)
+            # 2. Vehicle standstill verification (exact 0.0 km/h speed & gear P/N when available + explicit P/N & parking brake confirmation)
             speed_ok = True
             speed_verified = vehicle_speed_kmh is not None
             if vehicle_speed_kmh is None:
@@ -402,7 +448,7 @@ class SafetyGate:
                         "Live vehicle speed is currently unknown; live execution will require a fresh measured 0 km/h reading from DSC."
                     )
             else:
-                if not _is_finite_number(vehicle_speed_kmh) or abs(float(vehicle_speed_kmh)) > 0.5:
+                if not _is_finite_number(vehicle_speed_kmh) or float(vehicle_speed_kmh) != MAX_STATIONARY_SPEED_KMH:
                     speed_ok = False
                     blockers.append(
                         f"Vehicle is moving or speed invalid ({vehicle_speed_kmh} km/h); vehicle MUST be stationary (0 km/h) for engine-running procedure."
@@ -411,8 +457,15 @@ class SafetyGate:
 
             gear_clean = (gear_position or "").strip().upper()
             gear_ok = True
-            gear_verified = bool(gear_clean)
-            if not gear_clean:
+            gear_verified = bool(gear_clean) and not gear_conflict_clean
+            if gear_conflict_clean:
+                gear_ok = False
+                blockers.append(
+                    f"Conflicting transmission gear readings detected ({gear_conflict_clean}); "
+                    "refusing engine-running procedure until a fresh unambiguous Park/Neutral (P/N) reading is obtained "
+                    "(cannot be overridden by confirm_vehicle_stationary_pn_brake=True)."
+                )
+            elif not gear_clean:
                 if telemetry_verified is True and s.require_measured_telemetry_for_live_writes:
                     if (
                         has_egs is False
@@ -439,7 +492,15 @@ class SafetyGate:
                 blockers.append(
                     f"Transmission selector '{gear_position}' is NOT in Park/Neutral (P/N); shift to P/N before engine-running procedure."
                 )
-            checks.append({"name": "gear_park_neutral", "ok": gear_ok, "verified": gear_verified, "actual_gear": gear_clean or None})
+            gear_check_running: dict[str, Any] = {
+                "name": "gear_park_neutral",
+                "ok": gear_ok,
+                "verified": gear_verified,
+                "actual_gear": gear_clean or None,
+            }
+            if gear_conflict_clean:
+                gear_check_running["gear_conflict"] = gear_conflict_clean
+            checks.append(gear_check_running)
 
             if not confirm_vehicle_stationary_pn_brake:
                 blockers.append(
@@ -472,10 +533,10 @@ class SafetyGate:
                 checks.append({"name": "engine_off", "ok": ok_rpm, "actual_rpm": rpm, "drivetrain": drivetrain or "ice"})
 
         # Universal standstill safety interlock for ALL mutating risks (flash, coding, fsc, security_lifecycle, service_actuation, clear_faults)!
-        # Blocks moving vehicles (speed > 0.5 km/h or invalid) and non-P/N gears (e.g. D/R/S/M) even when RPM == 0 (PHEV/BEV/coasting).
+        # Blocks moving vehicles (speed != 0.0 km/h or invalid), gear conflicts, and non-P/N gears (e.g. D/R/S/M) even when RPM == 0 (PHEV/BEV/coasting).
         if risk != "read" and not eff_allow_running:
             standstill_critical = (
-                risk == "service_actuation"
+                risk in ("service_actuation", "coding")
                 and _is_standstill_critical_service(
                     target_sgbd,
                     fallback_sgbd,
@@ -485,7 +546,7 @@ class SafetyGate:
                 )
             )
             if vehicle_speed_kmh is not None:
-                if not _is_finite_number(vehicle_speed_kmh) or abs(float(vehicle_speed_kmh)) > 0.5:
+                if not _is_finite_number(vehicle_speed_kmh) or float(vehicle_speed_kmh) != MAX_STATIONARY_SPEED_KMH:
                     blockers.append(
                         f"Vehicle is moving or speed invalid ({vehicle_speed_kmh} km/h); vehicle MUST be stationary (0 km/h) before '{risk}'."
                     )
@@ -515,7 +576,19 @@ class SafetyGate:
                 )
 
             gear_clean_mut = (gear_position or "").strip().upper()
-            if gear_clean_mut:
+            if gear_conflict_clean:
+                blockers.append(
+                    f"Conflicting transmission gear readings detected ({gear_conflict_clean}); "
+                    f"refusing '{risk}' until a fresh unambiguous Park/Neutral (P/N) reading is obtained "
+                    "(cannot be overridden by confirm_vehicle_stationary_pn_brake=True)."
+                )
+                checks.append({
+                    "name": "gear_park_neutral",
+                    "ok": False,
+                    "actual_gear": gear_clean_mut or None,
+                    "gear_conflict": gear_conflict_clean,
+                })
+            elif gear_clean_mut:
                 if gear_clean_mut not in {"P", "N", "PARK", "NEUTRAL"}:
                     blockers.append(
                         f"Transmission selector '{gear_position}' is NOT in Park/Neutral (P/N); shift to P/N before '{risk}'."
@@ -527,7 +600,7 @@ class SafetyGate:
                 speed_zero_verified = (
                     vehicle_speed_kmh is not None
                     and _is_finite_number(vehicle_speed_kmh)
-                    and abs(float(vehicle_speed_kmh)) <= 0.5
+                    and float(vehicle_speed_kmh) == MAX_STATIONARY_SPEED_KMH
                 )
                 if standstill_critical:
                     if has_egs is False and speed_zero_verified and confirm_vehicle_stationary_pn_brake:
@@ -722,6 +795,7 @@ class SafetyGate:
             else:
                 binfo = self.verify_backup_dir(latest, expected_vin=vin_clean)
                 age_h = float(binfo.get("age_hours", 0.0))
+                age_h_exact = float(binfo.get("age_hours_exact", age_h))
                 backup_ok = True
                 if not binfo.get("ok"):
                     err_parts = [
@@ -745,9 +819,10 @@ class SafetyGate:
                         "Run vehicle_snapshot_backup again."
                     )
                     backup_ok = False
-                if age_h > s.backup_max_age_hours:
+                if age_h_exact > float(s.backup_max_age_hours):
+                    age_disp = f"{age_h_exact:.4f}h" if round(age_h_exact, 1) <= float(s.backup_max_age_hours) else f"{age_h:.1f}h"
                     blockers.append(
-                        f"Latest Golden Backup ({latest.name}) is {age_h:.1f}h old "
+                        f"Latest Golden Backup ({latest.name}) is {age_disp} old "
                         f"(max {s.backup_max_age_hours}h). Run vehicle_snapshot_backup again before '{risk}'."
                     )
                     backup_ok = False
@@ -784,6 +859,7 @@ class SafetyGate:
                     "ok": backup_ok,
                     "path": str(latest),
                     "age_hours": age_h,
+                    "age_hours_exact": age_h_exact,
                     "max_age_hours": s.backup_max_age_hours,
                     "created_utc_valid": binfo.get("created_utc_valid"),
                     "has_fa": binfo.get("has_fa"),
@@ -840,39 +916,140 @@ class SafetyGate:
                 raise last_err
         return log_path
 
-    def read_recent_audit(self, limit: int = 30) -> list[dict[str, Any]]:
-        cap = max(1, min(limit, 200))
-        if not self.cfg.paths.audit_dir.exists():
-            return []
-        files = sorted(self.cfg.paths.audit_dir.glob("audit_*.jsonl"), reverse=True)
-        collected: list[tuple[float, int, dict[str, Any]]] = []
+    _AUDIT_FILE_DATE_RE = re.compile(r"^audit_(\d{4}-\d{2}-\d{2})\.jsonl$")
+
+    def read_recent_audit_with_metadata(self, limit: int = 30) -> dict[str, Any]:
+        """Reads up to `limit` latest entries across recent UTC daily append-only JSONL audit logs with completeness metadata (D05)."""
+        cap = max(1, min(int(limit), 200))
+        audit_dir = self.cfg.paths.audit_dir
+        read_errors: list[str] = []
+        skipped_files_count = 0
+        skipped_malformed_lines = 0
+        files_scanned = 0
+
+        try:
+            exists = audit_dir.exists()
+        except OSError as exc:
+            err_msg = f"{audit_dir}: {type(exc).__name__}: {exc}"
+            return {
+                "limit": cap,
+                "count": 0,
+                "entries": [],
+                "audit_dir_exists": False,
+                "files_scanned": 0,
+                "utc_dates_covered": [],
+                "skipped_files_count": 0,
+                "skipped_malformed_lines": 0,
+                "read_errors": [err_msg],
+                "complete": False,
+            }
+
+        if not exists:
+            return {
+                "limit": cap,
+                "count": 0,
+                "entries": [],
+                "audit_dir_exists": False,
+                "files_scanned": 0,
+                "utc_dates_covered": [],
+                "skipped_files_count": 0,
+                "skipped_malformed_lines": 0,
+                "read_errors": [],
+                "complete": True,
+            }
+
+        try:
+            if not audit_dir.is_dir():
+                return {
+                    "limit": cap,
+                    "count": 0,
+                    "entries": [],
+                    "audit_dir_exists": True,
+                    "files_scanned": 0,
+                    "utc_dates_covered": [],
+                    "skipped_files_count": 0,
+                    "skipped_malformed_lines": 0,
+                    "read_errors": [f"{audit_dir}: Audit path exists but is not a directory."],
+                    "complete": False,
+                }
+            files = sorted(audit_dir.glob("audit_*.jsonl"), reverse=True)
+        except OSError as exc:
+            err_msg = f"{audit_dir}: {type(exc).__name__}: {exc}"
+            return {
+                "limit": cap,
+                "count": 0,
+                "entries": [],
+                "audit_dir_exists": True,
+                "files_scanned": 0,
+                "utc_dates_covered": [],
+                "skipped_files_count": 0,
+                "skipped_malformed_lines": 0,
+                "read_errors": [err_msg],
+                "complete": False,
+            }
+
+        collected: list[tuple[float, int, str, dict[str, Any]]] = []
         seq = 0
-        for log_path in files:
+        for idx, log_path in enumerate(files):
+            m_fdate = self._AUDIT_FILE_DATE_RE.match(log_path.name)
+            file_date = m_fdate.group(1) if m_fdate else ""
             try:
                 lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            except Exception:
+            except OSError as exc:
+                skipped_files_count += 1
+                if len(read_errors) < 20:
+                    read_errors.append(f"{log_path.name}: {type(exc).__name__}: {exc}")
                 continue
+            files_scanned += 1
             for ln in lines:
+                if not ln.strip():
+                    continue
                 try:
                     parsed = json.loads(ln)
                 except json.JSONDecodeError:
+                    skipped_malformed_lines += 1
                     continue
                 if not isinstance(parsed, dict):
+                    skipped_malformed_lines += 1
                     continue
                 ts_val = -1.0
+                entry_date = file_date
                 raw_ts = str(parsed.get("ts") or parsed.get("timestamp_utc") or "").strip()
                 if raw_ts:
                     try:
                         dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
                         if dt.tzinfo is None:
                             dt = dt.replace(tzinfo=timezone.utc)
+                        else:
+                            dt = dt.astimezone(timezone.utc)
                         ts_val = dt.timestamp()
+                        entry_date = dt.strftime("%Y-%m-%d")
                     except ValueError:
                         ts_val = -1.0
-                collected.append((ts_val, seq, parsed))
+                collected.append((ts_val, seq, entry_date, parsed))
                 seq += 1
             # Always scan at least the 2 newest daily files (handles midnight-boundary entries, #341)
-            if len(collected) >= cap * 3 and files.index(log_path) >= 1:
+            if len(collected) >= cap * 3 and idx >= 1:
                 break
+
         collected.sort(key=lambda item: (item[0], item[1]))
-        return [item[2] for item in collected[-cap:]]
+        selected = collected[-cap:]
+        entries = [item[3] for item in selected]
+        utc_dates_covered = sorted({item[2] for item in selected if item[2]})
+        complete = (skipped_files_count == 0) and (skipped_malformed_lines == 0) and (not read_errors)
+        return {
+            "limit": cap,
+            "count": len(entries),
+            "entries": entries,
+            "audit_dir_exists": True,
+            "files_scanned": files_scanned,
+            "utc_dates_covered": utc_dates_covered,
+            "skipped_files_count": skipped_files_count,
+            "skipped_malformed_lines": skipped_malformed_lines,
+            "read_errors": read_errors,
+            "complete": complete,
+        }
+
+    def read_recent_audit(self, limit: int = 30) -> list[dict[str, Any]]:
+        result = self.read_recent_audit_with_metadata(limit=limit)
+        return cast(list[dict[str, Any]], result["entries"])

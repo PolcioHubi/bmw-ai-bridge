@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,11 @@ from ..arbiter import VehicleBusArbiter
 from ..bmw_dictionaries import _extract_ecu_diag_from_element
 from ..clients.esys_client import is_nhtsa_valid_vin, resolve_installed_esys_project
 from ..config import BridgeConfig, load_config
-from ..orchestrator import extract_series_from_fa as _extract_series_from_fa
+from ..file_io import atomic_write_text
+from ..orchestrator import (
+    _assert_no_symlink_or_junction,
+    extract_series_from_fa as _extract_series_from_fa,
+)
 from ..presets import resolve_bmw_platform
 from ..safety import (
     extract_fa_xml_vin,
@@ -221,8 +226,372 @@ def _extract_svt_ecu_cafd_sgbmids(
     return cafds, btld8
 
 
+_IDR_MANIFEST_PRIMARY = "idr_manifest.json"
+_IDR_MANIFEST_NAMES: tuple[str, ...] = (
+    "idr_manifest.json",
+    "idr_backup_manifest.json",
+    "golden_manifest.json",
+)
+_IDR_MANIFEST_NAMES_LOWER: frozenset[str] = frozenset(n.lower() for n in _IDR_MANIFEST_NAMES)
+_IDR_MAX_MANIFEST_BYTES = 1024 * 1024
+_IDR_MAX_SCAN_FILES = 5000
+_IDR_MAX_XML_SCAN = 2000
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _extract_path_foreign_vins(resolved_dir: Path, target_vin: str) -> set[str]:
+    """Inspects directory name & exact 17-char parent dir names ONLY to detect foreign VINs."""
+    foreign: set[str] = set()
+    uuid_stripped_name = re.sub(
+        r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}",
+        " ",
+        resolved_dir.name.upper(),
+    )
+    for tok in re.findall(r"(?<![A-Z0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Z0-9])", uuid_stripped_name):
+        if is_valid_vin(tok) and tok != target_vin:
+            foreign.add(tok)
+    for part in resolved_dir.parts[:-1]:
+        p_up = part.strip().upper()
+        if len(p_up) == 17 and is_valid_vin(p_up) and p_up != target_vin:
+            foreign.add(p_up)
+    return foreign
+
+
+def _tal_has_id_backup_step(
+    tal_xml_path: Path,
+    *,
+    include_ecus_hex: list[str] | None = None,
+    exclude_ecus_hex: list[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Checks whether a PSdZ TAL XML contains at least one scoped executable `idBackup` step."""
+    if not tal_xml_path.is_file():
+        return False, []
+    inc_set = {normalize_ecu_hex(a) for a in (include_ecus_hex or []) if normalize_ecu_hex(a)}
+    exc_set = {normalize_ecu_hex(a) for a in (exclude_ecus_hex or []) if normalize_ecu_hex(a)}
+    inactive_statuses = frozenset({"notexecutable", "excluded", "mustnotbetreated"})
+    matched_ecus: list[str] = []
+    seen_ecus: set[str] = set()
+    try:
+        root = ET.parse(tal_xml_path).getroot()
+    except Exception:
+        return False, []
+    for el in root.iter():
+        if el.tag.split("}")[-1].lower() != "talline":
+            continue
+        raw_da = (el.attrib.get("diagAddress") or "").strip()
+        ecu_norm = ""
+        if raw_da:
+            try:
+                val = int(raw_da, 16)
+                if 0 <= val <= 0xFF:
+                    ecu_norm = f"{val:02X}"
+            except ValueError:
+                ecu_norm = normalize_ecu_hex(raw_da)
+        if inc_set and ecu_norm not in inc_set:
+            continue
+        if ecu_norm and ecu_norm in exc_set:
+            continue
+        line_status = (el.attrib.get("status") or "").strip().lower()
+        if line_status in inactive_statuses:
+            continue
+        has_id_bkp = False
+        for attr_k, attr_v in el.attrib.items():
+            if "category" in attr_k.lower() or "categories" in attr_k.lower():
+                if re.search(r"id[_]?backup", str(attr_v or ""), re.IGNORECASE):
+                    has_id_bkp = True
+                    break
+        if not has_id_bkp:
+            for sub in el.iter():
+                if sub is el:
+                    continue
+                loc = sub.tag.split("}")[-1].lower()
+                if loc in ("idbackup", "id_backup", "idbackupta"):
+                    sub_st = (sub.attrib.get("status") or "").strip().lower()
+                    if sub_st not in inactive_statuses:
+                        has_id_bkp = True
+                        break
+        if has_id_bkp:
+            label = f"0x{ecu_norm}" if ecu_norm else "UNKNOWN"
+            if label not in seen_ecus:
+                seen_ecus.add(label)
+                matched_ecus.append(label)
+    return bool(matched_ecus), matched_ecus
+
+
+def _check_idr_backup_target_dir_empty(
+    backup_dir_str: str,
+    *,
+    target_vin: str = "",
+    op_label: str = "idBackup",
+) -> dict[str, Any] | None:
+    """Fail-closed pre-execution check ensuring an IDR backup output directory is fresh/empty."""
+    raw = str(backup_dir_str or "")
+    if not raw.strip() or "\0" in raw or "\r" in raw or "\n" in raw:
+        return {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_INVALID_INPUT",
+            "error": f"Invalid IDR backup target directory for {op_label}: {backup_dir_str!r}",
+        }
+    norm_s = raw.strip().replace("/", "\\")
+    if norm_s.startswith("\\\\"):
+        return {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_INVALID_INPUT",
+            "error": f"Refusing UNC/device path for IDR backup target directory: {backup_dir_str!r}",
+        }
+    bdir = Path(raw)
+    try:
+        _assert_no_symlink_or_junction(bdir, "idr_backup_path")
+    except OSError as exc:
+        return {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_INVALID_INPUT",
+            "error": str(exc),
+        }
+    resolved_bdir = bdir.resolve()
+    tgt_v = (target_vin or "").strip().upper()
+    if is_valid_vin(tgt_v):
+        path_foreign = sorted(_extract_path_foreign_vins(resolved_bdir, tgt_v))
+        if path_foreign:
+            return {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_VIN_MISMATCH",
+                "error": (
+                    f"Target IDR backup directory '{backup_dir_str}' references foreign VIN(s) {path_foreign} "
+                    f"!= target VIN '{tgt_v}'; refusing {op_label}."
+                ),
+                "foreign_vins": path_foreign,
+                "target_vin": tgt_v,
+            }
+    if os.path.lexists(bdir):
+        if bdir.is_symlink() or getattr(bdir, "is_junction", lambda: False)() or not bdir.is_dir():
+            return {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_INVALID_INPUT",
+                "error": f"Target IDR backup path exists and is not a regular directory: {backup_dir_str}",
+            }
+        try:
+            entries = sorted((p.name for p in bdir.iterdir()), key=str.lower)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_SAFETY_BLOCKED",
+                "error": f"Cannot inspect target IDR backup directory '{backup_dir_str}': {exc}",
+            }
+        if entries:
+            return {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_IDR_DIR_NOT_EMPTY",
+                "error": (
+                    f"Target IDR backup directory '{backup_dir_str}' is NOT empty "
+                    f"(found {len(entries)} existing item(s): {entries[:5]}); "
+                    f"refusing {op_label} to prevent overwriting or re-attributing an existing IDR backup. "
+                    f"Use a fresh/empty directory reserved for this plan."
+                ),
+                "idr_backup_path": backup_dir_str,
+                "existing_entries": entries[:20],
+            }
+    return None
+
+
+def _collect_idr_backup_files(
+    backup_dir: Path,
+    *,
+    target_vin: str,
+) -> tuple[dict[str, str], dict[str, int], dict[str, Any] | None]:
+    """Inventories & SHA-256 hashes all non-empty non-manifest IDR backup files, rejecting symlinks & foreign VIN XMLs."""
+    tgt_v = (target_vin or "").strip().upper()
+    if not backup_dir.exists() or not backup_dir.is_dir():
+        return {}, {}, None
+    try:
+        _assert_no_symlink_or_junction(backup_dir, "idr_backup_path")
+    except OSError as exc:
+        return {}, {}, {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_SAFETY_BLOCKED",
+            "error": str(exc),
+        }
+    resolved_bdir = backup_dir.resolve()
+    files_sha256: dict[str, str] = {}
+    file_sizes: dict[str, int] = {}
+    total_files = 0
+    xml_count = 0
+    foreign_xml_vins: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(resolved_bdir, followlinks=False):
+        dp = Path(dirpath)
+        for dn in sorted(dirnames, key=str.lower):
+            sub = dp / dn
+            if sub.is_symlink() or getattr(sub, "is_junction", lambda: False)():
+                return {}, {}, {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_SAFETY_BLOCKED",
+                    "error": f"Refusing symlink/junction inside IDR backup directory: {sub}",
+                }
+        for fn in sorted(filenames, key=str.lower):
+            fp = dp / fn
+            if fp.is_symlink():
+                return {}, {}, {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_SAFETY_BLOCKED",
+                    "error": f"Refusing symlink file inside IDR backup directory: {fp}",
+                }
+            if fp.parent == resolved_bdir and fn.lower() in _IDR_MANIFEST_NAMES_LOWER:
+                continue
+            total_files += 1
+            if total_files > _IDR_MAX_SCAN_FILES:
+                return {}, {}, {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_SAFETY_BLOCKED",
+                    "error": f"IDR backup directory '{backup_dir}' contains >{_IDR_MAX_SCAN_FILES} files; refusing unverified inventory.",
+                }
+            if fp.suffix.lower() == ".xml":
+                xml_count += 1
+                if xml_count > _IDR_MAX_XML_SCAN:
+                    return {}, {}, {
+                        "ok": False,
+                        "blocked_by_safety": True,
+                        "error_code": "ERR_SAFETY_BLOCKED",
+                        "error": f"IDR backup directory '{backup_dir}' contains >{_IDR_MAX_XML_SCAN} XML files.",
+                    }
+                fv = extract_fa_xml_vin(fp)
+                if fv and is_valid_vin(fv) and is_valid_vin(tgt_v) and fv != tgt_v:
+                    foreign_xml_vins.add(fv)
+                for sv in extract_svt_xml_vins(fp):
+                    if is_valid_vin(sv) and is_valid_vin(tgt_v) and sv != tgt_v:
+                        foreign_xml_vins.add(sv)
+            try:
+                st = fp.stat()
+            except OSError as exc:
+                return {}, {}, {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_SAFETY_BLOCKED",
+                    "error": f"Failed to stat IDR backup file '{fp}': {exc}",
+                }
+            if st.st_size > 0:
+                rel = fp.relative_to(resolved_bdir).as_posix()
+                files_sha256[rel] = sha256_file(fp)
+                file_sizes[rel] = int(st.st_size)
+    if foreign_xml_vins:
+        return {}, {}, {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_VIN_MISMATCH",
+            "error": (
+                f"IDR backup directory '{backup_dir}' contains XML bound to foreign VIN(s) "
+                f"{sorted(foreign_xml_vins)} != target VIN '{tgt_v}'; refusing manifest publication."
+            ),
+            "foreign_vins": sorted(foreign_xml_vins),
+            "target_vin": tgt_v,
+        }
+    return files_sha256, file_sizes, None
+
+
+def _publish_idr_manifest_atomic(
+    backup_dir: Path,
+    *,
+    vin: str,
+    status: str,
+    source: str,
+    mode: str,
+    tal_xml: str = "",
+    files_sha256: dict[str, str] | None = None,
+    file_sizes: dict[str, int] | None = None,
+    id_backup_ecus: list[str] | None = None,
+    note: str = "",
+) -> Path:
+    """Single atomic manifest writer for IDR backups (`status='completed'` or `'tal_planned'`)."""
+    vin_u = (vin or "").strip().upper()
+    if not is_valid_vin(vin_u):
+        raise ValueError(f"Refusing to publish IDR manifest with invalid VIN: {vin!r}")
+    st_clean = (status or "").strip().lower()
+    if st_clean not in ("completed", "tal_planned"):
+        raise ValueError(f"Unsupported IDR manifest status: {status!r}")
+    _assert_no_symlink_or_junction(backup_dir, "idr_backup_path")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    shas = dict(sorted((files_sha256 or {}).items()))
+    sizes = dict(sorted((file_sizes or {}).items()))
+    if st_clean == "completed" and not shas:
+        raise ValueError("Cannot publish status='completed' IDR manifest without non-empty hashed backup files.")
+    payload: dict[str, Any] = {
+        "schema_version": 2,
+        "vin": vin_u,
+        "status": st_clean,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "source": source,
+        "mode": mode,
+        "files": sorted(shas.keys()),
+        "sha256": shas,
+        "file_sizes": sizes,
+    }
+    if tal_xml:
+        payload["tal_xml"] = str(tal_xml)
+    if id_backup_ecus:
+        payload["id_backup_ecus"] = list(id_backup_ecus)
+    if note:
+        payload["note"] = note
+    manifest_path = backup_dir / _IDR_MANIFEST_PRIMARY
+    atomic_write_text(manifest_path, json.dumps(payload, indent=2), encoding="utf-8")
+    return manifest_path
+
+
+def _resolve_manifest_file_in_dir(
+    resolved_bdir: Path,
+    raw_entry: str,
+    *,
+    allow_snapshot_basename_fallback: bool = False,
+) -> Path | None:
+    """Resolves a manifest-referenced file strictly inside `resolved_bdir`, rejecting symlinks and traversal."""
+    s = str(raw_entry or "").strip()
+    if not s or "\0" in s or "\r" in s or "\n" in s:
+        return None
+    p = Path(s)
+    candidates: list[Path] = []
+    if p.is_absolute():
+        candidates.append(p)
+        if allow_snapshot_basename_fallback:
+            if p.parent.name.lower() == "ncds":
+                candidates.append(resolved_bdir / "ncds" / p.name)
+            candidates.append(resolved_bdir / p.name)
+    else:
+        candidates.append(resolved_bdir / p)
+    for cand in candidates:
+        if os.path.lexists(cand) and (cand.is_symlink() or getattr(cand, "is_junction", lambda: False)()):
+            return None
+        try:
+            cand_res = cand.resolve()
+        except OSError:
+            continue
+        if not cand_res.is_relative_to(resolved_bdir):
+            continue
+        # Ensure no intermediate directory between resolved_bdir and cand_res is a symlink/junction
+        cur = resolved_bdir
+        unsafe = False
+        for part in cand_res.relative_to(resolved_bdir).parts:
+            cur = cur / part
+            if cur.is_symlink() or getattr(cur, "is_junction", lambda: False)():
+                unsafe = True
+                break
+        if unsafe:
+            return None
+        if cand_res.is_file():
+            return cand_res
+    return None
+
+
 def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_label: str = "restore_live") -> dict[str, Any] | None:
-    """Shared fail-closed VIN provenance check for IDR restore_live and TAL allow_id_restore."""
+    """Shared fail-closed VIN provenance & readiness check for IDR restore_live and TAL allow_id_restore."""
     tgt_v = (target_vin or "").strip().upper()
     if not is_valid_vin(tgt_v):
         return {
@@ -232,6 +601,15 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
             "error": f"{op_label} requires a verified 17-char target VIN (got '{target_vin}').",
         }
     bdir = Path(backup_dir_str)
+    try:
+        _assert_no_symlink_or_junction(bdir, "idr_backup_path")
+    except OSError as exc:
+        return {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_SAFETY_BLOCKED",
+            "error": str(exc),
+        }
     if not bdir.exists() or not bdir.is_dir():
         return {
             "ok": False,
@@ -240,38 +618,145 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
             "error": f"IDR backup directory does not exist: {backup_dir_str}",
         }
     resolved_bdir = bdir.resolve()
-    found_vins: set[str] = set()
     # 1. Inspect backup directory name (and exact VIN-named parent dirs) ONLY to reject foreign 17-char VINs —
     # NEVER match substrings of UUIDs or arbitrary parent temp paths (#69, #165)!
-    path_foreign_vins: set[str] = set()
-    uuid_stripped_name = re.sub(
-        r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}",
-        " ",
-        resolved_bdir.name.upper(),
-    )
-    for tok in re.findall(r"(?<![A-Z0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Z0-9])", uuid_stripped_name):
-        if is_valid_vin(tok) and tok != tgt_v:
-            path_foreign_vins.add(tok)
-    for part in resolved_bdir.parts[:-1]:
-        p_up = part.strip().upper()
-        if len(p_up) == 17 and is_valid_vin(p_up) and p_up != tgt_v:
-            path_foreign_vins.add(p_up)
-    # 2. Inspect explicit idr_manifest.json / golden_manifest.json inside backup_dir (positive provenance!)
-    for cand_manifest in (
-        resolved_bdir / "idr_manifest.json",
-        resolved_bdir / "golden_manifest.json",
-    ):
-        if cand_manifest.is_file():
-            try:
-                mdata = json.loads(cand_manifest.read_text(encoding="utf-8"))
-                mvin = str(mdata.get("vin") or "").strip().upper() if isinstance(mdata, dict) else ""
-                if is_valid_vin(mvin):
-                    found_vins.add(mvin)
-            except Exception:
-                pass
-    # 3. Inspect ALL XML files inside backup_dir for VINs (no silent truncation; fail-closed on symlinks or excessive file count!)
+    path_foreign_vins = _extract_path_foreign_vins(resolved_bdir, tgt_v)
+
+    # 2. Inspect explicit manifests inside backup_dir (REQUIRED positive provenance + readiness!)
+    manifest_vins: set[str] = set()
+    manifest_found_any = False
+    valid_matching_manifests = 0
+    manifest_errors: list[str] = []
+    manifest_not_ready_errors: list[str] = []
+    manifest_integrity_errors: list[str] = []
+
+    for man_name in _IDR_MANIFEST_NAMES:
+        cand_manifest = resolved_bdir / man_name
+        if not os.path.lexists(cand_manifest):
+            continue
+        manifest_found_any = True
+        if cand_manifest.is_symlink() or getattr(cand_manifest, "is_junction", lambda: False)() or not cand_manifest.is_file():
+            return {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_SAFETY_BLOCKED",
+                "error": f"Refusing symlink/non-regular IDR manifest file: {cand_manifest}",
+            }
+        try:
+            msize = cand_manifest.stat().st_size
+            if msize > _IDR_MAX_MANIFEST_BYTES:
+                manifest_errors.append(f"IDR manifest '{man_name}' exceeds 1 MiB safety limit.")
+                continue
+            mdata = json.loads(cand_manifest.read_text(encoding="utf-8"))
+        except Exception as exc:
+            manifest_errors.append(f"IDR manifest '{man_name}' is unreadable or invalid JSON: {exc}")
+            continue
+        if not isinstance(mdata, dict):
+            manifest_errors.append(f"IDR manifest '{man_name}' must be a JSON object.")
+            continue
+        raw_mvin = mdata.get("vin")
+        if not isinstance(raw_mvin, str) or not is_valid_vin(raw_mvin.strip().upper()):
+            manifest_errors.append(f"IDR manifest '{man_name}' has missing or invalid 17-char 'vin' field.")
+            continue
+        mvin = raw_mvin.strip().upper()
+        manifest_vins.add(mvin)
+
+        is_golden = man_name.lower() == "golden_manifest.json"
+        man_ok = True
+        if "ok" in mdata and mdata.get("ok") is False:
+            manifest_not_ready_errors.append(f"IDR manifest '{man_name}' is marked ok=False.")
+            man_ok = False
+        if "status" in mdata and mdata.get("status") is not None:
+            raw_status = mdata.get("status")
+            st_norm = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+            if st_norm != "completed":
+                manifest_not_ready_errors.append(
+                    f"IDR manifest '{man_name}' has status={raw_status!r} (requires 'completed' with actual backup data files; "
+                    f"TAL-planned or incomplete backups cannot be restored)."
+                )
+                man_ok = False
+
+        # Validate recorded files list/dict when present
+        files_field = mdata.get("files")
+        files_dict_map: dict[str, str] = {}
+        if "files" in mdata:
+            if isinstance(files_field, list):
+                if not files_field:
+                    manifest_not_ready_errors.append(f"IDR manifest '{man_name}' records 0 backup files.")
+                    man_ok = False
+                else:
+                    for item in files_field:
+                        if not isinstance(item, str) or not item.strip():
+                            manifest_integrity_errors.append(f"IDR manifest '{man_name}' contains invalid file entry {item!r}.")
+                            man_ok = False
+                            continue
+                        fp = _resolve_manifest_file_in_dir(resolved_bdir, item, allow_snapshot_basename_fallback=False)
+                        if fp is None or fp.stat().st_size <= 0:
+                            manifest_integrity_errors.append(
+                                f"IDR manifest '{man_name}' references missing or empty backup file '{item}'."
+                            )
+                            man_ok = False
+            elif isinstance(files_field, dict):
+                if not files_field:
+                    manifest_not_ready_errors.append(f"IDR manifest '{man_name}' records 0 backup files.")
+                    man_ok = False
+                else:
+                    for fk, fv in files_field.items():
+                        if not isinstance(fv, str) or not fv.strip():
+                            continue
+                        files_dict_map[str(fk)] = fv
+                        fp = _resolve_manifest_file_in_dir(resolved_bdir, fv, allow_snapshot_basename_fallback=is_golden)
+                        if fp is None or fp.stat().st_size <= 0:
+                            manifest_integrity_errors.append(
+                                f"IDR manifest '{man_name}' references missing or empty backup file '{fk}' -> '{fv}'."
+                            )
+                            man_ok = False
+            else:
+                manifest_errors.append(f"IDR manifest '{man_name}' has malformed 'files' field.")
+                man_ok = False
+
+        # Validate SHA-256 digests when present
+        sha_field = mdata.get("sha256")
+        if "sha256" in mdata:
+            if not isinstance(sha_field, dict) or not sha_field:
+                manifest_not_ready_errors.append(f"IDR manifest '{man_name}' has empty or malformed 'sha256' map.")
+                man_ok = False
+            else:
+                for sk, exp_sha in sha_field.items():
+                    if not isinstance(exp_sha, str) or not _SHA256_HEX_RE.fullmatch(exp_sha.strip()):
+                        manifest_integrity_errors.append(
+                            f"IDR manifest '{man_name}' has invalid SHA-256 digest for '{sk}'."
+                        )
+                        man_ok = False
+                        continue
+                    target_ref = files_dict_map.get(str(sk), str(sk))
+                    fp = _resolve_manifest_file_in_dir(
+                        resolved_bdir,
+                        target_ref,
+                        allow_snapshot_basename_fallback=is_golden,
+                    )
+                    if fp is None or fp.stat().st_size <= 0:
+                        manifest_integrity_errors.append(
+                            f"IDR manifest '{man_name}' SHA-256 target '{sk}' is missing or empty."
+                        )
+                        man_ok = False
+                        continue
+                    actual_sha = sha256_file(fp)
+                    if actual_sha.lower() != exp_sha.strip().lower():
+                        manifest_integrity_errors.append(
+                            f"IDR manifest '{man_name}' SHA-256 mismatch for '{sk}' "
+                            f"(expected {exp_sha.strip()[:12]}..., got {actual_sha[:12]}...)."
+                        )
+                        man_ok = False
+
+        if man_ok and mvin == tgt_v:
+            valid_matching_manifests += 1
+
+    # 3. Walk backup_dir: inspect ALL XML files for conflicting/foreign VINs AND verify non-empty backup data files exist
+    xml_vins: set[str] = set()
     xml_count = 0
-    max_xml_scan = 2000
+    total_files = 0
+    non_manifest_data_files = 0
     for dirpath, dirnames, filenames in os.walk(resolved_bdir, followlinks=False):
         dp = Path(dirpath)
         for dn in sorted(dirnames, key=str.lower):
@@ -292,23 +777,40 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
                     "error_code": "ERR_SAFETY_BLOCKED",
                     "error": f"Refusing symlink file inside IDR backup directory: {fp}",
                 }
-            if fp.suffix.lower() != ".xml":
-                continue
-            xml_count += 1
-            if xml_count > max_xml_scan:
+            total_files += 1
+            if total_files > _IDR_MAX_SCAN_FILES:
                 return {
                     "ok": False,
                     "blocked_by_safety": True,
                     "error_code": "ERR_SAFETY_BLOCKED",
-                    "error": f"IDR backup directory '{backup_dir_str}' contains >{max_xml_scan} XML files; refusing unverified directory fail-closed.",
+                    "error": f"IDR backup directory '{backup_dir_str}' contains >{_IDR_MAX_SCAN_FILES} files; refusing unverified directory fail-closed.",
+                }
+            is_top_manifest = dp == resolved_bdir and fn.lower() in _IDR_MANIFEST_NAMES_LOWER
+            if not is_top_manifest:
+                try:
+                    if fp.stat().st_size > 0:
+                        non_manifest_data_files += 1
+                except OSError:
+                    pass
+            if fp.suffix.lower() != ".xml":
+                continue
+            xml_count += 1
+            if xml_count > _IDR_MAX_XML_SCAN:
+                return {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_SAFETY_BLOCKED",
+                    "error": f"IDR backup directory '{backup_dir_str}' contains >{_IDR_MAX_XML_SCAN} XML files; refusing unverified directory fail-closed.",
                 }
             fv = extract_fa_xml_vin(fp)
             if fv and is_valid_vin(fv):
-                found_vins.add(fv)
+                xml_vins.add(fv)
             for sv in extract_svt_xml_vins(fp):
                 if is_valid_vin(sv):
-                    found_vins.add(sv)
-    foreign_vins = sorted((v for v in (found_vins | path_foreign_vins) if v != tgt_v))
+                    xml_vins.add(sv)
+
+    # Priority 1: Reject ANY foreign VIN found in path, manifest, OR XML files!
+    foreign_vins = sorted(v for v in (path_foreign_vins | manifest_vins | xml_vins) if v != tgt_v)
     if foreign_vins:
         return {
             "ok": False,
@@ -321,15 +823,68 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
             "foreign_vins": foreign_vins,
             "target_vin": tgt_v,
         }
-    if tgt_v not in found_vins:
+
+    # Priority 2: Require an explicit manifest file matching target VIN (XML files alone are NEVER accepted!)
+    if not manifest_found_any:
         return {
             "ok": False,
             "blocked_by_safety": True,
             "error_code": "ERR_VIN_MISMATCH",
             "error": (
-                f"IDR backup directory '{backup_dir_str}' has NO recorded VIN provenance inside the backup "
-                f"(missing idr_manifest.json / golden_manifest.json or VIN-bearing XML matching '{tgt_v}'; "
-                f"directory path names alone are not trusted); refusing {op_label} fail-closed."
+                f"IDR backup directory '{backup_dir_str}' is missing a valid IDR manifest "
+                f"(idr_manifest.json / idr_backup_manifest.json / golden_manifest.json) matching '{tgt_v}'; "
+                f"XML files and directory names alone are not sufficient; refusing {op_label} fail-closed."
+            ),
+            "target_vin": tgt_v,
+        }
+
+    if manifest_errors:
+        return {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_IDR_MANIFEST_INVALID",
+            "error": f"Invalid IDR manifest in '{backup_dir_str}': {'; '.join(manifest_errors)}",
+            "target_vin": tgt_v,
+        }
+
+    if manifest_not_ready_errors:
+        return {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_IDR_BACKUP_INCOMPLETE",
+            "error": f"IDR backup in '{backup_dir_str}' is not ready for {op_label}: {'; '.join(manifest_not_ready_errors)}",
+            "target_vin": tgt_v,
+        }
+
+    if manifest_integrity_errors:
+        return {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_IDR_INTEGRITY_FAILED",
+            "error": f"IDR backup integrity verification failed in '{backup_dir_str}': {'; '.join(manifest_integrity_errors)}",
+            "target_vin": tgt_v,
+        }
+
+    if tgt_v not in manifest_vins or valid_matching_manifests == 0:
+        return {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_VIN_MISMATCH",
+            "error": (
+                f"IDR backup directory '{backup_dir_str}' lacks a verified manifest matching '{tgt_v}'; "
+                f"refusing {op_label} fail-closed."
+            ),
+            "target_vin": tgt_v,
+        }
+
+    if non_manifest_data_files == 0:
+        return {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_IDR_BACKUP_INCOMPLETE",
+            "error": (
+                f"IDR backup directory '{backup_dir_str}' contains no non-empty backup data files; "
+                f"refusing {op_label} fail-closed."
             ),
             "target_vin": tgt_v,
         }

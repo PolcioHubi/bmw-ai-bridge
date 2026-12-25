@@ -220,6 +220,10 @@ namespace BmwIstaBridge
             var supportedTaActions = GetSupportedTestAutomationActions();
             bool supportsConfigChange = SupportsTaAction(supportedTaActions, "ConfigurationChangeAction", true);
             bool supportsSearch = SupportsTaAction(supportedTaActions, "SearchAction", true);
+            bool supportsDirectAblExecution = supportedTaActions != null && supportedTaActions.Any(
+                a => a.IndexOf("Abl", StringComparison.OrdinalIgnoreCase) >= 0
+                  || a.Equals("ExecuteTestModuleAction", StringComparison.OrdinalIgnoreCase)
+                  || a.Equals("RunTestModuleAction", StringComparison.OrdinalIgnoreCase));
             bool supportsGenerateReport = SupportsTaAction(supportedTaActions, "GenerateReportAction", true);
             bool supportsGenerateVehicleReport = SupportsTaAction(supportedTaActions, "GenerateVehicleReportAction", false);
             string reportActionName = supportsGenerateReport
@@ -350,7 +354,7 @@ namespace BmwIstaBridge
                 case "execute_abl":
                     if (string.IsNullOrWhiteSpace(ablName))
                         return new Dictionary<string, object> { ["ok"] = false, ["error"] = "abl_name is required for workflow 'execute_abl'" };
-                    description = $"Automated ISTA ABL Testmodule execution ({ablName.Trim()}) with InteractionDataAction dialog responder";
+                    description = $"ISTA TestAutomation therapyplan search & report workflow for ABL '{ablName.Trim()}' (SearchAction searches generated reports; does not directly launch arbitrary ABL DLLs)";
                     globalActions.Add(MakeAction("ServiceHostGlobalAction", null));
                     {
                         var interactionItems = new List<Dictionary<string, object>>();
@@ -406,7 +410,7 @@ namespace BmwIstaBridge
                     else
                     {
                         buildWarnings.Add(
-                            "Installed TestAutomation.exe does not support SearchAction (e.g. ISTA+ 4.39.20 Standalone); omitted SearchAction."
+                            "Installed TestAutomation.exe does not support SearchAction or direct ABL Testmodule execution (e.g. ISTA+ 4.39.20 Standalone); omitted SearchAction — the requested ABL cannot be executed directly via TestAutomation."
                         );
                     }
                     if (!string.IsNullOrEmpty(reportActionName))
@@ -513,11 +517,23 @@ namespace BmwIstaBridge
                 ["workflow"] = wf,
                 ["config"] = simConfig
             };
-            if (wf == "execute_abl" && supportsSearch)
+            if (wf == "execute_abl")
             {
-                buildWarnings.Add(
-                    "BMW TestAutomation.exe SearchAction only searches generated therapyplan/vehicle XML reports and does NOT directly launch arbitrary ABL Testmodule DLLs; use ista_abl_session(action='run_service_procedure' or 'start_session') for direct live ECU service execution."
-                );
+                buildOut["supports_search_action"] = supportsSearch;
+                buildOut["abl_direct_execution_supported"] = supportsDirectAblExecution;
+                buildOut["supported"] = supportsDirectAblExecution;
+                if (supportsSearch && !supportsDirectAblExecution)
+                {
+                    string searchLimitation =
+                        "BMW TestAutomation.exe SearchAction only searches generated therapyplan/vehicle XML reports and does NOT directly launch arbitrary ABL Testmodule DLLs. Use ista_abl_session(action='search') or action='inspect_abl' to inspect ABL modules, or ista_abl_session(action='service_procedures') to list supported direct EDIABAS service procedures.";
+                    buildOut["limitation"] = searchLimitation;
+                    buildWarnings.Add(searchLimitation);
+                }
+                else if (!supportsSearch && !supportsDirectAblExecution)
+                {
+                    buildOut["limitation"] =
+                        "Installed TestAutomation.exe does not support SearchAction or direct ABL Testmodule execution; the named ABL cannot be executed directly via TestAutomation.";
+                }
             }
             if (supportsConfigChange && !string.IsNullOrEmpty(cleanEnetIp) && (iface == "ENET" || iface == "ETHERNET"))
             {

@@ -14,7 +14,77 @@ namespace BmwIstaBridge
     /// </summary>
     internal sealed class WorkerSafetyGuard
     {
+        internal const int MaxConfigBytes = 16 * 1024 * 1024;
         private static readonly Regex DieselDdeSgbdRegex = new Regex(@"^d[4-9]\d", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>
+        /// Reads at most <paramref name="maxBytes"/> + 1 bytes via FileStream before any UTF-8 decoding.
+        /// Prevents unbounded memory reads and FileInfo.Length TOCTOU races on growing files.
+        /// </summary>
+        internal static bool TryReadBoundedFileBytes(
+            string path,
+            int maxBytes,
+            out byte[] bytes,
+            out bool exceededLimit,
+            out long observedLength,
+            out string error)
+        {
+            bytes = null;
+            exceededLimit = false;
+            observedLength = 0;
+            error = "";
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (fs.CanSeek && fs.Length > maxBytes)
+                    {
+                        exceededLimit = true;
+                        observedLength = fs.Length;
+                        error = $"exceeds {maxBytes} byte cap ({fs.Length} bytes)";
+                        return false;
+                    }
+                    int limitPlusOne = maxBytes + 1;
+                    int initialCap = (fs.CanSeek && fs.Length > 0 && fs.Length <= maxBytes) ? (int)fs.Length : 4096;
+                    using (var ms = new MemoryStream(initialCap))
+                    {
+                        var buf = new byte[81920];
+                        int total = 0;
+                        while (total < limitPlusOne)
+                        {
+                            int toRead = Math.Min(buf.Length, limitPlusOne - total);
+                            int n = fs.Read(buf, 0, toRead);
+                            if (n <= 0) break;
+                            total += n;
+                            if (total > maxBytes)
+                            {
+                                exceededLimit = true;
+                                observedLength = total;
+                                error = $"exceeds {maxBytes} byte cap (read >{maxBytes} bytes)";
+                                return false;
+                            }
+                            ms.Write(buf, 0, n);
+                        }
+                        bytes = ms.ToArray();
+                        observedLength = bytes.Length;
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        internal static string DecodeUtf8StripBom(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0) return "";
+            int offset = (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) ? 3 : 0;
+            return new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true)
+                .GetString(bytes, offset, bytes.Length - offset);
+        }
 
         // Strict exact allowlist of verified read-only BMW EDIABAS jobs (100% synchronized with Python mcp_helpers._READ_ONLY_EXACT_JOBS).
         // NO prefix/suffix heuristics: ANY job not explicitly listed here is classified as MUTATING (fail-closed).
@@ -306,23 +376,14 @@ namespace BmwIstaBridge
                     "WorkerSafetyGuard blocked live TestAutomation execution (config file not found).");
             }
 
-            byte[] cfgBytes;
-            try
+            if (!TryReadBoundedFileBytes(configJsonPath, MaxConfigBytes, out byte[] cfgBytes, out bool exceededCap, out long observedLen, out string readErr))
             {
-                var fi = new FileInfo(configJsonPath);
-                if (fi.Length > 16 * 1024 * 1024)
-                {
-                    return Blocked(
-                        "ERR_WORKER_SAFETY_BLOCKED",
-                        $"WorkerSafetyGuard blocked live TestAutomation execution (config file exceeds 16 MiB cap: {fi.Length} bytes).");
-                }
-                cfgBytes = File.ReadAllBytes(configJsonPath);
-            }
-            catch (Exception ex)
-            {
+                string detail = exceededCap
+                    ? $"config file exceeds 16 MiB cap: {observedLen} bytes"
+                    : $"unreadable config: {readErr}";
                 return Blocked(
                     "ERR_WORKER_SAFETY_BLOCKED",
-                    $"WorkerSafetyGuard blocked live TestAutomation execution (unreadable config: {ex.Message}).");
+                    $"WorkerSafetyGuard blocked live TestAutomation execution ({detail}).");
             }
 
             string cfgSha = WorkerAuthHmac.ComputeSha256Hex(cfgBytes);

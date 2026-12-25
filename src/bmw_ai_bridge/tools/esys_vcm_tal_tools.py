@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import re
 import xml.etree.ElementTree as ET
-from datetime import (
-    datetime,
-    timezone,
-)
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -51,6 +46,11 @@ from ..server_helpers import (
     _resolve_safe_export_path,
     _stage_nhtsa_safe_fa_for_vcm_write,
     _validate_idr_backup_vin_shared,
+)
+from ..server_helpers.svt_fa import (
+    _check_idr_backup_target_dir_empty,
+    _collect_idr_backup_files,
+    _publish_idr_manifest_atomic,
 )
 from .context import ServerContext
 from .param_types import (
@@ -100,10 +100,10 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         vin: VinParam = "",
         mode: Annotated[str, Field(description="Execution backend: 'java_psdz', 'psdz_live', or 'batch'.")] = "java_psdz",
         vcm_target: Annotated[str, Field(description="VCM target to read (FA/SVT/ISTUFEN/VIN/etc.) or WRITE_* (batch).")] = "FA",
-        write_file_path: Annotated[str, Field(description="Input XML file path for VCM WRITE_FA or WRITE_SVTSOLL.")] = "",
-        istep_shipment: Annotated[str, Field(description="Shipment I-Step value for WRITE_ISTUFEN (e.g. 'F056-18-03-520').")] = "",
-        istep_last: Annotated[str, Field(description="Last I-Step value for WRITE_ISTUFEN.")] = "",
-        istep_current: Annotated[str, Field(description="Current I-Step value for WRITE_ISTUFEN.")] = "",
+        write_file_path: Annotated[str, Field(description="Input XML file path for VCM WRITE_MASTER_FA, WRITE_BACKUP_FA, WRITE_MASTER_SVTSOLL, WRITE_MASTER_ISTUFEN, or WRITE_BACKUP_ISTUFEN.")] = "",
+        istep_shipment: Annotated[str, Field(description="Shipment I-Step value for WRITE_MASTER_ISTUFEN or WRITE_BACKUP_ISTUFEN (e.g. 'F056-18-03-520').")] = "",
+        istep_last: Annotated[str, Field(description="Last I-Step value for WRITE_MASTER_ISTUFEN or WRITE_BACKUP_ISTUFEN.")] = "",
+        istep_current: Annotated[str, Field(description="Current I-Step value for WRITE_MASTER_ISTUFEN or WRITE_BACKUP_ISTUFEN.")] = "",
         read_ecu_svt: Annotated[bool, Field(description="Also read live SVT directly from ECUs (SVT_ist).")] = True,
         include_swt: Annotated[bool, Field(description="Include SWT/FSC status in live VCM read.")] = False,
         include_xml: Annotated[bool, Field(description="Include raw FA/SVT XML text inline in response.")] = False,
@@ -542,20 +542,20 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         svt_action: Annotated[str, Field(description="Offline SVT action: '', 'describe', 'edit', 'programming_protection', or 'find_swe_files'.")] = "",
         remove_ecus_hex: Annotated[list[str] | None, Field(description="ECU hex addresses to remove in svt_action='edit'.")] = None,
         keep_ecus_hex: Annotated[list[str] | None, Field(description="ECU hex addresses to keep exclusively in svt_action='edit'.")] = None,
-        remove_process_classes: Annotated[list[str] | None, Field(description="SGBMID process classes to strip in svt_action='edit' (e.g. ['BLFLASH']).")] = None,
+        remove_process_classes: Annotated[list[str] | None, Field(description="SGBMID process classes to strip in svt_action='edit' (e.g. ['BTLD', 'SWFL']).")] = None,
         set_vin: Annotated[str, Field(description="Optional 17-char VIN to write in svt_action='edit'.")] = "",
         out_svt_file: Annotated[str, Field(description="Optional output path for edited SVT XML file.")] = "",
         allow_dme_flash: AllowDmeFlashParam = False,
         coding_only: Annotated[bool, Field(description="Generate coding-only TAL (cdDeploy only, no flash).")] = False,
-        tal_type: Annotated[str, Field(description="TAL calculation type (e.g. 'normal', 'fsc', 'idrestore').")] = "normal",
+        tal_type: Annotated[str, Field(description="Batch TAL calculation type: 'normal', 'idrBackup', or 'idrRestore'.")] = "normal",
         idr_backup_path: Annotated[str, Field(description="Path to IDR backup directory/file for idr_mode operations.")] = "",
         idr_mode: Annotated[str, Field(description="IDR mode: '', 'restore_offline', 'backup_live', or 'restore_live'.")] = "",
         tal_xml_path: TalXmlPathParam = "",
         include_xml: Annotated[bool, Field(description="Include raw SVT_soll/TAL XML text inline in response.")] = False,
         use_batch_talcalc: Annotated[bool, Field(description="Use E-Sys CLI -talcalculation instead of Java PSdZ.")] = False,
         apply_approved_bip_ref: Annotated[bool, Field(description="Pass -applyApprovedBIPRef to E-Sys -talcalculation.")] = False,
-        rsu_test_mode: Annotated[bool, Field(description="Enable RSU test mode flag for TAL calculation.")] = False,
-        technical_ids: Annotated[list[str] | None, Field(description="Optional technical IDs for SWE lookup or TAL calculation.")] = None,
+        rsu_test_mode: Annotated[bool, Field(description="Enable RSU test mode flag for svt_action='programming_protection'.")] = False,
+        technical_ids: Annotated[list[str] | None, Field(description="Optional technical IDs for svt_action='find_swe_files'.")] = None,
         base_path: Annotated[str, Field(description="Optional PSdZData base path override for find_swe_files.")] = "",
         interface: InterfaceParam = "ENET",
         enet_ip: EnetIpParam = "",
@@ -777,6 +777,14 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                         vin_err = _validate_idr_backup_vin(idr_backup_path, ctx.vin)
                         if vin_err is not None:
                             return vin_err
+                    elif im == "backup_live":
+                        dir_err = _check_idr_backup_target_dir_empty(
+                            idr_backup_path,
+                            target_vin=ctx.vin,
+                            op_label="idr_mode='backup_live'",
+                        )
+                        if dir_err is not None:
+                            return dir_err
                     return {
                         "ok": True,
                         "idr_mode": im,
@@ -801,26 +809,66 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                             if snap_vin_err is not None:
                                 return snap_vin_err
                             p_call["backup_dir"] = snap_idr
+                    elif im == "backup_live":
+                        dir_err = _check_idr_backup_target_dir_empty(
+                            idr_backup_path,
+                            target_vin=ctx.vin,
+                            op_label="idr_mode='backup_live'",
+                        )
+                        if dir_err is not None:
+                            return dir_err
                     out_idr_tal.parent.mkdir(parents=True, exist_ok=True)
                     r_idr = esys_java.call("idr_tal", p_call, timeout_s=120.0, mutating=(im == "restore_live"))
-                    if im == "backup_live" and isinstance(r_idr, dict) and r_idr.get("ok") and is_valid_vin(ctx.vin):
+                    if im == "backup_live" and isinstance(r_idr, dict) and r_idr.get("ok"):
+                        if not is_valid_vin(ctx.vin):
+                            r_idr["ok"] = False
+                            r_idr["error_code"] = "ERR_VIN_MISMATCH"
+                            r_idr["error"] = f"Cannot publish IDR manifest without verified 17-char VIN (got {ctx.vin!r})."
+                            r_idr["idr_backup_ready_for_restore"] = False
+                            return r_idr
+                        bdir_p = Path(idr_backup_path)
+                        files_sha256: dict[str, str] = {}
+                        file_sizes: dict[str, int] = {}
+                        if bdir_p.is_dir():
+                            files_sha256, file_sizes, scan_err = _collect_idr_backup_files(bdir_p, target_vin=ctx.vin)
+                            if scan_err is not None:
+                                r_idr["ok"] = False
+                                r_idr["blocked_by_safety"] = True
+                                r_idr["error_code"] = scan_err.get("error_code", "ERR_SAFETY_BLOCKED")
+                                r_idr["error"] = scan_err.get("error", "IDR backup directory verification failed.")
+                                r_idr["idr_backup_ready_for_restore"] = False
+                                return r_idr
+                        has_data_files = bool(files_sha256)
+                        man_status = "completed" if has_data_files else "tal_planned"
+                        man_note = (
+                            ""
+                            if has_data_files
+                            else "ID-Backup TAL generated only; no live IDR backup data files exist yet (not valid for restore_live)."
+                        )
                         try:
-                            bdir_p = Path(idr_backup_path)
-                            bdir_p.mkdir(parents=True, exist_ok=True)
-                            (bdir_p / "idr_manifest.json").write_text(
-                                json.dumps(
-                                    {
-                                        "vin": ctx.vin,
-                                        "created_utc": datetime.now(timezone.utc).isoformat(),
-                                        "source": "bmw-ai-bridge",
-                                        "mode": "backup_live",
-                                    },
-                                    indent=2,
-                                ),
-                                encoding="utf-8",
+                            man_path = _publish_idr_manifest_atomic(
+                                bdir_p,
+                                vin=ctx.vin,
+                                status=man_status,
+                                source="esys_svt_tal_calculate",
+                                mode="backup_live",
+                                tal_xml=str(r_idr.get("out_tal_file") or out_idr_tal),
+                                files_sha256=files_sha256,
+                                file_sizes=file_sizes,
+                                note=man_note,
                             )
-                        except OSError:
-                            pass
+                        except OSError as exc:
+                            r_idr["ok"] = False
+                            r_idr["error_code"] = "ERR_IDR_MANIFEST_WRITE_FAILED"
+                            r_idr["error"] = f"IDR backup_live succeeded, but atomic manifest write failed: {exc}"
+                            r_idr["idr_backup_status"] = "manifest_write_failed"
+                            r_idr["idr_backup_ready_for_restore"] = False
+                            return r_idr
+                        r_idr["idr_manifest"] = str(man_path)
+                        r_idr["idr_backup_status"] = man_status
+                        r_idr["idr_backup_ready_for_restore"] = has_data_files
+                        r_idr["idr_backup_files"] = sorted(files_sha256.keys())
+                        r_idr["idr_backup_sha256"] = files_sha256
                     return r_idr
 
                 idr_spec = GuardedPlanSpec(

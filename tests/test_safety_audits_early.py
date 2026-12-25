@@ -115,7 +115,7 @@ def test_wave2_safety_helpers_and_presets_regressions(cfg, tmp_path):
 
     # 8. Plan hash MUST be registered via dry_run=True and binds allow_bl_update!
     fake_tal = tmp_path / "TAL2.xml"
-    fake_tal.write_text("<tal/>", encoding="utf-8")
+    fake_tal.write_text('<tal><talLine diagAddress="63"><swDeploy/></talLine></tal>', encoding="utf-8")
     dry_tal = json.loads(tools["esys_tal_execute"].fn(
         vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_soll_xml_path=str(bdir / "SVT_ist.xml"),
         tal_xml_path=str(fake_tal), allow_bl_update=False, voltage_v=13.8, rpm=0, dry_run=True,
@@ -206,7 +206,7 @@ def test_wave3_universal_bmw_platforms_and_security_regressions(cfg, tmp_path):
 
     # 6. TOCTOU content-bound plan_hash + one-shot consume=True
     tal_file = tmp_path / "TAL_toctou.xml"
-    tal_file.write_text("<tal><line id='1'/></tal>", encoding="utf-8")
+    tal_file.write_text('<tal><talLine diagAddress="63"><swDeploy/></talLine></tal>', encoding="utf-8")
     dry_t = json.loads(tools["esys_tal_execute"].fn(
         vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_soll_xml_path=str(bdir / "SVT_ist.xml"),
         tal_xml_path=str(tal_file), voltage_v=13.8, rpm=0, dry_run=True,
@@ -216,7 +216,7 @@ def test_wave3_universal_bmw_platforms_and_security_regressions(cfg, tmp_path):
     assert ">18<" in tf_txt and ">19<" in tf_txt, f"Expected both DME 0x12 (18) and DME2 0x13 (19) excluded in TAL filter: {tf_txt}"
     ph_t = dry_t["plan_hash"]
     # Mutate TAL.xml on disk after dry_run -> MUST fail with ERR_PLAN_HASH_MISMATCH!
-    tal_file.write_text("<tal><line id='1'/><line id='2' ecu='0x12'/></tal>", encoding="utf-8")
+    tal_file.write_text('<tal><talLine diagAddress="63"><swDeploy/></talLine><talLine diagAddress="40"><cdDeploy/></talLine></tal>', encoding="utf-8")
     tampered = json.loads(tools["esys_tal_execute"].fn(
         vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_soll_xml_path=str(bdir / "SVT_ist.xml"),
         tal_xml_path=str(tal_file), voltage_v=13.8, rpm=0, dry_run=False, confirm_plan_hash=ph_t,
@@ -333,7 +333,7 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path, request)
     mcp_strict = create_server(orchestrator=orch_strict)
     tools_s = mcp_strict._tool_manager._tools
     fake_tal = tmp_path / "TAL_strict.xml"
-    fake_tal.write_text("<tal/>", encoding="utf-8")
+    fake_tal.write_text('<tal><talLine diagAddress="63"><swDeploy/></talLine></tal>', encoding="utf-8")
     dry_s = json.loads(tools_s["esys_tal_execute"].fn(
         vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_soll_xml_path=str(bdir / "SVT_ist.xml"),
         tal_xml_path=str(fake_tal), voltage_v=13.8, rpm=0, dry_run=True,
@@ -481,7 +481,8 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path, request)
     abl_bad_path = json.loads(tp["ista_abl_session"].fn(action="inspect_abl", abl_name="..\\evil"))
     assert abl_bad_path["ok"] is False
 
-    # 6b. ABL execute_abl dry_run builds schema-exact TestAutomation config with InteractionDataAction + SearchAction + GenerateReportAction + plan_hash
+    # 6b. ABL execute_abl dry_run builds schema-exact TestAutomation config with InteractionDataAction + SearchAction + GenerateReportAction
+    #     and fails closed when installed TestAutomation only supports SearchAction (no direct ABL execution -> no executable plan_hash registered)
     abl_exec_dry = json.loads(tp["ista_abl_session"].fn(
         action="execute_abl",
         abl_name="ABL_AUS_RETROFITCBSVEHICLEDATACORRECTION",
@@ -492,8 +493,10 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path, request)
         rpm=0,
         dry_run=True,
     ))
-    assert abl_exec_dry["ok"] is True and abl_exec_dry["classified_risk"] == "service_actuation"
-    assert len(abl_exec_dry["plan_hash"]) == 16 and Path(abl_exec_dry["config_path"]).exists()
+    assert abl_exec_dry["ok"] is False and abl_exec_dry["error_code"] == "ERR_ABL_DIRECT_EXECUTION_UNSUPPORTED"
+    assert abl_exec_dry["supported"] is False and abl_exec_dry["abl_direct_execution_supported"] is False
+    assert abl_exec_dry["plan_registered"] is False and "plan_hash" not in abl_exec_dry
+    assert abl_exec_dry["classified_risk"] == "service_actuation" and Path(abl_exec_dry["config_path"]).exists()
     abl_cfg_txt = Path(abl_exec_dry["config_path"]).read_text(encoding="utf-8")
     assert "InteractionDataAction" in abl_cfg_txt and "SearchAction" in abl_cfg_txt and "GenerateReportAction" in abl_cfg_txt
     # Live execute_abl without confirm_plan_hash -> ERR_PLAN_HASH_MISMATCH!
@@ -833,7 +836,7 @@ def test_redteam_audit_fixes_p0_p1_p2(cfg, tmp_path):
         ncd_dir.mkdir()
         (ncd_dir / "ecu.ncd").write_text("NCD_V1", encoding="utf-8")
         tal_f = tmp_path / "TAL_dir.xml"
-        tal_f.write_text("<tal/>", encoding="utf-8")
+        tal_f.write_text('<tal><talLine diagAddress="63"><swDeploy/></talLine></tal>', encoding="utf-8")
         tal_dry = json.loads(tools["esys_tal_execute"].fn(
             vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_soll_xml_path=str(bdir / "SVT_ist.xml"),
             tal_xml_path=str(tal_f), path_ncd=str(ncd_dir), voltage_v=13.8, rpm=0, dry_run=True,
@@ -862,7 +865,8 @@ def test_redteam_audit_fixes_p0_p1_p2(cfg, tmp_path):
                 action="execute_abl", abl_name=dme_abls[0], vin=vin,
                 voltage_v=13.5, rpm=0, allow_dme_flash=False, dry_run=False,
             ))
-            assert abl_live["ok"] is False and abl_live["error_code"] == "ERR_SAFETY_BLOCKED"
+            assert abl_live["ok"] is False and abl_live.get("blocked_by_safety") is True
+            assert abl_live["error_code"] in ("ERR_SAFETY_BLOCKED", "ERR_PLAN_HASH_MISMATCH")
 
         # 8f. P0/P1 C# WorkerSafetyGuard: Diesel d70bx7a0 DME block, TA Name+Type bypass block, CBS_DATEN_UPDATE block!
         assert orch.ista_net.call("ping")["ok"] is True
@@ -1150,7 +1154,7 @@ def test_external_audit_findings_regressions(cfg, tmp_path, monkeypatch):
     # 8. Live mutating TestAutomation timeout never hard-kills a possibly active ECU procedure (KillProcessTree is strictly read-only!)
     root = Path(__file__).resolve().parents[1]
     ta_src = (root / "workers" / "ista-dotnet" / "Ista" / "IstaOperationBridge.TaRunner.cs").read_text(encoding="utf-8")
-    run_ta = ta_src[ta_src.index("public Dictionary<string, object> RunTestAutomation"):ta_src.index("private static string TryExtractResultDirFromConfig")]
+    run_ta = ta_src[ta_src.index("public Dictionary<string, object> RunTestAutomation"):ta_src.index("private static Dictionary<string, FileSnapshotEntry> SnapshotDirectoryFiles")]
     assert "if (isReadOnlyConfig)" in run_ta and "ERR_EXECUTION_STATE_UNKNOWN" in run_ta and '["detach_worker"] = true' in run_ta
 
 
@@ -1275,39 +1279,55 @@ def test_second_audit_critical_regressions(cfg, tmp_path, monkeypatch):
             target_sgbd="bdc", target_job="ENERGIESPARMODE",
             confirm_vehicle_stationary_pn_brake=True, require_measured_telemetry=False,
         )
-        dry_u = orch.execute_guarded(
-            spec_u, dry_run=True, voltage_v=13.5, rpm=0,
-            dry_run_fn=lambda _c, _p: {"ok": True}, live_fn=lambda _c, _p, _g: {"ok": True},
-        )
-        assert dry_u["ok"] is True and len(dry_u["plan_hash"]) == 16
-        # Simulate live TestAutomation timeout returning UNKNOWN + process_left_running=True with current PID (still alive!)
-        live_u = orch.execute_guarded(
-            spec_u, dry_run=False, confirm_plan_hash=dry_u["plan_hash"], voltage_v=13.5, rpm=0,
-            dry_run_fn=lambda _c, _p: {"ok": True},
-            live_fn=lambda _c, _p, _g: {
-                "ok": False,
-                "execution": {
-                    "ok": False, "timed_out": True, "execution_state": "UNKNOWN",
-                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN", "process_left_running": True, "pid": os.getpid(),
+        # 3a. Live PID (os.getpid()) latches across arbiter instances and blocks clearing even with operator_verified_ecu_state=True
+        cfg_live_latch = load_config()
+        cfg_live_latch.paths.data_dir = cfg2.paths.data_dir
+        cfg_live_latch.safety.bus_mutex_name = f"Local\\BmwAiBridge_Aud2Live_{tmp_path.name}"
+        cfg_live_latch.safety.bus_state_file = str(tmp_path / "audit2_live_bus_state.json")
+        cfg_live_latch.safety.require_measured_telemetry_for_live_writes = False
+        orch_live_latch = ExecutionOrchestrator(cfg_live_latch)
+        try:
+            tools_live_latch = create_server(orchestrator=orch_live_latch)._tool_manager._tools
+            dry_u = orch_live_latch.execute_guarded(
+                spec_u, dry_run=True, voltage_v=13.5, rpm=0,
+                dry_run_fn=lambda _c, _p: {"ok": True}, live_fn=lambda _c, _p, _g: {"ok": True},
+            )
+            assert dry_u["ok"] is True and len(dry_u["plan_hash"]) == 16
+            # Simulate live TestAutomation timeout returning UNKNOWN + process_left_running=True with current PID (still alive!)
+            live_u = orch_live_latch.execute_guarded(
+                spec_u, dry_run=False, confirm_plan_hash=dry_u["plan_hash"], voltage_v=13.5, rpm=0,
+                dry_run_fn=lambda _c, _p: {"ok": True},
+                live_fn=lambda _c, _p, _g: {
+                    "ok": False,
+                    "execution": {
+                        "ok": False, "timed_out": True, "execution_state": "UNKNOWN",
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN", "process_left_running": True, "pid": os.getpid(),
+                    },
                 },
-            },
-        )
-        assert live_u["ok"] is False and live_u.get("bus_latched_unresolved") is True
+            )
+            assert live_u["ok"] is False and live_u.get("bus_latched_unresolved") is True
 
-        # Second VehicleBusArbiter instance (simulating a second MCP process) sees the latch and blocks!
-        arb2 = VehicleBusArbiter(mutex_name=orch.arbiter._mutex_name, state_file=orch.arbiter._state_file)
-        with pytest.raises(BusConflictError, match="unresolved"):
-            with arb2.acquire("ediabas", "second_proc_op"):
-                pass
+            # Second VehicleBusArbiter instance (simulating a second MCP process) sees the latch and blocks!
+            arb_live2 = VehicleBusArbiter(mutex_name=orch_live_latch.arbiter._mutex_name, state_file=orch_live_latch.arbiter._state_file)
+            with pytest.raises(BusConflictError, match="unresolved"):
+                with arb_live2.acquire("ediabas", "second_proc_op"):
+                    pass
 
-        # Cannot clear without operator_verified_ecu_state=True
-        c_no = json.loads(tools["vehicle_safety_preflight"].fn(action="clear_unresolved_bus_state", operator_verified_ecu_state=False))
-        assert c_no["ok"] is False and c_no["error_code"] == "ERR_VERIFICATION_REQUIRED"
+            # Cannot clear without operator_verified_ecu_state=True
+            c_no = json.loads(tools_live_latch["vehicle_safety_preflight"].fn(action="clear_unresolved_bus_state", operator_verified_ecu_state=False))
+            assert c_no["ok"] is False and c_no["error_code"] == "ERR_VERIFICATION_REQUIRED"
 
-        # Simulate dead PID (9999999) + clean external state -> operator_verified_ecu_state=True clears cleanly
+            # Live PID (os.getpid()) blocks clearing even with operator_verified_ecu_state=True (B05 preserves all active latches)
+            c_alive = json.loads(tools_live_latch["vehicle_safety_preflight"].fn(action="clear_unresolved_bus_state", operator_verified_ecu_state=True))
+            assert c_alive["ok"] is False and c_alive["error_code"] == "ERR_PROCESS_STILL_RUNNING"
+        finally:
+            orch_live_latch.close()
+
+        # 3b. Arbiter/state containing only dead PID (9999999) + clean external state -> operator_verified_ecu_state=True clears cleanly
         orch.arbiter.mark_unresolved_operation(
             operation="ta_timeout_op", process_name="TestAutomation.exe", pid=9999999, vin=vin,
         )
+        arb2 = VehicleBusArbiter(mutex_name=orch.arbiter._mutex_name, state_file=orch.arbiter._state_file)
         c_ok = json.loads(tools["vehicle_safety_preflight"].fn(action="clear_unresolved_bus_state", operator_verified_ecu_state=True))
         assert c_ok["ok"] is True and c_ok["cleared"] is True
         with arb2.acquire("ediabas", "post_clear_ok"):

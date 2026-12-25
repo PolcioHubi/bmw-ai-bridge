@@ -28,6 +28,9 @@ def _ann(*, read_only: bool, destructive: bool = False, idempotent: bool = True,
 RO_OFFLINE_ANN = _ann(read_only=True, destructive=False, idempotent=True, open_world=False)
 RO_LIVE_ANN = _ann(read_only=True, destructive=False, idempotent=True, open_world=True)
 WRITE_LOCAL_ANN = _ann(read_only=False, destructive=False, idempotent=False, open_world=False)
+WRITE_LOCAL_DESTRUCTIVE_ANN = _ann(read_only=False, destructive=True, idempotent=False, open_world=False)
+MIXED_LOCAL_VEHICLE_RO_ANN = _ann(read_only=False, destructive=True, idempotent=False, open_world=True)
+SNAPSHOT_WRITE_LOCAL_ANN = _ann(read_only=False, destructive=False, idempotent=False, open_world=True)
 MUTATING_VEHICLE_ANN = _ann(read_only=False, destructive=True, idempotent=False, open_world=True)
 FLASH_VEHICLE_ANN = _ann(read_only=False, destructive=True, idempotent=False, open_world=True)
 

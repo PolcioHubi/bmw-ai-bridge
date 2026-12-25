@@ -723,6 +723,18 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
         assert vc_g["ok"] is True and vc_g.get("gear_position") in ("", None), vc_g
         assert sorted(vc_g.get("gear_conflict") or []) == ["D", "P"], vc_g
 
+        # Clear B01 gear_conflict with an unambiguous Park reading before testing P1-9 mutation
+        orch.arbiter.record_vehicle_context(
+            vin="WBXHT3C30G5E48324",
+            interface="ENET",
+            target_ip="169.254.1.10",
+            voltage_v=12.6,
+            rpm=0.0,
+            vehicle_speed_kmh=0.0,
+            gear_position="P",
+            telemetry_source="live_ediabas",
+        )
+
         # P1-9: ediabas_clear_faults persists pre_clear_snapshot_path before FS_LOESCHEN & survives post-clear TimeoutError
         def _fake_clr_timeout(cmd, params=None, **_kw):
             p = params or {}

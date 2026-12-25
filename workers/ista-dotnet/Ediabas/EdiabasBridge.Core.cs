@@ -12,6 +12,38 @@ using System.Threading;
 namespace BmwIstaBridge
 {
     /// <summary>
+    /// Thrown when an EDIABAS job result is lost after native __apiJob dispatch on a mutating
+    /// operation or while a native handle remains APIBUSY and must be detached without __apiEnd.
+    /// </summary>
+    public sealed class UnresolvedEdiabasOperationException : Exception
+    {
+        public string Operation { get; }
+        public string Sgbd { get; }
+        public string Job { get; }
+        public int Pid { get; }
+        public bool HandleDetachedBusy { get; }
+        public bool IsMutating { get; }
+
+        public UnresolvedEdiabasOperationException(
+            string message,
+            string operation,
+            string sgbd,
+            string job,
+            bool handleDetachedBusy,
+            bool isMutating,
+            Exception innerException = null)
+            : base(message, innerException)
+        {
+            Operation = operation ?? "";
+            Sgbd = sgbd ?? "";
+            Job = job ?? "";
+            Pid = Process.GetCurrentProcess().Id;
+            HandleDetachedBusy = handleDetachedBusy;
+            IsMutating = isMutating;
+        }
+    }
+
+    /// <summary>
     /// Native EDIABAS bridge wrapping EDIABAS api64.dll (x64) / api32.dll (x86)
     /// using the exact multi-handle `__api*` ABI (CallingConvention.Winapi / __stdcall on x86),
     /// plus offline BEST/2 (.prg / .grp) job info, table directory/row introspector,
@@ -195,10 +227,18 @@ namespace BmwIstaBridge
 
         private bool TryDetachIfBusyLocked()
         {
-            if (_handle == 0 || _apiState == null) return false;
+            if (_handle == 0) return false;
             int st;
-            try { st = _apiState(_handle); }
-            catch { st = 0; }
+            if (_apiState == null)
+            {
+                // Fail-closed: cannot prove handle is idle, NEVER call __apiEnd
+                st = 0;
+            }
+            else
+            {
+                try { st = _apiState(_handle); }
+                catch { st = 0; }
+            }
             if (st != 0) return false;
             _detachedBusyHandle = _handle;
             _hasDetachedBusyHandle = true;
@@ -393,6 +433,8 @@ namespace BmwIstaBridge
                     ["ediabas_error_code"] = -1,
                     ["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN",
                     ["execution_state"] = "UNKNOWN",
+                    ["unresolved"] = true,
+                    ["operation"] = "ediabas_init",
                     ["error_code_str"] = "ERR_EXECUTION_STATE_UNKNOWN",
                     ["detach_worker"] = true,
                     ["process_left_running"] = true,
@@ -477,6 +519,8 @@ namespace BmwIstaBridge
                         ["ediabas_error_code"] = -1,
                         ["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN",
                         ["execution_state"] = "UNKNOWN",
+                        ["unresolved"] = true,
+                        ["operation"] = "ediabas_init",
                         ["error_code_str"] = "ERR_EXECUTION_STATE_UNKNOWN",
                         ["detach_worker"] = true,
                         ["process_left_running"] = true,
@@ -756,6 +800,8 @@ namespace BmwIstaBridge
                         ["released"] = false,
                         ["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN",
                         ["execution_state"] = "UNKNOWN",
+                        ["unresolved"] = true,
+                        ["operation"] = "ediabas_end",
                         ["error_code_str"] = "ERR_EXECUTION_STATE_UNKNOWN",
                         ["detach_worker"] = true,
                         ["process_left_running"] = true,

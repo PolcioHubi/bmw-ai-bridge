@@ -74,12 +74,19 @@ namespace BmwIstaBridge
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool CloseHandle(IntPtr hObject);
 
+        private static readonly HashSet<string> TargetVinLeafKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "vin", "vinlong", "vin_long", "fgnr", "fg_nr", "vehiclevin", "vehicle_vin"
+        };
+
         public Dictionary<string, object> RunTestAutomation(
             string configJsonPath,
             bool dryRun = true,
             int timeoutSec = 300,
             byte[] verifiedConfigBytes = null,
-            bool isReadOnlyConfig = false)
+            bool isReadOnlyConfig = false,
+            string expectedVin = "",
+            bool hasExpectedVinParam = false)
         {
             var taExe = Path.Combine(_releaseDir, "TestAutomation.exe");
             if (!File.Exists(taExe))
@@ -92,36 +99,50 @@ namespace BmwIstaBridge
             if (!File.Exists(configJsonPath))
                 return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Config JSON not found: {configJsonPath}" };
 
-            // Read config bytes once (with 16 MiB cap) if WorkerSafetyGuard didn't already supply verifiedConfigBytes
+            // Bounded 16 MiB + 1 byte read via FileStream before UTF-8 decoding if WorkerSafetyGuard didn't supply verifiedConfigBytes
             byte[] effCfgBytes = verifiedConfigBytes;
             if (effCfgBytes == null || effCfgBytes.Length == 0)
             {
-                try
+                if (!WorkerSafetyGuard.TryReadBoundedFileBytes(
+                    configJsonPath,
+                    WorkerSafetyGuard.MaxConfigBytes,
+                    out effCfgBytes,
+                    out bool exceededCap,
+                    out long observedLen,
+                    out string readErr))
                 {
-                    var fi = new FileInfo(configJsonPath);
-                    if (fi.Length > 16 * 1024 * 1024)
+                    if (exceededCap)
                     {
                         return new Dictionary<string, object>
                         {
                             ["ok"] = false,
                             ["blocked_by_safety"] = true,
                             ["error_code"] = "ERR_SAFETY_BLOCKED",
-                            ["error"] = $"SimulationConfig JSON exceeds 16 MiB limit ({fi.Length} bytes)."
+                            ["error"] = $"SimulationConfig JSON exceeds 16 MiB limit ({observedLen} bytes)."
                         };
                     }
-                    effCfgBytes = File.ReadAllBytes(configJsonPath);
-                }
-                catch (Exception ex)
-                {
-                    return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Failed to read config JSON: {ex.Message}" };
+                    return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Failed to read config JSON: {readErr}" };
                 }
             }
 
-            // Eliminate TOCTOU: extract TestAutomationResult AND any other output dirs (DestinationDirectory / DefaultDirectoryForSavingFiles)
-            // strictly from effCfgBytes in memory (BOM-stripped and fail-closed on parse/nesting errors!)
-            string configuredResultDir = TryExtractResultDirFromBytes(effCfgBytes);
-            string cfgTextUtf8 = Encoding.UTF8.GetString(effCfgBytes);
-            if (!TryExtractConfigOutputDirs(cfgTextUtf8, out List<string> extraOutputDirs, out string dirParseErr))
+            // Eliminate TOCTOU: decode and parse effCfgBytes ONCE (BOM-stripped, strict UTF-8, fail-closed on parse/nesting errors!)
+            string cfgTextUtf8;
+            try
+            {
+                cfgTextUtf8 = WorkerSafetyGuard.DecodeUtf8StripBom(effCfgBytes);
+            }
+            catch (Exception ex)
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["blocked_by_safety"] = true,
+                    ["error_code"] = "ERR_SAFETY_BLOCKED",
+                    ["error"] = $"Failed to decode SimulationConfig JSON as UTF-8 (fail-closed): {ex.Message}"
+                };
+            }
+
+            if (!TryParseAndExtractConfigOutputDirs(cfgTextUtf8, out object parsedConfigObj, out string configuredResultDir, out List<string> extraOutputDirs, out string dirParseErr))
             {
                 return new Dictionary<string, object>
                 {
@@ -159,6 +180,32 @@ namespace BmwIstaBridge
                 };
             }
 
+            // [P0] C08 & [P1] C09: Mutating TA pre-flight BEFORE launching TestAutomation.exe!
+            bool isMutating = !isReadOnlyConfig;
+            if (isMutating)
+            {
+                if (string.IsNullOrWhiteSpace(configuredResultDir))
+                {
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = false,
+                        ["blocked_by_safety"] = true,
+                        ["error_code"] = "ERR_SAFETY_BLOCKED",
+                        ["error"] = "Mutating TestAutomation config must specify a non-empty TestAutomationResult directory before execution."
+                    };
+                }
+                if (!ValidateMutatingTargetVin(parsedConfigObj, expectedVin, hasExpectedVinParam, out string vinErr))
+                {
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = false,
+                        ["blocked_by_safety"] = true,
+                        ["error_code"] = "ERR_SAFETY_BLOCKED",
+                        ["error"] = vinErr
+                    };
+                }
+            }
+
             // Eliminate TOCTOU: when WorkerSafetyGuard validated the bytes in memory, execute an immutable temp snapshot
             // of those exact bytes instead of re-passing a mutable caller path!
             string execConfigPath = configJsonPath;
@@ -177,7 +224,15 @@ namespace BmwIstaBridge
                     execConfigPath = tempSnapshotPath;
                 }
 
-                DateTime runStartedUtc = DateTime.UtcNow.AddSeconds(-2);
+                // [P1] C10: Snapshot pre-existing files in result directory BEFORE launching TestAutomation.exe
+                // (never subtract 2 seconds from startUtc!).
+                Dictionary<string, FileSnapshotEntry> preRunSnapshot = null;
+                bool preRunSnapshotTruncated = false;
+                if (!string.IsNullOrWhiteSpace(configuredResultDir))
+                {
+                    preRunSnapshot = SnapshotDirectoryFiles(configuredResultDir, out preRunSnapshotTruncated);
+                }
+                DateTime runStartedUtc = DateTime.UtcNow;
                 int clampedSec = Math.Max(10, Math.Min(timeoutSec, 7200));
                 int waitMs = clampedSec * 1000;
                 int exitCode = -1;
@@ -422,29 +477,66 @@ namespace BmwIstaBridge
                     result["result_dir"] = configuredResultDir;
                     if (Directory.Exists(configuredResultDir))
                     {
-                        var parsed = ParseTestAutomationResult(configuredResultDir, runStartedUtc);
+                        var parsed = ParseTestAutomationResult(
+                            configuredResultDir,
+                            minModifiedUtc: preRunSnapshotTruncated ? (DateTime?)runStartedUtc : null,
+                            preRunSnapshot: preRunSnapshot,
+                            requirePositiveCompletion: isMutating);
                         result["parsed_results"] = parsed;
                         string pStatus = parsed.ContainsKey("status") && parsed["status"] != null ? parsed["status"].ToString() : "";
                         bool parsedNotOk = parsed.ContainsKey("ok") && parsed["ok"] is bool pok && !pok;
-                        if (parsedNotOk || pStatus == "error" || pStatus == "parse_error" || pStatus == "empty" || pStatus == "unparsed_files_only" || pStatus == "cancelled" || pStatus == "incomplete" || pStatus == "not_found")
+                        bool parsedPartial = parsed.ContainsKey("partial") && parsed["partial"] is bool pp && pp;
+                        int skippedSources = parsed.ContainsKey("skipped_source_files") && parsed["skipped_source_files"] is int sf ? sf : 0;
+                        bool positiveCompletion = parsed.ContainsKey("positive_completion") && parsed["positive_completion"] is bool pc && pc;
+                        bool execConfirmed = parsed.ContainsKey("execution_confirmed") && parsed["execution_confirmed"] is bool ec && ec;
+
+                        if (skippedSources > 0 || parsedPartial)
+                        {
+                            result["partial"] = true;
+                            result["skipped_source_files"] = skippedSources;
+                        }
+
+                        bool missingPositiveProof = isMutating && !positiveCompletion;
+                        if (parsedNotOk || parsedPartial || skippedSources > 0 || !execConfirmed || missingPositiveProof ||
+                            pStatus == "error" || pStatus == "parse_error" || pStatus == "empty" ||
+                            pStatus == "unparsed_files_only" || pStatus == "cancelled" || pStatus == "incomplete" ||
+                            pStatus == "not_found" || pStatus == "partial")
                         {
                             result["ok"] = false;
+                            result["execution_confirmed"] = false;
                             if (!result.ContainsKey("error"))
-                                result["error"] = pStatus == "empty"
-                                    ? $"TestAutomation exited with code {exitCode}, but generated no report files in result_dir."
-                                    : $"TestAutomation exited with code {exitCode}, but parsed report status is '{pStatus}'.";
+                            {
+                                if (skippedSources > 0 || parsedPartial || pStatus == "partial")
+                                    result["error"] = $"TestAutomation exited with code {exitCode}, but {skippedSources} report source file(s) were skipped/uninspected (partial result; execution NOT confirmed).";
+                                else if (pStatus == "empty")
+                                    result["error"] = $"TestAutomation exited with code {exitCode}, but generated no fresh post-start report files in result_dir.";
+                                else if (missingPositiveProof && (pStatus == "ok" || pStatus == "completed_with_faults"))
+                                    result["error"] = $"Mutating TestAutomation exited with code {exitCode}, but post-start report lacked positive completion proof.";
+                                else
+                                    result["error"] = $"TestAutomation exited with code {exitCode}, but parsed report status is '{pStatus}'.";
+                            }
+                        }
+                        else if (result["ok"] is bool curOk && curOk)
+                        {
+                            result["execution_confirmed"] = true;
+                        }
+                        else
+                        {
+                            result["execution_confirmed"] = false;
                         }
                     }
                     else
                     {
                         result["ok"] = false;
+                        result["execution_confirmed"] = false;
                         if (!result.ContainsKey("error"))
                             result["error"] = $"TestAutomation exited with code {exitCode}, but configured result_dir was not created: {configuredResultDir}";
                     }
                 }
-                else if (!isReadOnlyConfig)
+                else if (isMutating)
                 {
                     result["ok"] = false;
+                    result["execution_confirmed"] = false;
                     if (!result.ContainsKey("error"))
                         result["error"] = $"Mutating TestAutomation exited with code {exitCode}, but no TestAutomationResult directory was configured to verify completion.";
                 }
@@ -464,42 +556,184 @@ namespace BmwIstaBridge
             }
         }
 
-        private static string TryExtractResultDirFromBytes(byte[] bytes)
+        private static Dictionary<string, FileSnapshotEntry> SnapshotDirectoryFiles(string rootDir, out bool snapshotTruncated)
         {
-            try
+            snapshotTruncated = false;
+            var snap = new Dictionary<string, FileSnapshotEntry>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir))
+                return snap;
+            bool depthTrunc = false;
+            bool maxTrunc = false;
+            var existing = SafeWalkFilesWithDepthFlag(rootDir, "*.*", true, out depthTrunc, out maxTrunc);
+            snapshotTruncated = depthTrunc || maxTrunc;
+            foreach (var p in existing)
             {
-                string json = Encoding.UTF8.GetString(bytes);
-                if (json.Length > 0 && json[0] == '\uFEFF') json = json.Substring(1);
-                var ser = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
-                var dict = ser.Deserialize<Dictionary<string, object>>(json);
-                if (dict != null)
+                try
                 {
-                    string lastFound = "";
-                    foreach (var kv in dict)
+                    string full = Path.GetFullPath(p);
+                    var fi = new FileInfo(full);
+                    if (!fi.Exists) continue;
+                    snap[full] = new FileSnapshotEntry
                     {
-                        if (kv.Key.Equals("TestAutomationResult", StringComparison.OrdinalIgnoreCase) && kv.Value != null)
-                            lastFound = kv.Value.ToString().Trim();
+                        LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks,
+                        Length = fi.Length
+                    };
+                }
+                catch { }
+            }
+            return snap;
+        }
+
+        private static bool IsValidFullVin17(string raw, out string normalized)
+        {
+            normalized = (raw ?? "").Trim().ToUpperInvariant();
+            if (normalized.Length != 17) return false;
+            for (int i = 0; i < 17; i++)
+            {
+                char c = normalized[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z' && c != 'I' && c != 'O' && c != 'Q');
+                if (!ok) return false;
+            }
+            char first = normalized[0];
+            for (int i = 1; i < 17; i++)
+            {
+                if (normalized[i] != first) return true;
+            }
+            return false;
+        }
+
+        private static bool IsTargetVinKey(string rawKey)
+        {
+            string kl = (rawKey ?? "").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(kl)) return false;
+            int dot = kl.LastIndexOf('.');
+            string leaf = dot >= 0 ? kl.Substring(dot + 1) : kl;
+            return TargetVinLeafKeys.Contains(leaf);
+        }
+
+        private static bool CollectConfigVins(object node, HashSet<string> foundVins, List<string> violations, int depth)
+        {
+            if (depth > 16)
+            {
+                violations.Add("SimulationConfig JSON nesting depth exceeds limit (16) during target VIN verification.");
+                return false;
+            }
+            if (node == null || node is string) return true;
+            if (node is IDictionary dict)
+            {
+                string kvKey = null;
+                object kvVal = null;
+                bool hasKey = false;
+                bool hasVal = false;
+                foreach (DictionaryEntry kv in dict)
+                {
+                    string k = (kv.Key?.ToString() ?? "").Trim();
+                    if (k.Equals("key", StringComparison.OrdinalIgnoreCase) && kv.Value is string ks)
+                    {
+                        hasKey = true;
+                        kvKey = ks.Trim();
                     }
-                    if (!string.IsNullOrEmpty(lastFound))
-                        return lastFound;
+                    else if (k.Equals("value", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasVal = true;
+                        kvVal = kv.Value;
+                    }
+                }
+                bool isVinKvPair = hasKey && hasVal && IsTargetVinKey(kvKey);
+                if (isVinKvPair)
+                {
+                    ValidateVinFieldValue(kvKey, kvVal, foundVins, violations);
+                }
+
+                foreach (DictionaryEntry kv in dict)
+                {
+                    string k = (kv.Key?.ToString() ?? "").Trim();
+                    if (isVinKvPair && k.Equals("value", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (IsTargetVinKey(k))
+                    {
+                        ValidateVinFieldValue(k, kv.Value, foundVins, violations);
+                    }
+                    else if (kv.Value != null && !(kv.Value is string))
+                    {
+                        if (!CollectConfigVins(kv.Value, foundVins, violations, depth + 1))
+                            return false;
+                    }
                 }
             }
-            catch { }
-            return "";
-        }
-
-        private static string TryExtractResultDirFromConfig(string configJsonPath)
-        {
-            try
+            else if (node is IEnumerable seq)
             {
-                return TryExtractResultDirFromBytes(File.ReadAllBytes(configJsonPath));
+                foreach (var item in seq)
+                {
+                    if (!CollectConfigVins(item, foundVins, violations, depth + 1))
+                        return false;
+                }
             }
-            catch { }
-            return "";
+            return true;
         }
 
-        private static bool TryExtractConfigOutputDirs(string jsonText, out List<string> outDirs, out string error)
+        private static void ValidateVinFieldValue(string fieldName, object rawVal, HashSet<string> foundVins, List<string> violations)
         {
+            if (!(rawVal is string sv) || string.IsNullOrWhiteSpace(sv))
+            {
+                violations.Add($"Mutating TestAutomation config VIN field '{fieldName}' is empty or non-string; an explicit full 17-character VIN is required.");
+                return;
+            }
+            if (!IsValidFullVin17(sv, out string normVin))
+            {
+                violations.Add($"Mutating TestAutomation config VIN field '{fieldName}' value '{sv.Trim()}' is not a valid full 17-character VIN (7-character suffixes and wildcards are rejected).");
+                return;
+            }
+            foundVins.Add(normVin);
+        }
+
+        private static bool ValidateMutatingTargetVin(object parsedConfigObj, string expectedVin, bool hasExpectedVinParam, out string error)
+        {
+            error = "";
+            var foundVins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var violations = new List<string>();
+            CollectConfigVins(parsedConfigObj, foundVins, violations, 0);
+            if (violations.Count > 0)
+            {
+                error = violations[0];
+                return false;
+            }
+            if (foundVins.Count == 0)
+            {
+                error = "Mutating TestAutomation config must contain an explicit, unambiguous full 17-character target VIN (no VIN found).";
+                return false;
+            }
+            if (foundVins.Count > 1)
+            {
+                error = $"Mutating TestAutomation config contains conflicting VINs ({string.Join(", ", foundVins)}); an unambiguous single 17-character VIN is required.";
+                return false;
+            }
+            string configVin = foundVins.First();
+            if (hasExpectedVinParam || !string.IsNullOrWhiteSpace(expectedVin))
+            {
+                if (!IsValidFullVin17(expectedVin, out string normExpected))
+                {
+                    error = $"Authorized target VIN '{expectedVin}' is missing or invalid; mutating TestAutomation requires an explicit full 17-character VIN (no 7-character suffix).";
+                    return false;
+                }
+                if (!string.Equals(configVin, normExpected, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = $"Mutating TestAutomation config VIN '{configVin}' does not match authorized target VIN '{normExpected}'.";
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool TryParseAndExtractConfigOutputDirs(
+            string jsonText,
+            out object parsedObj,
+            out string configuredResultDir,
+            out List<string> outDirs,
+            out string error)
+        {
+            parsedObj = null;
+            configuredResultDir = "";
             outDirs = new List<string>();
             error = "";
             if (string.IsNullOrWhiteSpace(jsonText))
@@ -517,6 +751,22 @@ namespace BmwIstaBridge
                 }
                 var ser = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
                 object parsed = ser.DeserializeObject(clean);
+                parsedObj = parsed;
+                if (parsed is Dictionary<string, object> rootDict)
+                {
+                    foreach (var kv in rootDict)
+                    {
+                        if (kv.Key.Equals("TestAutomationResult", StringComparison.OrdinalIgnoreCase) && kv.Value != null)
+                        {
+                            if (!(kv.Value is string rs))
+                            {
+                                error = "TestAutomationResult must be a string";
+                                return false;
+                            }
+                            configuredResultDir = rs.Trim();
+                        }
+                    }
+                }
                 if (!CollectConfigOutputDirs(parsed, outDirs, 0))
                 {
                     error = "invalid output directory declaration or JSON nesting depth exceeds limit (16)";

@@ -18,6 +18,7 @@ from ._worker_ipc import (
     make_unknown_state_result,
     read_log_tail as _read_log_tail,
     rotate_log_if_large as _rotate_log_if_large,
+    schedule_detached_stdin_eof,
     terminate_and_reap_process,
 )
 
@@ -42,6 +43,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
         self._stderr_file: TextIO | None = None
         self._stderr_log_path: Path = self.cfg.paths.audit_dir / "esys_java_worker.log"
         self._detached_procs: list[tuple[subprocess.Popen[str], TextIO | None]] = []
+        self._detached_cleanup_threads: list[threading.Thread] = []
         self._pre_live_guard: Callable[[str, dict[str, Any]], None] | None = None
         self._on_unresolved_hook: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
         self._closed = False
@@ -386,11 +388,24 @@ class EsysJavaWorkerClient(BusGuardMixin):
                     wt.join(timeout=max(0.5, total_deadline - time.monotonic()))
                     if wt.is_alive():
                         err_tail = _read_log_tail(self._stderr_log_path, 2048)
+                        detached_reader = self._reader_thread
+                        detached_stderr = self._stderr_file
                         # Keep stdin unclosed when detaching a live mutating worker while wt holds BufferedWriter lock
                         try:
                             self._cleanup_handles(kill_if_alive=not mutating, close_stdin=not mutating)
                         except TypeError:
                             self._cleanup_handles(kill_if_alive=not mutating)
+                        if mutating or proc.poll() is None:
+                            t_eof = schedule_detached_stdin_eof(
+                                proc,
+                                wt,
+                                reader_thread=detached_reader,
+                                stderr_file=detached_stderr,
+                                name="esys-java-detached-stdin-eof",
+                            )
+                            self._detached_cleanup_threads = [
+                                t for t in self._detached_cleanup_threads if t.is_alive()
+                            ] + [t_eof]
                         if mutating or (is_live_cmd and proc.poll() is None):
                             return make_unknown_state_result(
                                 (
@@ -594,13 +609,27 @@ class EsysJavaWorkerClient(BusGuardMixin):
                 except BaseException as exc:
                     if not isinstance(exc, (TimeoutError, RuntimeError)):
                         wt_alive = wt is not None and wt.is_alive()
+                        detached_reader = self._reader_thread
+                        detached_stderr = self._stderr_file
+                        defer_stdin_eof = bool(mutating and wt_alive)
                         try:
                             self._cleanup_handles(
                                 kill_if_alive=not mutating,
-                                close_stdin=not (mutating and wt_alive),
+                                close_stdin=not defer_stdin_eof,
                             )
                         except TypeError:
                             self._cleanup_handles(kill_if_alive=not mutating)
+                        if wt is not None and (defer_stdin_eof or (wt_alive and proc.poll() is None)):
+                            t_eof = schedule_detached_stdin_eof(
+                                proc,
+                                wt,
+                                reader_thread=detached_reader,
+                                stderr_file=detached_stderr,
+                                name="esys-java-detached-stdin-eof",
+                            )
+                            self._detached_cleanup_threads = [
+                                t for t in self._detached_cleanup_threads if t.is_alive()
+                            ] + [t_eof]
                         if mutating and self._on_unresolved_hook is not None:
                             self._on_unresolved_hook(
                                 cmd,

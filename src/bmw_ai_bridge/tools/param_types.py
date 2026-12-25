@@ -6,6 +6,10 @@ from typing import Annotated
 
 from pydantic import Field
 
+from ..config import MAX_STATIONARY_SPEED_KMH
+
+_STATIONARY_KMH_LABEL = f"{MAX_STATIONARY_SPEED_KMH:g}"
+
 # Vehicle identity & transport
 VinParam = Annotated[str, Field(description="17-char BMW/MINI/RR VIN (or empty to use active connected vehicle).")]
 VinReqParam = Annotated[str, Field(description="17-char BMW/MINI/RR VIN.")]
@@ -20,7 +24,7 @@ DryRunOptParam = Annotated[bool | None, Field(description="Override dry-run mode
 ConfirmPlanHashParam = Annotated[str, Field(description="One-time plan_hash from dry_run=True required for dry_run=False.")]
 VoltageParam = Annotated[float | None, Field(description="Optional KL30 voltage (V); live trusted reading from vehicle_connect is preferred.")]
 RpmParam = Annotated[float | None, Field(description="Optional engine RPM; live trusted reading from vehicle_connect is preferred.")]
-SpeedParam = Annotated[float | None, Field(description="Optional vehicle speed (km/h); must be 0 for mutating ops.")]
+SpeedParam = Annotated[float | None, Field(description=f"Optional vehicle speed (km/h); must be {_STATIONARY_KMH_LABEL} for mutating ops.")]
 AllowDmeFlashParam = Annotated[bool, Field(description="Explicit override to unlock DME 0x12/0x13 write protection (default False).")]
 AllowEngineRunningParam = Annotated[bool, Field(description="Allow approved engine-running service routines (default False).")]
 ConfirmStationaryParam = Annotated[bool, Field(description="Operator confirms vehicle is parked (P/N) with parking brake engaged.")]

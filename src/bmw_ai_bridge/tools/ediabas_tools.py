@@ -9,6 +9,8 @@ from pydantic import Field
 
 from ..arbiter import BusConflictError
 from ..diagnostics import extract_unparsed_fault_fields
+from ..diagnostics.dtc import is_zero_fault_placeholder
+from ..file_io import atomic_write_text, atomic_write_text_durable
 from ..mcp_helpers import (
     MUTATING_VEHICLE_ANN,
     RO_LIVE_ANN,
@@ -59,6 +61,98 @@ from .param_types import (
     VinParam,
     VoltageParam,
 )
+
+
+def _has_partial_read_loss(res: Any) -> bool:
+    """True when an EDIABAS job result reports truncated binary or unread sets/fields."""
+    return isinstance(res, dict) and bool(
+        res.get("partial_ecu_errors")
+        or res.get("binary_truncated")
+        or int(res.get("unread_sets_count") or 0) > 0
+        or int(res.get("unread_fields_count") or 0) > 0
+    )
+
+
+def _is_job_unsupported_response(res: Any) -> bool:
+    """True when an EDIABAS error explicitly indicates the job/service is not supported by the ECU/SGBD."""
+    if not isinstance(res, dict) or res.get("ok"):
+        return False
+    combined = " ".join(
+        str(res.get(k) or "")
+        for k in ("job_status", "error_code", "error_text", "error")
+    ).upper()
+    return any(
+        tok in combined
+        for tok in (
+            "SYS-0010",
+            "BIP-0009",
+            "JOB NOT FOUND",
+            "JOB_NOT_FOUND",
+            "UNKNOWN JOB",
+            "UNKNOWN_JOB",
+            "NO SUCH JOB",
+            "ERROR_ECU_SERVICE_NOT_SUPPORTED",
+            "ERROR_ECU_SUBFUNCTION_NOT_SUPPORTED",
+            "SERVICE_NOT_SUPPORTED",
+            "SUBFUNCTION_NOT_SUPPORTED",
+            "NOT_SUPPORTED",
+            "NOT SUPPORTED",
+            "NOT AVAILABLE",
+            "UNSUPPORTED",
+        )
+    )
+
+
+_IS_META_KEYS: frozenset[str] = frozenset({
+    "JOB_STATUS", "VARIANTE", "ECU_SGBD", "SAETZE", "SET", "F_VERSION", "I_VERSION", "IS_VERSION",
+    "_REQUEST", "_RESPONSE",
+})
+
+
+def _count_remaining_memory_entries(
+    read_res: dict[str, Any],
+    *,
+    is_info_memory: bool = False,
+) -> tuple[list[str], int]:
+    """Counts remaining parsed DTCs and unparsed non-zero fault/info entries from FS_LESEN or IS_LESEN."""
+    remaining_codes: list[str] = []
+    remaining_unparsed_rows = 0
+    for r in (read_res.get("sets") or [])[1:]:
+        if not isinstance(r, dict):
+            continue
+        code = parse_dtc_hex(r)
+        if not code and is_info_memory:
+            row_u = {str(k).upper(): v for k, v in r.items()}
+            for i_key, f_alias in (
+                ("I_HEX_CODE", "F_HEX_CODE"),
+                ("I_ORT_HEX", "F_ORT_HEX"),
+                ("I_ORT_NR", "F_ORT_NR"),
+                ("I_ORT", "F_ORT"),
+                ("IS_HEX_CODE", "F_HEX_CODE"),
+                ("IS_ORT_NR", "F_ORT_NR"),
+            ):
+                if i_key in row_u and row_u[i_key] not in (None, ""):
+                    code = parse_dtc_hex({f_alias: row_u[i_key]})
+                    if code:
+                        break
+        if code:
+            remaining_codes.append(code)
+            continue
+        if extract_unparsed_fault_fields(r):
+            remaining_unparsed_rows += 1
+            continue
+        if is_info_memory:
+            row_u = {str(k).upper(): v for k, v in r.items()}
+            has_is_payload = any(
+                k not in _IS_META_KEYS
+                and v not in (None, "")
+                and (k.startswith(("I_", "IS_")) or "INFO" in k)
+                and not is_zero_fault_placeholder(v)
+                for k, v in row_u.items()
+            )
+            if has_is_payload:
+                remaining_unparsed_rows += 1
+    return remaining_codes, remaining_unparsed_rows
 
 
 def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
@@ -143,12 +237,15 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
         t_ms = max(1000, min(int(timeout_ms), 300000))
 
         if is_mutating:
+            # Fail-closed risk tier classification: unknown mutating jobs default to 'coding' (enforcing Golden Backup)
+            eff_ed_risk: Any = classify_ediabas_mutating_risk(job_u)
+
             if allow_engine_running:
                 return err_response(
                     "ERR_SAFETY_BLOCKED",
                     "allow_engine_running is not accepted for arbitrary EDIABAS jobs. Engine-running routines are only "
                     "available as approved procedures with an enforced RPM window via ista_abl_session(action='run_service_procedure').",
-                    extra={"blocked_by_safety": True, "risk": "service_actuation"},
+                    extra={"blocked_by_safety": True, "risk": eff_ed_risk},
                 )
 
             def _ed_dry(_ctx: ResolvedExecutionContext, _pf: Any) -> dict[str, Any]:
@@ -158,6 +255,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     "sgbd": sgbd,
                     "job": job_u,
                     "args": args,
+                    "timeout_ms": t_ms,
                     "note": "Dry-run preview. Pass dry_run=False with confirm_plan_hash (and fresh live voltage/RPM via vehicle_connect) to execute.",
                 }
 
@@ -179,9 +277,6 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     plan_hash=grant.plan_hash,
                 )
 
-            # Fail-closed risk tier classification: unknown mutating jobs default to 'coding' (enforcing Golden Backup)
-            eff_ed_risk: Any = classify_ediabas_mutating_risk(job_u)
-
             spec = GuardedPlanSpec(
                 audit_event="ediabas_run_job",
                 op="ediabas_job",
@@ -197,7 +292,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 allow_engine_running=False,
                 confirm_vehicle_stationary_pn_brake=bool(confirm_vehicle_stationary_pn_brake),
                 require_rpm=True,
-                extra_plan_fields={"args": args, "result_filter": result_filter},
+                extra_plan_fields={"args": args, "result_filter": result_filter, "timeout_ms": t_ms},
                 blocked_message=f"SafetyGate blocked mutating EDIABAS job '{sgbd}.{job_u}' (risk={eff_ed_risk}).",
             )
             return _bounded(
@@ -221,6 +316,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 "sgbd": sgbd,
                 "job": job_u,
                 "args": args,
+                "timeout_ms": t_ms,
                 "note": "Read-only EDIABAS job dry-run preview.",
             })
 
@@ -424,8 +520,6 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
         export_path = ""
         export_error = ""
         if save_export:
-            from ..file_io import atomic_write_text
-
             try:
                 cfg.paths.exports_dir.mkdir(parents=True, exist_ok=True)
                 slug = safe_filename_slug(preset or sgbd or "multi")
@@ -530,12 +624,25 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
             eff_target, _, _ = _resolve_transport_target(interface, enet_ip=enet_ip, com_port=com_port)
         except ValueError as ve:
             return err_response("ERR_INVALID_INPUT", str(ve))
-        targets = [s.strip() for s in (sgbd_list or []) if str(s).strip()]
-        if not targets:
+        raw_targets = [str(s).strip() for s in (sgbd_list or []) if str(s).strip()]
+        if not raw_targets:
             return err_response("ERR_INVALID_INPUT", "sgbd_list must contain at least one non-empty SGBD/group name.")
-        invalid_sgbds = [t for t in targets if not is_valid_sgbd_name(t)]
+        invalid_sgbds = [t for t in raw_targets if not is_valid_sgbd_name(t)]
         if invalid_sgbds:
             return err_response("ERR_INVALID_INPUT", f"Invalid SGBD name(s) in sgbd_list: {invalid_sgbds}")
+        # Normalize & deduplicate target SGBDs case-insensitively BEFORE plan registration (C02).
+        # Never blindly merge a group name (e.g. g_cas) with a concrete PRG (e.g. bdc).
+        targets: list[str] = []
+        seen_target_keys: set[str] = set()
+        removed_duplicates: list[str] = []
+        for raw_t in raw_targets:
+            norm_t = raw_t.lower()
+            dedup_key = _extract_sgbd_stem(norm_t) or norm_t
+            if dedup_key in seen_target_keys:
+                removed_duplicates.append(raw_t)
+                continue
+            seen_target_keys.add(dedup_key)
+            targets.append(norm_t)
         ctx_clr = _fresh_vehicle_ctx(arbiter, vin)
         raw_disc_ecus = ctx_clr.get("discovered_ecus")
         disc_ecus: dict[str, Any] = raw_disc_ecus if isinstance(raw_disc_ecus, dict) else {}
@@ -555,7 +662,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
         def _clr_dry(_ctx: ResolvedExecutionContext, pf: Any) -> dict[str, Any]:
             return {
                 "ok": True,
-                "sgbd_list": targets,
+                "sgbd_list": list(targets),
+                **({"deduplicated_targets_removed": list(removed_duplicates)} if removed_duplicates else {}),
                 "include_info_memory": include_info_memory,
                 "note": f"Pass dry_run=False with confirm_plan_hash='{pf.plan_hash}' (and valid VIN) to clear fault memories.",
             }
@@ -563,64 +671,130 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
         def _clr_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
             report: list[dict[str, Any]] = []
             pre_clear_snaps: dict[str, Any] = {}
+            pre_clear_is_snaps: dict[str, Any] = {}
             pre_clear_snap_path = cfg.paths.exports_dir / f"pre_clear_dtc_{safe_filename_slug(ctx.vin or 'vehicle')}_{unique_tag()}.json"
+            last_persisted_snap_path = ""
 
-            def _persist_pre_clear_snapshot() -> str:
-                if not pre_clear_snaps:
-                    return ""
+            def _persist_pre_clear_snapshot(
+                new_sgbd: str,
+                before_fs_rec: dict[str, Any],
+                before_is_rec: dict[str, Any] | None = None,
+            ) -> tuple[str, str]:
+                nonlocal last_persisted_snap_path
+                cand_fs = dict(pre_clear_snaps)
+                cand_is = dict(pre_clear_is_snaps)
+                changed = False
+                # Never overwrite an already-recorded first pre-clear snapshot entry (C02)
+                if new_sgbd not in cand_fs:
+                    cand_fs[new_sgbd] = before_fs_rec
+                    changed = True
+                if before_is_rec is not None and new_sgbd not in cand_is:
+                    cand_is[new_sgbd] = before_is_rec
+                    changed = True
+                if not cand_fs:
+                    return "", "Pre-clear snapshot payload is empty."
+                if not changed and last_persisted_snap_path:
+                    return last_persisted_snap_path, ""
+                payload: dict[str, Any] = {
+                    "vin": ctx.vin,
+                    "ts": time.time(),
+                    "include_info_memory": include_info_memory,
+                    "ecus": cand_fs,
+                }
+                if cand_is:
+                    payload["info_memory"] = cand_is
                 try:
-                    pre_clear_snap_path.parent.mkdir(parents=True, exist_ok=True)
-                    pre_clear_snap_path.write_text(
-                        _json({"vin": ctx.vin, "ts": time.time(), "ecus": pre_clear_snaps}),
-                        encoding="utf-8",
+                    atomic_write_text_durable(pre_clear_snap_path, _json(payload))
+                except OSError as snap_exc:
+                    return "", f"{type(snap_exc).__name__}: {snap_exc}"
+                pre_clear_snaps.clear()
+                pre_clear_snaps.update(cand_fs)
+                pre_clear_is_snaps.clear()
+                pre_clear_is_snaps.update(cand_is)
+                last_persisted_snap_path = str(pre_clear_snap_path)
+                return last_persisted_snap_path, ""
+
+            def _unknown_abort(
+                resp: Any,
+                unres: dict[str, Any] | None,
+                err_msg: str,
+            ) -> dict[str, Any]:
+                out: dict[str, Any] = {
+                    "ok": False,
+                    "execution_state": "UNKNOWN",
+                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                    "error": err_msg,
+                    "results": report,
+                }
+                if isinstance(resp, dict) or unres is not None:
+                    out["process_left_running"] = bool(
+                        (resp.get("process_left_running") if isinstance(resp, dict) else False)
+                        or (unres and unres.get("process_left_running"))
                     )
-                    return str(pre_clear_snap_path)
-                except OSError:
-                    return ""
+                    out["pid"] = (resp.get("pid") if isinstance(resp, dict) else None) or (
+                        unres.get("pid") if unres else None
+                    )
+                    out["process_name"] = (
+                        (resp.get("process_name") if isinstance(resp, dict) else None)
+                        or "BmwIstaBridge.exe"
+                    )
+                if last_persisted_snap_path:
+                    out["pre_clear_snapshot_path"] = last_persisted_snap_path
+                return out
 
             for sgbd in targets:
                 try:
                     before = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "FS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip})
                 except (TimeoutError, RuntimeError) as before_exc:
                     before = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(before_exc).__name__}: {before_exc}"}
-                    report.append({"sgbd": sgbd, "before": before, "clear_fs": None, "clear_is": None, "after": None, "verified": False})
-                    snap_saved = _persist_pre_clear_snapshot()
-                    return {
-                        "ok": False,
-                        "execution_state": "UNKNOWN",
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "error": f"Pre-clear FS_LESEN on '{sgbd}' failed ({before_exc}) — aborted remaining targets before any FS_LOESCHEN.",
-                        "results": report,
-                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
-                    }
+                    report.append({
+                        "sgbd": sgbd,
+                        "before": before,
+                        "before_is": None,
+                        "clear_fs": None,
+                        "clear_is": None,
+                        "after": None,
+                        "after_is": None,
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
+                        "verified": False,
+                    })
+                    return _unknown_abort(
+                        None,
+                        None,
+                        f"Pre-clear FS_LESEN on '{sgbd}' failed ({before_exc}) — aborted remaining targets before any FS_LOESCHEN.",
+                    )
                 unres_before = _detect_unresolved_execution(before)
                 if unres_before is not None or (isinstance(before, dict) and before.get("timed_out")):
-                    report.append({"sgbd": sgbd, "before": before, "clear_fs": None, "clear_is": None, "after": None, "verified": False})
-                    snap_saved = _persist_pre_clear_snapshot()
-                    return {
-                        "ok": False,
-                        "execution_state": "UNKNOWN",
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "process_left_running": bool((before.get("process_left_running") if isinstance(before, dict) else False) or (unres_before and unres_before.get("process_left_running"))),
-                        "pid": (before.get("pid") if isinstance(before, dict) else None) or (unres_before.get("pid") if unres_before else None),
-                        "process_name": (before.get("process_name") if isinstance(before, dict) else None) or "BmwIstaBridge.exe",
-                        "error": f"Pre-clear FS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets before any FS_LOESCHEN.",
-                        "results": report,
-                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
-                    }
-                before_partial_loss = isinstance(before, dict) and bool(
-                    before.get("partial_ecu_errors")
-                    or before.get("binary_truncated")
-                    or int(before.get("unread_sets_count") or 0) > 0
-                    or int(before.get("unread_fields_count") or 0) > 0
-                )
+                    report.append({
+                        "sgbd": sgbd,
+                        "before": before,
+                        "before_is": None,
+                        "clear_fs": None,
+                        "clear_is": None,
+                        "after": None,
+                        "after_is": None,
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
+                        "verified": False,
+                    })
+                    return _unknown_abort(
+                        before,
+                        unres_before,
+                        f"Pre-clear FS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets before any FS_LOESCHEN.",
+                    )
+                before_partial_loss = _has_partial_read_loss(before)
                 if not isinstance(before, dict) or not before.get("ok") or before_partial_loss:
                     report.append({
                         "sgbd": sgbd,
                         "before": before,
+                        "before_is": None,
                         "clear_fs": None,
                         "clear_is": None,
                         "after": None,
+                        "after_is": None,
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
                         "verified": False,
                         "skipped_reason": (
                             "Pre-clear FS_LESEN suffered partial worker read loss; refusing to run FS_LOESCHEN without complete prior fault state."
@@ -629,114 +803,386 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         ),
                     })
                     continue
-                # Persist pre-clear DTC snapshot to disk BEFORE erasing fault memory on the ECU
-                pre_clear_snaps[sgbd] = before
-                _persist_pre_clear_snapshot()
-                clr_fs = ista_net.call(
-                    "ediabas_job",
-                    {"sgbd": sgbd, "job": "FS_LOESCHEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
-                    authorize_write=True,
-                    allow_dme_write=True,  # Clearing DTCs (FS_LOESCHEN) is explicitly permitted on engine SGBD
-                    plan_hash=grant.plan_hash,
-                )
-                unres_fs = _detect_unresolved_execution(clr_fs)
-                if unres_fs is not None or (isinstance(clr_fs, dict) and clr_fs.get("timed_out")):
-                    report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": None, "after": None, "verified": False})
-                    snap_saved = _persist_pre_clear_snapshot()
+
+                # Independent pre-clear IS_LESEN capture when include_info_memory=True (C03)
+                before_is: dict[str, Any] | None = None
+                before_is_unsupported = False
+                if include_info_memory:
+                    try:
+                        before_is = ista_net.call(
+                            "ediabas_job",
+                            {"sgbd": sgbd, "job": "IS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
+                        )
+                    except (TimeoutError, RuntimeError) as before_is_exc:
+                        before_is = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(before_is_exc).__name__}: {before_is_exc}"}
+                        report.append({
+                            "sgbd": sgbd,
+                            "before": before,
+                            "before_is": before_is,
+                            "clear_fs": None,
+                            "clear_is": None,
+                            "after": None,
+                            "after_is": None,
+                            "fs_verified": False,
+                            "is_verified": False,
+                            "verified": False,
+                        })
+                        return _unknown_abort(
+                            None,
+                            None,
+                            f"Pre-clear IS_LESEN on '{sgbd}' failed ({before_is_exc}) — aborted remaining targets before any clear.",
+                        )
+                    unres_before_is = _detect_unresolved_execution(before_is)
+                    if unres_before_is is not None or (isinstance(before_is, dict) and before_is.get("timed_out")):
+                        report.append({
+                            "sgbd": sgbd,
+                            "before": before,
+                            "before_is": before_is,
+                            "clear_fs": None,
+                            "clear_is": None,
+                            "after": None,
+                            "after_is": None,
+                            "fs_verified": False,
+                            "is_verified": False,
+                            "verified": False,
+                        })
+                        return _unknown_abort(
+                            before_is,
+                            unres_before_is,
+                            f"Pre-clear IS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets before any clear.",
+                        )
+                    before_is_unsupported = _is_job_unsupported_response(before_is)
+                    before_is_partial_loss = _has_partial_read_loss(before_is)
+                    if (
+                        not before_is_unsupported
+                        and (not isinstance(before_is, dict) or not before_is.get("ok") or before_is_partial_loss)
+                    ):
+                        report.append({
+                            "sgbd": sgbd,
+                            "before": before,
+                            "before_is": before_is,
+                            "clear_fs": None,
+                            "clear_is": None,
+                            "after": None,
+                            "after_is": None,
+                            "fs_verified": False,
+                            "is_verified": False,
+                            "verified": False,
+                            "skipped_reason": (
+                                "Pre-clear IS_LESEN suffered partial worker read loss; refusing to clear without complete prior info memory state."
+                                if before_is_partial_loss
+                                else "Pre-clear IS_LESEN failed; refusing to clear without recording prior info memory state."
+                            ),
+                        })
+                        continue
+
+                # Persist pre-clear DTC (and optional IS) snapshot durably BEFORE erasing fault memory (C01)
+                persisted_snap, snap_err = _persist_pre_clear_snapshot(sgbd, before, before_is)
+                if not persisted_snap:
+                    report.append({
+                        "sgbd": sgbd,
+                        "before": before,
+                        **({"before_is": before_is} if include_info_memory else {}),
+                        "clear_fs": None,
+                        "clear_is": None,
+                        "after": None,
+                        **({"after_is": None} if include_info_memory else {}),
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
+                        "verified": False,
+                        "skipped_reason": f"Pre-clear DTC snapshot write failed ({snap_err or 'empty path'}); aborted before FS_LOESCHEN.",
+                    })
+                    cleared_ok_so_far = sum(1 for item in report if item.get("verified") is True)
                     return {
                         "ok": False,
-                        "execution_state": "UNKNOWN",
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "process_left_running": bool((clr_fs.get("process_left_running") if isinstance(clr_fs, dict) else False) or (unres_fs and unres_fs.get("process_left_running"))),
-                        "pid": (clr_fs.get("pid") if isinstance(clr_fs, dict) else None) or (unres_fs.get("pid") if unres_fs else None),
-                        "process_name": (clr_fs.get("process_name") if isinstance(clr_fs, dict) else None) or "BmwIstaBridge.exe",
-                        "error": f"FS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
+                        "partial_ok": cleared_ok_so_far > 0,
+                        "cleared_ok": cleared_ok_so_far,
+                        "total": len(targets),
+                        "error_code": "ERR_BACKUP_WRITE_FAILED",
+                        "error": (
+                            f"Failed to durably persist pre-clear DTC snapshot before clearing '{sgbd}': "
+                            f"{snap_err or 'empty snapshot path'}. Aborted before FS_LOESCHEN and stopped remaining target(s)."
+                        ),
+                        "backup_write_error": snap_err or "empty snapshot path",
                         "results": report,
-                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                        **({"pre_clear_snapshot_path": last_persisted_snap_path} if last_persisted_snap_path else {}),
                     }
-                clr_is = (
-                    ista_net.call(
+
+                try:
+                    clr_fs = ista_net.call(
                         "ediabas_job",
-                        {"sgbd": sgbd, "job": "IS_LOESCHEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
+                        {"sgbd": sgbd, "job": "FS_LOESCHEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
                         authorize_write=True,
-                        allow_dme_write=True,
+                        allow_dme_write=True,  # Clearing DTCs (FS_LOESCHEN) is explicitly permitted on engine SGBD
                         plan_hash=grant.plan_hash,
                     )
-                    if include_info_memory
-                    else None
-                )
-                unres_is = _detect_unresolved_execution(clr_is) if isinstance(clr_is, dict) else None
-                if isinstance(clr_is, dict) and (unres_is is not None or clr_is.get("timed_out")):
-                    report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": clr_is, "after": None, "verified": False})
-                    snap_saved = _persist_pre_clear_snapshot()
-                    return {
-                        "ok": False,
-                        "execution_state": "UNKNOWN",
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "process_left_running": bool(clr_is.get("process_left_running") or (unres_is and unres_is.get("process_left_running"))),
-                        "pid": clr_is.get("pid") or (unres_is.get("pid") if unres_is else None),
-                        "process_name": clr_is.get("process_name") or "BmwIstaBridge.exe",
-                        "error": f"IS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
-                        "results": report,
-                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                except (TimeoutError, RuntimeError) as fs_exc:
+                    clr_fs = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(fs_exc).__name__}: {fs_exc}"}
+                    report.append({
+                        "sgbd": sgbd,
+                        "before": before,
+                        **({"before_is": before_is} if include_info_memory else {}),
+                        "clear_fs": clr_fs,
+                        "clear_is": None,
+                        "after": None,
+                        **({"after_is": None} if include_info_memory else {}),
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
+                        "verified": False,
+                    })
+                    return _unknown_abort(
+                        None,
+                        None,
+                        f"FS_LOESCHEN on '{sgbd}' failed ({fs_exc}) — aborted remaining targets.",
+                    )
+                unres_fs = _detect_unresolved_execution(clr_fs)
+                if unres_fs is not None or (isinstance(clr_fs, dict) and clr_fs.get("timed_out")):
+                    report.append({
+                        "sgbd": sgbd,
+                        "before": before,
+                        **({"before_is": before_is} if include_info_memory else {}),
+                        "clear_fs": clr_fs,
+                        "clear_is": None,
+                        "after": None,
+                        **({"after_is": None} if include_info_memory else {}),
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
+                        "verified": False,
+                    })
+                    return _unknown_abort(
+                        clr_fs,
+                        unres_fs,
+                        f"FS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
+                    )
+
+                # If FS_LOESCHEN failed (normal denial/error), do NOT proceed to IS_LOESCHEN for this ECU (C03)
+                if not isinstance(clr_fs, dict) or not clr_fs.get("ok"):
+                    entry_fs_fail: dict[str, Any] = {
+                        "sgbd": sgbd,
+                        "before": before,
+                        "clear_fs": clr_fs,
+                        "clear_is": None,
+                        "after": None,
+                        "remaining_dtcs": [],
+                        "remaining_unparsed_fault_count": 0,
+                        "remaining_dtc_count": 0,
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
+                        "verified": False,
                     }
+                    if include_info_memory:
+                        entry_fs_fail["before_is"] = before_is
+                        entry_fs_fail["after_is"] = None
+                        entry_fs_fail["is_verification_note"] = "Skipped IS_LOESCHEN because FS_LOESCHEN failed."
+                    report.append(entry_fs_fail)
+                    continue
+
+                clr_is: dict[str, Any] | None = None
+                if include_info_memory:
+                    try:
+                        clr_is = ista_net.call(
+                            "ediabas_job",
+                            {"sgbd": sgbd, "job": "IS_LOESCHEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
+                            authorize_write=True,
+                            allow_dme_write=True,
+                            plan_hash=grant.plan_hash,
+                        )
+                    except (TimeoutError, RuntimeError) as is_exc:
+                        clr_is = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(is_exc).__name__}: {is_exc}"}
+                        report.append({
+                            "sgbd": sgbd,
+                            "before": before,
+                            "before_is": before_is,
+                            "clear_fs": clr_fs,
+                            "clear_is": clr_is,
+                            "after": None,
+                            "after_is": None,
+                            "fs_verified": False,
+                            "is_verified": False,
+                            "verified": False,
+                        })
+                        return _unknown_abort(
+                            None,
+                            None,
+                            f"IS_LOESCHEN on '{sgbd}' failed ({is_exc}) — aborted remaining targets.",
+                        )
+                    unres_is = _detect_unresolved_execution(clr_is) if isinstance(clr_is, dict) else None
+                    if isinstance(clr_is, dict) and (unres_is is not None or clr_is.get("timed_out")):
+                        report.append({
+                            "sgbd": sgbd,
+                            "before": before,
+                            "before_is": before_is,
+                            "clear_fs": clr_fs,
+                            "clear_is": clr_is,
+                            "after": None,
+                            "after_is": None,
+                            "fs_verified": False,
+                            "is_verified": False,
+                            "verified": False,
+                        })
+                        return _unknown_abort(
+                            clr_is,
+                            unres_is,
+                            f"IS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
+                        )
+
                 try:
                     after = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "FS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip})
                 except (TimeoutError, RuntimeError) as after_exc:
                     after = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(after_exc).__name__}: {after_exc}"}
-                    report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": clr_is, "after": after, "verified": False})
-                    snap_saved = _persist_pre_clear_snapshot()
-                    return {
-                        "ok": False,
-                        "execution_state": "UNKNOWN",
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "error": f"Post-clear FS_LESEN on '{sgbd}' failed ({after_exc}) — pre-clear snapshot preserved.",
-                        "results": report,
-                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
-                    }
+                    report.append({
+                        "sgbd": sgbd,
+                        "before": before,
+                        **({"before_is": before_is} if include_info_memory else {}),
+                        "clear_fs": clr_fs,
+                        "clear_is": clr_is,
+                        "after": after,
+                        **({"after_is": None} if include_info_memory else {}),
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
+                        "verified": False,
+                    })
+                    snap_note = "pre-clear snapshot preserved." if last_persisted_snap_path else "no pre-clear snapshot on disk."
+                    return _unknown_abort(
+                        None,
+                        None,
+                        f"Post-clear FS_LESEN on '{sgbd}' failed ({after_exc}) — {snap_note}",
+                    )
                 unres_after = _detect_unresolved_execution(after)
                 if unres_after is not None or (isinstance(after, dict) and after.get("timed_out")):
-                    report.append({"sgbd": sgbd, "before": before, "clear_fs": clr_fs, "clear_is": clr_is, "after": after, "verified": False})
-                    snap_saved = _persist_pre_clear_snapshot()
-                    return {
-                        "ok": False,
-                        "execution_state": "UNKNOWN",
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "process_left_running": bool((after.get("process_left_running") if isinstance(after, dict) else False) or (unres_after and unres_after.get("process_left_running"))),
-                        "pid": (after.get("pid") if isinstance(after, dict) else None) or (unres_after.get("pid") if unres_after else None),
-                        "process_name": (after.get("process_name") if isinstance(after, dict) else None) or "BmwIstaBridge.exe",
-                        "error": f"Post-clear FS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
-                        "results": report,
-                        **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
-                    }
-                after_partial_loss = isinstance(after, dict) and bool(
-                    after.get("partial_ecu_errors")
-                    or after.get("binary_truncated")
-                    or int(after.get("unread_sets_count") or 0) > 0
-                    or int(after.get("unread_fields_count") or 0) > 0
-                )
+                    report.append({
+                        "sgbd": sgbd,
+                        "before": before,
+                        **({"before_is": before_is} if include_info_memory else {}),
+                        "clear_fs": clr_fs,
+                        "clear_is": clr_is,
+                        "after": after,
+                        **({"after_is": None} if include_info_memory else {}),
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
+                        "verified": False,
+                    })
+                    return _unknown_abort(
+                        after,
+                        unres_after,
+                        f"Post-clear FS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
+                    )
+                after_partial_loss = _has_partial_read_loss(after)
                 after_ok = isinstance(after, dict) and bool(after.get("ok")) and not after_partial_loss
-                remaining_dtcs: list[str] = []
-                remaining_unparsed_rows = 0
-
-                if after_ok:
-                    for r in (after.get("sets") or [])[1:]:
-                        if not isinstance(r, dict):
-                            continue
-                        code = parse_dtc_hex(r)
-                        if code:
-                            remaining_dtcs.append(code)
-                        elif extract_unparsed_fault_fields(r):
-                            remaining_unparsed_rows += 1
+                remaining_dtcs, remaining_unparsed_rows = (
+                    _count_remaining_memory_entries(after, is_info_memory=False)
+                    if after_ok
+                    else ([], 0)
+                )
                 total_remaining_faults = len(remaining_dtcs) + remaining_unparsed_rows
-                item_verified = (
+                fs_verified = (
                     isinstance(before, dict) and bool(before.get("ok"))
                     and isinstance(clr_fs, dict) and bool(clr_fs.get("ok"))
-                    and ((not include_info_memory) or (isinstance(clr_is, dict) and bool(clr_is.get("ok"))))
                     and after_ok
                     and total_remaining_faults == 0
                 )
-                report.append({
+
+                # Independent post-clear IS_LESEN verification when include_info_memory=True (C03)
+                after_is: dict[str, Any] | None = None
+                remaining_is_dtcs: list[str] = []
+                remaining_is_unparsed = 0
+                total_remaining_is = 0
+                is_verified: bool | None = None
+                is_verification_note = ""
+                if include_info_memory:
+                    if not isinstance(clr_is, dict) or not clr_is.get("ok"):
+                        is_verified = False
+                        is_verification_note = (
+                            f"ECU '{sgbd}' does not support IS_LOESCHEN; info memory could not be cleared or verified."
+                            if _is_job_unsupported_response(clr_is)
+                            else "IS_LOESCHEN failed; info memory clear not confirmed."
+                        )
+                    else:
+                        try:
+                            after_is = ista_net.call(
+                                "ediabas_job",
+                                {"sgbd": sgbd, "job": "IS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
+                            )
+                        except (TimeoutError, RuntimeError) as after_is_exc:
+                            after_is = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(after_is_exc).__name__}: {after_is_exc}"}
+                            report.append({
+                                "sgbd": sgbd,
+                                "before": before,
+                                "before_is": before_is,
+                                "clear_fs": clr_fs,
+                                "clear_is": clr_is,
+                                "after": after,
+                                "after_is": after_is,
+                                "remaining_dtcs": remaining_dtcs,
+                                "remaining_unparsed_fault_count": remaining_unparsed_rows,
+                                "remaining_dtc_count": total_remaining_faults,
+                                "fs_verified": fs_verified,
+                                "is_verified": False,
+                                "verified": False,
+                            })
+                            snap_note = "pre-clear snapshot preserved." if last_persisted_snap_path else "no pre-clear snapshot on disk."
+                            return _unknown_abort(
+                                None,
+                                None,
+                                f"Post-clear IS_LESEN on '{sgbd}' failed ({after_is_exc}) — {snap_note}",
+                            )
+                        unres_after_is = _detect_unresolved_execution(after_is)
+                        if unres_after_is is not None or (isinstance(after_is, dict) and after_is.get("timed_out")):
+                            report.append({
+                                "sgbd": sgbd,
+                                "before": before,
+                                "before_is": before_is,
+                                "clear_fs": clr_fs,
+                                "clear_is": clr_is,
+                                "after": after,
+                                "after_is": after_is,
+                                "remaining_dtcs": remaining_dtcs,
+                                "remaining_unparsed_fault_count": remaining_unparsed_rows,
+                                "remaining_dtc_count": total_remaining_faults,
+                                "fs_verified": fs_verified,
+                                "is_verified": False,
+                                "verified": False,
+                            })
+                            return _unknown_abort(
+                                after_is,
+                                unres_after_is,
+                                f"Post-clear IS_LESEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
+                            )
+                        if _is_job_unsupported_response(after_is):
+                            is_verified = False
+                            is_verification_note = (
+                                f"ECU '{sgbd}' does not support IS_LESEN; info memory clear could not be independently verified."
+                            )
+                        else:
+                            after_is_partial_loss = _has_partial_read_loss(after_is)
+                            after_is_ok = isinstance(after_is, dict) and bool(after_is.get("ok")) and not after_is_partial_loss
+                            if after_is_ok:
+                                remaining_is_dtcs, remaining_is_unparsed = _count_remaining_memory_entries(
+                                    after_is, is_info_memory=True
+                                )
+                                total_remaining_is = len(remaining_is_dtcs) + remaining_is_unparsed
+                                if before_is_unsupported:
+                                    is_verified = False
+                                    is_verification_note = (
+                                        f"Pre-clear IS_LESEN was unsupported on '{sgbd}'; info memory clear could not be fully verified."
+                                    )
+                                elif total_remaining_is == 0:
+                                    is_verified = True
+                                else:
+                                    is_verified = False
+                                    is_verification_note = (
+                                        f"Post-clear IS_LESEN still reports {total_remaining_is} remaining info memory entry/entries."
+                                    )
+                            else:
+                                is_verified = False
+                                is_verification_note = (
+                                    "Post-clear IS_LESEN suffered partial worker read loss; info memory clear not verified."
+                                    if after_is_partial_loss
+                                    else "Post-clear IS_LESEN failed; info memory clear not verified."
+                                )
+
+                item_verified = bool(fs_verified and ((not include_info_memory) or (is_verified is True)))
+                item_entry: dict[str, Any] = {
                     "sgbd": sgbd,
                     "before": before,
                     "clear_fs": clr_fs,
@@ -745,18 +1191,28 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     "remaining_dtcs": remaining_dtcs,
                     "remaining_unparsed_fault_count": remaining_unparsed_rows,
                     "remaining_dtc_count": total_remaining_faults,
+                    "fs_verified": fs_verified,
+                    "is_verified": is_verified,
                     "verified": item_verified,
-                })
+                }
+                if include_info_memory:
+                    item_entry["before_is"] = before_is
+                    item_entry["after_is"] = after_is
+                    item_entry["remaining_is_dtcs"] = remaining_is_dtcs
+                    item_entry["remaining_is_unparsed_count"] = remaining_is_unparsed
+                    item_entry["remaining_is_count"] = total_remaining_is
+                    if is_verification_note:
+                        item_entry["is_verification_note"] = is_verification_note
+                report.append(item_entry)
             cleared_ok = sum(1 for item in report if item.get("verified") is True)
             all_ok = cleared_ok == len(targets)
-            snap_saved = _persist_pre_clear_snapshot()
             return {
                 "ok": all_ok,
                 "partial_ok": 0 < cleared_ok < len(targets),
                 "cleared_ok": cleared_ok,
                 "total": len(targets),
                 "results": report,
-                **({"pre_clear_snapshot_path": snap_saved} if snap_saved else {}),
+                **({"pre_clear_snapshot_path": last_persisted_snap_path} if last_persisted_snap_path else {}),
             }
 
         spec = GuardedPlanSpec(
@@ -774,7 +1230,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
             confirm_vehicle_stationary_pn_brake=bool(confirm_vehicle_stationary_pn_brake),
             require_rpm=True,
             require_measured_telemetry=True,
-            extra_plan_fields={"sgbd_list": [t.lower() for t in targets], "include_info_memory": include_info_memory},
+            extra_plan_fields={"sgbd_list": list(targets), "include_info_memory": include_info_memory},
             blocked_message="SafetyGate blocked fault memory clear.",
         )
         return _bounded(

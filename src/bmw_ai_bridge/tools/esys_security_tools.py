@@ -643,15 +643,13 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             safety.write_audit("esys_ecu_advanced", {"cmd": lc, "dry_run": dry_run, "ok": res.get("ok")})
             return _json(res)
         if lc == "server_abort_tal":
-            srv_sess = arbiter.get_esys_server_session()
-            if not srv_sess:
+            srv_open, sess_vin, sess_ip, sess_gen, active_tal_id = arbiter.get_esys_server_session_snapshot()
+            if not srv_open or (not sess_vin and not sess_ip):
                 return err_response(
                     "ERR_SAFETY_BLOCKED",
                     "No active E-Sys Batch Server session is tracked by arbiter; refusing to send global -aborttalexecution against an untracked/external session.",
                     extra={"blocked_by_safety": True},
                 )
-            sess_vin = str(srv_sess.get("vin") or "").strip().upper()
-            sess_ip = str(srv_sess.get("target_ip") or "").strip()
             req_vin = (eff_vin or "").strip().upper()
             req_ip = (eff_ip or "").strip()
             if sess_vin and req_vin and sess_vin != req_vin:
@@ -694,6 +692,16 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 }
 
             def _abort_live(_ctx: ResolvedExecutionContext, _pf: Any, _grant: LiveExecutionGrant) -> dict[str, Any]:
+                cur_open, _cur_vin, _cur_ip, cur_gen, cur_tal_id = arbiter.get_esys_server_session_snapshot()
+                if not cur_open or cur_gen != sess_gen or (active_tal_id and cur_tal_id != active_tal_id):
+                    return {
+                        "ok": False,
+                        "blocked_by_safety": True,
+                        "error_code": "ERR_SESSION_GENERATION_CHANGED",
+                        "error": f"E-Sys Batch Server session changed before abort (expected gen={sess_gen}, actual open={cur_open}, gen={cur_gen}); re-run dry_run=True.",
+                        "expected_session_generation": sess_gen,
+                        "current_session_generation": cur_gen,
+                    }
                 r = esys_cli.run_batch(["-aborttalexecution"], use_server=True, dry_run=False, timeout_s=30, log_prefix="abort_tal")
                 out_a: dict[str, Any] = {
                     "ok": bool(r.get("ok")),
@@ -732,7 +740,13 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 emergency_abort=True,
                 require_rpm=False,
                 require_measured_telemetry=False,
-                extra_plan_fields={"esys_server_session_open": True, "session_ip": sess_ip, "session_vin": sess_vin},
+                extra_plan_fields={
+                    "esys_server_session_open": True,
+                    "session_ip": sess_ip,
+                    "session_vin": sess_vin,
+                    "session_generation": sess_gen,
+                    **({"active_tal_id": active_tal_id} if active_tal_id else {}),
+                },
                 blocked_message="SafetyGate blocked emergency TAL abort.",
             )
             return _json(
@@ -1248,7 +1262,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
         diag_addrs: DiagAddrsParam = None,
         extra_args: Annotated[list[str] | None, Field(description="Additional E-Sys batch CLI flag/value pairs.")] = None,
         perform_auth_service29: Annotated[bool, Field(description="Run UDS Service 0x29 authentication before reading status.")] = True,
-        unlock_gateway: Annotated[bool, Field(description="Attempt gateway unlock during live secure diagnostics.")] = False,
+        unlock_gateway: Annotated[bool, Field(description="Deprecated/blocked in action='status'; use action='lifecycle', operation='unlock_gateway'.")] = False,
         tls_allowed: Annotated[bool, Field(description="Allow TLS-encrypted PSdZ diagnostic transport.")] = True,
         secure_diagnostics_connection: Annotated[bool, Field(description="Enable PSdZ Secure Diagnostics connection mode.")] = True,
         project: ProjectParam = "",

@@ -8,16 +8,15 @@ _TRIMMED_DOT_RE = re.compile(r"^\.+$")
 _GENERIC_WERT_RE = re.compile(r"^wert[_\s-]*\d+$", re.I)
 _RULE_SA_RE = re.compile(r"(?:\bSA|SALAPA\s*\(\s*)([0-9A-Z]{3})\b", re.I)
 _UNVERIFIED_RE = re.compile(
-    r"(?:\[\s*unverified\s*\]|\bunverified\b|\bname\s+from\s+cafd\b)",
+    r"(?:\[\s*unverified\s*\]|\bunverified\b|\bname\s+from\s+cafd\b|\binferred\s+for\b)",
     re.I,
 )
-_VER_TRIPLET = r"[0-9]{1,3}_[0-9]{1,3}_[0-9]{1,3}"
-_VER_MAIN = r"[0-9]{1,3}"
+_VER_ENDPOINT = r"[0-9]{1,3}(?:_[0-9]{1,3}){0,2}"
 _VER_TOKEN_RE = re.compile(
-    rf"^(?:{_VER_TRIPLET}-{_VER_TRIPLET}|{_VER_TRIPLET}-|-{_VER_TRIPLET}|{_VER_TRIPLET}"
-    rf"|{_VER_MAIN}-{_VER_MAIN}|{_VER_MAIN}-|-{_VER_MAIN}|{_VER_MAIN})$",
+    rf"^(?:{_VER_ENDPOINT}-{_VER_ENDPOINT}|{_VER_ENDPOINT}-|-{_VER_ENDPOINT}|{_VER_ENDPOINT})$",
     re.ASCII,
 )
+_EXACT_PAIR_RE = re.compile(r"^([0-9]{1,3})_([0-9]{1,3})$", re.ASCII)
 _EXACT_TRIPLET_RE = re.compile(r"^([0-9]{1,3})_([0-9]{1,3})_([0-9]{1,3})$", re.ASCII)
 
 _MY_NAMES_HEADER = (

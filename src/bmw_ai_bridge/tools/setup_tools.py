@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -34,10 +36,10 @@ from ..safety import is_valid_vin
 from ..server_helpers import (
     _extract_ecu_vin_from_result,
     _extract_engine_rpm,
-    _extract_voltage_v,
     _normalize_ecu_vin,
     _select_discovered_enet_vehicle,
 )
+from ..server_helpers.vin_telemetry import _extract_voltage_candidates
 from .context import (
     ServerContext,
     _UnresolvedExecutionAbort,
@@ -360,15 +362,18 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     ]
                 zero_volt_probe: dict[str, Any] | None = None
                 voltage_measured_mono: float | None = None
+                voltage_conflict: list[float] | None = None
                 for v_sgbd, v_job, v_args in volt_attempts:
                     vp = _vc_job(f"volt_{v_sgbd}", {"sgbd": v_sgbd, "job": v_job, "args": v_args, "interface": interface, "remote_host": eff_ip})
                     if not vp.get("ok"):
                         continue
-                    v_volts = _extract_voltage_v(vp)
+                    v_volts, v_cands = _extract_voltage_candidates(vp)
                     if v_volts is not None:
                         if v_volts > 0.0:
                             volt_probe = vp
                             voltage_v = v_volts
+                            if len(v_cands) > 1 and (max(v_cands) - min(v_cands)) >= 0.5:
+                                voltage_conflict = sorted(set(v_cands))
                             voltage_measured_mono = time.monotonic()
                             break
                         if zero_volt_probe is None:
@@ -478,7 +483,8 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     if spd_probe.get("ok"):
                         sv = extract_max_numeric_value(spd_probe, ("GESCHWINDIGKEIT", "SPEED", "V_RAD", "RAD_GESCHW"))
                         if sv is not None:
-                            vehicle_speed_kmh = round(float(sv), 2)
+                            # Keep exact unrounded km/h after unit conversion so non-zero motion never rounds down to 0.0
+                            vehicle_speed_kmh = float(sv)
                             speed_measured_mono = time.monotonic()
                             break
                 def _extract_gear_from_probe(gp: dict[str, Any]) -> tuple[str, list[str]]:
@@ -545,6 +551,8 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 egs_grp = "d_egs" if detected_arch == "BN2000_E_SERIES" else "g_egs"
                 gear_probe: dict[str, Any] = {"ok": False}
                 gear_conflict: list[str] = []
+                gear_conflict_source: str = ""
+                gear_conflict_ts_utc: str = ""
                 egs_ident_probe: dict[str, Any] = {"ok": False}
                 if detected_arch != "MOTORRAD" and drivetrain != "bev":
                     gear_jobs = (
@@ -563,7 +571,10 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                 gear_probe = cand_gp
                                 gear_position = g_lbl
                                 gear_conflict = g_conf
-                                gear_measured_mono = time.monotonic() if g_lbl else None
+                                gear_measured_mono = time.monotonic()
+                                if g_conf:
+                                    gear_conflict_source = f"{egs_grp}.{gj}"
+                                    gear_conflict_ts_utc = datetime.now(timezone.utc).isoformat()
                                 break
                         elif first_ok_gear_probe is None:
                             gear_probe = cand_gp
@@ -670,31 +681,46 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
             inferred_series = series_hint.strip().upper() or (chassis_tokens[0].upper() if chassis_tokens else "")
             plat = resolve_bmw_platform(inferred_series) if inferred_series else {"series": "", "mainseries": "", "architecture": detected_arch}
 
+            gear_conflict_ctx: str | None = (
+                f"{'+'.join(gear_conflict)} (source={gear_conflict_source or egs_grp}, ts_utc={gear_conflict_ts_utc})"
+                if gear_conflict
+                else None
+            )
             comm_ok = bool(func_probe.get("ok") or gw_ident.get("ok") or motor_ident.get("ok"))
             if comm_ok:
-                arbiter.record_vehicle_context(
-                    vin=verified_vin,
-                    interface=interface,
-                    target_ip=eff_ip,
-                    voltage_v=voltage_v,
-                    rpm=rpm,
-                    vehicle_speed_kmh=vehicle_speed_kmh,
-                    gear_position=gear_position,
-                    voltage_measured_mono=voltage_measured_mono,
-                    rpm_measured_mono=rpm_measured_mono,
-                    speed_measured_mono=speed_measured_mono,
-                    gear_measured_mono=gear_measured_mono,
-                    series=plat.get("series", ""),
-                    mainseries=plat.get("mainseries", ""),
-                    architecture=detected_arch,
-                    drivetrain=drivetrain,
-                    gateway_prg=gw_prg,
-                    discovered_ecus=connect_discovered_ecus or None,
-                    has_egs=connect_has_egs,
-                    telemetry_source="live_ediabas",
-                    reset_if_vin_missing=True,
-                    clear_missing_telemetry=True,
-                )
+                record_kwargs: dict[str, Any] = {
+                    "vin": verified_vin,
+                    "interface": interface,
+                    "target_ip": eff_ip,
+                    "voltage_v": voltage_v,
+                    "rpm": rpm,
+                    "vehicle_speed_kmh": vehicle_speed_kmh,
+                    "gear_position": gear_position,
+                    "voltage_measured_mono": voltage_measured_mono,
+                    "rpm_measured_mono": rpm_measured_mono,
+                    "speed_measured_mono": speed_measured_mono,
+                    "gear_measured_mono": gear_measured_mono,
+                    "series": plat.get("series", ""),
+                    "mainseries": plat.get("mainseries", ""),
+                    "architecture": detected_arch,
+                    "drivetrain": drivetrain,
+                    "gateway_prg": gw_prg,
+                    "discovered_ecus": connect_discovered_ecus or None,
+                    "has_egs": connect_has_egs,
+                    "telemetry_source": "live_ediabas",
+                    "reset_if_vin_missing": True,
+                    "clear_missing_telemetry": True,
+                }
+                rvc_params: dict[str, inspect.Parameter] = {}
+                try:
+                    rvc_params = dict(inspect.signature(arbiter.record_vehicle_context).parameters)
+                except (TypeError, ValueError):
+                    rvc_params = {}
+                if "gear_conflict" in rvc_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in rvc_params.values()
+                ):
+                    record_kwargs["gear_conflict"] = gear_conflict_ctx
+                arbiter.record_vehicle_context(**record_kwargs)
 
             res = {
                 "ok": comm_ok,
@@ -711,10 +737,12 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 "drivetrain": drivetrain,
                 "gateway_prg": gw_prg,
                 "voltage_v": voltage_v,
+                "voltage_conflict": voltage_conflict,
                 "rpm": rpm,
                 "vehicle_speed_kmh": vehicle_speed_kmh,
                 "gear_position": gear_position,
                 "gear_conflict": gear_conflict or None,
+                "gear_conflict_detail": gear_conflict_ctx,
                 "has_egs": connect_has_egs,
                 "external_bmw_processes": ext_procs,
                 "usb_dcan": ista_net.dcan_info() if interface.strip().upper() in _DCAN_INTERFACES else None,
@@ -731,5 +759,18 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 },
                 "arbiter": arbiter.status(),
             }
-            safety.write_audit("vehicle_connect", {"ok": comm_ok, "vin": vin, "arch": detected_arch, "drivetrain": drivetrain, "enet_ip": eff_ip, "voltage_v": voltage_v, "rpm": rpm})
+            safety.write_audit(
+                "vehicle_connect",
+                {
+                    "ok": comm_ok,
+                    "vin": vin,
+                    "arch": detected_arch,
+                    "drivetrain": drivetrain,
+                    "enet_ip": eff_ip,
+                    "voltage_v": voltage_v,
+                    "voltage_conflict": voltage_conflict,
+                    "rpm": rpm,
+                    "gear_conflict": gear_conflict_ctx,
+                },
+            )
             return _json(res)

@@ -128,28 +128,33 @@ def _is_parent_alive_for_child(ppid: int, child_pid: int | None) -> bool:
     return True
 
 
-def _has_live_esys_java_process(
-    *,
-    exclude_pids: set[int] | None = None,
-    exclude_ppids: set[int] | None = None,
-    include_managed_worker: bool = False,
-    include_orphaned_managed_worker: bool = False,
-    include_foreign_parent: bool = False,
-) -> bool | None:
-    """Checks whether an E-Sys JVM (or optionally our managed/orphaned EsysPsdzWorker JVM) is active.
+def _query_cim_processes(
+    filter_expr: str,
+    properties: tuple[str, ...],
+) -> list[dict[str, Any]] | None:
+    """Runs a strict fail-closed PowerShell CIM Win32_Process query returning a structured JSON envelope.
 
-    FAIL-CLOSED: If any non-excluded java.exe/javaw.exe has an unreadable/null CommandLine (e.g. elevated
-    Administrator E-Sys inspected by a standard-user MCP process), returns None ('unknown'), NEVER False!
+    Returns a list of process dicts ONLY when PowerShell exits 0 with empty stderr and a valid
+    structured JSON envelope `{"ok": true, "procs": [...]}`. Any non-zero exit code, stderr output,
+    empty stdout, malformed JSON, `ok != true`, or non-list `procs` returns None (unknown).
     """
     if sys.platform != "win32":
-        return False
+        return []
+    prop_list = ",".join(properties)
+    ps_cmd = (
+        "$ErrorActionPreference='Stop'; "
+        "try { "
+        f"$p = @(Get-CimInstance Win32_Process -Filter \"{filter_expr}\" -ErrorAction Stop | Select-Object {prop_list}); "
+        "@{ ok = $true; procs = @($p) } | ConvertTo-Json -Depth 4 -Compress "
+        "} catch { "
+        "@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress; "
+        "exit 1 "
+        "}"
+    )
     sub = _pkg_subprocess()
     try:
         proc = sub.run(
-            [
-                "powershell", "-NoProfile", "-Command",
-                "$p = @(Get-CimInstance Win32_Process -Filter \"Name='java.exe' OR Name='javaw.exe'\" | Select-Object ProcessId,ParentProcessId,Name,CommandLine); if ($p.Count -eq 0) { '[]' } else { $p | ConvertTo-Json -Compress }",
-            ],
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -161,14 +166,45 @@ def _has_live_esys_java_process(
         return None
     if proc.returncode != 0:
         return None
+    if (getattr(proc, "stderr", None) or "").strip():
+        return None
     raw_out = (proc.stdout or "").strip()
-    if not raw_out or raw_out == "[]":
-        return False
+    if not raw_out:
+        return None
     try:
         parsed = json.loads(raw_out)
     except json.JSONDecodeError:
         return None
-    items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else None)
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        return None
+    procs_val = parsed.get("procs")
+    if not isinstance(procs_val, list):
+        return None
+    if any(not isinstance(item, dict) for item in procs_val):
+        return None
+    return procs_val
+
+
+def _has_live_esys_java_process(
+    *,
+    exclude_pids: set[int] | None = None,
+    exclude_ppids: set[int] | None = None,
+    include_managed_worker: bool = False,
+    include_orphaned_managed_worker: bool = False,
+    include_foreign_parent: bool = False,
+) -> bool | None:
+    """Checks whether an E-Sys JVM (or optionally our managed/orphaned EsysPsdzWorker JVM) is active.
+
+    FAIL-CLOSED: If CIM fails, emits stderr/empty output/malformed envelope, or any non-excluded
+    java.exe/javaw.exe has an unreadable/null CommandLine (e.g. elevated Administrator E-Sys inspected
+    by a standard-user MCP process), returns None ('unknown'), NEVER False!
+    """
+    if sys.platform != "win32":
+        return False
+    items = _query_cim_processes(
+        "Name='java.exe' OR Name='javaw.exe'",
+        ("ProcessId", "ParentProcessId", "Name", "CommandLine"),
+    )
     if items is None:
         return None
     excl = exclude_pids or set()
@@ -176,9 +212,6 @@ def _has_live_esys_java_process(
     parent_alive_fn = _pkg_fn("_is_parent_alive_for_child", _is_parent_alive_for_child)
     saw_unreadable = False
     for item in items:
-        if not isinstance(item, dict):
-            saw_unreadable = True
-            continue
         pid_val = item.get("ProcessId")
         ppid_val = item.get("ParentProcessId")
         if isinstance(pid_val, int) and pid_val in excl:
@@ -382,40 +415,12 @@ def _has_orphaned_process_by_name(image_name: str, *, include_foreign_parent: bo
         return None
     if sys.platform != "win32":
         return False
-    sub = _pkg_subprocess()
-    try:
-        proc = sub.run(
-            [
-                "powershell", "-NoProfile", "-Command",
-                f"$p = @(Get-CimInstance Win32_Process -Filter \"Name='{img}'\" | Select-Object ProcessId,ParentProcessId); "
-                "if ($p.Count -eq 0) { '[]' } else { $p | ConvertTo-Json -Compress }",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=6,
-            creationflags=getattr(sub, "CREATE_NO_WINDOW", 0),
-        )
-    except Exception:  # noqa: BLE001
-        return None
-    if proc.returncode != 0:
-        return None
-    raw_out = (proc.stdout or "").strip()
-    if not raw_out or raw_out == "[]":
-        return False
-    try:
-        parsed = json.loads(raw_out)
-    except json.JSONDecodeError:
-        return None
-    items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else None)
+    items = _query_cim_processes(f"Name='{img}'", ("ProcessId", "ParentProcessId"))
     if items is None:
         return None
     my_pid = os.getpid()
     parent_alive_fn = _pkg_fn("_is_parent_alive_for_child", _is_parent_alive_for_child)
     for item in items:
-        if not isinstance(item, dict):
-            return None
         pid_val = item.get("ProcessId")
         ppid = item.get("ParentProcessId")
         if isinstance(ppid, int) and ppid == my_pid:

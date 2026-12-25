@@ -13,6 +13,8 @@ _DEFAULT_MUTEX_NAME = r"Global\BmwAiBridge_VehicleBus"
 _WIN_WAIT_OBJECT_0 = 0x00000000
 _WIN_WAIT_ABANDONED = 0x00000080
 _WIN_WAIT_TIMEOUT = 0x00000102
+_WIN_WAIT_FAILED = 0xFFFFFFFF
+_WIN_ERROR_FILE_NOT_FOUND = 2
 _WIN_ERROR_ACCESS_DENIED = 5
 _WIN_SYNCHRONIZE_ONLY = 0x00100000  # SYNCHRONIZE (wait/poll only — cannot ResetEvent)
 _WIN_EVENT_MODIFY_STATE = 0x0002
@@ -282,52 +284,78 @@ class _CrossProcessBusMutex:
                 if sd.value:
                     self._kernel32.LocalFree(sd)
 
-    def is_unresolved_signaled(self) -> bool:
-        """Checks whether the cross-session kernel unresolved-latch Event is currently signaled (fail-closed on ACCESS_DENIED)."""
+    def get_unresolved_event_state(self) -> tuple[str, int]:
+        """Distinguishes exact Win32 kernel event states: 'signaled' | 'unsignaled' | 'absent' | 'error'.
+
+        NEVER treats WAIT_FAILED or unexpected GetLastError() as unsignaled or absent.
+        """
         if not (self._is_win and self._kernel32 is not None and self._unresolved_event_name):
-            return False
+            return ("absent", 0)
         with self._ev_lock:
             if self._unresolved_ev_handle:
-                return int(self._kernel32.WaitForSingleObject(self._unresolved_ev_handle, 0)) == _WIN_WAIT_OBJECT_0
+                rc = int(self._kernel32.WaitForSingleObject(self._unresolved_ev_handle, 0))
+                if rc == _WIN_WAIT_OBJECT_0:
+                    return ("signaled", 0)
+                if rc == _WIN_WAIT_TIMEOUT:
+                    return ("unsignaled", 0)
+                if rc == _WIN_WAIT_FAILED:
+                    return ("error", int(ctypes.get_last_error() or rc))
+                return ("error", rc)
         h = self._kernel32.OpenEventW(_WIN_SYNCHRONIZE_ONLY, False, self._unresolved_event_name)
         if not h:
-            err = ctypes.get_last_error()
-            # ERROR_ACCESS_DENIED means the event exists under another privilege level -> fail-closed!
-            return err == _WIN_ERROR_ACCESS_DENIED
+            err = int(ctypes.get_last_error())
+            if err == _WIN_ERROR_FILE_NOT_FOUND:
+                return ("absent", 0)
+            return ("error", err)
         try:
-            return int(self._kernel32.WaitForSingleObject(h, 0)) == _WIN_WAIT_OBJECT_0
+            rc = int(self._kernel32.WaitForSingleObject(h, 0))
+            if rc == _WIN_WAIT_OBJECT_0:
+                return ("signaled", 0)
+            if rc == _WIN_WAIT_TIMEOUT:
+                return ("unsignaled", 0)
+            if rc == _WIN_WAIT_FAILED:
+                return ("error", int(ctypes.get_last_error() or rc))
+            return ("error", rc)
         finally:
             self._kernel32.CloseHandle(h)
 
+    def is_unresolved_signaled(self) -> bool:
+        """Checks whether the cross-session kernel unresolved-latch Event is signaled or uncertain (fail-closed on WAIT_FAILED / unexpected Win32 errors)."""
+        state, _ = self.get_unresolved_event_state()
+        return state in ("signaled", "error")
+
     def release_if_unsignaled(self) -> None:
-        """Closes our cached kernel event handle if another process has already reset the event."""
+        """Closes our cached kernel event handle ONLY when WaitForSingleObject confirms WAIT_TIMEOUT (never on WAIT_FAILED)."""
         if not (self._is_win and self._kernel32 is not None):
             return
         with self._ev_lock:
             if self._unresolved_ev_handle:
                 try:
-                    if int(self._kernel32.WaitForSingleObject(self._unresolved_ev_handle, 0)) != _WIN_WAIT_OBJECT_0:
+                    rc = int(self._kernel32.WaitForSingleObject(self._unresolved_ev_handle, 0))
+                    if rc == _WIN_WAIT_TIMEOUT:
                         self._kernel32.CloseHandle(self._unresolved_ev_handle)
                         self._unresolved_ev_handle = None
                 except Exception:  # noqa: BLE001
                     pass
 
     def clear_unresolved(self) -> bool:
-        """Resets and closes the kernel unresolved-latch Event (returns False if denied by OS ACL)."""
+        """Resets and closes the kernel unresolved-latch Event ONLY with positive proof (returns False on ACL denial, ResetEvent failure, or unexpected Win32 error)."""
         if not (self._is_win and self._kernel32 is not None and self._unresolved_event_name):
             return True
         with self._ev_lock:
             if self._unresolved_ev_handle:
-                try:
-                    ok_reset = bool(self._kernel32.ResetEvent(self._unresolved_ev_handle))
-                finally:
-                    self._kernel32.CloseHandle(self._unresolved_ev_handle)
-                    self._unresolved_ev_handle = None
-                return ok_reset
+                ok_reset = bool(self._kernel32.ResetEvent(self._unresolved_ev_handle))
+                if not ok_reset:
+                    # Keep handle open when ResetEvent fails so the kernel event is not inadvertently destroyed.
+                    return False
+                self._kernel32.CloseHandle(self._unresolved_ev_handle)
+                self._unresolved_ev_handle = None
+                return True
         h = self._kernel32.OpenEventW(_WIN_EVENT_MODIFY_STATE | _WIN_SYNCHRONIZE_ONLY, False, self._unresolved_event_name)
         if not h:
-            err = ctypes.get_last_error()
-            return err != _WIN_ERROR_ACCESS_DENIED
+            err = int(ctypes.get_last_error())
+            # ONLY ERROR_FILE_NOT_FOUND confirms the kernel event does not exist; ACCESS_DENIED or any other error fails closed!
+            return err == _WIN_ERROR_FILE_NOT_FOUND
         try:
             return bool(self._kernel32.ResetEvent(h))
         finally:

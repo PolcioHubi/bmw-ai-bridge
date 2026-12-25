@@ -2,6 +2,7 @@
 config/bridge.toml
 
 # Local runtime data, vehicle backups, audit logs, and exports (may contain VINs / personal logs)
+/data/.backup_manifest_hmac.key
 data/audit/
 data/backups/
 data/exports/

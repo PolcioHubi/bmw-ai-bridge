@@ -16,6 +16,36 @@ from .dtc import (
 )
 
 
+def evaluate_ediabas_result_completeness(res: dict[str, Any] | None) -> list[str]:
+    """Shared completeness/truncation check for IDENT, FS_LESEN, and FS_LESEN_DETAIL responses.
+
+    Returns a list of machine-readable partial-read reasons (empty list means complete).
+    """
+    if not isinstance(res, dict):
+        return []
+    reasons: list[str] = []
+    if res.get("sets_truncated"):
+        reasons.append("sets_truncated")
+    unread_sets = int(res.get("unread_sets_count") or 0)
+    if unread_sets > 0:
+        reasons.append(f"unread_sets_count={unread_sets}")
+    if res.get("fields_truncated"):
+        reasons.append("fields_truncated")
+    unread_fields = int(res.get("unread_fields_count") or 0)
+    if unread_fields > 0:
+        reasons.append(f"unread_fields_count={unread_fields}")
+    if res.get("binary_truncated"):
+        reasons.append("binary_truncated")
+    missing_status_sets = int(res.get("missing_ecu_job_status_sets") or 0)
+    if missing_status_sets > 0:
+        reasons.append(f"missing_ecu_job_status_sets={missing_status_sets}")
+    if res.get("missing_job_status") or res.get("job_status_missing"):
+        reasons.append("missing_job_status")
+    if res.get("partial_ecu_errors"):
+        reasons.append("partial_ecu_errors")
+    return reasons
+
+
 @dataclass
 class EcuScanEntry:
     group: str
@@ -49,6 +79,7 @@ class ScanSummary:
     warnings: list[str]
     budget_exceeded: bool
     elapsed_s: float
+    partial_detail_frames: list[dict[str, Any]] = field(default_factory=list)
 
 
 class EdiabasScanner:
@@ -176,10 +207,12 @@ class EdiabasScanner:
                     warnings=[f"EDIABAS init failed: {init_res.get('error_text') or init_res.get('error') or 'init_failed'}"],
                     budget_exceeded=init_budget_exceeded,
                     elapsed_s=round(time.monotonic() - t0, 3),
+                    partial_detail_frames=[],
                 )
 
         ecus: list[EcuScanEntry] = []
         faults_summary: list[dict[str, Any]] = []
+        partial_detail_frames: list[dict[str, Any]] = []
         discovered: dict[str, str] = {}
         responding = 0
         dtc_reads_ok = 0
@@ -315,16 +348,11 @@ class EdiabasScanner:
                     continue
                 if ecu_id_key is not None and raw_ident_vin:
                     seen_ecu_vins.setdefault(ecu_id_key, set()).add(raw_ident_vin)
-                if (
-                    ident_res.get("partial_ecu_errors")
-                    or ident_res.get("binary_truncated")
-                    or int(ident_res.get("unread_sets_count") or 0) > 0
-                    or int(ident_res.get("unread_fields_count") or 0) > 0
-                ):
+                ident_partial_reasons = evaluate_ediabas_result_completeness(ident_res)
+                if ident_partial_reasons:
                     ident_partial_loss = True
                     extra_warnings.append(
-                        f"Partial EDIABAS result loss during IDENT on {real_prg or sgbd} "
-                        f"(unread_sets={ident_res.get('unread_sets_count', 0)}, unread_fields={ident_res.get('unread_fields_count', 0)}, binary_truncated={bool(ident_res.get('binary_truncated'))})."
+                        f"Partial EDIABAS result loss during IDENT on {real_prg or sgbd} ({', '.join(ident_partial_reasons)})."
                     )
                 if ecu_id_key is None or ecu_id_key not in failed_ecu_identities:
                     responding += 1
@@ -389,12 +417,8 @@ class EdiabasScanner:
                 extra_warnings.append(
                     f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during FS_LESEN on {sgbd}."
                 )
-            fs_partial_loss = bool(
-                fs_res.get("partial_ecu_errors")
-                or fs_res.get("binary_truncated")
-                or int(fs_res.get("unread_sets_count") or 0) > 0
-                or int(fs_res.get("unread_fields_count") or 0) > 0
-            )
+            fs_partial_reasons = evaluate_ediabas_result_completeness(fs_res)
+            fs_partial_loss = bool(fs_partial_reasons)
             if not fs_res.get("ok"):
                 if not run_ident:
                     dtc_reads_failed += 1
@@ -461,8 +485,7 @@ class EdiabasScanner:
                 dtc_reads_failed += 1
                 dtc_failed_ecus.append(real_prg or sgbd)
                 extra_warnings.append(
-                    f"Partial EDIABAS result loss during FS_LESEN on {real_prg or sgbd} "
-                    f"(unread_sets={fs_res.get('unread_sets_count', 0)}, unread_fields={fs_res.get('unread_fields_count', 0)}, binary_truncated={bool(fs_res.get('binary_truncated'))})."
+                    f"Partial EDIABAS result loss during FS_LESEN on {real_prg or sgbd} ({', '.join(fs_partial_reasons)})."
                 )
             else:
                 dtc_reads_ok += 1
@@ -535,6 +558,21 @@ class EdiabasScanner:
                         )
                         if ff.get("ok"):
                             entry["freeze_frame"] = ff.get("sets")
+                            ff_partial_reasons = evaluate_ediabas_result_completeness(ff)
+                            if ff_partial_reasons:
+                                entry["detail_partial"] = True
+                                entry["detail_partial_reasons"] = ff_partial_reasons
+                                partial_detail_frames.append({
+                                    "sgbd": real_prg or sgbd,
+                                    "group": sgbd,
+                                    "fault_hex": code_hex,
+                                    "reasons": list(ff_partial_reasons),
+                                })
+                                extra_warnings.append(
+                                    f"Partial freeze-frame read (FS_LESEN_DETAIL) for DTC {code_hex} on {real_prg or sgbd}: {', '.join(ff_partial_reasons)}."
+                                )
+                            else:
+                                entry["detail_partial"] = False
                         else:
                             entry["freeze_frame"] = None
                             ff_err = str(ff.get("error_text") or ff.get("error") or "FS_LESEN_DETAIL failed")
@@ -764,4 +802,5 @@ class EdiabasScanner:
             warnings=all_warnings,
             budget_exceeded=budget_exceeded,
             elapsed_s=round(time.monotonic() - t0, 3),
+            partial_detail_frames=partial_detail_frames,
         )

@@ -17,6 +17,12 @@ from ..cheatsheets import (
     validate_and_enrich_patches_with_caf,
     verify_cheatsheet_cafd_match,
 )
+from ..cheatsheets.validator import (
+    detect_and_merge_patch_conflicts,
+    resolve_patches_against_caf_struct,
+    save_cheatsheet_entries_atomic,
+    verify_undo_patches_complete,
+)
 from ..clients.esys_client import (
     ESYS_BATCH_CATALOG,
     format_esys_ncd_filename,
@@ -24,11 +30,14 @@ from ..clients.esys_client import (
 )
 from ..mcp_helpers import (
     RO_OFFLINE_ANN,
-    WRITE_LOCAL_ANN,
     err_response,
     json_dumps as _json,
     safe_filename_slug,
     unique_tag,
+)
+from ..mcp_helpers.responses import (
+    MIXED_LOCAL_VEHICLE_RO_ANN,
+    WRITE_LOCAL_DESTRUCTIVE_ANN,
 )
 from ..opencafdmap import (
     _parse_strict_bool as _ocm_parse_strict_bool,
@@ -44,7 +53,11 @@ from ..server_helpers import (
     _resolve_live_ctx,
     _resolve_safe_export_path,
 )
-from .context import ServerContext
+from .context import (
+    ServerContext,
+    _annotate_diff_equality_metadata,
+    _validate_explicit_vin_against_fa,
+)
 from .param_types import (
     BtldParam,
     CafIdParam,
@@ -77,7 +90,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
     _resolve_short_caf_id = ctx._resolve_short_caf_id
     _get_ocm_caf_struct = ctx._get_ocm_caf_struct
 
-    @mcp.tool(annotations=WRITE_LOCAL_ANN)
+    @mcp.tool(annotations=MIXED_LOCAL_VEHICLE_RO_ANN)
     @wrap_tool_errors
     def esys_cafd_inspect_search(
         caf_id: CafIdParam = "",
@@ -126,7 +139,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             bool, Field(description="Allow save_name to overwrite existing verified OpenCAFDMap names.")
         ] = False,
     ) -> str:
-        """Complete E-Sys CAFD/NCD/FDL toolkit with automatic OpenCAFDMap untrimming (`untrim=True`), short 8-hex CAFD ID auto-resolution (`caf_id='000017BE'`), compact `generate_ncd` (`include_blocks=False`), compact `options` (`max_options_per_fn=12`, `include_series_rules=False`), and writable local OpenCAFDMap RE knowledge base (`save_name`, `list_custom_names`, `delete_name` -> `names/my_names.tsv` with PSdZ coordinate validation & verified/unverified provenance): `inspect`, `decrypt`, `decode_blocks`, `generate_ncd`, `sign_ncd`, `parse_fa_stream`, `info`, `list_targets`, `catalog`, `version`, `properties`, `read_ncd_live`, `ncd_to_fdl`, `fwl_to_ncd`, `verify_ncd`, `detect_caf_for_swe`, `save_name`, `list_custom_names`, `delete_name`."""
+        """Complete E-Sys CAFD/NCD/FDL toolkit with automatic OpenCAFDMap untrimming (`untrim=True`), short 8-hex CAFD ID auto-resolution (`caf_id='000017BE'`), compact `generate_ncd` (`include_blocks=False`), compact `options` (`max_options_per_fn=12`, `include_series_rules=False`), and writable local OpenCAFDMap RE knowledge base (`save_name`, `list_custom_names`, `delete_name` -> `names/my_names.tsv` with PSdZ coordinate validation & verified/unverified provenance). Local file writes/deletes: `save_name`/`delete_name` mutate/delete local `names/my_names.tsv` entries and `decrypt`/`generate_ncd`/`sign_ncd`/`ncd_to_fdl`/`fwl_to_ncd` export local files; live vehicle access: `read_ncd_live` (and `use_server=True` queries) reads the vehicle/E-Sys read-only and NEVER writes to vehicle ECUs. Modes: `inspect`, `decrypt`, `decode_blocks`, `generate_ncd`, `sign_ncd`, `parse_fa_stream`, `info`, `list_targets`, `catalog`, `version`, `properties`, `read_ncd_live`, `ncd_to_fdl`, `fwl_to_ncd`, `verify_ncd`, `detect_caf_for_swe`, `save_name`, `list_custom_names`, `delete_name`."""
         m = mode.lower().strip()
         valid_modes = {
             "inspect", "decrypt", "decode_blocks", "generate_ncd", "sign_ncd", "parse_fa_stream",
@@ -388,10 +401,15 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         if m == "generate_ncd":
             if not fa_xml_path or not caf_id:
                 return err_response("ERR_INVALID_INPUT", "fa_xml_path and caf_id are required for mode='generate_ncd'")
+            val_vin, vin_err_code, vin_err_msg, _ = _validate_explicit_vin_against_fa(vin, fa_xml_path)
+            if vin_err_code:
+                return err_response(vin_err_code, vin_err_msg or "VIN validation failed.")
             gen_esys_name = format_esys_ncd_filename(caf_id, btld=btld, tag=unique_tag())
             out_ncd = cfg.paths.exports_dir / (gen_esys_name or f"gen_{safe_filename_slug(caf_id)}_{unique_tag()}.ncd")
             out_ncd.parent.mkdir(parents=True, exist_ok=True)
             p = {"fa_file": fa_xml_path, "caf": caf_id, "out_ncd_file": str(out_ncd)}
+            if val_vin:
+                p["vin"] = val_vin
             if add_sa:
                 p["add_sa"] = add_sa
             if remove_sa:
@@ -519,7 +537,20 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         if m == "fwl_to_ncd":
             if not fwl_paths:
                 return err_response("ERR_INVALID_INPUT", "fwl_paths is required for mode='fwl_to_ncd'")
+            if not fa_xml_path and (vin or "").strip():
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    "Explicit 'vin' in mode='fwl_to_ncd' requires fa_xml_path (PSdZ CPS stamping requires FA XML).",
+                )
             if fa_xml_path and len(fwl_paths) > 1:
+                val_vin, vin_err_code, vin_err_msg, fa_had_vin = _validate_explicit_vin_against_fa(vin, fa_xml_path)
+                if vin_err_code:
+                    return err_response(vin_err_code, vin_err_msg or "VIN validation failed.")
+                if val_vin and not fa_had_vin:
+                    return err_response(
+                        "ERR_INVALID_INPUT",
+                        "Batch E-Sys CLI -fwl2Ncd cannot apply a standalone vin when fa_xml_path has no VIN; include the VIN in FA XML or convert a single FWL file.",
+                    )
                 out_dir = cfg.paths.exports_dir / f"ncd_from_fwl_{unique_tag()}"
                 out_dir.mkdir(parents=True, exist_ok=True)
                 fcfg = esys_cli.write_fwl2ncd_config(fa_path=fa_xml_path, ncd_dir=out_dir, fwl_files=fwl_paths)
@@ -534,6 +565,8 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                     res = esys_cli.run_batch(["-fwl2Ncd", str(fcfg)], use_server=use_server, dry_run=dry_run)
                 res["fwl2ncd_config"] = str(fcfg)
                 res["ncd_dir"] = str(out_dir)
+                if val_vin:
+                    res["validated_vin"] = val_vin
                 return _json(res)
             def _canonicalize_fwl_out(r_fwl: dict[str, Any], fallback_path: Path, src_fwl: str) -> None:
                 if not isinstance(r_fwl, dict) or not r_fwl.get("ok"):
@@ -578,7 +611,12 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             )
             p = {"fwl_file": fwl_paths[0], "out_ncd_file": str(fwl_out_0)}
             if fa_xml_path:
+                val_vin, vin_err_code, vin_err_msg, _ = _validate_explicit_vin_against_fa(vin, fa_xml_path)
+                if vin_err_code:
+                    return err_response(vin_err_code, vin_err_msg or "VIN validation failed.")
                 p["fa_file"] = fa_xml_path
+                if val_vin:
+                    p["vin"] = val_vin
                 # Implicit FA CPS refresh must not fail ~91% of ECE Coding 2/3 BMWs on Header.setVIN
                 p["require_cps_update"] = False
             fwl_res = esys_java.call("fwl_to_ncd", p)
@@ -723,7 +761,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 res["filtered_by"] = query
         return _bounded(res, prefix="caf_inspect")
 
-    @mcp.tool(annotations=WRITE_LOCAL_ANN)
+    @mcp.tool(annotations=WRITE_LOCAL_DESTRUCTIVE_ANN)
     @wrap_tool_errors
     def esys_fdl_patch_ncd(
         caf_id: CafIdParam = "",
@@ -771,20 +809,46 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             bool | None, Field(description="Require valid NCD signature on output (None = backend default).")
         ] = None,
     ) -> str:
-        """Offline FDL editor, re-signer & AI E-Sys XML Cheatsheet Suite PRO (`mode='auto'|'coding1'|'fdl_xml'`): patch parameters (`{function_name?, did_hex?, function_index?, start?, end?, mask?, option_name? | value_hex?}`), preview BEFORE->AFTER changes (`preview_only=True`), apply curated F48 presets (`list_presets=True`), search/filter community XML cheat sheets (`list_cheatsheets=True`, `search_cheatsheets='...'`, `cheatsheet_series='...'`, `cheatsheet_author='...'`), apply ONE or MANY cheat codes in a single NCD with automatic conflict detection (`cheat_id='...'` or `cheat_ids=[...]`), OR create/update/delete PSdZ-validated & OpenCAFDMap-enriched E-Sys XML cheat codes (`save_cheatsheet=True`: manually via `patches` with symbolic OpenCAFDMap resolution, OR auto-reverse-engineered from `source_before_ncd_path` vs `ncd_file_path` / `ncd_file_path` vs `fa_xml_path`, with automatic `[UNDO]` cheat sheet generation, optional `also_save_ocm_names=True` export to `names/my_names.tsv`, and `cheatsheet_mode='append'|'overwrite_entry'|'overwrite_file'`)!"""
+        """Offline FDL editor, re-signer & AI E-Sys XML Cheatsheet Suite PRO (`mode='auto'|'coding1'|'fdl_xml'`). Strictly offline local disk tool (NEVER touches or writes to a live vehicle): can write/overwrite local `.ncd` exports and create, overwrite, or delete local XML cheatsheet entries (`save_cheatsheet=True` with `cheatsheet_mode='append'|'overwrite_entry'|'overwrite_file'`, `delete_cheat_id='...'`) and optional local `names/my_names.tsv` entries (`also_save_ocm_names=True`). Supports patching parameters (`{function_name?, did_hex?, function_index?, start?, end?, mask?, option_name? | value_hex?}`), previewing BEFORE->AFTER changes (`preview_only=True`), applying curated F48 presets (`list_presets=True`), searching/filtering/applying community XML cheat sheets (`list_cheatsheets=True`, `search_cheatsheets='...'`, `cheatsheet_series='...'`, `cheatsheet_author='...'`, `cheat_id='...'`, `cheat_ids=[...]`), and auto-reverse-engineering cheat codes from `source_before_ncd_path` vs `ncd_file_path` / `ncd_file_path` vs `fa_xml_path` with `[UNDO]` generation."""
         cs_catalog = CheatsheetCatalog(cfg.paths.cheatsheets_dir)
         if save_cheatsheet:
             try:
                 cs_catalog._resolve_safe_xml_path(cheatsheet_file)
             except ValueError as exc:
                 return err_response("ERR_INVALID_INPUT", str(exc))
-            eff_psdz_caf, _ = _resolve_short_caf_id(caf_id) if caf_id else ("", {})
+            eff_psdz_caf, save_caf_meta = _resolve_short_caf_id(caf_id, strict=bool(validate_with_psdz)) if caf_id else ("", {})
             eff_save_patches = [dict(p) if isinstance(p, dict) else p for p in (patches or [])]
             undo_patches: list[dict[str, Any]] = []
             diff_skipped: list[str] = []
             created_from_diff = False
             save_ocm_resolutions: list[dict[str, Any]] = []
             caf_struct_for_ocm: dict[str, Any] | None = None
+
+            # A15: Never silently skip requested PSdZ XML validation when caf_id is unresolved or ambiguous
+            if validate_with_psdz and caf_id and ".caf." not in eff_psdz_caf.lower():
+                unres_reason = str(save_caf_meta.get("unresolved_reason") or "unresolved_caf_id")
+                avail_vers = list(save_caf_meta.get("available_versions") or [])
+                if unres_reason == "ambiguous_multiple_versions":
+                    msg = (
+                        f"Requested PSdZ validation for short CAFD ID '{caf_id}' is ambiguous: "
+                        f"{len(avail_vers)} installed versions found in PSdZData. Pass an exact versioned caf_id "
+                        "(e.g. from the target ECU's SVT) or validate_with_psdz=False to save an offline draft."
+                    )
+                else:
+                    msg = (
+                        f"Requested PSdZ validation could not resolve CAFD ID '{caf_id}' to an installed versioned .caf. file "
+                        "(unknown or unversioned CAFD ID). Pass an exact versioned caf_id or validate_with_psdz=False to save an offline draft."
+                    )
+                return err_response(
+                    "ERR_CAFD_VALIDATION_UNRESOLVED",
+                    msg,
+                    extra={
+                        "caf_id": caf_id,
+                        "reason": unres_reason,
+                        "available_versions": avail_vers,
+                        "available_versions_count": len(avail_vers),
+                    },
+                )
 
             # Mode A: Auto-reverse-engineer cheat code directly from real PSdZ NCD-vs-NCD or NCD-vs-FA diff!
             if not eff_save_patches and (source_before_ncd_path or (ncd_file_path and fa_xml_path)):
@@ -903,6 +967,18 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
 
             # Optional: derive [UNDO] before-values for manual patches if a baseline NCD or FA was provided
             want_undo = (created_from_diff if generate_undo_cheatsheet is None else bool(generate_undo_cheatsheet))
+            auto_undo_partial_reason = ""
+            if want_undo and not undo_patches:
+                if generate_undo_cheatsheet is True and not (ncd_file_path or fa_xml_path):
+                    return err_response(
+                        "ERR_UNDO_GENERATION_FAILED",
+                        "Requested generate_undo_cheatsheet=True requires a baseline ncd_file_path or fa_xml_path (or source_before_ncd_path diff) to derive initial before_hex values.",
+                    )
+                if generate_undo_cheatsheet is True and ".caf." not in eff_psdz_caf.lower():
+                    return err_response(
+                        "ERR_UNDO_GENERATION_FAILED",
+                        f"Requested generate_undo_cheatsheet=True requires a resolved versioned CAFD ID to derive initial before_hex values (got '{caf_id}').",
+                    )
             if want_undo and not undo_patches and (ncd_file_path or fa_xml_path) and ".caf." in eff_psdz_caf.lower():
                 fn_name_by_coord: dict[tuple[str, int, int, str], str] = {}
                 for sp in eff_save_patches:
@@ -944,6 +1020,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                                 f"Requested generate_undo_cheatsheet=True failed while deriving before-values: {probe_res.get('error') or 'patch_ncd probe failed'}",
                                 extra={"probe_result": probe_res},
                             )
+                        auto_undo_partial_reason = "probe_failed"
                     if probe_res.get("ok"):
                         for idx_ap, ap in enumerate(probe_res.get("applied_patches") or []):
                             b_hex = str(ap.get("before_hex") or "").strip().upper()
@@ -989,53 +1066,112 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 finally:
                     tmp_probe_ncd.unlink(missing_ok=True)
 
+            # A16: Verify coordinate-complete initial values for UNDO before modifying any XML
+            undo_complete = False
+            missing_undo_coords: list[str] = []
+            if want_undo:
+                undo_complete, missing_undo_coords = verify_undo_patches_complete(eff_save_patches, undo_patches)
+                if not undo_complete:
+                    if generate_undo_cheatsheet is True:
+                        return err_response(
+                            "ERR_UNDO_GENERATION_FAILED",
+                            f"Requested generate_undo_cheatsheet=True has incomplete initial before_hex values; missing coordinates: {missing_undo_coords}.",
+                            extra={"missing_undo_coordinates": missing_undo_coords},
+                        )
+                    auto_undo_partial_reason = auto_undo_partial_reason or "incomplete_missing_initial_values"
+
             eff_author = (cheatsheet_author or "").strip() or "AI-Bridge"
+            cs_mode_norm = (cheatsheet_mode or "append").strip().lower()
+            undo_desc = f"[UNDO] {cheatsheet_description.strip()}"
+            undo_mode = "overwrite_entry" if (cheatsheet_overwrite or cs_mode_norm in ("overwrite_entry", "overwrite_file")) else "append"
+            entries_to_write: list[dict[str, Any]] = [{
+                "role": "primary",
+                "description": cheatsheet_description,
+                "patches": eff_save_patches,
+                "mode": cs_mode_norm,
+                "overwrite": cheatsheet_overwrite,
+            }]
+            if want_undo and undo_complete and undo_patches:
+                entries_to_write.append({
+                    "role": "undo",
+                    "description": undo_desc,
+                    "patches": undo_patches,
+                    "mode": undo_mode,
+                    "overwrite": (undo_mode == "overwrite_entry"),
+                })
+
+            auto_undo_collision_err = ""
             try:
-                saved = cs_catalog.save_entry(
+                saved_batch = save_cheatsheet_entries_atomic(
+                    cs_catalog,
                     caf_id=caf_id,
-                    description=cheatsheet_description,
-                    patches=eff_save_patches,
+                    entries_spec=entries_to_write,
                     ecu_name=cheatsheet_ecu,
                     series=cheatsheet_series,
                     author=eff_author,
                     filename=cheatsheet_file,
-                    overwrite=cheatsheet_overwrite,
-                    mode=cheatsheet_mode,
+                    file_mode=cs_mode_norm,
                 )
             except FileExistsError as exc:
-                return err_response("ERR_ALREADY_EXISTS", str(exc))
+                if generate_undo_cheatsheet is None and len(entries_to_write) == 2 and undo_desc.lower() in str(exc).lower():
+                    auto_undo_collision_err = str(exc)
+                    auto_undo_partial_reason = "undo_collision"
+                    try:
+                        saved_batch = save_cheatsheet_entries_atomic(
+                            cs_catalog,
+                            caf_id=caf_id,
+                            entries_spec=[entries_to_write[0]],
+                            ecu_name=cheatsheet_ecu,
+                            series=cheatsheet_series,
+                            author=eff_author,
+                            filename=cheatsheet_file,
+                            file_mode=cs_mode_norm,
+                        )
+                    except FileExistsError as exc2:
+                        return err_response("ERR_ALREADY_EXISTS", str(exc2))
+                    except ValueError as exc2:
+                        return err_response("ERR_INVALID_INPUT", str(exc2))
+                    except (OSError, RuntimeError) as exc2:
+                        return err_response("ERR_WRITE_FAILED", f"Atomic cheatsheet XML save failed: {exc2}")
+                else:
+                    return err_response("ERR_ALREADY_EXISTS", str(exc))
             except ValueError as exc:
                 return err_response("ERR_INVALID_INPUT", str(exc))
+            except (OSError, RuntimeError) as exc:
+                return err_response("ERR_WRITE_FAILED", f"Atomic cheatsheet XML save failed (existing XML unchanged): {exc}")
 
+            saved = dict(saved_batch[0])
+            saved.pop("role", None)
             saved["created_from_diff"] = created_from_diff
             saved["psdz_validated"] = psdz_validated
+            saved["offline_draft"] = not psdz_validated
+            saved["validation_status"] = "psdz_validated" if psdz_validated else "offline_unvalidated_draft"
+            if save_caf_meta:
+                for mk in ("resolved_from_short_id", "resolved_caf_id", "available_versions_count", "available_versions"):
+                    if mk in save_caf_meta:
+                        saved[mk] = save_caf_meta[mk]
             if save_ocm_resolutions:
                 saved["opencafdmap_resolutions"] = save_ocm_resolutions
             if diff_skipped:
                 saved["diff_skipped"] = diff_skipped
 
-            if want_undo and undo_patches:
-                undo_desc = f"[UNDO] {cheatsheet_description.strip()}"
-                cs_mode_norm = (cheatsheet_mode or "").strip().lower()
-                undo_mode = "overwrite_entry" if (cheatsheet_overwrite or cs_mode_norm in ("overwrite_entry", "overwrite_file")) else "append"
-                try:
-                    undo_saved = cs_catalog.save_entry(
-                        caf_id=caf_id,
-                        description=undo_desc,
-                        patches=undo_patches,
-                        ecu_name=cheatsheet_ecu,
-                        series=cheatsheet_series,
-                        author=eff_author,
-                        filename=cheatsheet_file,
-                        overwrite=(undo_mode == "overwrite_entry"),
-                        mode=undo_mode,
-                    )
-                    saved["undo_cheat_id"] = undo_saved["cheat_id"]
-                    saved["undo_entry"] = undo_saved["entry"]
-                except (FileExistsError, ValueError) as undo_exc:
-                    saved.setdefault("warnings", []).append(
-                        f"Undo cheat code '{undo_desc}' could not be saved ({type(undo_exc).__name__}: {undo_exc}); primary cheatsheet was saved."
-                    )
+            if len(saved_batch) == 2:
+                undo_saved = saved_batch[1]
+                saved["undo_cheat_id"] = undo_saved["cheat_id"]
+                saved["undo_entry"] = undo_saved["entry"]
+                saved["undo_generated"] = True
+                saved["undo_status"] = undo_saved["action"]
+                saved["partial"] = False
+            elif want_undo:
+                saved["undo_generated"] = False
+                saved["partial"] = True
+                saved["undo_status"] = auto_undo_partial_reason or "not_generated"
+                if missing_undo_coords:
+                    saved["undo_missing_coordinates"] = missing_undo_coords
+                saved.setdefault("warnings", []).append(
+                    auto_undo_collision_err
+                    or f"Auto-UNDO cheat code '{undo_desc}' could not be generated ({saved['undo_status']}); primary cheatsheet was saved (partial result)."
+                )
 
             # Optionally persist newly discovered parameter/option names into OpenCAFDMap `names/my_names.tsv`
             if also_save_ocm_names and ocm_store.available:
@@ -1159,14 +1295,9 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 "cheatsheets_total_entries": cs_summary["total_entries"],
             })
 
-        eff_patches = list(patches or [])
-        preset_info = None
-        if preset:
-            p_key = preset.strip().lower()
-            preset_info = F48_CODING_PRESETS.get(p_key)
-            if not preset_info:
-                return err_response("ERR_INVALID_INPUT", f"Unknown coding preset '{preset}'. Available: {sorted(F48_CODING_PRESETS)}")
-            eff_patches = list(preset_info["patches"]) + eff_patches
+        manual_patches = list(patches or [])
+        eff_patches: list[dict[str, Any]] = []
+        patch_sources: list[str] = []
 
         req_cheat_ids: list[str] = []
         if cheat_id and cheat_id.strip():
@@ -1206,7 +1337,27 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                     f"Selected cheat codes conflict on {len(cs_conflicts)} overlapping byte/bit target(s); resolve the conflicting selection before applying.",
                     extra={"conflicts": cs_conflicts, "selected_cheat_ids": [e.cheat_id for e in cheat_entries]},
                 )
-            eff_patches = merged_cs_patches + eff_patches
+            cs_origin_by_sig: dict[str, str] = {}
+            for ce in cheat_entries:
+                for cp in ce.patches:
+                    cs_origin_by_sig.setdefault(json.dumps(cp.to_worker_dict(), sort_keys=True), f"cheatsheet:{ce.cheat_id}")
+            for mp in merged_cs_patches:
+                eff_patches.append(dict(mp))
+                patch_sources.append(cs_origin_by_sig.get(json.dumps(mp, sort_keys=True), f"cheatsheet:{cheat_entries[0].cheat_id}"))
+
+        preset_info = None
+        if preset:
+            p_key = preset.strip().lower()
+            preset_info = F48_CODING_PRESETS.get(p_key)
+            if not preset_info:
+                return err_response("ERR_INVALID_INPUT", f"Unknown coding preset '{preset}'. Available: {sorted(F48_CODING_PRESETS)}")
+            for idx_pr, pr_p in enumerate(preset_info["patches"]):
+                eff_patches.append(dict(pr_p))
+                patch_sources.append(f"preset:{p_key}[{idx_pr}]")
+
+        for idx_mp, mp_item in enumerate(manual_patches):
+            eff_patches.append(dict(mp_item) if isinstance(mp_item, dict) else mp_item)
+            patch_sources.append(f"manual[{idx_mp}]")
 
         if not caf_id:
             return err_response("ERR_INVALID_INPUT", "caf_id is required (pass exact CAFD from SVT, e.g. 'cafd_000017be.caf.062_010_112').")
@@ -1237,6 +1388,38 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                         "; ".join(ocm_errs),
                         extra={"opencafdmap_errors": ocm_errs, "caf_id": caf_id},
                     )
+
+        # A05: Resolve remaining symbolic/index/option patches against PSdZ CAFD & check bit conflicts across ALL sources
+        caf_struct_for_conflict = ocm_caf_struct
+        needs_caf_coord_lookup = any(
+            isinstance(rp, dict)
+            and (
+                (rp.get("start") is None and (bool(rp.get("function_name")) or rp.get("function_index") is not None or rp.get("index") is not None))
+                or (bool(rp.get("option_name")) and not str(rp.get("value_hex") or "").strip())
+            )
+            for rp in eff_patches
+        )
+        if caf_struct_for_conflict is None and needs_caf_coord_lookup:
+            try:
+                insp_c = esys_java.call("inspect_caf", {"target": caf_id}, timeout_s=60.0)
+                if isinstance(insp_c, dict) and insp_c.get("ok"):
+                    caf_struct_for_conflict = insp_c
+            except Exception:
+                caf_struct_for_conflict = None
+        if caf_struct_for_conflict is not None:
+            eff_patches = resolve_patches_against_caf_struct(eff_patches, caf_struct_for_conflict)
+
+        eff_patches, patch_conflicts = detect_and_merge_patch_conflicts(
+            eff_patches,
+            sources=patch_sources,
+            caf_struct=caf_struct_for_conflict,
+        )
+        if patch_conflicts:
+            return err_response(
+                "ERR_PATCH_CONFLICT",
+                f"Combined FDL patches conflict on {len(patch_conflicts)} overlapping bit target(s); resolve conflicting entries before previewing or writing NCD.",
+                extra={"conflicts": patch_conflicts, "caf_id": caf_id, "preview_only": preview_only},
+            )
 
         if preview_only:
             out_path = str(cfg.paths.exports_dir / f"_preview_{safe_filename_slug(caf_id)}_{unique_tag()}.ncd")
@@ -1437,6 +1620,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 except Exception:
                     caf_struct = None
                 ocm_store.enrich_diff_result(eff_caf_d, diff_res, caf_structure=caf_struct)
+            _annotate_diff_equality_metadata(diff_res, did_filter=did_filter)
             return _bounded(diff_res, prefix="diff_ncd")
 
         if m == "fa_vs_fa":
@@ -1529,6 +1713,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             paged_groups = []
             total_fns = 0
             returned_fns = 0
+            raw_only_blocks = 0
             for dg in res["diff_groups"]:
                 fns = dg.get("diff_functions") or dg.get("functions") or []
                 if fns:
@@ -1542,6 +1727,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                         dg_clean = {k: v for k, v in dg.items() if k != "functions"}
                         paged_groups.append({**dg_clean, "diff_functions": kept, "diff_function_count": len(kept)})
                 else:
+                    raw_only_blocks += 1
                     # Preserve raw-only changed blocks that have no decoded function entries (#126)
                     if off <= total_fns < off + lim:
                         paged_groups.append({**dg, "diff_functions": [], "diff_function_count": 0, "raw_only": True})
@@ -1553,6 +1739,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             res["offset"] = off
             res["limit"] = lim
             res["truncated"] = (off + returned_fns) < total_fns
+            _annotate_diff_equality_metadata(res, did_filter=did_filter, raw_block_count_hint=raw_only_blocks)
         elif res.get("ok") and isinstance(res.get("diffs"), list):
             off = max(0, int(offset))
             lim = max(1, min(int(limit), 300))
@@ -1564,4 +1751,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             res["offset"] = off
             res["limit"] = lim
             res["truncated"] = (off + len(sliced)) < len(all_diffs)
+            _annotate_diff_equality_metadata(res, did_filter=did_filter)
+        elif res.get("ok"):
+            _annotate_diff_equality_metadata(res, did_filter=did_filter)
         return _bounded(res, prefix="coding_diff")

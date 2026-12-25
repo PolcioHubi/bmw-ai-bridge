@@ -415,6 +415,27 @@ def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
+def format_voltage_v(vf: float) -> str:
+    """Formats voltage with at least 2 decimals while preserving sub-0.01 V precision near thresholds."""
+    if round(vf, 2) == vf:
+        return f"{vf:.2f}"
+    return f"{vf:.4f}".rstrip("0").rstrip(".")
+
+
+def normalize_gear_conflict(gear_conflict: Any) -> str:
+    """Normalizes a gear-conflict description (string or label sequence) to a stripped string ('' if none)."""
+    if gear_conflict is None:
+        return ""
+    if isinstance(gear_conflict, str):
+        return gear_conflict.strip()
+    if isinstance(gear_conflict, (list, tuple, set)):
+        parts = [str(item).strip() for item in gear_conflict if str(item or "").strip()]
+        if isinstance(gear_conflict, set):
+            parts.sort()
+        return "+".join(parts)
+    return str(gear_conflict).strip()
+
+
 @dataclass
 class PreflightResult:
     passed: bool

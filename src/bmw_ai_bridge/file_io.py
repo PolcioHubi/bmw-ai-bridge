@@ -75,8 +75,13 @@ def atomic_write_file(
     *,
     validate_fn: Callable[[Path], Any] | None = None,
     max_bytes: int | None = None,
+    strict_fsync: bool = False,
 ) -> None:
-    """Writes to a unique sibling temp file, optionally validates size/content, and atomically replaces `target_path`."""
+    """Writes to a unique sibling temp file, optionally validates size/content, and atomically replaces `target_path`.
+
+    When `strict_fsync=True`, flush/fsync errors are propagated instead of suppressed so callers can
+    guarantee durable persistence before proceeding with irreversible operations.
+    """
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_suffix(
         f"{target_path.suffix}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}"
@@ -91,11 +96,16 @@ def atomic_write_file(
                 )
         if validate_fn is not None:
             validate_fn(tmp_path)
-        try:
+        if strict_fsync:
             with tmp_path.open("rb+") as f_sync:
+                f_sync.flush()
                 os.fsync(f_sync.fileno())
-        except OSError:
-            pass
+        else:
+            try:
+                with tmp_path.open("rb+") as f_sync:
+                    os.fsync(f_sync.fileno())
+            except OSError:
+                pass
         for attempt in range(5):
             try:
                 os.replace(tmp_path, target_path)
@@ -112,13 +122,24 @@ def atomic_write_file(
                 pass
 
 
-def atomic_write_bytes(target_path: Path, data: bytes, *, max_bytes: int | None = None) -> None:
+def atomic_write_bytes(
+    target_path: Path,
+    data: bytes,
+    *,
+    max_bytes: int | None = None,
+    strict_fsync: bool = False,
+) -> None:
     """Atomically writes raw bytes to `target_path`."""
     if max_bytes is not None and len(data) > max_bytes:
         raise ValueError(
             f"Resulting file '{target_path.name}' ({len(data)} bytes) exceeds {max_bytes} byte safety limit; write aborted."
         )
-    atomic_write_file(target_path, lambda p: p.write_bytes(data), max_bytes=max_bytes)
+    atomic_write_file(
+        target_path,
+        lambda p: p.write_bytes(data),
+        max_bytes=max_bytes,
+        strict_fsync=strict_fsync,
+    )
 
 
 def atomic_write_text(
@@ -127,12 +148,31 @@ def atomic_write_text(
     *,
     encoding: str = "utf-8",
     max_bytes: int | None = None,
+    strict_fsync: bool = False,
 ) -> None:
     """Atomically writes UTF-8 text to `target_path` without mangling CRLF line endings."""
     atomic_write_file(
         target_path,
         lambda p: p.write_text(text, encoding=encoding, newline=""),
         max_bytes=max_bytes,
+        strict_fsync=strict_fsync,
+    )
+
+
+def atomic_write_text_durable(
+    target_path: Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    max_bytes: int | None = None,
+) -> None:
+    """Durably and atomically writes text to `target_path` via a sibling temp file with strict fsync."""
+    atomic_write_text(
+        target_path,
+        text,
+        encoding=encoding,
+        max_bytes=max_bytes,
+        strict_fsync=True,
     )
 
 

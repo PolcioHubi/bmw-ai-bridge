@@ -348,6 +348,398 @@ final class PsdzNcdDiffService {
         throw new IllegalArgumentException("Invalid mask value: " + el);
     }
 
+    static BigInteger extractPatchMaskSpec(JsonObject po) {
+        if (po == null) return null;
+        JsonElement maskEl = po.get("mask");
+        if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
+            && maskEl.getAsString().trim().isEmpty()) {
+            maskEl = null;
+        }
+        boolean maskFromHexField = false;
+        if (maskEl == null || maskEl.isJsonNull()) {
+            maskEl = po.get("mask_bin");
+            if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
+                && maskEl.getAsString().trim().isEmpty()) {
+                maskEl = null;
+            }
+        }
+        if (maskEl == null || maskEl.isJsonNull()) {
+            maskEl = po.get("mask_hex");
+            if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
+                && maskEl.getAsString().trim().isEmpty()) {
+                maskEl = null;
+            }
+            maskFromHexField = (maskEl != null && !maskEl.isJsonNull());
+        }
+        return parseMaskSpecBigInt(maskEl, maskFromHexField);
+    }
+
+    /**
+     * Tracks bit-level patch targets across a batch of NCD/FDL patches to prevent silent last-write-wins
+     * overwrites on overlapping bit coordinates (A05). Allows identical values and disjoint bitmasks.
+     */
+    static final class BitPatchConflictTracker {
+        private static final class ByteSlot {
+            int ownedMask;
+            int ownedValues;
+            final String[] bitOwners = new String[8];
+        }
+
+        private final Map<String, Map<Integer, ByteSlot>> slotsByBlock = new LinkedHashMap<>();
+        private final Map<String, String[]> opaqueTargets = new LinkedHashMap<>();
+
+        void recordByteBits(String label, String blockKey, int byteOffset, int writeMask, int writeBits) {
+            int m = writeMask & 0xFF;
+            if (m == 0) return;
+            int v = writeBits & m;
+            String bk = (blockKey != null && !blockKey.isBlank()) ? blockKey : "DEFAULT";
+            Map<Integer, ByteSlot> byByte = slotsByBlock.computeIfAbsent(bk, k -> new LinkedHashMap<>());
+            ByteSlot slot = byByte.computeIfAbsent(byteOffset, k -> new ByteSlot());
+            int overlap = slot.ownedMask & m;
+            if (overlap != 0) {
+                int diffBits = (slot.ownedValues ^ v) & overlap;
+                if (diffBits != 0) {
+                    int bitIdx = Integer.numberOfTrailingZeros(diffBits);
+                    String prevLabel = slot.bitOwners[bitIdx] != null ? slot.bitOwners[bitIdx] : "earlier patch";
+                    throw new IllegalArgumentException(String.format(
+                        "Conflicting patch bit coordinates at (%s, byte=%d, bit_mask=0x%02X): %s sets 0x%02X vs %s sets 0x%02X",
+                        bk, byteOffset, diffBits, prevLabel, (slot.ownedValues & diffBits), label, (v & diffBits)
+                    ));
+                }
+            }
+            int newlyOwned = m & ~slot.ownedMask;
+            for (int b = 0; b < 8; b++) {
+                if ((newlyOwned & (1 << b)) != 0) {
+                    slot.bitOwners[b] = label;
+                }
+            }
+            slot.ownedMask |= m;
+            slot.ownedValues = (slot.ownedValues & ~m) | v;
+        }
+
+        void recordOpaqueFunction(String label, String opaqueKey, String normalizedHex) {
+            String[] prev = opaqueTargets.get(opaqueKey);
+            if (prev != null) {
+                if (!prev[1].equalsIgnoreCase(normalizedHex)) {
+                    throw new IllegalArgumentException(
+                        "Conflicting patch target '" + opaqueKey + "': " + prev[0] + " sets 0x" + prev[1]
+                        + " vs " + label + " sets 0x" + normalizedHex
+                    );
+                }
+                return;
+            }
+            opaqueTargets.put(opaqueKey, new String[]{label, normalizedHex});
+        }
+
+        void recordCoding1BytePatch(
+                String label, String didHex, int start, int end, int mask, String maskBin, String valueHex) {
+            if (start < 0 || end < start) return;
+            String cleanHex = valueHex.trim().replaceFirst("(?i)^0x", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
+            if (cleanHex.isEmpty() || !cleanHex.matches("^[0-9A-F]+$")) {
+                throw new IllegalArgumentException("Invalid hex value: " + valueHex);
+            }
+            if ((cleanHex.length() & 1) != 0) cleanHex = "0" + cleanHex;
+            boolean hasMaskStr = (maskBin != null && !maskBin.isBlank());
+            if (start == end) {
+                int m;
+                if (hasMaskStr) {
+                    BigInteger mb = parseMaskBigIntStrict(maskBin);
+                    if (mb.bitLength() > 8) {
+                        throw new IllegalArgumentException("Bitmask '" + maskBin + "' exceeds 8-bit single-byte field");
+                    }
+                    m = mb.intValue() & 0xFF;
+                } else {
+                    m = (mask == 0) ? 0xFF : (mask & 0xFF);
+                }
+                if (m == 0) throw new IllegalArgumentException("Zero bitmask is invalid for single-byte patching");
+                int shift = Integer.numberOfTrailingZeros(m);
+                int maxVal = m >>> shift;
+                if ((maxVal & (maxVal + 1)) != 0) {
+                    throw new IllegalArgumentException(String.format("Non-contiguous bitmask 0x%02X is not supported for shifted patching", m));
+                }
+                BigInteger vBig = new BigInteger(cleanHex, 16);
+                if (vBig.signum() < 0 || vBig.compareTo(BigInteger.valueOf(maxVal)) > 0) {
+                    throw new IllegalArgumentException(String.format("Value 0x%s exceeds max value 0x%X for mask 0x%02X", cleanHex, maxVal, m));
+                }
+                int v = vBig.intValue();
+                recordByteBits(label, didHex, start, m, (v << shift) & m);
+                return;
+            }
+            int span = end - start + 1;
+            boolean explicitMulti = isExplicitMultiByteMask(maskBin, mask, 1);
+            if (!explicitMulti && ((!hasMaskStr && (mask == 0 || mask == 0xFF))
+                || (hasMaskStr && parseMaskBigIntStrict(maskBin).equals(BigInteger.valueOf(0xFF))))) {
+                byte[] vb = PsdzPathXmlUtils.hexToBytes(cleanHex);
+                if (vb.length != span) {
+                    throw new IllegalArgumentException(
+                        "Multi-byte value requires exact " + span + " bytes, got " + vb.length + " bytes (hex=" + cleanHex + ")"
+                    );
+                }
+                for (int i = 0; i < span; i++) {
+                    recordByteBits(label, didHex, start + i, 0xFF, vb[i] & 0xFF);
+                }
+                return;
+            }
+            if (explicitMulti) {
+                BigInteger maskBig = parseMaskBigInt(maskBin, mask, span);
+                if (maskBig.signum() <= 0 || maskBig.bitLength() > span * 8) return;
+                int shift = maskBig.getLowestSetBit();
+                BigInteger placed = new BigInteger(cleanHex, 16).shiftLeft(shift).and(maskBig);
+                for (int i = 0; i < span; i++) {
+                    int bShift = (span - 1 - i) * 8;
+                    int bm = maskBig.shiftRight(bShift).intValue() & 0xFF;
+                    int bv = placed.shiftRight(bShift).intValue() & 0xFF;
+                    recordByteBits(label, didHex, start + i, bm, bv);
+                }
+                return;
+            }
+            int m = hasMaskStr ? (parseMaskBigIntStrict(maskBin).intValue() & 0xFF) : (mask & 0xFF);
+            if (m == 0) throw new IllegalArgumentException("Zero 8-bit bitmask is invalid for multi-byte patching");
+            int shift = Integer.numberOfTrailingZeros(m);
+            byte[] vb = PsdzPathXmlUtils.hexToBytes(cleanHex);
+            if (vb.length != span) {
+                throw new IllegalArgumentException(
+                    "Multi-byte masked value requires exact " + span + " bytes, got " + vb.length + " bytes"
+                );
+            }
+            for (int i = 0; i < span; i++) {
+                recordByteBits(label, didHex, start + i, m, ((vb[i] & 0xFF) << shift) & m);
+            }
+        }
+
+        void recordFdlFunctionPatch(
+                String label, String groupKey, Element fnEl, String rawResolvedHex, boolean isWordLayout, boolean isCoding23, int fnIndex) {
+            String cleanHex = rawResolvedHex.trim().replaceFirst("(?i)^0x", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
+            if ((cleanHex.length() & 1) != 0) cleanHex = "0" + cleanHex;
+            Element si = fnEl != null ? PsdzPathXmlUtils.firstChildElement(fnEl, "storageInfo") : null;
+            if (si == null) {
+                String fnId = fnEl != null ? fnEl.getAttribute("id") : null;
+                String fnName = fnEl != null ? fnEl.getAttribute("name") : null;
+                String key = (groupKey != null ? groupKey : "DATA") + "/"
+                    + ((fnId != null && !fnId.isBlank()) ? ("id:" + fnId.trim())
+                        : ((fnName != null && !fnName.isBlank() && !".".equals(fnName.trim())) ? fnName.trim() : ("fn#" + fnIndex)));
+                recordOpaqueFunction(label, key, cleanHex);
+                return;
+            }
+            int start = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "start"), -1);
+            int end = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "end"), start);
+            String maskStr = PsdzPathXmlUtils.childText(si, "mask");
+            if (start < 0 || end < start) {
+                String key = (groupKey != null ? groupKey : "DATA") + "/fn#" + fnIndex;
+                recordOpaqueFunction(label, key, cleanHex);
+                return;
+            }
+            if (isCoding23) {
+                String blockKey = "CODING23";
+                byte[] vb = PsdzPathXmlUtils.hexToBytes(cleanHex);
+                int spanBytes = end - start + 1;
+                if (vb.length != spanBytes) return;
+                if (maskStr == null || maskStr.isBlank()) {
+                    for (int i = 0; i < spanBytes; i++) {
+                        recordByteBits(label, blockKey, start + i, 0xFF, vb[i] & 0xFF);
+                    }
+                    return;
+                }
+                BigInteger mb = parseCoding23MaskStrict(maskStr);
+                if (mb.bitLength() <= 8) {
+                    int m = mb.intValue() & 0xFF;
+                    String dt = fnEl.getAttribute("ncdDataType");
+                    boolean isBool = dt != null && "boolean".equalsIgnoreCase(dt.trim());
+                    if (isBool && vb.length == 1) {
+                        int b0 = vb[0] & 0xFF;
+                        int eff = (b0 == 0x01) ? m : (b0 & m);
+                        recordByteBits(label, blockKey, start, m, eff);
+                    } else {
+                        for (int i = 0; i < spanBytes; i++) {
+                            recordByteBits(label, blockKey, start + i, m, (vb[i] & 0xFF) & m);
+                        }
+                    }
+                } else {
+                    BigInteger placed = new BigInteger(1, vb).and(mb);
+                    for (int i = 0; i < spanBytes; i++) {
+                        int bShift = (spanBytes - 1 - i) * 8;
+                        recordByteBits(label, blockKey, start + i,
+                            mb.shiftRight(bShift).intValue() & 0xFF,
+                            placed.shiftRight(bShift).intValue() & 0xFF);
+                    }
+                }
+                return;
+            }
+            if (!isWordLayout) {
+                recordCoding1BytePatch(label, groupKey, start, end, 0xFF, maskStr, cleanHex);
+                return;
+            }
+            // Coding 1 word layout (16-bit units)
+            int spanUnits = end - start + 1;
+            int spanBytes = spanUnits * 2;
+            BigInteger expMask = (maskStr != null && !maskStr.isBlank()) ? parseMaskBigIntStrict(maskStr) : null;
+            int maskInt = expMask != null ? expMask.intValue() : 0xFFFF;
+            boolean explicitMulti = expMask != null && isExplicitMultiByteMask(maskStr, maskInt, 2);
+            if (spanUnits == 1) {
+                int m = (expMask != null) ? (expMask.intValue() & 0xFFFF) : 0xFFFF;
+                int shift = Integer.numberOfTrailingZeros(m);
+                int placed = (new BigInteger(cleanHex, 16).intValue() << shift) & m;
+                recordByteBits(label, groupKey, start * 2, (m >>> 8) & 0xFF, (placed >>> 8) & 0xFF);
+                recordByteBits(label, groupKey, start * 2 + 1, m & 0xFF, placed & 0xFF);
+            } else if (expMask == null || (!explicitMulti && expMask.equals(BigInteger.valueOf(0xFFFF)))) {
+                byte[] vb = PsdzPathXmlUtils.hexToBytes(cleanHex);
+                for (int i = 0; i < Math.min(vb.length, spanBytes); i++) {
+                    recordByteBits(label, groupKey, start * 2 + i, 0xFF, vb[i] & 0xFF);
+                }
+            } else if (explicitMulti) {
+                int shift = expMask.getLowestSetBit();
+                BigInteger placed = new BigInteger(cleanHex, 16).shiftLeft(shift).and(expMask);
+                for (int i = 0; i < spanBytes; i++) {
+                    int bShift = (spanBytes - 1 - i) * 8;
+                    recordByteBits(label, groupKey, start * 2 + i,
+                        expMask.shiftRight(bShift).intValue() & 0xFF,
+                        placed.shiftRight(bShift).intValue() & 0xFF);
+                }
+            } else {
+                int m = expMask.intValue() & 0xFFFF;
+                int shift = Integer.numberOfTrailingZeros(m);
+                byte[] vb = PsdzPathXmlUtils.hexToBytes(cleanHex);
+                for (int w = 0; w < spanUnits && (w * 2 + 1) < vb.length; w++) {
+                    int wv = ((vb[w * 2] & 0xFF) << 8) | (vb[w * 2 + 1] & 0xFF);
+                    int placed = (wv << shift) & m;
+                    recordByteBits(label, groupKey, (start + w) * 2, (m >>> 8) & 0xFF, (placed >>> 8) & 0xFF);
+                    recordByteBits(label, groupKey, (start + w) * 2 + 1, m & 0xFF, placed & 0xFF);
+                }
+            }
+        }
+    }
+
+    static Map<String, Object> applyFdlDomPatchAndRecord(
+            Document doc,
+            String nsUri,
+            String groupKey,
+            String groupName,
+            int fnIndex,
+            Element matchedFn,
+            boolean fnIsCoding23,
+            boolean isWordLayout,
+            int fdlUnitHexWidth,
+            String oldHex,
+            String oldOpt,
+            String resolvedHex,
+            String resolvedOptName) {
+        Element interpEl = PsdzPathXmlUtils.firstChildElement(matchedFn, "interpretation");
+        if (interpEl == null) {
+            interpEl = nsUri != null ? doc.createElementNS(nsUri, "interpretation") : doc.createElement("interpretation");
+            Element storageEl = PsdzPathXmlUtils.firstChildElement(matchedFn, "storageInfo");
+            Element defValEl = PsdzPathXmlUtils.firstChildElement(matchedFn, "defVal");
+            Element firstCondEl = PsdzPathXmlUtils.firstChildElement(matchedFn, "condParam");
+            if (storageEl != null && storageEl.getNextSibling() != null) {
+                matchedFn.insertBefore(interpEl, storageEl.getNextSibling());
+            } else if (defValEl != null) {
+                matchedFn.insertBefore(interpEl, defValEl);
+            } else if (firstCondEl != null) {
+                matchedFn.insertBefore(interpEl, firstCondEl);
+            } else {
+                matchedFn.appendChild(interpEl);
+            }
+        }
+        Element pnEl = PsdzPathXmlUtils.firstChildElement(interpEl, "paramName");
+        if (pnEl == null) {
+            pnEl = nsUri != null ? doc.createElementNS(nsUri, "paramName") : doc.createElement("paramName");
+            interpEl.insertBefore(pnEl, interpEl.getFirstChild());
+        }
+        pnEl.setTextContent((resolvedOptName != null && !resolvedOptName.isBlank()) ? resolvedOptName : "WERTE");
+
+        if (fnIsCoding23) {
+            Element oldVals = PsdzPathXmlUtils.firstChildElement(interpEl, "values");
+            if (oldVals != null) interpEl.removeChild(oldVals);
+            Element valEl = PsdzPathXmlUtils.firstChildElement(interpEl, "value");
+            if (valEl == null) {
+                valEl = nsUri != null ? doc.createElementNS(nsUri, "value") : doc.createElement("value");
+                interpEl.appendChild(valEl);
+            }
+            valEl.setTextContent(resolvedHex.toUpperCase(Locale.ROOT));
+        } else {
+            Element valsEl = PsdzPathXmlUtils.firstChildElement(interpEl, "values");
+            if (valsEl == null) {
+                valsEl = nsUri != null ? doc.createElementNS(nsUri, "values") : doc.createElement("values");
+                interpEl.appendChild(valsEl);
+            } else {
+                while (valsEl.hasChildNodes()) {
+                    valsEl.removeChild(valsEl.getFirstChild());
+                }
+            }
+            byte[] newBytes = PsdzPathXmlUtils.hexToBytes(resolvedHex);
+            if (isWordLayout) {
+                if ((newBytes.length & 1) != 0) {
+                    byte[] padded = new byte[newBytes.length + 1];
+                    System.arraycopy(newBytes, 0, padded, 1, newBytes.length);
+                    newBytes = padded;
+                }
+                for (int b = 0; b < newBytes.length; b += 2) {
+                    int word = ((newBytes[b] & 0xFF) << 8) | (newBytes[b + 1] & 0xFF);
+                    Element uv = nsUri != null ? doc.createElementNS(nsUri, "unitVal") : doc.createElement("unitVal");
+                    uv.setAttribute("position", String.valueOf(b / 2));
+                    uv.setTextContent(String.format("%04X", word));
+                    valsEl.appendChild(uv);
+                }
+            } else {
+                for (int b = 0; b < newBytes.length; b++) {
+                    Element uv = nsUri != null ? doc.createElementNS(nsUri, "unitVal") : doc.createElement("unitVal");
+                    uv.setAttribute("position", String.valueOf(b));
+                    uv.setTextContent(String.format("%02X", newBytes[b] & 0xFF));
+                    valsEl.appendChild(uv);
+                }
+            }
+        }
+
+        String afterHex = PsdzCafdInspector.extractCondOrInterpHex(interpEl, fnIsCoding23, fdlUnitHexWidth);
+        if (afterHex == null || afterHex.isBlank()) afterHex = resolvedHex;
+
+        Element recSi = PsdzPathXmlUtils.firstChildElement(matchedFn, "storageInfo");
+        Integer recStart = null;
+        Integer recEnd = null;
+        String recMaskHex = null;
+        String recMaskBin = null;
+        if (recSi != null) {
+            int rSt = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(recSi, "start"), -1);
+            if (rSt >= 0) {
+                recStart = rSt;
+                recEnd = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(recSi, "end"), rSt);
+            }
+            String rMs = PsdzPathXmlUtils.childText(recSi, "mask");
+            if (rMs != null && !rMs.isBlank()) {
+                try {
+                    BigInteger rBi = fnIsCoding23
+                        ? parseCoding23MaskStrict(rMs.trim())
+                        : parseMaskBigIntStrict(rMs.trim());
+                    recMaskHex = formatMaskHexBig(rBi, isWordLayout ? 4 : 2);
+                    recMaskBin = formatMaskBin(rBi, isWordLayout ? 16 : 8);
+                } catch (IllegalArgumentException ignored) {
+                }
+            } else if (recStart != null) {
+                recMaskHex = isWordLayout ? "0xFFFF" : "0xFF";
+                recMaskBin = isWordLayout ? "1111111111111111b" : "11111111b";
+            }
+        }
+
+        Map<String, Object> rec = new LinkedHashMap<>();
+        rec.put("did_hex", groupKey);
+        rec.put("datagroup", groupName);
+        rec.put("function_name", matchedFn.getAttribute("name"));
+        rec.put("function_index", fnIndex);
+        rec.put("coding_schema", fnIsCoding23 ? "coding23" : "coding1");
+        if (recStart != null) rec.put("start", recStart);
+        if (recEnd != null) rec.put("end", recEnd);
+        if (recMaskHex != null) rec.put("mask_hex", recMaskHex);
+        if (recMaskBin != null) rec.put("mask_bin", recMaskBin);
+        rec.put("before_hex", oldHex);
+        rec.put("before_option", oldOpt);
+        rec.put("after_hex", afterHex);
+        rec.put("after_option", resolvedOptName);
+        rec.put("old_value_hex", oldHex);
+        rec.put("old_option", oldOpt);
+        rec.put("new_value_hex", afterHex);
+        rec.put("new_option", resolvedOptName);
+        return rec;
+    }
+
     private static Integer parseMaskSpec(JsonElement el) {
         BigInteger bi = parseMaskSpecBigInt(el);
         return bi != null ? bi.intValue() : null;
@@ -411,20 +803,25 @@ final class PsdzNcdDiffService {
             }
             Map<String, Object> out = new LinkedHashMap<>();
             boolean hasDidFilter = (didFilter != null && !didFilter.isBlank());
+            boolean hasData = maxLen > 0;
             out.put("ok", !hasDidFilter);
             out.put("caf", sgbmId.toString());
             out.put("coding_mode", "advanced");
             out.put("coding_generation", diffGen);
             out.put("len_a", advA.length);
             out.put("len_b", advB.length);
+            out.put("compared_blocks", hasData ? 1 : 0);
             out.put("diff_count", diffCount);
+            out.put("raw_block_diff_count", (hasData && !exactMatch) ? 1 : 0);
+            out.put("raw_bytes_equal", hasData && exactMatch);
+            out.put("comparison_evidence", !hasDidFilter && hasData);
             if (hasDidFilter) {
                 out.put("did_filter", didFilter);
                 out.put("filter_matched", false);
                 out.put("matches_target", false);
                 out.put("error", "did_filter '" + didFilter + "' could not be applied because advanced coding FDL decoding failed.");
             } else {
-                out.put("matches_target", exactMatch);
+                out.put("matches_target", hasData && exactMatch);
             }
             out.put("diffs", byteDiffs);
             return out;
@@ -454,26 +851,44 @@ final class PsdzNcdDiffService {
             throw new UnsupportedOperationException("Byte-block diff for word-layout CAF (" + diffMemLayout + ") failed FDL fallback");
         }
         List<Map<String, Object>> cafGroups = (List<Map<String, Object>>) parsedCaf.get("datagroups");
+        return diffCoding1BlockMaps(sgbmId, blocksA, blocksB, cafGroups, didFilter);
+    }
 
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> diffCoding1BlockMaps(
+            SGBMID sgbmId,
+            Map<String, byte[]> blocksA,
+            Map<String, byte[]> blocksB,
+            List<Map<String, Object>> cafGroups,
+            String didFilter) {
+        Map<String, byte[]> mapA = blocksA != null ? blocksA : Map.of();
+        Map<String, byte[]> mapB = blocksB != null ? blocksB : Map.of();
+        List<Map<String, Object>> groups = cafGroups != null ? cafGroups : List.of();
         List<Map<String, Object>> diffs = new ArrayList<>();
         List<Map<String, Object>> rawBlockDiffs = new ArrayList<>();
         Set<String> comparedDids = new LinkedHashSet<>();
         int comparedBlockCount = 0;
-        for (Map<String, Object> g : cafGroups) {
+        int comparedFunctionCount = 0;
+        int rawBlocksDifferent = 0;
+        for (Map<String, Object> g : groups) {
             String didHex = (String) g.get("did_hex");
             String dgName = (String) g.get("name");
-            byte[] rawA = blocksA.get(didHex);
-            byte[] rawB = blocksB.get(didHex);
+            byte[] rawA = mapA.get(didHex);
+            byte[] rawB = mapB.get(didHex);
             comparedDids.add(didHex);
             if (rawA == null && rawB == null) continue;
             comparedBlockCount++;
+            List<Map<String, Object>> fns = (List<Map<String, Object>>) g.get("functions");
+            if (fns != null) {
+                comparedFunctionCount += fns.size();
+            }
             if (Arrays.equals(rawA, rawB)) continue;
+            rawBlocksDifferent++;
 
             int beforeCount = diffs.size();
             boolean lengthChanged = (rawA == null ? 0 : rawA.length) != (rawB == null ? 0 : rawB.length);
             int commonLen = (rawA != null && rawB != null) ? Math.min(rawA.length, rawB.length) : 0;
             int[] coveredMask = new int[commonLen];
-            List<Map<String, Object>> fns = (List<Map<String, Object>>) g.get("functions");
             if (fns != null) {
                 for (Map<String, Object> fn : fns) {
                     if (!(fn.get("start") instanceof Number) || !(fn.get("end") instanceof Number) || !(fn.get("mask") instanceof Number)) {
@@ -566,15 +981,16 @@ final class PsdzNcdDiffService {
         boolean hasFilter = (didFilter != null && !didFilter.isBlank());
         if (!hasFilter) {
             Set<String> allDids = new LinkedHashSet<>();
-            allDids.addAll(blocksA.keySet());
-            allDids.addAll(blocksB.keySet());
+            allDids.addAll(mapA.keySet());
+            allDids.addAll(mapB.keySet());
             for (String didHex : allDids) {
                 if (comparedDids.contains(didHex)) continue;
-                byte[] rawA = blocksA.get(didHex);
-                byte[] rawB = blocksB.get(didHex);
+                byte[] rawA = mapA.get(didHex);
+                byte[] rawB = mapB.get(didHex);
                 if (rawA == null && rawB == null) continue;
                 comparedBlockCount++;
                 if (!Arrays.equals(rawA, rawB)) {
+                    rawBlocksDifferent++;
                     Map<String, Object> rbd = new LinkedHashMap<>();
                     rbd.put("did_hex", didHex);
                     rbd.put("unmapped_block", true);
@@ -587,15 +1003,20 @@ final class PsdzNcdDiffService {
             }
         }
 
+        boolean hasComparisonEvidence = comparedBlockCount > 0;
+        boolean rawBytesEqual = hasComparisonEvidence && rawBlocksDifferent == 0;
         boolean filterUnmatched = hasFilter && comparedBlockCount == 0;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
-        out.put("caf", sgbmId.toString());
+        out.put("caf", sgbmId != null ? sgbmId.toString() : null);
         out.put("compared_blocks", comparedBlockCount);
+        out.put("compared_functions", comparedFunctionCount);
         out.put("diff_count", diffs.size());
         out.put("raw_block_diff_count", rawBlockDiffs.size());
-        // Never report matches_target=true when did_filter matched 0 blocks (#89)
-        out.put("matches_target", !filterUnmatched && diffs.isEmpty() && rawBlockDiffs.isEmpty());
+        out.put("raw_bytes_equal", rawBytesEqual);
+        out.put("comparison_evidence", hasComparisonEvidence);
+        // Never report matches_target=true when 0 blocks compared (empty maps or unmatched did_filter) (A08 / #89)
+        out.put("matches_target", hasComparisonEvidence && !filterUnmatched && diffs.isEmpty() && rawBlockDiffs.isEmpty() && rawBytesEqual);
         if (hasFilter) {
             out.put("did_filter", didFilter);
             out.put("filter_matched", comparedBlockCount > 0);
@@ -920,97 +1341,122 @@ final class PsdzNcdDiffService {
             Map<String, String> mapA = extractFdlFunctionValues(xmlA);
             Map<String, String> mapB = extractFdlFunctionValues(xmlB);
             if (mapA.isEmpty() && mapB.isEmpty()) return null;
-
-            String normDidFilter = (didFilter != null && !didFilter.isBlank()) ? PsdzPathXmlUtils.normalizeDidHex(didFilter) : null;
-            String rawDidFilter = (didFilter != null && !didFilter.isBlank()) ? didFilter.trim().toLowerCase(Locale.ROOT) : null;
-            String rawBare = null;
-            String rawBareNoZero = null;
-            if (rawDidFilter != null) {
-                rawBare = rawDidFilter.startsWith("0x") ? rawDidFilter.substring(2) : rawDidFilter;
-                rawBareNoZero = rawBare.replaceFirst("^0+(?!$)", "");
-            }
-            String nf = normDidFilter != null ? normDidFilter.toLowerCase(Locale.ROOT) : null;
-            String nfBare = (nf != null && nf.startsWith("0x")) ? nf.substring(2) : nf;
-            String nfBareNoZero = nfBare != null ? nfBare.replaceFirst("^0+(?!$)", "") : null;
-
-            Set<String> allKeys = new LinkedHashSet<>();
-            allKeys.addAll(mapA.keySet());
-            allKeys.addAll(mapB.keySet());
-            int matchedKeyCount = 0;
-            List<Map<String, Object>> diffs = new ArrayList<>();
-            for (String k : allKeys) {
-                if (rawDidFilter != null) {
-                    String kl = k.toLowerCase(Locale.ROOT);
-                    int slashIdx = kl.indexOf('/');
-                    int dotIdx = kl.indexOf('.');
-                    int colonIdx = kl.indexOf(':');
-                    int sepIdx = -1;
-                    for (int cand : new int[]{slashIdx, dotIdx, colonIdx}) {
-                        if (cand >= 0 && (sepIdx < 0 || cand < sepIdx)) sepIdx = cand;
-                    }
-                    String kGroup = (sepIdx > 0) ? kl.substring(0, sepIdx) : "";
-                    String kGroupBare = kGroup.startsWith("0x") ? kGroup.substring(2) : kGroup;
-                    String kGroupNoZero = kGroupBare.replaceFirst("^0+(?!$)", "");
-                    boolean hit = (!kGroup.isEmpty() && (
-                            kGroup.equals(rawDidFilter)
-                            || (rawBare != null && kGroup.equals(rawBare))
-                            || (rawBareNoZero != null && (kGroup.equals(rawBareNoZero) || kGroupNoZero.equals(rawBareNoZero)))
-                            || (nf != null && kGroup.equals(nf))
-                            || (nfBare != null && kGroup.equals(nfBare))
-                            || (nfBareNoZero != null && !nfBareNoZero.isEmpty() && (kGroup.equals(nfBareNoZero) || kGroupNoZero.equals(nfBareNoZero)))
-                        ))
-                        || kl.equals(rawDidFilter)
-                        || (nf != null && kl.equals(nf));
-                    if (!hit) continue;
-                }
-                matchedKeyCount++;
-                String va = mapA.get(k);
-                String vb = mapB.get(k);
-                if (!Objects.equals(va, vb)) {
-                    Map<String, Object> d = new LinkedHashMap<>();
-                    d.put("function", k);
-                    d.put("value_a", va);
-                    d.put("value_b", vb);
-                    diffs.add(d);
-                }
-            }
-            boolean rawBytesEqual;
-            if (PsdzCafdInspector.isAdvancedCodingNcd(ncdA) || PsdzCafdInspector.isAdvancedCodingNcd(ncdB)) {
-                byte[] advA = ncdA.getUserDataAdvancedCoding() != null ? ncdA.getUserDataAdvancedCoding() : new byte[0];
-                byte[] advB = ncdB.getUserDataAdvancedCoding() != null ? ncdB.getUserDataAdvancedCoding() : new byte[0];
-                rawBytesEqual = Arrays.equals(advA, advB);
-            } else {
-                Map<String, byte[]> bmA = PsdzCafdInspector.ncdToBlockMap(ncdA);
-                Map<String, byte[]> bmB = PsdzCafdInspector.ncdToBlockMap(ncdB);
-                rawBytesEqual = bmA.keySet().equals(bmB.keySet());
-                if (rawBytesEqual) {
-                    for (Map.Entry<String, byte[]> be : bmA.entrySet()) {
-                        if (!Arrays.equals(be.getValue(), bmB.get(be.getKey()))) {
-                            rawBytesEqual = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            boolean hasFilter = (rawDidFilter != null);
-            boolean filterUnmatched = hasFilter && matchedKeyCount == 0;
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("ok", true);
-            out.put("caf", sgbmId.toString());
-            out.put("coding_mode", "advanced_fdl");
-            out.put("total_functions", hasFilter ? matchedKeyCount : allKeys.size());
-            out.put("diff_count", diffs.size());
-            out.put("raw_bytes_equal", rawBytesEqual);
-            if (hasFilter) {
-                out.put("filter_matched", !filterUnmatched);
-            }
-            // Never report matches_target=true when did_filter matched 0 functions (JAVA-2)
-            out.put("matches_target", !filterUnmatched && diffs.isEmpty() && (hasFilter || rawBytesEqual));
-            out.put("diffs", diffs);
-            return out;
+            return buildFdlDiffResult(sgbmId, mapA, mapB, ncdA, ncdB, didFilter);
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    static Map<String, Object> buildFdlDiffResult(
+            SGBMID sgbmId,
+            Map<String, String> mapA,
+            Map<String, String> mapB,
+            NCD ncdA,
+            NCD ncdB,
+            String didFilter) {
+        Map<String, String> mA = mapA != null ? mapA : Map.of();
+        Map<String, String> mB = mapB != null ? mapB : Map.of();
+        String normDidFilter = (didFilter != null && !didFilter.isBlank()) ? PsdzPathXmlUtils.normalizeDidHex(didFilter) : null;
+        String rawDidFilter = (didFilter != null && !didFilter.isBlank()) ? didFilter.trim().toLowerCase(Locale.ROOT) : null;
+        String rawBare = null;
+        String rawBareNoZero = null;
+        if (rawDidFilter != null) {
+            rawBare = rawDidFilter.startsWith("0x") ? rawDidFilter.substring(2) : rawDidFilter;
+            rawBareNoZero = rawBare.replaceFirst("^0+(?!$)", "");
+        }
+        String nf = normDidFilter != null ? normDidFilter.toLowerCase(Locale.ROOT) : null;
+        String nfBare = (nf != null && nf.startsWith("0x")) ? nf.substring(2) : nf;
+        String nfBareNoZero = nfBare != null ? nfBare.replaceFirst("^0+(?!$)", "") : null;
+
+        Set<String> allKeys = new LinkedHashSet<>();
+        allKeys.addAll(mA.keySet());
+        allKeys.addAll(mB.keySet());
+        int matchedKeyCount = 0;
+        List<Map<String, Object>> diffs = new ArrayList<>();
+        for (String k : allKeys) {
+            if (rawDidFilter != null) {
+                String kl = k.toLowerCase(Locale.ROOT);
+                int slashIdx = kl.indexOf('/');
+                int dotIdx = kl.indexOf('.');
+                int colonIdx = kl.indexOf(':');
+                int sepIdx = -1;
+                for (int cand : new int[]{slashIdx, dotIdx, colonIdx}) {
+                    if (cand >= 0 && (sepIdx < 0 || cand < sepIdx)) sepIdx = cand;
+                }
+                String kGroup = (sepIdx > 0) ? kl.substring(0, sepIdx) : "";
+                String kGroupBare = kGroup.startsWith("0x") ? kGroup.substring(2) : kGroup;
+                String kGroupNoZero = kGroupBare.replaceFirst("^0+(?!$)", "");
+                boolean hit = (!kGroup.isEmpty() && (
+                        kGroup.equals(rawDidFilter)
+                        || (rawBare != null && kGroup.equals(rawBare))
+                        || (rawBareNoZero != null && (kGroup.equals(rawBareNoZero) || kGroupNoZero.equals(rawBareNoZero)))
+                        || (nf != null && kGroup.equals(nf))
+                        || (nfBare != null && kGroup.equals(nfBare))
+                        || (nfBareNoZero != null && !nfBareNoZero.isEmpty() && (kGroup.equals(nfBareNoZero) || kGroupNoZero.equals(nfBareNoZero)))
+                    ))
+                    || kl.equals(rawDidFilter)
+                    || (nf != null && kl.equals(nf));
+                if (!hit) continue;
+            }
+            matchedKeyCount++;
+            String va = mA.get(k);
+            String vb = mB.get(k);
+            if (!Objects.equals(va, vb)) {
+                Map<String, Object> d = new LinkedHashMap<>();
+                d.put("function", k);
+                d.put("value_a", va);
+                d.put("value_b", vb);
+                diffs.add(d);
+            }
+        }
+        int comparedBlocks;
+        int rawBlockDiffCount = 0;
+        boolean rawBytesEqual;
+        if (PsdzCafdInspector.isAdvancedCodingNcd(ncdA) || PsdzCafdInspector.isAdvancedCodingNcd(ncdB)) {
+            byte[] advA = (ncdA != null && ncdA.getUserDataAdvancedCoding() != null) ? ncdA.getUserDataAdvancedCoding() : new byte[0];
+            byte[] advB = (ncdB != null && ncdB.getUserDataAdvancedCoding() != null) ? ncdB.getUserDataAdvancedCoding() : new byte[0];
+            comparedBlocks = (advA.length > 0 || advB.length > 0) ? 1 : 0;
+            rawBytesEqual = comparedBlocks > 0 && Arrays.equals(advA, advB);
+            if (comparedBlocks > 0 && !rawBytesEqual) {
+                rawBlockDiffCount = 1;
+            }
+        } else {
+            Map<String, byte[]> bmA = PsdzCafdInspector.ncdToBlockMap(ncdA);
+            Map<String, byte[]> bmB = PsdzCafdInspector.ncdToBlockMap(ncdB);
+            Set<String> allBlockDids = new LinkedHashSet<>();
+            allBlockDids.addAll(bmA.keySet());
+            allBlockDids.addAll(bmB.keySet());
+            comparedBlocks = allBlockDids.size();
+            for (String bDid : allBlockDids) {
+                if (!Arrays.equals(bmA.get(bDid), bmB.get(bDid))) {
+                    rawBlockDiffCount++;
+                }
+            }
+            rawBytesEqual = comparedBlocks > 0 && rawBlockDiffCount == 0;
+        }
+        boolean hasFilter = (rawDidFilter != null);
+        int comparedFunctions = hasFilter ? matchedKeyCount : allKeys.size();
+        boolean filterUnmatched = hasFilter && matchedKeyCount == 0;
+        boolean hasComparisonEvidence = (comparedFunctions > 0) && (comparedBlocks > 0);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("caf", sgbmId != null ? sgbmId.toString() : null);
+        out.put("coding_mode", "advanced_fdl");
+        out.put("total_functions", comparedFunctions);
+        out.put("compared_functions", comparedFunctions);
+        out.put("compared_blocks", comparedBlocks);
+        out.put("diff_count", diffs.size());
+        out.put("raw_block_diff_count", rawBlockDiffCount);
+        out.put("raw_bytes_equal", rawBytesEqual);
+        out.put("comparison_evidence", hasComparisonEvidence);
+        if (hasFilter) {
+            out.put("did_filter", didFilter);
+            out.put("filter_matched", !filterUnmatched);
+        }
+        // Never report matches_target=true when 0 blocks/functions compared or did_filter matched 0 functions (A08 / JAVA-2)
+        out.put("matches_target", hasComparisonEvidence && !filterUnmatched && diffs.isEmpty() && (hasFilter || rawBytesEqual));
+        out.put("diffs", diffs);
+        return out;
     }
 
     private static Map<String, String> extractFdlFunctionValues(String fdlXml) throws Exception {

@@ -182,12 +182,11 @@ def register_resources_and_prompts(
     @mcp.resource(
         "bmw://audit/recent",
         name="recent_audit_log",
-        description="Most recent entries from today's immutable JSONL vehicle operation audit trail.",
+        description="Latest up to 40 entries from append-only JSONL vehicle operation audit logs across recent UTC day files, including UTC date coverage and skipped/corrupt source counts.",
         mime_type="application/json",
     )
     def res_recent_audit() -> str:
-        entries = safety.read_recent_audit(limit=40)
-        return json_dumps({"count": len(entries), "entries": entries})
+        return json_dumps(safety.read_recent_audit_with_metadata(limit=40))
 
     # =========================================================================
     # MCP PROMPTS (6 Guided Engineering Workflows)

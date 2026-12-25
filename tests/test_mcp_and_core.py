@@ -190,7 +190,7 @@ def test_tool_level_safety_guards_plan_hash_and_ta_classifier(cfg, tmp_path):
 
     # 2. esys_tal_execute MUST require confirm_plan_hash on dry_run=False
     fake_tal = tmp_path / "TAL.xml"
-    fake_tal.write_text("<tal/>", encoding="utf-8")
+    fake_tal.write_text('<tal><talLine diagAddress="63"><swDeploy/></talLine></tal>', encoding="utf-8")
     dry_res = json.loads(tools["esys_tal_execute"].fn(
         vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_soll_xml_path=str(bdir / "SVT_ist.xml"),
         tal_xml_path=str(fake_tal), voltage_v=13.8, rpm=0, dry_run=True,
@@ -426,7 +426,7 @@ def test_unified_orchestrator_and_complete_plan_authorization(cfg, tmp_path):
 
         # 3. Complete parameter-drift & TOCTOU file-tampering protection via ExecutionOrchestrator!
         tal_f = tmp_path / "TAL_orch.xml"
-        tal_f.write_text("<tal version='1'/>", encoding="utf-8")
+        tal_f.write_text('<tal version="1"><talLine diagAddress="63"><swDeploy/></talLine></tal>', encoding="utf-8")
         tal_dry = json.loads(tools["esys_tal_execute"].fn(
             vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_soll_xml_path=str(bdir / "SVT_ist.xml"),
             tal_xml_path=str(tal_f), parallel_programming=False, interface="ENET",
@@ -450,7 +450,7 @@ def test_unified_orchestrator_and_complete_plan_authorization(cfg, tmp_path):
         assert tal_flag_drift["ok"] is False and tal_flag_drift["error_code"] == "ERR_PLAN_HASH_MISMATCH"
 
         # 3b. Modifying TAL.xml bytes on disk AFTER dry_run (TOCTOU attack) MUST invalidate plan_hash!
-        tal_f.write_text("<tal version='2-TAMPERED'/>", encoding="utf-8")
+        tal_f.write_text('<tal version="2-TAMPERED"><talLine diagAddress="63"><swDeploy/></talLine></tal>', encoding="utf-8")
         tal_toctou = json.loads(tools["esys_tal_execute"].fn(
             vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_soll_xml_path=str(bdir / "SVT_ist.xml"),
             tal_xml_path=str(tal_f), parallel_programming=False, interface="ENET",

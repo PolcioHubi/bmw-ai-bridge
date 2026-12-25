@@ -10,6 +10,14 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "bridge.toml"
 
+# Single source of truth for policy safety thresholds (AGENTS.md §8)
+MIN_VOLTAGE_CLEAR_FAULTS_V: float = 10.5
+MIN_VOLTAGE_CODING_V: float = 12.2
+MIN_VOLTAGE_FLASH_V: float = 13.2
+ELEVATED_VOLTAGE_WARN_V: float = 15.2
+MAX_SAFE_VOLTAGE_V: float = 15.8
+MAX_STATIONARY_SPEED_KMH: float = 0.0
+
 
 @dataclass
 class PathsConfig:
@@ -178,8 +186,8 @@ class PsdzIdentityConfig:
 
 @dataclass
 class SafetyConfig:
-    min_voltage_coding_v: float = 12.2
-    min_voltage_flash_v: float = 13.2
+    min_voltage_coding_v: float = MIN_VOLTAGE_CODING_V
+    min_voltage_flash_v: float = MIN_VOLTAGE_FLASH_V
     require_engine_off: bool = True
     protect_dme: bool = True
     protect_dme_address_hex: str = "12"
@@ -245,8 +253,8 @@ class SafetyConfig:
         if self.protect_dme_addresses_hex is not None and not isinstance(self.protect_dme_addresses_hex, (list, tuple, set)):
             raise ValueError("safety.protect_dme_addresses_hex must be a list of hex ECU addresses")
         for fname, lo, hi in (
-            ("min_voltage_coding_v", 11.5, 15.8),
-            ("min_voltage_flash_v", 12.5, 15.8),
+            ("min_voltage_coding_v", MIN_VOLTAGE_CODING_V, MAX_SAFE_VOLTAGE_V),
+            ("min_voltage_flash_v", MIN_VOLTAGE_FLASH_V, MAX_SAFE_VOLTAGE_V),
         ):
             val = getattr(self, fname)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):

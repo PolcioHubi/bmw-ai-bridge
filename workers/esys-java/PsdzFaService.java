@@ -671,6 +671,35 @@ final class PsdzFaService {
         return c;
     }
 
+    static void propagateFdlDiffFields(Map<String, Object> target, Map<String, Object> fdlDiff, String didFilter) {
+        if (target == null || fdlDiff == null) return;
+        target.put("changed_function_count", fdlDiff.get("diff_count"));
+        target.put("diff_count", fdlDiff.get("diff_count"));
+        if (fdlDiff.containsKey("compared_blocks")) {
+            target.put("compared_blocks", fdlDiff.get("compared_blocks"));
+        }
+        if (fdlDiff.containsKey("compared_functions")) {
+            target.put("compared_functions", fdlDiff.get("compared_functions"));
+        }
+        if (fdlDiff.containsKey("raw_block_diff_count")) {
+            target.put("raw_block_diff_count", fdlDiff.get("raw_block_diff_count"));
+        }
+        if (fdlDiff.containsKey("raw_bytes_equal")) {
+            target.put("raw_bytes_equal", fdlDiff.get("raw_bytes_equal"));
+        }
+        if (fdlDiff.containsKey("comparison_evidence")) {
+            target.put("comparison_evidence", fdlDiff.get("comparison_evidence"));
+        }
+        if (fdlDiff.containsKey("matches_target")) {
+            target.put("matches_target", fdlDiff.get("matches_target"));
+        }
+        if (didFilter != null && !didFilter.isBlank()) {
+            target.put("did_filter", didFilter);
+            target.put("filter_matched", !Boolean.FALSE.equals(fdlDiff.get("filter_matched")));
+        }
+        target.put("diffs", fdlDiff.get("diffs"));
+    }
+
     static Map<String, Object> handleDiffFaCoding(JsonObject req) throws Exception {
         String faFileA = PsdzPathXmlUtils.reqString(req, "fa_file_a");
         String cafTarget = PsdzPathXmlUtils.reqString(req, "caf");
@@ -723,15 +752,24 @@ final class PsdzFaService {
             advOut.put("fa_a", summarizeFa(faA, rawVinA));
             advOut.put("fa_b", summarizeFa(faB, rawVinB));
             if (fdlDiff != null) {
-                advOut.put("changed_function_count", fdlDiff.get("diff_count"));
-                advOut.put("diffs", fdlDiff.get("diffs"));
+                propagateFdlDiffFields(advOut, fdlDiff, didFilter);
             } else {
                 byte[] advA = ncdsA[0].getUserDataAdvancedCoding() != null ? ncdsA[0].getUserDataAdvancedCoding() : new byte[0];
                 byte[] advB = ncdsB[0].getUserDataAdvancedCoding() != null ? ncdsB[0].getUserDataAdvancedCoding() : new byte[0];
+                boolean hasData = (advA.length > 0 || advB.length > 0);
+                boolean bytesEq = hasData && Arrays.equals(advA, advB);
                 advOut.put("len_a", advA.length);
                 advOut.put("len_b", advB.length);
-                advOut.put("bytes_equal", Arrays.equals(advA, advB));
-                advOut.put("changed_function_count", Arrays.equals(advA, advB) ? 0 : -1);
+                advOut.put("bytes_equal", bytesEq);
+                advOut.put("raw_bytes_equal", bytesEq);
+                advOut.put("compared_blocks", hasData ? 1 : 0);
+                advOut.put("raw_block_diff_count", (hasData && !bytesEq) ? 1 : 0);
+                advOut.put("comparison_evidence", !hasDidFilter && hasData);
+                advOut.put("matches_target", !hasDidFilter && bytesEq);
+                advOut.put("changed_function_count", bytesEq ? 0 : -1);
+                if (hasDidFilter) {
+                    advOut.put("did_filter", didFilter);
+                }
             }
             return advOut;
         }
@@ -759,8 +797,7 @@ final class PsdzFaService {
                 wordOut.put("coding_mode", fdlDiff.get("coding_mode"));
                 wordOut.put("fa_a", summarizeFa(faA, rawVinA));
                 wordOut.put("fa_b", summarizeFa(faB, rawVinB));
-                wordOut.put("changed_function_count", fdlDiff.get("diff_count"));
-                wordOut.put("diffs", fdlDiff.get("diffs"));
+                propagateFdlDiffFields(wordOut, fdlDiff, didFilter);
                 return wordOut;
             }
             throw new UnsupportedOperationException("Byte-block FA diff for word-layout CAF (" + faDiffMemLayout + ") failed FDL fallback");
@@ -769,11 +806,13 @@ final class PsdzFaService {
         List<Map<String, Object>> cafGroups = (List<Map<String, Object>>) parsedCaf.get("datagroups");
 
         List<Map<String, Object>> diffGroups = new ArrayList<>();
+        Set<String> seenDids = new LinkedHashSet<>();
         int totalBlocksCompared = 0;
         int totalDiffFunctions = 0;
 
         for (Map<String, Object> g : cafGroups) {
             String didHex = (String) g.get("did_hex");
+            seenDids.add(didHex);
             byte[] rawA = blocksA.get(didHex);
             byte[] rawB = blocksB.get(didHex);
             if (rawA == null && rawB == null) continue;
@@ -822,18 +861,45 @@ final class PsdzFaService {
             diffGroups.add(dg);
         }
 
+        int unmappedRawDiffCount = 0;
+        if (normFilter == null) {
+            Set<String> extraDids = new LinkedHashSet<>();
+            extraDids.addAll(blocksA.keySet());
+            extraDids.addAll(blocksB.keySet());
+            for (String extraDid : extraDids) {
+                if (seenDids.contains(extraDid)) continue;
+                byte[] rA = blocksA.get(extraDid);
+                byte[] rB = blocksB.get(extraDid);
+                if (rA == null && rB == null) continue;
+                totalBlocksCompared++;
+                if (!Arrays.equals(rA, rB)) {
+                    unmappedRawDiffCount++;
+                }
+            }
+        }
+
         if (didFilter != null && !didFilter.isBlank() && totalBlocksCompared == 0) {
             Map<String, Object> errOut = new LinkedHashMap<>();
             errOut.put("ok", false);
             errOut.put("error", "DID filter '" + didFilter + "' matched 0 data blocks in CAFD " + sgbmId + ".");
             errOut.put("caf", sgbmId.toString());
+            errOut.put("did_filter", didFilter);
+            errOut.put("filter_matched", false);
             errOut.put("total_blocks_compared", 0);
+            errOut.put("compared_blocks", 0);
             errOut.put("changed_block_count", 0);
+            errOut.put("raw_block_diff_count", 0);
+            errOut.put("raw_bytes_equal", false);
+            errOut.put("comparison_evidence", false);
+            errOut.put("matches_target", false);
             errOut.put("changed_function_count", 0);
             errOut.put("diff_groups", List.of());
             return errOut;
         }
 
+        int rawBlockDiffCount = diffGroups.size() + unmappedRawDiffCount;
+        boolean hasEvidence = totalBlocksCompared > 0;
+        boolean rawBytesEqual = hasEvidence && rawBlockDiffCount == 0;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("caf", sgbmId.toString());
@@ -843,7 +909,16 @@ final class PsdzFaService {
         out.put("fa_a", summarizeFa(faA, rawVinA));
         out.put("fa_b", summarizeFa(faB, rawVinB));
         out.put("total_blocks_compared", totalBlocksCompared);
+        out.put("compared_blocks", totalBlocksCompared);
         out.put("changed_block_count", diffGroups.size());
+        out.put("raw_block_diff_count", rawBlockDiffCount);
+        out.put("raw_bytes_equal", rawBytesEqual);
+        out.put("comparison_evidence", hasEvidence);
+        out.put("matches_target", hasEvidence && totalDiffFunctions == 0 && rawBlockDiffCount == 0);
+        if (didFilter != null && !didFilter.isBlank()) {
+            out.put("did_filter", didFilter);
+            out.put("filter_matched", true);
+        }
         out.put("changed_function_count", totalDiffFunctions);
         out.put("diff_groups", diffGroups);
         return out;

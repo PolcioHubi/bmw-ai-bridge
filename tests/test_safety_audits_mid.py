@@ -401,7 +401,10 @@ def test_wave11_security_audit_ten_findings(cfg, tmp_path, monkeypatch):
 
         # Finding #4: TOCTOU config-swap race after plan_hash consumption MUST be blocked!
         ta_swap = tmp_path / "ta_swap.json"
+        ta_out_w11 = tmp_path / "ta_out_w11"
         ta_swap_v1 = json.dumps({
+            "TestAutomationResult": str(ta_out_w11),
+            "Vin": vin_a,
             "VehicleActions": [
                 {"Name": "ConfigurationChangeAction", "Parameters": {"Configuration": [
                     {"Key": "TesterGUI.xVM_VCI_DefaultInterfaceType", "Value": "enet"},
@@ -411,6 +414,8 @@ def test_wave11_security_audit_ten_findings(cfg, tmp_path, monkeypatch):
             ]
         })
         ta_swap_v2 = json.dumps({
+            "TestAutomationResult": str(ta_out_w11),
+            "Vin": vin_a,
             "VehicleActions": [
                 {"Name": "ConfigurationChangeAction", "Parameters": {"Configuration": [
                     {"Key": "TesterGUI.xVM_VCI_DefaultInterfaceType", "Value": "enet"},
@@ -1146,11 +1151,16 @@ def test_wave15_audit_22_findings_regressions(cfg, tmp_path, monkeypatch):
             return {"ok": True}
 
         monkeypatch.setattr(orch.esys_java, "call", _fake_bkp_java)
-        monkeypatch.setattr(
-            orch.ista_net,
-            "call",
-            lambda cmd, p=None, **kw: {"ok": True, "sets": [{}]} if cmd == "ediabas_job" else {"ok": True},
-        )
+
+        def _fake_bkp_ista(cmd, p=None, **kw):
+            if cmd == "ediabas_job":
+                jb = str((p or {}).get("job") or "").upper()
+                if jb in ("STATUS_FAHRGESTELLNUMMER", "C_FG_LESEN", "AIF_LESEN"):
+                    return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "FGNR": vin}]}
+                return {"ok": True, "sets": [{}]}
+            return {"ok": True}
+
+        monkeypatch.setattr(orch.ista_net, "call", _fake_bkp_ista)
         r20 = json.loads(tools["vehicle_snapshot_backup"].fn(
             vin=vin, offline_fa_xml=str(fa_ok), offline_svt_xml=str(svt_with_vin), full_backup=True, enet_ip="169.254.1.10",
         ))
@@ -1818,14 +1828,18 @@ def test_wave18_findings_23_to_31_regressions(cfg, tmp_path, monkeypatch):
         )
         # Only 1st ECU responds; 29 fail -> ERR_DTC_BACKUP_FAILED (not hidden ok=True!)
         first_sgbd = UNIVERSAL_SCAN_GROUPS["BN2020"][0]
-        monkeypatch.setattr(
-            orch.ista_net,
-            "call",
-            lambda cmd, p=None, **kw: (
-                {"ok": True} if cmd == "ediabas_init"
-                else ({"ok": True, "sets": [{}]} if (p or {}).get("sgbd") == first_sgbd else {"ok": False, "error_text": "no response"})
-            ),
-        )
+
+        def _fake_ista_28(cmd, p=None, **kw):
+            if cmd == "ediabas_init":
+                return {"ok": True}
+            jb = str((p or {}).get("job") or "").upper()
+            if jb in ("STATUS_FAHRGESTELLNUMMER", "C_FG_LESEN", "AIF_LESEN"):
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "FGNR": vin}]}
+            if (p or {}).get("sgbd") == first_sgbd:
+                return {"ok": True, "sets": [{}]}
+            return {"ok": False, "error_text": "no response"}
+
+        monkeypatch.setattr(orch.ista_net, "call", _fake_ista_28)
         r28 = json.loads(tools["vehicle_snapshot_backup"].fn(
             vin=vin, offline_fa_xml=str(fa_28), offline_svt_xml=str(svt_28), full_backup=True, enet_ip="169.254.1.10",
         ))
@@ -2218,7 +2232,14 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
             )
             svt_p.write_text(
                 f'<?xml version="1.0" encoding="utf-8"?><svt vin="{target_vin}"><ecuList>'
-                '<ecu><diagAddr>0x40</diagAddr></ecu><ecu><diagAddr>0x63</diagAddr></ecu>'
+                '<ecu><diagAddr>0x40</diagAddr><standardSGBMID>'
+                '<processClass>CAFD</processClass><id>000017BE</id>'
+                '<mainVersion>62</mainVersion><subVersion>10</subVersion><patchVersion>112</patchVersion>'
+                '</standardSGBMID></ecu>'
+                '<ecu><diagAddr>0x63</diagAddr><standardSGBMID>'
+                '<processClass>CAFD</processClass><id>00001EF6</id>'
+                '<mainVersion>1</mainVersion><subVersion>0</subVersion><patchVersion>1</patchVersion>'
+                '</standardSGBMID></ecu>'
                 '<ecu><diagAddr>0x12</diagAddr></ecu><ecu><diagAddr>0x13</diagAddr></ecu>'
                 '</ecuList></svt>',
                 encoding="utf-8",
@@ -2227,8 +2248,8 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
             shas_m = {"fa_xml": sha256_file(fa_p), "svt_ist_xml": sha256_file(svt_p)}
             ncd_cnt = 0
             if include_ncds:
-                for addr, caf in (("40", "000017be"), ("63", "00001ef6")):
-                    np = bdir / f"{addr}_{caf}.ncd"
+                for addr, caf, ver in (("40", "000017be", "062_010_112"), ("63", "00001ef6", "001_000_001")):
+                    np = bdir / f"{addr}_cafd_{caf}.caf.{ver}.ncd"
                     np.write_bytes(b"\x01\x02\x03\x04" + addr.encode("ascii"))
                     k = f"ncd_{addr}_{caf}"
                     files_m[k] = str(np)
@@ -2249,7 +2270,7 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
         bdir_ok = _create_verified_backup(vin)
         fa_work = tmp_path / "work_FA.xml"
         svt_work = tmp_path / "work_SVT.xml"
-        ncd_work = tmp_path / "work_40.ncd"
+        ncd_work = tmp_path / "cafd_000017be.caf.062_010_112.ncd"
         tal_work = tmp_path / "work.tal"
         fa_work.write_text((bdir_ok / "FA.xml").read_text(encoding="utf-8"), encoding="utf-8")
         svt_work.write_text((bdir_ok / "SVT_ist.xml").read_text(encoding="utf-8"), encoding="utf-8")
@@ -2278,7 +2299,7 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
         cd_dry = json.loads(tools["esys_coding_execute"].fn(
             vin=vin, fa_xml_path=str(fa_work), svt_xml_path=str(svt_work),
             ecu_diag_hex="0x40", coding_type="ncd", ncd_paths=[str(ncd_work)],
-            enet_ip="169.254.1.10", dry_run=True,
+            enet_ip="169.254.1.10", verify_after_write=False, dry_run=True,
         ))
         assert cd_dry["ok"] is True and cd_dry.get("plan_registered") is True and cd_dry.get("plan_hash"), cd_dry
         ph_cd = cd_dry["plan_hash"]
@@ -2289,7 +2310,7 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
         cd_tampered = json.loads(tools["esys_coding_execute"].fn(
             vin=vin, fa_xml_path=str(fa_work), svt_xml_path=str(svt_work),
             ecu_diag_hex="0x40", coding_type="ncd", ncd_paths=[str(ncd_work)],
-            enet_ip="169.254.1.10", dry_run=False, confirm_plan_hash=ph_cd,
+            enet_ip="169.254.1.10", verify_after_write=False, dry_run=False, confirm_plan_hash=ph_cd,
         ))
         assert cd_tampered["ok"] is False and cd_tampered["error_code"] == "ERR_PLAN_HASH_MISMATCH", cd_tampered
         assert live_esys_calls == [], f"TOCTOU leaked live calls: {live_esys_calls}"
@@ -2299,7 +2320,7 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
         cd_live = json.loads(tools["esys_coding_execute"].fn(
             vin=vin, fa_xml_path=str(fa_work), svt_xml_path=str(svt_work),
             ecu_diag_hex="0x40", coding_type="ncd", ncd_paths=[str(ncd_work)],
-            enet_ip="169.254.1.10", dry_run=False, confirm_plan_hash=ph_cd,
+            enet_ip="169.254.1.10", verify_after_write=False, dry_run=False, confirm_plan_hash=ph_cd,
         ))
         assert cd_live["ok"] is True and len(live_esys_calls) >= 1, cd_live
 
@@ -2307,7 +2328,7 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
         cd_replay = json.loads(tools["esys_coding_execute"].fn(
             vin=vin, fa_xml_path=str(fa_work), svt_xml_path=str(svt_work),
             ecu_diag_hex="0x40", coding_type="ncd", ncd_paths=[str(ncd_work)],
-            enet_ip="169.254.1.10", dry_run=False, confirm_plan_hash=ph_cd,
+            enet_ip="169.254.1.10", verify_after_write=False, dry_run=False, confirm_plan_hash=ph_cd,
         ))
         assert cd_replay["ok"] is False and cd_replay["error_code"] == "ERR_PLAN_HASH_MISMATCH", cd_replay
         assert live_esys_calls == [], f"Replay leaked live calls: {live_esys_calls}"
@@ -2556,7 +2577,7 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
         # ------------------------------------------------------------------
         monkeypatch.setattr(orch.esys_cli, "_run_batch_inner", _fake_esys_batch)
         _set_fresh_telemetry(v=13.8, rpm=0.0)
-        bkp_ncd = bdir_ok / "40_000017be.ncd"
+        bkp_ncd = bdir_ok / "40_cafd_000017be.caf.062_010_112.ncd"
         orig_bytes = bkp_ncd.read_bytes()
         bkp_ncd.write_bytes(orig_bytes[:-1] + b"\xFF")
         r_corrupt_bkp = json.loads(tools["esys_coding_execute"].fn(

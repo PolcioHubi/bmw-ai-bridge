@@ -326,6 +326,42 @@ _TA_TARGET_IFACE_KEY_TOKENS = (
     "vci_type",
 )
 _TA_TARGET_VIN_KEYS = {"vin", "vinlong", "vin_long", "fgnr", "fg_nr", "vehiclevin", "vehicle_vin"}
+_TA_FULL_VIN_RE = re.compile(r"^[A-Z0-9]{17}$")
+
+
+def _extract_result_dir_from_dict(data: dict[str, Any]) -> str:
+    """Extracts the configured root-level TestAutomationResult directory from a parsed SimulationConfig dict."""
+    for raw_k, raw_v in data.items():
+        if str(raw_k).strip().lower() == "testautomationresult":
+            if isinstance(raw_v, str):
+                cleaned = raw_v.strip()
+                if cleaned:
+                    return cleaned
+            return ""
+    return ""
+
+
+def extract_test_automation_result_dir(raw_bytes: bytes) -> str:
+    """Shared strict parser extracting the configured root TestAutomationResult directory from raw config bytes.
+
+    Matches BMW TestAutomation.exe and C# IstaOperationBridge.TryExtractResultDirFromBytes:
+    only the root 'TestAutomationResult' string key is accepted (case-insensitively).
+    Returns '' when missing, empty, non-string, or unparseable.
+    """
+    if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+        return ""
+    try:
+        raw_txt = bytes(raw_bytes).decode("utf-8-sig", errors="strict")
+        data = json.loads(
+            raw_txt,
+            object_pairs_hook=_strict_no_case_dup_pairs,
+            parse_constant=_reject_json_constant,
+        )
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return _extract_result_dir_from_dict(data)
 
 
 def _normalize_ta_interface_family(raw: str) -> str:
@@ -407,8 +443,16 @@ def validate_test_automation_target_binding(
     expected_interface: str = "",
     config_bytes: bytes | None = None,
     allowed_result_roots: tuple[Path, ...] | list[Path] | None = None,
+    is_mutating: bool = False,
+    require_full_vin: bool = False,
+    require_result_dir: bool = False,
 ) -> str | None:
-    """Verifies that a TestAutomation SimulationConfig JSON does not redirect IP, VIN, VCI interface, or TestAutomationResult output dir outside allowed roots."""
+    """Verifies that a TestAutomation SimulationConfig JSON does not redirect IP, VIN, VCI interface, or TestAutomationResult output dir outside allowed roots.
+
+    When is_mutating=True or require_full_vin=True, enforces an explicit, unambiguous full 17-character VIN
+    matching expected_vin with no missing, 7-char suffix, or conflicting VIN fields across the configuration.
+    When require_result_dir=True, also requires a non-empty root TestAutomationResult directory.
+    """
     try:
         raw_txt = (
             config_bytes.decode("utf-8-sig", errors="strict")
@@ -428,12 +472,75 @@ def validate_test_automation_target_binding(
     exp_ip = _extract_host_only(expected_ip)
     exp_vin = (expected_vin or "").strip().upper()
     exp_iface_fam = _normalize_ta_interface_family(expected_interface)
+    enforce_full_vin = bool(require_full_vin or is_mutating)
     violations: list[str] = []
+    observed_vins: list[tuple[str, str]] = []
+    empty_vin_keys: list[str] = []
 
     def _check_kv(key_raw: Any, val_raw: Any) -> None:
         ks = str(key_raw or "").strip()
         kl = ks.lower()
-        if not kl or val_raw is None:
+        if not kl:
+            return
+        is_vin_key = kl.split(".")[-1] in _TA_TARGET_VIN_KEYS
+        if is_vin_key:
+            if val_raw is None:
+                return
+            if not isinstance(val_raw, str):
+                violations.append(
+                    f"Config key '{ks}' specifies non-string VIN value {val_raw!r}."
+                )
+                return
+            vs_vin = val_raw.strip()
+            if not vs_vin:
+                if enforce_full_vin:
+                    empty_vin_keys.append(ks)
+                return
+            vu = vs_vin.upper()
+            if vu in ("AUTODETECT", "AUTO"):
+                violations.append(
+                    f"Config key '{ks}' uses wildcard VIN '{vs_vin}', which bypasses arbiter-locked VIN binding."
+                )
+                return
+            observed_vins.append((ks, vu))
+            if enforce_full_vin:
+                if not exp_vin or not _TA_FULL_VIN_RE.fullmatch(exp_vin):
+                    violations.append(
+                        f"Config key '{ks}' targets VIN '{vu}', but mutating TestAutomation requires a verified 17-character planned VIN (got '{exp_vin or 'NONE'}')."
+                    )
+                elif len(vu) == 7:
+                    violations.append(
+                        f"Config key '{ks}' specifies 7-character short VIN suffix '{vu}'; mutating TestAutomation requires an explicit full 17-character VIN matching '{exp_vin}'."
+                    )
+                elif not _TA_FULL_VIN_RE.fullmatch(vu):
+                    violations.append(
+                        f"Config key '{ks}' specifies invalid/non-17-char VIN '{vu}'; mutating TestAutomation requires an explicit full 17-character VIN matching '{exp_vin}'."
+                    )
+                elif vu != exp_vin:
+                    violations.append(
+                        f"Config key '{ks}' targets VIN '{vu}', which does NOT match planned 17-character VIN '{exp_vin}'."
+                    )
+                return
+            if not exp_vin:
+                violations.append(
+                    f"Config key '{ks}' specifies target VIN '{vu}', but no verified vehicle VIN is bound to the arbiter lease."
+                )
+            elif len(vu) >= 7:
+                if (
+                    (len(vu) == 17 and vu != exp_vin)
+                    or (len(vu) == 7 and not exp_vin.endswith(vu))
+                    or (len(vu) not in (7, 17) and vu != exp_vin)
+                ):
+                    violations.append(
+                        f"Config key '{ks}' targets VIN '{vu}', which does NOT match arbiter-locked VIN '{exp_vin}'."
+                    )
+            else:
+                violations.append(
+                    f"Config key '{ks}' specifies invalid/ambiguous VIN '{vu}' (expected exact 17-char or 7-char suffix of '{exp_vin}')."
+                )
+            return
+
+        if val_raw is None:
             return
         vs = str(val_raw).strip()
         if not vs:
@@ -471,35 +578,19 @@ def validate_test_automation_target_binding(
                 violations.append(
                     f"Config key '{ks}' selects VCI interface '{vs}' (family '{cfg_fam}'), which does NOT match arbiter-locked interface '{expected_interface}' (family '{exp_iface_fam}')."
                 )
-        elif kl.split(".")[-1] in _TA_TARGET_VIN_KEYS:
-            vu = vs.upper()
-            if vu in ("AUTODETECT", "AUTO"):
-                violations.append(
-                    f"Config key '{ks}' uses wildcard VIN '{vs}', which bypasses arbiter-locked VIN binding."
-                )
-                return
-            if not exp_vin:
-                violations.append(
-                    f"Config key '{ks}' specifies target VIN '{vu}', but no verified vehicle VIN is bound to the arbiter lease."
-                )
-            elif len(vu) >= 7:
-                if (len(vu) == 17 and vu != exp_vin) or (len(vu) == 7 and not exp_vin.endswith(vu)) or (len(vu) not in (7, 17) and vu != exp_vin):
-                    violations.append(
-                        f"Config key '{ks}' targets VIN '{vu}', which does NOT match arbiter-locked VIN '{exp_vin}'."
-                    )
-            else:
-                violations.append(
-                    f"Config key '{ks}' specifies invalid/ambiguous VIN '{vu}' (expected exact 17-char or 7-char suffix of '{exp_vin}')."
-                )
         elif (
             kl in ("testautomationresult", "destinationdirectory", "defaultdirectoryforsavingfiles", "vehiclesavepath")
             or kl.endswith((".testautomationresult", ".destinationdirectory", ".defaultdirectoryforsavingfiles", ".vehiclesavepath"))
         ):
+            if not isinstance(val_raw, str):
+                violations.append(f"Config key '{ks}' must be a string path.")
+                return
             norm_res = vs.replace("/", "\\")
             has_drive_root = len(norm_res) >= 3 and norm_res[0].isalpha() and norm_res[1] == ":" and norm_res[2] == "\\"
             colon_start = 2 if has_drive_root else 0
             if (
-                norm_res.startswith("\\\\")
+                _has_unsafe_dir_path_syntax(vs)
+                or norm_res.startswith("\\\\")
                 or "\x00" in vs
                 or ":" in norm_res[colon_start:]
                 or ".." in Path(norm_res).parts
@@ -536,7 +627,7 @@ def validate_test_automation_target_binding(
             violations.append(f"Config key '{ks}' contains unsafe path/parameter value '{vs}'.")
 
     def _walk(node: Any, depth: int = 0) -> None:
-        if violations:
+        if len(violations) >= 12:
             return
         if depth > 16:
             violations.append(
@@ -572,6 +663,48 @@ def validate_test_automation_target_binding(
                         return
 
     _walk(data)
+
+    if len(observed_vins) > 1:
+        unique_vins = {v for _, v in observed_vins}
+        if enforce_full_vin and len(unique_vins) > 1:
+            pairs_desc = ", ".join(f"{k}={v}" for k, v in observed_vins[:4])
+            violations.insert(0, f"Conflicting VIN fields across TestAutomation config: {pairs_desc}.")
+        elif not enforce_full_vin and len(unique_vins) > 1:
+            full_vins = {v for v in unique_vins if len(v) == 17}
+            short_vins = {v for v in unique_vins if len(v) == 7}
+            other_vins = unique_vins - full_vins - short_vins
+            conflict_ro = (
+                len(full_vins) > 1
+                or len(short_vins) > 1
+                or bool(other_vins)
+                or (bool(full_vins) and bool(short_vins) and not next(iter(full_vins)).endswith(next(iter(short_vins))))
+            )
+            if conflict_ro:
+                pairs_desc = ", ".join(f"{k}={v}" for k, v in observed_vins[:4])
+                violations.insert(0, f"Conflicting VIN fields across TestAutomation config: {pairs_desc}.")
+
+    if enforce_full_vin:
+        if not exp_vin or not _TA_FULL_VIN_RE.fullmatch(exp_vin):
+            if not any("verified 17-character planned VIN" in v for v in violations):
+                violations.append(
+                    f"Mutating TestAutomation requires a verified 17-character planned VIN (got '{exp_vin or 'NONE'}')."
+                )
+        if not observed_vins:
+            violations.append(
+                f"Mutating TestAutomation config is missing an explicit full 17-character VIN binding (expected '{exp_vin or '<17-char VIN>'}')."
+            )
+        elif empty_vin_keys:
+            violations.append(
+                f"Mutating TestAutomation config contains ambiguous empty VIN field(s): {empty_vin_keys[:3]}."
+            )
+
+    if require_result_dir:
+        extracted_res = _extract_result_dir_from_dict(data)
+        if not extracted_res:
+            violations.append(
+                "Mutating TestAutomation config must declare a valid non-empty root 'TestAutomationResult' directory."
+            )
+
     if violations:
         return f"TestAutomation target binding violation in '{cfg_path.name}': " + "; ".join(violations[:3])
     return None

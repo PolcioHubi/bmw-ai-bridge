@@ -85,6 +85,7 @@ _KNOWN_SERVICE_ACTUATION_JOBS = frozenset({
     "REGENERATION_STARTEN",
     "REGENERATION_SPERREN",
     "BATTERIETAUSCH_REGISTRIEREN",
+    "STEUERN_BATTERIETAUSCH_REGISTRIEREN",
     "LENKWINKEL_ABGLEICH",
     "ADAPTIONSWERTE_LOESCHEN",
 })
@@ -119,10 +120,16 @@ def classify_ediabas_mutating_risk(job_name: str) -> str:
             "BOOT",
             "BTLD",
             "SWFL",
+            "SWFK",
+            "FLSL",
             "AIF_SCHREIBEN",
             "PROG_START",
             "PROG_ENDE",
             "C_PROG_",
+            "SPEICHER_LOESCHEN",
+            "ERASE_MEMORY",
+            "REQUEST_DOWNLOAD",
+            "TRANSFER_DATA",
         )
     ):
         return "flash"
@@ -134,10 +141,14 @@ def classify_ediabas_mutating_risk(job_name: str) -> str:
             "SK_SCHREIBEN",
             "SFA",
             "C_FG_SCHREIBEN",
+            "C_FG_AENDERN",
             "FG_NR_SCHREIBEN",
+            "FG_NR_AENDERN",
             "FG_SCHREIBEN",
             "FAHRGESTELLNUMMER",
             "VIN_SCHREIBEN",
+            "VIN_WRITE",
+            "WRITE_VIN",
             "SECOC",
             "IPSEC",
             "MACSEC",
@@ -147,7 +158,12 @@ def classify_ediabas_mutating_risk(job_name: str) -> str:
             "LCS",
             "ACL",
             "KEY_SCHREIBEN",
+            "KEY_WRITE",
             "SCHLUESSEL",
+            "IMMO",
+            "SEED_KEY",
+            "KILOMETERSTAND_SCHREIBEN",
+            "GWSZ_SCHREIBEN",
         )
     ):
         return "security_lifecycle"

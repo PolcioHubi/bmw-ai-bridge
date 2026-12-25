@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import json
 import os
 import re
 import tempfile
 import threading
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +24,7 @@ from ..orchestrator import (
     ResolvedExecutionContext,
 )
 from ..presets import resolve_bmw_platform
-from ..safety import SafetyGate, is_valid_vin
+from ..safety import SafetyGate, extract_fa_xml_vins, is_valid_vin
 from ..server_helpers import (
     _default_psdz_port,
     _interface_family_3way,
@@ -51,6 +54,96 @@ def _normalize_versioned_caf_id(raw_caf: str) -> str:
     return eff
 
 
+def _validate_explicit_vin_against_fa(vin: str, fa_xml_path: str) -> tuple[str, str | None, str | None, bool]:
+    """Validates an explicit 17-char VIN against an FA XML file fail-closed (A17).
+
+    Returns `(normalized_vin, error_code, error_message, fa_had_vin)`.
+    """
+    vin_clean = (vin or "").strip().upper()
+    if not vin_clean:
+        return "", None, None, False
+    if not is_valid_vin(vin_clean):
+        return (
+            "",
+            "ERR_INVALID_INPUT",
+            f"Invalid 17-character VIN '{vin}': must match ISO 3779 format (17 chars, A-H/J-N/P/R-Z/0-9).",
+            False,
+        )
+    if not (fa_xml_path or "").strip():
+        return vin_clean, None, None, False
+    fa_p = Path(fa_xml_path)
+    if not fa_p.is_file():
+        return "", "ERR_FILE_NOT_FOUND", f"fa_xml_path not found: {fa_xml_path}", False
+    try:
+        root = ET.parse(fa_p).getroot()
+    except (ET.ParseError, OSError, UnicodeError) as exc:
+        return "", "ERR_INVALID_INPUT", f"Cannot validate vin against unreadable/malformed FA XML '{fa_xml_path}': {exc}", False
+    fa_vins = extract_fa_xml_vins(root)
+    if len(fa_vins) > 1:
+        return (
+            "",
+            "ERR_VIN_MISMATCH",
+            f"FA XML '{fa_xml_path}' contains conflicting VINs {fa_vins}; cannot validate explicit vin '{vin_clean}'.",
+            True,
+        )
+    if len(fa_vins) == 1:
+        if fa_vins[0] != vin_clean:
+            return (
+                "",
+                "ERR_VIN_MISMATCH",
+                f"Explicit vin '{vin_clean}' does NOT match FA XML VIN '{fa_vins[0]}' in '{fa_xml_path}'.",
+                True,
+            )
+        return vin_clean, None, None, True
+    return vin_clean, None, None, False
+
+
+def _annotate_diff_equality_metadata(
+    res: dict[str, Any],
+    *,
+    did_filter: str = "",
+    raw_block_count_hint: int | None = None,
+) -> None:
+    """Preserves & surfaces byte-level vs semantic equality flags and DID filter scope on diff responses (D09)."""
+    if not isinstance(res, dict) or not res.get("ok"):
+        return
+    clean_filter = (did_filter or "").strip()
+    if clean_filter and not res.get("did_filter"):
+        res["did_filter"] = clean_filter
+    if "raw_block_diff_count" not in res or res.get("raw_block_diff_count") is None:
+        if isinstance(res.get("raw_block_diffs"), list):
+            res["raw_block_diff_count"] = len(res["raw_block_diffs"])
+        elif raw_block_count_hint is not None:
+            res["raw_block_diff_count"] = raw_block_count_hint
+    if "raw_bytes_equal" not in res and "bytes_equal" in res and isinstance(res["bytes_equal"], bool):
+        res["raw_bytes_equal"] = res["bytes_equal"]
+    raw_blk_cnt = res.get("raw_block_diff_count")
+    if "raw_bytes_equal" not in res and isinstance(raw_blk_cnt, int) and raw_blk_cnt > 0:
+        res["raw_bytes_equal"] = False
+
+    fn_diff_cnt: int | None = None
+    for k_cnt in ("changed_function_count", "diff_count", "total_diffs"):
+        v_cnt = res.get(k_cnt)
+        if isinstance(v_cnt, int) and not isinstance(v_cnt, bool) and v_cnt >= 0:
+            fn_diff_cnt = v_cnt
+            break
+    if fn_diff_cnt is None and isinstance(res.get("diffs"), list):
+        fn_diff_cnt = len(res["diffs"])
+
+    if "semantic_equal" not in res and fn_diff_cnt is not None and res.get("filter_matched") is not False:
+        res["semantic_equal"] = (fn_diff_cnt == 0)
+
+    if "matches_target" not in res:
+        if res.get("filter_matched") is False:
+            res["matches_target"] = False
+        elif isinstance(raw_blk_cnt, int) and raw_blk_cnt > 0:
+            res["matches_target"] = False
+        elif res.get("raw_bytes_equal") is False and not clean_filter:
+            res["matches_target"] = False
+        elif res.get("raw_bytes_equal") is True and fn_diff_cnt == 0:
+            res["matches_target"] = True
+
+
 class _UnresolvedExecutionAbort(Exception):
     def __init__(self, res: dict[str, Any], latch: dict[str, Any], operation: str) -> None:
         super().__init__(str(res.get("error") or res.get("error_text") or f"Operation '{operation}' ended in UNKNOWN state"))
@@ -76,6 +169,7 @@ class ServerContext:
         )
         self._ocm_caf_struct_cache: dict[str, dict[str, Any]] = {}
         self._ocm_caf_struct_lock = threading.Lock()
+        self._tls = threading.local()
         self.ui_bus: McpUiEventBus = McpUiEventBus(cfg.paths.audit_dir)
         set_tool_observer(self.ui_bus)
 
@@ -100,19 +194,27 @@ class ServerContext:
     ) -> tuple[str, str, list[str]]:
         return _resolve_transport_target(interface, enet_ip=enet_ip, com_port=com_port)
 
-    def _resolve_short_caf_id(self, raw_caf: str) -> tuple[str, dict[str, Any]]:
-        """Resolves a short 8-hex CAFD ID (e.g. '000017BE' or 'cafd_000017be') to latest installed PSdZData CAFD,
-        and canonicalizes versioned CAFD IDs to 'cafd_<8hex>.caf.<MMM>_<SSS>_<PPP>'."""
+    def _resolve_short_caf_id(self, raw_caf: str, *, strict: bool = False) -> tuple[str, dict[str, Any]]:
+        """Resolves a short 8-hex CAFD ID (e.g. '000017BE' or 'cafd_000017be') to an installed PSdZData CAFD,
+        and canonicalizes versioned CAFD IDs to 'cafd_<8hex>.caf.<MMM>_<SSS>_<PPP>'.
+
+        When `strict=True`, ambiguous short IDs (multiple versions on disk) and unknown short IDs are NOT
+        silently resolved to a guessed version; instead `meta` reports `unresolved_reason` and `available_versions`.
+        """
         eff = (raw_caf or "").strip()
         meta: dict[str, Any] = {}
         canon_ver = _normalize_versioned_caf_id(eff)
         if canon_ver != eff:
             return canon_ver, {"normalized_from": eff, "resolved_caf_id": canon_ver}
+        if ".caf." in eff.lower():
+            return eff, meta
         short_m = re.fullmatch(r"(?:cafd[_-])?([0-9a-fA-F]{8})", eff, re.IGNORECASE)
         if short_m:
             cid_low = short_m.group(1).lower()
             swe_cafd_dir = self.cfg.paths.psdzdata_dir / "swe" / "cafd"
-            if swe_cafd_dir.is_dir():
+            cands: list[str] = []
+            dir_exists = swe_cafd_dir.is_dir()
+            if dir_exists:
                 caf_ver_re = re.compile(rf"^cafd_{re.escape(cid_low)}\.caf\.(\d+)_(\d+)_(\d+)$", re.IGNORECASE)
                 matched_cands: list[tuple[tuple[int, int, int], str]] = []
                 for p in swe_cafd_dir.glob(f"cafd_{cid_low}.caf.*"):
@@ -123,14 +225,50 @@ class ServerContext:
                         matched_cands.append(((int(vm.group(1)), int(vm.group(2)), int(vm.group(3))), p.name))
                 matched_cands.sort(key=lambda item: (item[0], item[1]))
                 cands = [name for _, name in matched_cands]
-                if cands:
+            if len(cands) == 1:
+                eff = cands[0]
+                meta = {
+                    "resolved_from_short_id": raw_caf.strip(),
+                    "resolved_caf_id": eff,
+                    "available_versions_count": 1,
+                    "available_versions_latest": cands,
+                    "available_versions": cands,
+                    "ambiguous_versions": False,
+                }
+            elif len(cands) > 1:
+                if strict:
+                    meta = {
+                        "resolved_from_short_id": raw_caf.strip(),
+                        "unresolved_reason": "ambiguous_multiple_versions",
+                        "available_versions_count": len(cands),
+                        "available_versions": cands,
+                        "available_versions_latest": cands[-5:],
+                        "ambiguous_versions": True,
+                    }
+                else:
                     eff = cands[-1]
                     meta = {
                         "resolved_from_short_id": raw_caf.strip(),
                         "resolved_caf_id": eff,
                         "available_versions_count": len(cands),
                         "available_versions_latest": cands[-5:],
+                        "available_versions": cands,
+                        "ambiguous_versions": True,
                     }
+            elif strict:
+                meta = {
+                    "resolved_from_short_id": raw_caf.strip(),
+                    "unresolved_reason": "not_found_in_psdzdata",
+                    "available_versions_count": 0,
+                    "available_versions": [],
+                    "psdzdata_cafd_dir_exists": dir_exists,
+                }
+        elif strict:
+            meta = {
+                "unresolved_reason": "missing_or_unversioned_caf_id",
+                "available_versions_count": 0,
+                "available_versions": [],
+            }
         return eff, meta
 
     def _get_ocm_caf_struct(self, caf_target: str) -> dict[str, Any] | None:
@@ -153,21 +291,161 @@ class ServerContext:
             return None
         return None
 
+    @staticmethod
+    def _is_session_close_unresolved(close_status: dict[str, Any] | None) -> bool:
+        if not isinstance(close_status, dict):
+            return False
+        return (
+            str(close_status.get("execution_state") or "").strip().upper() == "UNKNOWN"
+            or close_status.get("bus_latched_unresolved") is True
+            or close_status.get("process_left_running") is True
+            or str(close_status.get("error_code") or "") == "ERR_EXECUTION_STATE_UNKNOWN"
+        )
+
+    @classmethod
+    def attach_session_close(
+        cls,
+        payload: dict[str, Any],
+        close_status: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Attaches structured `session_close` status to an MCP response without erasing the primary result (B11)."""
+        if not isinstance(payload, dict) or not isinstance(close_status, dict):
+            return payload
+        if cls._is_session_close_unresolved(close_status):
+            payload["session_close"] = close_status
+            payload["session_close_unresolved"] = True
+            payload["bus_latched_unresolved"] = bool(close_status.get("bus_latched_unresolved", False))
+            if close_status.get("bus_latch_persist_failed"):
+                payload["bus_latch_persist_failed"] = True
+                if close_status.get("bus_latch_error"):
+                    payload["bus_latch_error"] = close_status["bus_latch_error"]
+            if isinstance(close_status.get("unresolved_operation"), dict):
+                payload.setdefault("unresolved_operation", close_status["unresolved_operation"])
+            payload.setdefault(
+                "session_close_warning",
+                (
+                    "Primary operation finished, but EDIABAS session close (ediabas_end) ended in UNKNOWN state "
+                    "and the vehicle bus is latched unresolved. Do NOT retry the completed operation."
+                ),
+            )
+        else:
+            payload.setdefault("session_close", close_status)
+        return payload
+
+    def _inject_session_close_json(self, raw_out: Any, close_status: dict[str, Any] | None) -> Any:
+        if not isinstance(close_status, dict) or not isinstance(raw_out, str):
+            return raw_out
+        if not raw_out.lstrip().startswith("{"):
+            return raw_out
+        try:
+            parsed = json.loads(raw_out)
+        except Exception:
+            return raw_out
+        if not isinstance(parsed, dict):
+            return raw_out
+        self.attach_session_close(parsed, close_status)
+        return json.dumps(parsed, ensure_ascii=False, indent=2)
+
+    def release_ediabas_session_status(
+        self,
+        *,
+        owner: str = "ediabas",
+        operation: str = "ediabas_end",
+        vin_hint: str = "",
+    ) -> dict[str, Any]:
+        """Warm-releases EDIABAS session (__apiEnd) and returns structured close/latch status (B11)."""
+        if self.arbiter.get_unresolved_operation():
+            return {
+                "ok": True,
+                "released": False,
+                "not_running": False,
+                "skipped": True,
+                "reason": "bus_already_latched_unresolved",
+            }
+        close_res: dict[str, Any]
+        try:
+            end_fn = getattr(self.ista_net, "ediabas_end", None)
+            if callable(end_fn):
+                raw_res = end_fn()
+                close_res = raw_res if isinstance(raw_res, dict) else {"ok": True, "released": bool(raw_res), "not_running": False}
+            elif hasattr(self.ista_net, "release_ediabas_session"):
+                raw_rel = self.ista_net.release_ediabas_session()
+                close_res = raw_rel if isinstance(raw_rel, dict) else {"ok": True, "released": bool(raw_rel), "not_running": False}
+            else:
+                close_res = {"ok": True, "released": False, "not_running": True}
+        except Exception as exc:
+            close_res = {
+                "ok": False,
+                "released": False,
+                "not_running": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if self._is_session_close_unresolved(close_res):
+            self._latch_if_unresolved(
+                close_res,
+                owner=owner,
+                operation=operation,
+                default_proc="BmwIstaBridge.exe",
+                vin_hint=vin_hint,
+            )
+            try:
+                self.safety.write_audit(
+                    "ediabas_session_close_unresolved",
+                    {
+                        "owner": owner,
+                        "operation": operation,
+                        "vin": vin_hint,
+                        "bus_latched_unresolved": bool(close_res.get("bus_latched_unresolved")),
+                        "error_code": str(close_res.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
+                        "error": str(close_res.get("error") or ""),
+                    },
+                )
+            except Exception:
+                pass
+        return close_res
+
     @contextlib.contextmanager
     def _ediabas_bus_lease(self, owner: BusOwner, operation: str, **kwargs: Any) -> Any:
         """Acquires arbiter bus lease and warm-releases EDIABAS session (__apiEnd) BEFORE dropping the bus mutex."""
+        lease_state: dict[str, Any] = {"session_close": None}
         with self.arbiter.acquire(owner, operation, **kwargs):
             try:
-                yield
+                yield lease_state
             finally:
+                close_res: dict[str, Any] | None = None
                 try:
-                    if not self.arbiter.get_unresolved_operation() and hasattr(self.ista_net, "release_ediabas_session"):
-                        self.ista_net.release_ediabas_session()
-                except Exception:
-                    pass
+                    if not self.arbiter.get_unresolved_operation():
+                        vin_h = str(kwargs.get("vin") or "").strip().upper()
+                        close_res = self.release_ediabas_session_status(
+                            owner=owner,
+                            operation=f"{operation}:ediabas_end",
+                            vin_hint=vin_h,
+                        )
+                except Exception as exc:
+                    close_res = {
+                        "ok": False,
+                        "released": False,
+                        "not_running": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                lease_state["session_close"] = close_res
+                if close_res is not None and not close_res.get("skipped"):
+                    self._tls.last_session_close = close_res
 
     def wrap_tool_errors(self, fn: Any) -> Any:
-        return _base_wrap_tool_errors(fn, observer=self.ui_bus)
+        base_wrapped = _base_wrap_tool_errors(fn, observer=self.ui_bus)
+
+        @functools.wraps(fn)
+        def _with_session_close(*args: Any, **kwargs: Any) -> str:
+            self._tls.last_session_close = None
+            try:
+                out = base_wrapped(*args, **kwargs)
+            finally:
+                close_res = getattr(self._tls, "last_session_close", None)
+                self._tls.last_session_close = None
+            return str(self._inject_session_close_json(out, close_res))
+
+        return _with_session_close
 
     def _bounded(self, data: Any, prefix: str = "mcp_output", max_bytes: int = 80_000) -> str:
         return json_bounded(data, exports_dir=self.cfg.paths.exports_dir, max_bytes=max_bytes, spill_prefix=prefix)

@@ -124,15 +124,33 @@ namespace BmwIstaBridge
             }
             string effectiveFilter = EnsureJobStatusInResultFilter(resultFilter);
             bool isMutatingJob = WorkerSafetyGuard.IsJobMutating(cleanJob);
+            string opLabel = $"ediabas_job:{cleanSgbd}.{cleanJob}";
 
-            _apiJob(_handle, cleanSgbd, cleanJob, cleanArgs, effectiveFilter);
-            var sw = Stopwatch.StartNew();
+            if (_handle == 0 || _apiJob == null)
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["error_code"] = "ERR_NOT_INITIALIZED",
+                    ["error_text"] = "EDIABAS session is not initialized.",
+                    ["error"] = "EDIABAS session is not initialized."
+                };
+            }
+
+            bool jobDispatched = false;
+            bool mutatingDispatched = false;
+            Stopwatch sw = null;
             int state = 0;
             bool timedOut = false;
             bool completedAfterTimeout = false;
             bool handleDetachedBusy = false;
             try
             {
+                jobDispatched = true;
+                mutatingDispatched = isMutatingJob;
+                _apiJob(_handle, cleanSgbd, cleanJob, cleanArgs, effectiveFilter);
+                sw = Stopwatch.StartNew();
+
                 while (sw.ElapsedMilliseconds < effectiveTimeout)
                 {
                     state = _apiStateExt != null ? _apiStateExt(_handle, 10) : _apiState(_handle);
@@ -181,282 +199,303 @@ namespace BmwIstaBridge
                         state = postState;
                     }
                 }
-            }
-            catch
-            {
-                TryDetachIfBusyLocked();
-                throw;
-            }
 
-            int errCode = _handle != 0 ? _apiErrorCode(_handle) : -1;
-            if (state != 1 || errCode != 0)
-            {
-                string errText = GetErrorText();
-                if (string.IsNullOrWhiteSpace(errText) && timedOut)
-                    errText = $"EDIABAS job timed out after {effectiveTimeout}ms";
-                var errResp = new Dictionary<string, object>
+                int errCode = _handle != 0 ? _apiErrorCode(_handle) : -1;
+                if (state != 1 || errCode != 0)
                 {
-                    ["ok"] = false,
+                    string errText = GetErrorText();
+                    if (string.IsNullOrWhiteSpace(errText) && timedOut)
+                        errText = $"EDIABAS job timed out after {effectiveTimeout}ms";
+                    var errResp = new Dictionary<string, object>
+                    {
+                        ["ok"] = false,
+                        ["sgbd"] = sgbd,
+                        ["job"] = job,
+                        ["state"] = state,
+                        ["timed_out"] = timedOut,
+                        ["timeout_ms"] = effectiveTimeout,
+                        ["error_code"] = errCode,
+                        ["error_text"] = errText,
+                        ["error"] = errText,
+                        ["elapsed_ms"] = sw.ElapsedMilliseconds
+                    };
+                    if ((timedOut && isMutatingJob) || handleDetachedBusy)
+                    {
+                        errResp["execution_state"] = "UNKNOWN";
+                        errResp["unresolved"] = true;
+                        errResp["operation"] = opLabel;
+                        errResp["ediabas_error_code"] = errCode;
+                        errResp["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN";
+                        errResp["error_code_str"] = "ERR_EXECUTION_STATE_UNKNOWN";
+                        errResp["process_left_running"] = handleDetachedBusy;
+                        if (handleDetachedBusy)
+                            errResp["detach_worker"] = true;
+                        errResp["pid"] = Process.GetCurrentProcess().Id;
+                        errResp["process_name"] = "BmwIstaBridge.exe";
+                    }
+                    else if (timedOut)
+                    {
+                        // apiBreak() cancelled this strictly read-only job cleanly (postState != APIBUSY)
+                        errResp["process_left_running"] = false;
+                    }
+                    return errResp;
+                }
+
+                ushort sets = 0;
+                bool hasSets = _apiResultSets(_handle, out sets) != 0;
+                var resultSets = new List<Dictionary<string, object>>();
+                int unreadSetsCount = 0;
+                int unreadFieldsCount = 0;
+                bool binaryTruncated = false;
+
+                if (hasSets)
+                {
+                    for (int s = 0; s <= sets; s++)
+                    {
+                        ushort count = 0;
+                        bool gotCount = _apiResultNumber(_handle, out count, (ushort)s) != 0;
+                        var row = new Dictionary<string, object>();
+                        if (!gotCount)
+                        {
+                            unreadSetsCount++;
+                        }
+                        else
+                        {
+                            for (int idx = 1; idx <= count; idx++)
+                            {
+                                var nameBuf = new byte[256];
+                                if (_apiResultName(_handle, nameBuf, (ushort)idx, (ushort)s) == 0)
+                                {
+                                    unreadFieldsCount++;
+                                    continue;
+                                }
+                                nameBuf[nameBuf.Length - 1] = 0;
+                                string rName = DecodeCp1252Z(nameBuf);
+                                if (string.IsNullOrEmpty(rName))
+                                {
+                                    unreadFieldsCount++;
+                                    continue;
+                                }
+                                int fmt = -1;
+                                if (_apiResultFormat(_handle, out fmt, nameBuf, (ushort)s) == 0)
+                                    fmt = -1;
+
+                                // EDIABAS formats: 0=CHAR, 1=BYTE, 2=INT, 3=WORD, 4=LONG, 5=DWORD, 6=TEXT, 7=BINARY, 8=REAL
+                                bool readOk = false;
+                                switch (fmt)
+                                {
+                                    case 0:
+                                        if (_apiResultChar != null && _apiResultChar(_handle, out sbyte cval, nameBuf, (ushort)s) != 0)
+                                        {
+                                            row[rName] = (int)cval;
+                                            readOk = true;
+                                        }
+                                        break;
+                                    case 1:
+                                        if (_apiResultByte != null && _apiResultByte(_handle, out byte bval, nameBuf, (ushort)s) != 0)
+                                        {
+                                            row[rName] = (int)bval;
+                                            readOk = true;
+                                        }
+                                        break;
+                                    case 2:
+                                        if (_apiResultInt != null && _apiResultInt(_handle, out short ival, nameBuf, (ushort)s) != 0)
+                                        {
+                                            row[rName] = (int)ival;
+                                            readOk = true;
+                                        }
+                                        break;
+                                    case 3:
+                                        if (_apiResultWord != null && _apiResultWord(_handle, out ushort wval, nameBuf, (ushort)s) != 0)
+                                        {
+                                            row[rName] = (int)wval;
+                                            readOk = true;
+                                        }
+                                        break;
+                                    case 4:
+                                        if (_apiResultLong != null && _apiResultLong(_handle, out int lval, nameBuf, (ushort)s) != 0)
+                                        {
+                                            row[rName] = lval;
+                                            readOk = true;
+                                        }
+                                        break;
+                                    case 5:
+                                        if (_apiResultDWord != null && _apiResultDWord(_handle, out uint dwval, nameBuf, (ushort)s) != 0)
+                                        {
+                                            row[rName] = (long)dwval;
+                                            readOk = true;
+                                        }
+                                        break;
+                                    case 7:
+                                        if (_apiResultBinaryExt != null)
+                                        {
+                                            var bin = new byte[ApiMaxBinary];
+                                            if (_apiResultBinaryExt(_handle, bin, out uint blenExt, (uint)bin.Length, nameBuf, (ushort)s) != 0)
+                                            {
+                                                if (blenExt > (uint)bin.Length)
+                                                    binaryTruncated = true;
+                                                row[rName] = BitConverter.ToString(bin, 0, (int)Math.Min(blenExt, (uint)bin.Length)).Replace("-", " ");
+                                                readOk = true;
+                                            }
+                                        }
+                                        // Fallback to basic apiResultBinary if extended binary API failed (#471)
+                                        if (!readOk && _apiResultBinary != null)
+                                        {
+                                            var bin = new byte[ApiMaxBinary];
+                                            if (_apiResultBinary(_handle, bin, out ushort blen, nameBuf, (ushort)s) != 0)
+                                            {
+                                                if (blen > bin.Length)
+                                                    binaryTruncated = true;
+                                                row[rName] = BitConverter.ToString(bin, 0, Math.Min((int)blen, bin.Length)).Replace("-", " ");
+                                                readOk = true;
+                                            }
+                                        }
+                                        break;
+                                    case 8:
+                                        if (_apiResultReal != null && _apiResultReal(_handle, out double dval, nameBuf, (ushort)s) != 0)
+                                        {
+                                            row[rName] = (double.IsNaN(dval) || double.IsInfinity(dval))
+                                                ? (object)dval.ToString(CultureInfo.InvariantCulture)
+                                                : dval;
+                                            readOk = true;
+                                        }
+                                        break;
+                                }
+
+                                if (!readOk)
+                                {
+                                    var txtBuf = new byte[ApiMaxText];
+                                    if (_apiResultText(_handle, txtBuf, nameBuf, (ushort)s, "") != 0)
+                                        row[rName] = DecodeCp1252Z(txtBuf);
+                                    else
+                                        unreadFieldsCount++;
+                                }
+                            }
+                        }
+                        // Preserve Set 0 slot even when empty (when ECU sets >= 1 exist) so Set 1 is NEVER shifted into index 0!
+                        if (row.Count > 0 || (s == 0 && sets > 0))
+                            resultSets.Add(row);
+                    }
+                }
+
+                // Collect JOB_STATUS across ALL result sets (functional broadcast jobs return one set per ECU: sets 1..N)
+                var jobStatuses = new List<string>();
+                bool anyOkay = false;
+                bool anyErrorStatus = false;
+                string firstErrorStatus = "";
+                int ecuSetsWithoutJobStatus = 0;
+                for (int rsIdx = 0; rsIdx < resultSets.Count; rsIdx++)
+                {
+                    var rs = resultSets[rsIdx];
+                    bool foundStatusInSet = false;
+                    foreach (var kv in rs)
+                    {
+                        if (kv.Key.Equals("JOB_STATUS", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string st = kv.Value != null ? kv.Value.ToString().Trim() : "";
+                            if (!string.IsNullOrEmpty(st))
+                            {
+                                foundStatusInSet = true;
+                                jobStatuses.Add(st);
+                                if (st.Equals("OKAY", StringComparison.OrdinalIgnoreCase))
+                                    anyOkay = true;
+                                else
+                                {
+                                    anyErrorStatus = true;
+                                    if (string.IsNullOrEmpty(firstErrorStatus)) firstErrorStatus = st;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    // In functional broadcast responses, Set 0 is global metadata and each ECU gets a non-empty set >= 1.
+                    // Track any non-empty ECU set >= 1 that omitted JOB_STATUS so mutating broadcasts cannot mask partial failure!
+                    if (rsIdx >= 1 && rs.Count > 0 && !foundStatusInSet)
+                    {
+                        ecuSetsWithoutJobStatus++;
+                    }
+                }
+
+                // Read-only functional broadcast probes (e.g. f01 IDENT_FUNKTIONAL) succeed if at least one ECU returned OKAY
+                // (non-fitted optional ECUs may return negative responses; partial_ecu_errors=true is always reported).
+                // ANY mutating job (including functional broadcasts!) and ANY direct single-ECU job MUST fail if ANY set
+                // returned a non-OKAY JOB_STATUS, OR if a mutating functional broadcast had any non-empty ECU set without JOB_STATUS!
+                // Missing JOB_STATUS is ALWAYS a failure except for EDIABAS built-in metadata job INFO.
+                bool isBroadcast = WorkerSafetyGuard.IsFunctionalBroadcastSgbd(cleanSgbd);
+                bool isBuiltInInfoJob = cleanJob.Equals("INFO", StringComparison.OrdinalIgnoreCase);
+                bool hasPartialReadLoss = unreadSetsCount > 0 || unreadFieldsCount > 0;
+                bool broadcastMutatingMissingStatus = isBroadcast && isMutatingJob && ecuSetsWithoutJobStatus > 0;
+                bool mutatingReadLoss = isMutatingJob && hasPartialReadLoss;
+                bool ecuOk = jobStatuses.Count == 0
+                    ? (isBuiltInInfoJob && !isMutatingJob && resultSets.Count > 0)
+                    : ((isBroadcast && !isMutatingJob)
+                        ? anyOkay
+                        : (anyOkay && !anyErrorStatus && !broadcastMutatingMissingStatus && !mutatingReadLoss));
+                string jobStatus = ecuOk
+                    ? (anyErrorStatus ? $"OKAY (partial; also {firstErrorStatus})" : (anyOkay ? "OKAY" : ""))
+                    : (!string.IsNullOrEmpty(firstErrorStatus)
+                        ? firstErrorStatus
+                        : (mutatingReadLoss
+                            ? $"PARTIAL_READ_LOSS (unread_sets={unreadSetsCount}, unread_fields={unreadFieldsCount})"
+                            : (broadcastMutatingMissingStatus
+                                ? $"MISSING_JOB_STATUS ({ecuSetsWithoutJobStatus} ECU set(s) without JOB_STATUS)"
+                                : (jobStatuses.Count == 0 ? "MISSING_JOB_STATUS" : "ERROR"))));
+
+                var response = new Dictionary<string, object>
+                {
+                    ["ok"] = ecuOk,
+                    ["api_ok"] = true,
                     ["sgbd"] = sgbd,
                     ["job"] = job,
-                    ["state"] = state,
-                    ["timed_out"] = timedOut,
-                    ["timeout_ms"] = effectiveTimeout,
-                    ["error_code"] = errCode,
-                    ["error_text"] = errText,
-                    ["error"] = errText,
-                    ["elapsed_ms"] = sw.ElapsedMilliseconds
+                    ["job_status"] = jobStatus,
+                    ["job_statuses"] = jobStatuses,
+                    ["ecu_ok"] = ecuOk,
+                    ["partial_ecu_errors"] = (anyOkay && anyErrorStatus) || (isBroadcast && ecuSetsWithoutJobStatus > 0) || hasPartialReadLoss,
+                    ["missing_ecu_job_status_sets"] = ecuSetsWithoutJobStatus,
+                    ["sets_count"] = resultSets.Count,
+                    ["elapsed_ms"] = sw.ElapsedMilliseconds,
+                    ["sets"] = resultSets
                 };
-                if ((timedOut && isMutatingJob) || handleDetachedBusy)
+                if (unreadSetsCount > 0)
+                    response["unread_sets_count"] = unreadSetsCount;
+                if (unreadFieldsCount > 0)
+                    response["unread_fields_count"] = unreadFieldsCount;
+                if (binaryTruncated)
+                    response["binary_truncated"] = true;
+                if (completedAfterTimeout)
+                    response["completed_after_timeout"] = true;
+                if (!ecuOk)
                 {
-                    errResp["execution_state"] = "UNKNOWN";
-                    errResp["ediabas_error_code"] = errCode;
-                    errResp["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN";
-                    errResp["error_code_str"] = "ERR_EXECUTION_STATE_UNKNOWN";
-                    errResp["process_left_running"] = handleDetachedBusy;
-                    if (handleDetachedBusy)
-                        errResp["detach_worker"] = true;
-                    errResp["pid"] = Process.GetCurrentProcess().Id;
-                    errResp["process_name"] = "BmwIstaBridge.exe";
+                    string ecuErr = $"ECU JOB_STATUS error: {jobStatus}";
+                    response["error_text"] = ecuErr;
+                    response["error"] = ecuErr;
                 }
-                else if (timedOut)
-                {
-                    // apiBreak() cancelled this strictly read-only job cleanly (postState != APIBUSY)
-                    errResp["process_left_running"] = false;
-                }
-                return errResp;
+                return response;
             }
-
-            ushort sets = 0;
-            bool hasSets = _apiResultSets(_handle, out sets) != 0;
-            var resultSets = new List<Dictionary<string, object>>();
-            int unreadSetsCount = 0;
-            int unreadFieldsCount = 0;
-            bool binaryTruncated = false;
-
-            if (hasSets)
+            catch (UnresolvedEdiabasOperationException)
             {
-                for (int s = 0; s <= sets; s++)
-                {
-                    ushort count = 0;
-                    bool gotCount = _apiResultNumber(_handle, out count, (ushort)s) != 0;
-                    var row = new Dictionary<string, object>();
-                    if (!gotCount)
-                    {
-                        unreadSetsCount++;
-                    }
-                    else
-                    {
-                        for (int idx = 1; idx <= count; idx++)
-                        {
-                            var nameBuf = new byte[256];
-                            if (_apiResultName(_handle, nameBuf, (ushort)idx, (ushort)s) == 0)
-                            {
-                                unreadFieldsCount++;
-                                continue;
-                            }
-                            nameBuf[nameBuf.Length - 1] = 0;
-                            string rName = DecodeCp1252Z(nameBuf);
-                            if (string.IsNullOrEmpty(rName))
-                            {
-                                unreadFieldsCount++;
-                                continue;
-                            }
-                            int fmt = -1;
-                            if (_apiResultFormat(_handle, out fmt, nameBuf, (ushort)s) == 0)
-                                fmt = -1;
-
-                            // EDIABAS formats: 0=CHAR, 1=BYTE, 2=INT, 3=WORD, 4=LONG, 5=DWORD, 6=TEXT, 7=BINARY, 8=REAL
-                            bool readOk = false;
-                            switch (fmt)
-                            {
-                                case 0:
-                                    if (_apiResultChar != null && _apiResultChar(_handle, out sbyte cval, nameBuf, (ushort)s) != 0)
-                                    {
-                                        row[rName] = (int)cval;
-                                        readOk = true;
-                                    }
-                                    break;
-                                case 1:
-                                    if (_apiResultByte != null && _apiResultByte(_handle, out byte bval, nameBuf, (ushort)s) != 0)
-                                    {
-                                        row[rName] = (int)bval;
-                                        readOk = true;
-                                    }
-                                    break;
-                                case 2:
-                                    if (_apiResultInt != null && _apiResultInt(_handle, out short ival, nameBuf, (ushort)s) != 0)
-                                    {
-                                        row[rName] = (int)ival;
-                                        readOk = true;
-                                    }
-                                    break;
-                                case 3:
-                                    if (_apiResultWord != null && _apiResultWord(_handle, out ushort wval, nameBuf, (ushort)s) != 0)
-                                    {
-                                        row[rName] = (int)wval;
-                                        readOk = true;
-                                    }
-                                    break;
-                                case 4:
-                                    if (_apiResultLong != null && _apiResultLong(_handle, out int lval, nameBuf, (ushort)s) != 0)
-                                    {
-                                        row[rName] = lval;
-                                        readOk = true;
-                                    }
-                                    break;
-                                case 5:
-                                    if (_apiResultDWord != null && _apiResultDWord(_handle, out uint dwval, nameBuf, (ushort)s) != 0)
-                                    {
-                                        row[rName] = (long)dwval;
-                                        readOk = true;
-                                    }
-                                    break;
-                                case 7:
-                                    if (_apiResultBinaryExt != null)
-                                    {
-                                        var bin = new byte[ApiMaxBinary];
-                                        if (_apiResultBinaryExt(_handle, bin, out uint blenExt, (uint)bin.Length, nameBuf, (ushort)s) != 0)
-                                        {
-                                            if (blenExt > (uint)bin.Length)
-                                                binaryTruncated = true;
-                                            row[rName] = BitConverter.ToString(bin, 0, (int)Math.Min(blenExt, (uint)bin.Length)).Replace("-", " ");
-                                            readOk = true;
-                                        }
-                                    }
-                                    // Fallback to basic apiResultBinary if extended binary API failed (#471)
-                                    if (!readOk && _apiResultBinary != null)
-                                    {
-                                        var bin = new byte[ApiMaxBinary];
-                                        if (_apiResultBinary(_handle, bin, out ushort blen, nameBuf, (ushort)s) != 0)
-                                        {
-                                            if (blen > bin.Length)
-                                                binaryTruncated = true;
-                                            row[rName] = BitConverter.ToString(bin, 0, Math.Min((int)blen, bin.Length)).Replace("-", " ");
-                                            readOk = true;
-                                        }
-                                    }
-                                    break;
-                                case 8:
-                                    if (_apiResultReal != null && _apiResultReal(_handle, out double dval, nameBuf, (ushort)s) != 0)
-                                    {
-                                        row[rName] = (double.IsNaN(dval) || double.IsInfinity(dval))
-                                            ? (object)dval.ToString(CultureInfo.InvariantCulture)
-                                            : dval;
-                                        readOk = true;
-                                    }
-                                    break;
-                            }
-
-                            if (!readOk)
-                            {
-                                var txtBuf = new byte[ApiMaxText];
-                                if (_apiResultText(_handle, txtBuf, nameBuf, (ushort)s, "") != 0)
-                                    row[rName] = DecodeCp1252Z(txtBuf);
-                                else
-                                    unreadFieldsCount++;
-                            }
-                        }
-                    }
-                    // Preserve Set 0 slot even when empty (when ECU sets >= 1 exist) so Set 1 is NEVER shifted into index 0!
-                    if (row.Count > 0 || (s == 0 && sets > 0))
-                        resultSets.Add(row);
-                }
+                throw;
             }
-
-            // Collect JOB_STATUS across ALL result sets (functional broadcast jobs return one set per ECU: sets 1..N)
-            var jobStatuses = new List<string>();
-            bool anyOkay = false;
-            bool anyErrorStatus = false;
-            string firstErrorStatus = "";
-            int ecuSetsWithoutJobStatus = 0;
-            for (int rsIdx = 0; rsIdx < resultSets.Count; rsIdx++)
+            catch (Exception ex)
             {
-                var rs = resultSets[rsIdx];
-                bool foundStatusInSet = false;
-                foreach (var kv in rs)
+                // NEVER call __apiEnd on an active APIBUSY handle: detach fail-closed if busy/unreadable.
+                bool detachedNow = TryDetachIfBusyLocked() || handleDetachedBusy || _hasDetachedBusyHandle;
+                if (detachedNow || (jobDispatched && mutatingDispatched))
                 {
-                    if (kv.Key.Equals("JOB_STATUS", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string st = kv.Value != null ? kv.Value.ToString().Trim() : "";
-                        if (!string.IsNullOrEmpty(st))
-                        {
-                            foundStatusInSet = true;
-                            jobStatuses.Add(st);
-                            if (st.Equals("OKAY", StringComparison.OrdinalIgnoreCase))
-                                anyOkay = true;
-                            else
-                            {
-                                anyErrorStatus = true;
-                                if (string.IsNullOrEmpty(firstErrorStatus)) firstErrorStatus = st;
-                            }
-                        }
-                        break;
-                    }
+                    string reason = detachedNow
+                        ? $"Post-start result loss on EDIABAS job '{cleanSgbd}.{cleanJob}' while handle remained APIBUSY (detached without __apiEnd): {ex.Message}"
+                        : $"Post-start result loss after dispatching mutating EDIABAS job '{cleanSgbd}.{cleanJob}': {ex.Message}";
+                    throw new UnresolvedEdiabasOperationException(
+                        reason,
+                        opLabel,
+                        cleanSgbd,
+                        cleanJob,
+                        detachedNow,
+                        mutatingDispatched,
+                        ex);
                 }
-                // In functional broadcast responses, Set 0 is global metadata and each ECU gets a non-empty set >= 1.
-                // Track any non-empty ECU set >= 1 that omitted JOB_STATUS so mutating broadcasts cannot mask partial failure!
-                if (rsIdx >= 1 && rs.Count > 0 && !foundStatusInSet)
-                {
-                    ecuSetsWithoutJobStatus++;
-                }
+                throw;
             }
-
-            // Read-only functional broadcast probes (e.g. f01 IDENT_FUNKTIONAL) succeed if at least one ECU returned OKAY
-            // (non-fitted optional ECUs may return negative responses; partial_ecu_errors=true is always reported).
-            // ANY mutating job (including functional broadcasts!) and ANY direct single-ECU job MUST fail if ANY set
-            // returned a non-OKAY JOB_STATUS, OR if a mutating functional broadcast had any non-empty ECU set without JOB_STATUS!
-            // Missing JOB_STATUS is ALWAYS a failure except for EDIABAS built-in metadata job INFO.
-            bool isBroadcast = WorkerSafetyGuard.IsFunctionalBroadcastSgbd(cleanSgbd);
-            bool isBuiltInInfoJob = cleanJob.Equals("INFO", StringComparison.OrdinalIgnoreCase);
-            bool hasPartialReadLoss = unreadSetsCount > 0 || unreadFieldsCount > 0;
-            bool broadcastMutatingMissingStatus = isBroadcast && isMutatingJob && ecuSetsWithoutJobStatus > 0;
-            bool mutatingReadLoss = isMutatingJob && hasPartialReadLoss;
-            bool ecuOk = jobStatuses.Count == 0
-                ? (isBuiltInInfoJob && !isMutatingJob && resultSets.Count > 0)
-                : ((isBroadcast && !isMutatingJob)
-                    ? anyOkay
-                    : (anyOkay && !anyErrorStatus && !broadcastMutatingMissingStatus && !mutatingReadLoss));
-            string jobStatus = ecuOk
-                ? (anyErrorStatus ? $"OKAY (partial; also {firstErrorStatus})" : (anyOkay ? "OKAY" : ""))
-                : (!string.IsNullOrEmpty(firstErrorStatus)
-                    ? firstErrorStatus
-                    : (mutatingReadLoss
-                        ? $"PARTIAL_READ_LOSS (unread_sets={unreadSetsCount}, unread_fields={unreadFieldsCount})"
-                        : (broadcastMutatingMissingStatus
-                            ? $"MISSING_JOB_STATUS ({ecuSetsWithoutJobStatus} ECU set(s) without JOB_STATUS)"
-                            : (jobStatuses.Count == 0 ? "MISSING_JOB_STATUS" : "ERROR"))));
-
-            var response = new Dictionary<string, object>
-            {
-                ["ok"] = ecuOk,
-                ["api_ok"] = true,
-                ["sgbd"] = sgbd,
-                ["job"] = job,
-                ["job_status"] = jobStatus,
-                ["job_statuses"] = jobStatuses,
-                ["ecu_ok"] = ecuOk,
-                ["partial_ecu_errors"] = (anyOkay && anyErrorStatus) || (isBroadcast && ecuSetsWithoutJobStatus > 0) || hasPartialReadLoss,
-                ["missing_ecu_job_status_sets"] = ecuSetsWithoutJobStatus,
-                ["sets_count"] = resultSets.Count,
-                ["elapsed_ms"] = sw.ElapsedMilliseconds,
-                ["sets"] = resultSets
-            };
-            if (unreadSetsCount > 0)
-                response["unread_sets_count"] = unreadSetsCount;
-            if (unreadFieldsCount > 0)
-                response["unread_fields_count"] = unreadFieldsCount;
-            if (binaryTruncated)
-                response["binary_truncated"] = true;
-            if (completedAfterTimeout)
-                response["completed_after_timeout"] = true;
-            if (!ecuOk)
-            {
-                string ecuErr = $"ECU JOB_STATUS error: {jobStatus}";
-                response["error_text"] = ecuErr;
-                response["error"] = ecuErr;
-            }
-            return response;
         }
     }
 }

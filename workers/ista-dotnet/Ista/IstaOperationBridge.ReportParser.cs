@@ -29,6 +29,12 @@ namespace BmwIstaBridge
         /// Scans a TestAutomation result directory (and recent protocol files) for XML/HTML/JSON/LOG reports
         /// and extracts a structured summary of files, ECUs, DTCs, test plan items, measure plan items, and status.
         /// </summary>
+        internal struct FileSnapshotEntry
+        {
+            public long LastWriteUtcTicks;
+            public long Length;
+        }
+
         private sealed class ReportAccumulator
         {
             public readonly List<Dictionary<string, object>> Ecus = new List<Dictionary<string, object>>();
@@ -42,11 +48,14 @@ namespace BmwIstaBridge
             public bool HasErrors;
             public bool HasCancelled;
             public bool HasIncomplete;
+            public bool HasPositiveCompletion;
             public bool EcusTruncated;
             public bool DtcsTruncated;
             public bool TestPlanTruncated;
             public bool MeasurePlanTruncated;
             public bool DepthTruncated;
+            public bool JsonDepthTruncated;
+            public bool TextScanTruncated;
 
             public int TotalItems => Ecus.Count + Dtcs.Count + TestPlanItems.Count + MeasurePlanItems.Count;
 
@@ -71,7 +80,9 @@ namespace BmwIstaBridge
             public static bool IsFailureStatus(string raw)
             {
                 string s = (raw ?? "").Trim().ToLowerInvariant();
-                return s == "failed" || s == "error" || s == "aborted" || s == "crashed" || s == "timeout";
+                return s == "failed" || s == "error" || s == "aborted" || s == "crashed"
+                    || s == "timeout" || s == "timed_out" || s == "timed out"
+                    || s == "faulted" || s == "unsuccessful";
             }
 
             public static bool IsCancelledStatus(string raw)
@@ -85,7 +96,15 @@ namespace BmwIstaBridge
                 string s = (raw ?? "").Trim().ToLowerInvariant();
                 return s == "incomplete" || s == "partial" || s == "unfinished"
                     || s == "in_progress" || s == "in progress" || s == "running"
-                    || s == "pending" || s == "executing";
+                    || s == "pending" || s == "executing" || s == "started" || s == "queued";
+            }
+
+            public static bool IsSuccessStatus(string raw)
+            {
+                string s = (raw ?? "").Trim().ToLowerInvariant();
+                return s == "completed" || s == "complete" || s == "ok" || s == "okay"
+                    || s == "passed" || s == "pass" || s == "success" || s == "succeeded"
+                    || s == "finished" || s == "done" || s == "completed_with_faults";
             }
 
             public void RecordStatusString(string raw)
@@ -93,12 +112,14 @@ namespace BmwIstaBridge
                 if (IsFailureStatus(raw)) HasErrors = true;
                 else if (IsCancelledStatus(raw)) HasCancelled = true;
                 else if (IsIncompleteStatus(raw)) HasIncomplete = true;
+                else if (IsSuccessStatus(raw)) HasPositiveCompletion = true;
             }
 
             public static bool IsFalseFlag(object val)
             {
                 if (val is bool b) return !b;
                 if (val is int i) return i == 0;
+                if (val is long l) return l == 0L;
                 if (val is string s)
                 {
                     string t = s.Trim();
@@ -106,6 +127,31 @@ namespace BmwIstaBridge
                 }
                 return false;
             }
+
+            public static bool IsTrueFlag(object val)
+            {
+                if (val is bool b) return b;
+                if (val is int i) return i == 1;
+                if (val is long l) return l == 1L;
+                if (val is string s)
+                {
+                    string t = s.Trim();
+                    return t.Equals("true", StringComparison.OrdinalIgnoreCase) || t == "1";
+                }
+                return false;
+            }
+
+            public void RecordSuccessFlag(object val)
+            {
+                if (IsFalseFlag(val)) HasErrors = true;
+                else if (IsTrueFlag(val)) HasPositiveCompletion = true;
+            }
+        }
+
+        private static bool IsParseableReportExtension(string ext)
+        {
+            string e = (ext ?? "").ToLowerInvariant();
+            return e == ".xml" || e == ".json" || e == ".html" || e == ".htm" || e == ".log" || e == ".txt";
         }
 
         private static bool IsConfigJsonFile(string path, FileInfo fi)
@@ -117,6 +163,15 @@ namespace BmwIstaBridge
         }
 
         public Dictionary<string, object> ParseTestAutomationResult(string resultDir, DateTime? minModifiedUtc = null)
+        {
+            return ParseTestAutomationResult(resultDir, minModifiedUtc, preRunSnapshot: null, requirePositiveCompletion: false);
+        }
+
+        internal Dictionary<string, object> ParseTestAutomationResult(
+            string resultDir,
+            DateTime? minModifiedUtc,
+            Dictionary<string, FileSnapshotEntry> preRunSnapshot,
+            bool requirePositiveCompletion)
         {
             string targetDir = (resultDir ?? "").Trim();
             bool explicitDir = !string.IsNullOrWhiteSpace(targetDir);
@@ -207,6 +262,8 @@ namespace BmwIstaBridge
 
             int parsedReportCount = 0;
             bool filesTruncated = false;
+            int skippedSourceFiles = 0;
+            var skippedSourceReasons = new List<string>();
             var skippedOversizedFiles = new List<string>();
             var candidatePaths = new List<string>();
 
@@ -214,19 +271,51 @@ namespace BmwIstaBridge
             {
                 bool walkDepthTruncated = false;
                 bool walkMaxFilesTruncated = false;
+                // When preRunSnapshot is supplied, do NOT filter by minModifiedUtc inside walk so newly created files
+                // on coarse FS clocks are never dropped before snapshot comparison (minModifiedUtc is applied only when snapshot truncated).
                 IEnumerable<string> walked = SafeWalkFilesWithDepthFlag(
-                    targetDir, "*.*", true, out walkDepthTruncated, out walkMaxFilesTruncated, minModifiedUtc: minModifiedUtc
-                );
+                    targetDir,
+                    "*.*",
+                    true,
+                    out walkDepthTruncated,
+                    out walkMaxFilesTruncated,
+                    minModifiedUtc: preRunSnapshot == null ? minModifiedUtc : null);
                 if (walkDepthTruncated)
+                {
                     acc.DepthTruncated = true;
+                    skippedSourceFiles++;
+                    skippedSourceReasons.Add("directory_depth_cap");
+                }
                 if (walkMaxFilesTruncated)
+                {
                     filesTruncated = true;
-                // Filter out TestAutomation input config JSONs BEFORE applying the 100-file cap (#114),
+                    skippedSourceFiles++;
+                    skippedSourceReasons.Add("walk_max_files_cap");
+                }
+                // Filter out TestAutomation input config JSONs AND unchanged pre-launch files BEFORE applying the 100-file cap (#114, C10),
                 // and prioritize parseable report extensions over auxiliary/binary files so 100 helper files never evict a real report (#624).
                 var filtered = walked
                     .Where(p =>
                     {
-                        try { return !IsConfigJsonFile(p, new FileInfo(p)); }
+                        try
+                        {
+                            string fullP = Path.GetFullPath(p);
+                            var fi = new FileInfo(fullP);
+                            if (!fi.Exists) return false;
+                            if (preRunSnapshot != null)
+                            {
+                                if (preRunSnapshot.TryGetValue(fullP, out var prev))
+                                {
+                                    if (fi.LastWriteTimeUtc.Ticks == prev.LastWriteUtcTicks && fi.Length == prev.Length)
+                                        return false;
+                                }
+                                else if (minModifiedUtc.HasValue && fi.LastWriteTimeUtc < minModifiedUtc.Value)
+                                {
+                                    return false;
+                                }
+                            }
+                            return !IsConfigJsonFile(fullP, fi);
+                        }
                         catch { return false; }
                     })
                     .OrderByDescending(p =>
@@ -246,6 +335,16 @@ namespace BmwIstaBridge
                 if (filtered.Count > 100)
                 {
                     filesTruncated = true;
+                    int skippedParseableByCap = filtered.Skip(100).Count(p =>
+                    {
+                        try { return IsParseableReportExtension(Path.GetExtension(p)); }
+                        catch { return true; }
+                    });
+                    if (skippedParseableByCap > 0)
+                    {
+                        skippedSourceFiles += skippedParseableByCap;
+                        skippedSourceReasons.Add($"file_cap_100({skippedParseableByCap})");
+                    }
                     candidatePaths.AddRange(filtered.Take(100));
                 }
                 else
@@ -307,12 +406,14 @@ namespace BmwIstaBridge
 
                 // Skip empty files and huge (>15 MB) parseable report files (ignore non-report binaries like .zip)
                 if (fi.Length == 0) continue;
-                bool isParseableReportExt = ext == ".xml" || ext == ".json" || ext == ".html" || ext == ".htm" || ext == ".log" || ext == ".txt";
+                bool isParseableReportExt = IsParseableReportExtension(ext);
                 if (!isParseableReportExt) continue;
                 if (fi.Length > 15 * 1024 * 1024)
                 {
                     filesTruncated = true;
                     skippedOversizedFiles.Add(fi.FullName);
+                    skippedSourceFiles++;
+                    skippedSourceReasons.Add($"oversized_file({fi.Name})");
                     continue;
                 }
 
@@ -330,7 +431,7 @@ namespace BmwIstaBridge
                     }
                     else if (ext == ".html" || ext == ".htm" || ext == ".log" || ext == ".txt")
                     {
-                        if (ParseTextOrHtmlReport(filePath, acc.Dtcs, acc.SeenDtcs, ref acc.HasErrors, ref acc.HasCancelled, ref acc.HasIncomplete, ref acc.DtcsTruncated))
+                        if (ParseTextOrHtmlReport(filePath, acc))
                             parsedReportCount++;
                     }
                 }
@@ -340,10 +441,25 @@ namespace BmwIstaBridge
                 }
             }
 
+            if (acc.JsonDepthTruncated)
+            {
+                skippedSourceFiles++;
+                skippedSourceReasons.Add("json_depth_cap");
+            }
+            if (acc.TextScanTruncated)
+            {
+                skippedSourceFiles++;
+                skippedSourceReasons.Add("text_scan_char_cap");
+            }
+
+            bool isPartial = skippedSourceFiles > 0;
+            bool displayListTruncated = acc.EcusTruncated || acc.DtcsTruncated || acc.TestPlanTruncated || acc.MeasurePlanTruncated;
+            bool positiveCompletion = acc.HasPositiveCompletion && !acc.HasErrors && !acc.HasCancelled && !acc.HasIncomplete && parseErrors.Count == 0 && !isPartial;
+
             string status;
             if (!Directory.Exists(targetDir) && scannedFiles.Count == 0)
                 status = "not_found";
-            else if (scannedFiles.Count == 0)
+            else if (scannedFiles.Count == 0 && !isPartial)
                 status = "empty";
             else if (acc.HasErrors)
                 status = "error";
@@ -353,6 +469,8 @@ namespace BmwIstaBridge
                 status = "cancelled";
             else if (acc.HasIncomplete)
                 status = "incomplete";
+            else if (isPartial)
+                status = "partial";
             else if (acc.Dtcs.Count > 0)
                 status = "completed_with_faults";
             else if (parsedReportCount == 0)
@@ -360,15 +478,21 @@ namespace BmwIstaBridge
             else
                 status = "ok";
 
-            // Any parse error or missing default directory must surface ok=false (#429, #431)
-            bool parseOk = parseErrors.Count == 0 && status != "parse_error" && status != "not_found";
-            bool anyTruncated = filesTruncated || acc.EcusTruncated || acc.DtcsTruncated || acc.TestPlanTruncated || acc.MeasurePlanTruncated || acc.DepthTruncated;
+            // Any parse error, missing default directory, or uninspected source file (C12) must surface ok=false and execution_confirmed=false
+            bool parseOk = parseErrors.Count == 0 && status != "parse_error" && status != "not_found" && !isPartial;
+            bool executionConfirmed = parseOk && !isPartial && (status == "ok" || status == "completed_with_faults") && (!requirePositiveCompletion || positiveCompletion);
+            bool anyTruncated = filesTruncated || displayListTruncated || acc.DepthTruncated || isPartial;
             var outDict = new Dictionary<string, object>
             {
                 ["ok"] = parseOk,
                 ["result_dir"] = targetDir,
                 ["exists"] = Directory.Exists(targetDir),
                 ["status"] = status,
+                ["partial"] = isPartial,
+                ["skipped_source_files"] = skippedSourceFiles,
+                ["display_list_truncated"] = displayListTruncated,
+                ["positive_completion"] = positiveCompletion,
+                ["execution_confirmed"] = executionConfirmed,
                 ["file_count"] = scannedFiles.Count,
                 ["parsed_report_count"] = parsedReportCount,
                 ["truncated"] = anyTruncated,
@@ -386,12 +510,19 @@ namespace BmwIstaBridge
             };
             if (skippedOversizedFiles.Count > 0)
                 outDict["skipped_oversized_files"] = skippedOversizedFiles;
+            if (skippedSourceReasons.Count > 0)
+                outDict["skipped_source_reasons"] = skippedSourceReasons;
             if (parseErrors.Count > 0)
                 outDict["parse_errors"] = parseErrors;
             if (!parseOk)
-                outDict["error"] = parseErrors.Count > 0
-                    ? $"TestAutomation result encountered {parseErrors.Count} parse error(s) (status='{status}')."
-                    : $"TestAutomation result status is '{status}'.";
+            {
+                if (parseErrors.Count > 0)
+                    outDict["error"] = $"TestAutomation result encountered {parseErrors.Count} parse error(s) (status='{status}').";
+                else if (isPartial)
+                    outDict["error"] = $"TestAutomation result is partial: {skippedSourceFiles} source file(s)/region(s) were skipped ({string.Join(", ", skippedSourceReasons)}); execution cannot be confirmed.";
+                else
+                    outDict["error"] = $"TestAutomation result status is '{status}'.";
+            }
             return outDict;
         }
 
@@ -423,7 +554,7 @@ namespace BmwIstaBridge
             // An empty root element like <TestReport/> without any child elements or attributes is NOT a valid report (#189)
             bool recognized = rootNameHint && (doc.Root.HasElements || doc.Root.HasAttributes || !string.IsNullOrWhiteSpace(doc.Root.Value));
 
-            // Check root-level explicit failure/cancelled/incomplete status/result/success attributes (#425, #609)
+            // Check root-level explicit status/result/state/success/ok attributes (#425, #609, C11)
             foreach (var attr in doc.Root.Attributes())
             {
                 string an = attr.Name.LocalName.ToLowerInvariant();
@@ -431,9 +562,9 @@ namespace BmwIstaBridge
                 {
                     acc.RecordStatusString(attr.Value);
                 }
-                else if ((an == "success" || an == "ok") && ReportAccumulator.IsFalseFlag(attr.Value))
+                else if (an == "success" || an == "ok")
                 {
-                    acc.HasErrors = true;
+                    acc.RecordSuccessFlag(attr.Value);
                 }
             }
 
@@ -549,14 +680,16 @@ namespace BmwIstaBridge
                 }
                 else if (lower == "status" || lower == "result" || lower == "state" || lower == "success" || lower == "ok")
                 {
-                    // Check BOTH element text AND attributes like <Status code="failed"/> (#610)
+                    if (IsInsideDtcXmlElement(el))
+                        continue;
+                    // Check BOTH element text AND attributes like <Status code="failed"/> (#610, C11)
                     foreach (var a in el.Attributes())
                     {
                         string an = a.Name.LocalName.ToLowerInvariant();
                         if (an == "code" || an == "value" || an == "status" || an == "result" || an == "state")
                             acc.RecordStatusString(a.Value);
-                        else if ((an == "success" || an == "ok") && ReportAccumulator.IsFalseFlag(a.Value))
-                            acc.HasErrors = true;
+                        else if (an == "success" || an == "ok")
+                            acc.RecordSuccessFlag(a.Value);
                     }
                     if (!el.HasElements)
                     {
@@ -564,14 +697,16 @@ namespace BmwIstaBridge
                         {
                             acc.RecordStatusString(el.Value);
                         }
-                        else if ((lower == "success" || lower == "ok") && ReportAccumulator.IsFalseFlag(el.Value))
+                        else if (lower == "success" || lower == "ok")
                         {
-                            acc.HasErrors = true;
+                            acc.RecordSuccessFlag(el.Value);
                         }
                     }
                 }
                 else if (lower == "error" || lower == "errors" || lower == "exception" || lower == "exceptions" || lower == "servicefailure" || lower == "servicefailures")
                 {
+                    if (IsInsideDtcXmlElement(el))
+                        continue;
                     var xsiNs = XNamespace.Get("http://www.w3.org/2001/XMLSchema-instance");
                     var xsiNil = el.Attribute(xsiNs + "nil");
                     if (xsiNil != null)
@@ -614,6 +749,17 @@ namespace BmwIstaBridge
                 }
             }
             return recognized || (acc.HasErrors && !beforeErr);
+        }
+
+        private static bool IsInsideDtcXmlElement(XElement el)
+        {
+            for (var anc = el.Parent; anc != null; anc = anc.Parent)
+            {
+                string ancL = anc.Name.LocalName.ToLowerInvariant();
+                if (ancL == "dtc" || ancL == "fault" || ancL == "faultentry" || ancL == "fehler")
+                    return true;
+            }
+            return false;
         }
 
         private static string GetXmlField(XElement el, params string[] names)
@@ -719,6 +865,7 @@ namespace BmwIstaBridge
             if (depth > 12)
             {
                 acc.DepthTruncated = true;
+                acc.JsonDepthTruncated = true;
                 return;
             }
             if (TryAsJsonSequence(node, out var arr))
@@ -791,8 +938,7 @@ namespace BmwIstaBridge
                 }
                 else if ((k == "ok" || k == "success") && kv.Value != null)
                 {
-                    if (ReportAccumulator.IsFalseFlag(kv.Value))
-                        acc.HasErrors = true;
+                    acc.RecordSuccessFlag(kv.Value);
                 }
                 else if ((k == "status" || k == "result" || k == "state") && kv.Value is string stStr)
                 {
@@ -999,13 +1145,30 @@ namespace BmwIstaBridge
             "br", "br/"
         };
 
-        private static readonly Regex TextStatusCancelledRegex = new Regex(
-            @"\b(?:status|result|state)\s*[:=]\s*(?:cancelled|canceled|interrupted)\b",
+        private static readonly Regex StructuredStatusKeyValueRegex = new Regex(
+            @"(?:^|[\s|,;(\[])(?:status|result|state)\s*[:=]\s*[""']?(?<val>in[_\s]progress|timed[_\s]out|completed_with_faults|[A-Za-z_]+)[""']?(?=$|[\s|,;)\].])",
             RegexOptions.IgnoreCase | RegexOptions.Compiled,
             TimeSpan.FromMilliseconds(250));
 
-        private static readonly Regex TextStatusIncompleteRegex = new Regex(
-            @"\b(?:status|result|state)\s*[:=]\s*(?:incomplete|partial|unfinished|in_progress|in progress|running|pending|executing)\b",
+        private static readonly Regex HtmlTableStatusRowRegex = new Regex(
+            @"^(?:status|result|state)\s+(?<val>in[_\s]progress|timed[_\s]out|completed_with_faults|[A-Za-z_]+)$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(250));
+
+        private static readonly Regex StructuredBoolStatusRegex = new Regex(
+            @"(?:^|[\s|,;(\[])(?:success|ok)\s*[:=]\s*[""']?(?<val>true|false|1|0)[""']?(?=$|[\s|,;)\].])",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(250));
+
+        private static readonly Regex HtmlTableBoolRowRegex = new Regex(
+            @"^(?:success|ok)\s+(?<val>true|false|1|0)$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(250));
+
+        // Matches individual DTC/Fault entry rows (NOT section headers like FaultMemory / Fehlerspeicher)
+        // so free-text DTC descriptions ("sensor timeout", "failed circuit", "status: failed") never false-trigger execution status.
+        private static readonly Regex DtcEntrySegmentRegex = new Regex(
+            @"^(?:DTC|Fault(?!Memory\b)|FaultEntry|Fehler(?:code|ort)?(?!speicher\b))\s*(?:[:=#-]|\s+(?:0x)?[0-9A-Fa-f]{4,6}\b)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled,
             TimeSpan.FromMilliseconds(250));
 
@@ -1013,12 +1176,8 @@ namespace BmwIstaBridge
             string seg,
             string fileName,
             string sourcePathKey,
-            List<Dictionary<string, object>> dtcs,
-            HashSet<string> seenDtcs,
-            ref bool hasErrors,
-            ref bool hasCancelled,
-            ref bool hasIncomplete,
-            ref bool dtcsTruncated)
+            bool isHtml,
+            ReportAccumulator acc)
         {
             string trimmed = seg.Trim();
             if (trimmed.Length == 0) return;
@@ -1036,16 +1195,37 @@ namespace BmwIstaBridge
                 trimmed.IndexOf("Unhandled Exception", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 sfScrubbed.IndexOf("ServiceFailure", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                hasErrors = true;
+                acc.HasErrors = true;
             }
-            try
-            {
-                if (TextStatusCancelledRegex.IsMatch(trimmed))
-                    hasCancelled = true;
-                else if (TextStatusIncompleteRegex.IsMatch(trimmed))
-                    hasIncomplete = true;
-            }
+
+            bool isDtcEntrySegment = false;
+            try { isDtcEntrySegment = DtcEntrySegmentRegex.IsMatch(trimmed); }
             catch (RegexMatchTimeoutException) { }
+
+            if (!isDtcEntrySegment)
+            {
+                try
+                {
+                    foreach (Match sm in StructuredStatusKeyValueRegex.Matches(trimmed))
+                    {
+                        acc.RecordStatusString(sm.Groups["val"].Value);
+                    }
+                    foreach (Match bm in StructuredBoolStatusRegex.Matches(trimmed))
+                    {
+                        acc.RecordSuccessFlag(bm.Groups["val"].Value);
+                    }
+                    if (isHtml)
+                    {
+                        Match hm = HtmlTableStatusRowRegex.Match(trimmed);
+                        if (hm.Success)
+                            acc.RecordStatusString(hm.Groups["val"].Value);
+                        Match hbm = HtmlTableBoolRowRegex.Match(trimmed);
+                        if (hbm.Success)
+                            acc.RecordSuccessFlag(hbm.Groups["val"].Value);
+                    }
+                }
+                catch (RegexMatchTimeoutException) { }
+            }
 
             if (trimmed.IndexOf("DTC", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 trimmed.IndexOf("Fault", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -1062,23 +1242,13 @@ namespace BmwIstaBridge
                         {
                             // Use full trimmed line in dedup key so long lines differing after 200 chars never collapse (#436, #619, #731)
                             string key = $"{hex}|{sourcePathKey}|{trimmed}";
-                            if (seenDtcs.Add(key))
+                            acc.AddDtc(key, new Dictionary<string, object>
                             {
-                                if (dtcs.Count < 500)
-                                {
-                                    dtcs.Add(new Dictionary<string, object>
-                                    {
-                                        ["code"] = hex,
-                                        ["text"] = trimmed.Length > 200 ? trimmed.Substring(0, 200) : trimmed,
-                                        ["source"] = fileName,
-                                        ["source_path"] = sourcePathKey
-                                    });
-                                }
-                                else
-                                {
-                                    dtcsTruncated = true;
-                                }
-                            }
+                                ["code"] = hex,
+                                ["text"] = trimmed.Length > 200 ? trimmed.Substring(0, 200) : trimmed,
+                                ["source"] = fileName,
+                                ["source_path"] = sourcePathKey
+                            });
                         }
                     }
                 }
@@ -1140,14 +1310,7 @@ namespace BmwIstaBridge
                    Regex.IsMatch(line, @"\b(?:DTC|Fault|Fehler)\s*[:=#-]", RegexOptions.IgnoreCase);
         }
 
-        private static bool ParseTextOrHtmlReport(
-            string path,
-            List<Dictionary<string, object>> dtcs,
-            HashSet<string> seenDtcs,
-            ref bool hasErrors,
-            ref bool hasCancelled,
-            ref bool hasIncomplete,
-            ref bool dtcsTruncated)
+        private static bool ParseTextOrHtmlReport(string path, ReportAccumulator acc)
         {
             bool isHtml = path.EndsWith(".html", StringComparison.OrdinalIgnoreCase) ||
                           path.EndsWith(".htm", StringComparison.OrdinalIgnoreCase);
@@ -1158,10 +1321,10 @@ namespace BmwIstaBridge
             const int MaxCharsToScan = 16 * 1024 * 1024;
             const int MaxSegmentChars = 65536;
             int scannedChars = 0;
-            int dtcsBefore = dtcs.Count;
-            bool errorsBefore = hasErrors;
-            bool cancelledBefore = hasCancelled;
-            bool incompleteBefore = hasIncomplete;
+            int dtcsBefore = acc.Dtcs.Count;
+            bool errorsBefore = acc.HasErrors;
+            bool cancelledBefore = acc.HasCancelled;
+            bool incompleteBefore = acc.HasIncomplete;
             // Do NOT auto-recognize arbitrary HTML without diagnostic content (#426)
             bool sawReportMarker = false;
 
@@ -1176,9 +1339,11 @@ namespace BmwIstaBridge
                         scannedChars += rawLine.Length + 1;
                         if (!sawReportMarker && LooksLikeDiagnosticReportLine(rawLine))
                             sawReportMarker = true;
-                        ProcessReportSegment(rawLine, fileName, path, dtcs, seenDtcs, ref hasErrors, ref hasCancelled, ref hasIncomplete, ref dtcsTruncated);
+                        ProcessReportSegment(rawLine, fileName, path, false, acc);
                     }
-                    return sawReportMarker || dtcs.Count > dtcsBefore || (hasErrors && !errorsBefore) || (hasCancelled && !cancelledBefore) || (hasIncomplete && !incompleteBefore);
+                    if (scannedChars >= MaxCharsToScan && !sr.EndOfStream)
+                        acc.TextScanTruncated = true;
+                    return sawReportMarker || acc.Dtcs.Count > dtcsBefore || (acc.HasErrors && !errorsBefore) || (acc.HasCancelled && !cancelledBefore) || (acc.HasIncomplete && !incompleteBefore);
                 }
 
                 // Linear O(N) streaming HTML state machine:
@@ -1199,10 +1364,6 @@ namespace BmwIstaBridge
                 bool inRawCloseTag = false;
                 bool lastWasSpace = true;
 
-                bool localHasErrors = hasErrors;
-                bool localHasCancelled = hasCancelled;
-                bool localHasIncomplete = hasIncomplete;
-                bool localDtcsTruncated = dtcsTruncated;
                 Action flushSeg = () =>
                 {
                     if (segBuf.Length == 0) return;
@@ -1211,7 +1372,7 @@ namespace BmwIstaBridge
                     lastWasSpace = true;
                     if (!sawReportMarker && LooksLikeDiagnosticReportLine(decoded))
                         sawReportMarker = true;
-                    ProcessReportSegment(decoded, fileName, path, dtcs, seenDtcs, ref localHasErrors, ref localHasCancelled, ref localHasIncomplete, ref localDtcsTruncated);
+                    ProcessReportSegment(decoded, fileName, path, true, acc);
                 };
 
                 var chunk = new char[8192];
@@ -1360,13 +1521,11 @@ namespace BmwIstaBridge
                         }
                     }
                 }
+                if (scannedChars >= MaxCharsToScan && !sr.EndOfStream)
+                    acc.TextScanTruncated = true;
                 flushSeg();
-                hasErrors = localHasErrors;
-                hasCancelled = localHasCancelled;
-                hasIncomplete = localHasIncomplete;
-                dtcsTruncated = localDtcsTruncated;
             }
-            return sawReportMarker || dtcs.Count > dtcsBefore || (hasErrors && !errorsBefore) || (hasCancelled && !cancelledBefore) || (hasIncomplete && !incompleteBefore);
+            return sawReportMarker || acc.Dtcs.Count > dtcsBefore || (acc.HasErrors && !errorsBefore) || (acc.HasCancelled && !cancelledBefore) || (acc.HasIncomplete && !incompleteBefore);
         }
 
         private static bool IsSimulationConfigDict(Dictionary<string, object> root)
