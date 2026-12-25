@@ -7,7 +7,9 @@ import json
 import re
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..mcp_helpers import (
     MUTATING_VEHICLE_ANN,
@@ -47,6 +49,19 @@ from ..server_helpers import (
     _resolve_safe_export_path,
 )
 from .context import ServerContext
+from .param_types import (
+    AllowDmeFlashParam,
+    ComPortParam,
+    ConfirmPlanHashParam,
+    ConfirmStationaryParam,
+    DryRunParam,
+    EnetIpParam,
+    InterfaceParam,
+    RpmParam,
+    SeriesHintParam,
+    VinParam,
+    VoltageParam,
+)
 
 
 def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
@@ -67,15 +82,15 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_LIVE_ANN)
     @wrap_tool_errors
     def ista_vehicle_test(
-        interface: str = "ENET",
-        enet_ip: str = "",
-        com_port: str = "",
-        sgbd_list: list[str] | None = None,
-        scan_mode: str = "auto",
-        series_hint: str = "",
-        include_freeze_frames: bool = False,
-        decode_faults: bool = True,
-        compact: bool = True,
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        com_port: ComPortParam = "",
+        sgbd_list: Annotated[list[str] | None, Field(description="Optional explicit list of SGBDs/groups to scan (not for 'functional').")] = None,
+        scan_mode: Annotated[str, Field(description="Scan mode: 'auto', 'groups', 'f48_groups', 'f48_prg', 'eseries', 'motorrad', or 'functional'.")] = "auto",
+        series_hint: SeriesHintParam = "",
+        include_freeze_frames: Annotated[bool, Field(description="Read DTC freeze-frame environmental data for active faults.")] = False,
+        decode_faults: Annotated[bool, Field(description="Decode DTC hex codes against factory .prg fault tables.")] = True,
+        compact: Annotated[bool, Field(description="Return compact per-ECU DTC summaries instead of full raw job output.")] = True,
     ) -> str:
         """Universal BMW Group vehicle ECU & fault scan via ISTA's genuine EDIABAS engine (`auto`, `groups`, `eseries`, `motorrad`, `f48_prg`, or `functional`). Covers ALL E/F/G/U/I/MINI/RR/Motorrad ECUs (incl. V8/V12 `g_motor2` & EV `g_sme`/`g_eme`)."""
         mode = scan_mode.lower().strip()
@@ -326,23 +341,23 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def ista_abl_session(
-        action: str = "inspect_contract",
-        abl_name: str = "",
-        procedure_name: str = "",
-        test_automation_config_json: str = "",
-        interaction_responses: list[dict[str, str]] | None = None,
-        default_response: bool = False,
-        vin: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        allow_dme_flash: bool = False,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        timeout_sec: int = 360,
-        ecu_sgbds: list[str] | None = None,
-        dry_run: bool = True,
+        action: Annotated[str, Field(description="Hub action: 'inspect_contract', 'search', 'inspect_abl', 'execute_abl', 'service_procedures', 'run_service_procedure', 'reboot_ecus', 'read_sessions', or 'test_automation'.")] = "inspect_contract",
+        abl_name: Annotated[str, Field(description="ABL Testmodule DLL name or search query.")] = "",
+        procedure_name: Annotated[str, Field(description="Named EDIABAS service procedure key for 'run_service_procedure'.")] = "",
+        test_automation_config_json: Annotated[str, Field(description="Path to TestAutomation SimulationConfig JSON for 'test_automation'.")] = "",
+        interaction_responses: Annotated[list[dict[str, str]] | None, Field(description="Dialog responder rules for 'execute_abl' InteractionDataAction.")] = None,
+        default_response: Annotated[bool, Field(description="Default boolean answer for unmatched ABL interaction dialogs.")] = False,
+        vin: VinParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        allow_dme_flash: AllowDmeFlashParam = False,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        timeout_sec: Annotated[int, Field(description="Maximum execution timeout in seconds.")] = 360,
+        ecu_sgbds: Annotated[list[str] | None, Field(description="Target ECU SGBD list (or ['ALL']) for 'reboot_ecus'.")] = None,
+        dry_run: DryRunParam = True,
     ) -> str:
         """Full ISTA+ Operations, ABL Inspection & Execution hub: `inspect_contract`, `search`, `inspect_abl` (offline deep CLR/IL inspection of any of 23,437 ABL Testmodule DLLs: methods, SGBDs, EDIABAS jobs & args), `execute_abl` (official BMW `TestAutomation.exe` ABL execution with `InteractionDataAction` dialog responder + `SearchAction` + `GenerateReportAction` + SafetyGate + `confirm_plan_hash`), `service_procedures`, `run_service_procedure` (59 verified direct EDIABAS procedures), `reboot_ecus` (guarded `STEUERGERAETE_RESET` on one, many, or `['ALL']` ECUs with automatic DME/DDE protection), `read_sessions`, or `test_automation`."""
         act = action.lower().strip()
@@ -1114,16 +1129,16 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def ista_test_automation_workflow(
-        mode: str = "build",
-        workflow: str = "vin_ident_and_test",
-        vin: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        result_dir: str = "",
-        config_json_path: str = "",
-        extra_actions: list[dict[str, Any]] | None = None,
-        timeout_sec: int = 300,
-        dry_run: bool = True,
+        mode: Annotated[str, Field(description="Workflow mode: 'build', 'run', or 'parse_result'.")] = "build",
+        workflow: Annotated[str, Field(description="Preset workflow: 'vin_ident_and_test', 'calculate_test_plan', 'calculate_measure_plan', 'vin_lookup_offline', or 'zip_results'.")] = "vin_ident_and_test",
+        vin: VinParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        result_dir: Annotated[str, Field(description="Output or existing TestAutomation result directory path.")] = "",
+        config_json_path: Annotated[str, Field(description="Optional existing SimulationConfig JSON path for mode='run'.")] = "",
+        extra_actions: Annotated[list[dict[str, Any]] | None, Field(description="Optional additional TestAutomation action objects to append.")] = None,
+        timeout_sec: Annotated[int, Field(description="Maximum TestAutomation execution timeout in seconds.")] = 300,
+        dry_run: DryRunParam = True,
     ) -> str:
         """Schema-exact BMW signed `TestAutomation.exe` manager: `mode='build'` generates official `SimulationConfig` JSON (auto-ENET override; workflows: `vin_ident_and_test`, `calculate_test_plan`, `calculate_measure_plan`, `vin_lookup_offline`, `zip_results`); `mode='run'` uses an existing `config_json_path` (if it exists) or builds+executes with SafetyGate; `mode='parse_result'` parses output XML/HTML/JSON reports!"""
         m = mode.strip().lower()

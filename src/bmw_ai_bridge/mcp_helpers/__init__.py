@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from .ediabas_classifier import _READ_ONLY_EXACT_JOBS, is_ediabas_job_mutating
+from .ediabas_classifier import (
+    _KNOWN_SERVICE_ACTUATION_JOBS,
+    _READ_ONLY_EXACT_JOBS,
+    classify_ediabas_mutating_risk,
+    is_ediabas_job_mutating,
+)
 from .observer import (
     _ACTIVE_TOOL_OBSERVER,
     _unresolved_latch_err_response,
@@ -58,6 +63,7 @@ __all__ = [
     "ToolAnnotations",
     "WRITE_LOCAL_ANN",
     "_ACTIVE_TOOL_OBSERVER",
+    "_KNOWN_SERVICE_ACTUATION_JOBS",
     "_META_SUFFIXES",
     "_READ_ONLY_EXACT_JOBS",
     "_TA_ACTION_IDENT_RE",
@@ -79,6 +85,7 @@ __all__ = [
     "_strict_no_case_dup_pairs",
     "_unit_scale_to_kmh",
     "_unresolved_latch_err_response",
+    "classify_ediabas_mutating_risk",
     "classify_test_automation_config",
     "err_response",
     "extract_first_value",

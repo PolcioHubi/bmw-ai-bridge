@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..clients.ista_kb import parse_fault_hex_query
 from ..mcp_helpers import (
@@ -19,6 +21,13 @@ from ..presets import ALL_SERVICE_PROCEDURES, F48_UKL2_PRGS
 from ..safety import extract_fa_xml_vin, validate_fa_svt_vin_binding
 from ..server_helpers import _fresh_vehicle_ctx
 from .context import ServerContext
+from .param_types import (
+    FaXmlPathParam,
+    LimitParam,
+    QueryParam,
+    SvtXmlPathParam,
+    VinReqParam,
+)
 
 
 def _is_ocm_dtc_available(ocm_store: Any) -> bool:
@@ -45,17 +54,17 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
-    def ista_vin_decode(vin: str) -> str:
+    def ista_vin_decode(vin: VinReqParam) -> str:
         """Decode a 17-character BMW VIN offline (WMI, plant, 1997-2026 model year, ISO 3779 check digit, F48/F56/UKL2 type-code table) and check ISTA+ KB readiness."""
         return _json(ista_kb.decode_vin_offline(vin))
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def ista_search_documents(
-        query: str,
-        info_type: str = "",
-        model_filter: str = "",
-        limit: int = 20,
+        query: QueryParam,
+        info_type: Annotated[str, Field(description="Optional ISTA info type filter (e.g. 'REP', 'SSP', 'PIB', 'AZD').")] = "",
+        model_filter: Annotated[str, Field(description="Optional BMW series/model filter (e.g. 'F48', 'G20', 'E90').")] = "",
+        limit: LimitParam = 20,
     ) -> str:
         """BM25-ranked FTS5 search across ISTA+ 4.39+ ENGB + OTHER SQLiteDBs (REP, SSP, PIB, EBO, CON, AZD, TD, FUB, FEB, SPE, SIT, SBS, TOOL, HINT, INTRO)."""
         return _bounded(ista_kb.search_documents(query, info_type=info_type, model_filter=model_filter, limit=limit), prefix="ista_search")
@@ -63,13 +72,13 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def ista_get_document(
-        doc_id: str,
-        export_raw: bool = True,
-        export_streams: bool = False,
-        export_media: bool = False,
-        max_media: int = 12,
-        max_chars: int = 12000,
-        source_db: str = "",
+        doc_id: Annotated[str, Field(description="ISTA+ document ID from search results.")],
+        export_raw: Annotated[bool, Field(description="Export raw XML/SVG document to exports directory.")] = True,
+        export_streams: Annotated[bool, Field(description="Export linked binary/graphic stream assets.")] = False,
+        export_media: Annotated[bool, Field(description="Export embedded technical illustrations and stream media.")] = False,
+        max_media: Annotated[int, Field(description="Maximum number of embedded media assets to export.")] = 12,
+        max_chars: Annotated[int, Field(description="Maximum readable text characters to return inline.")] = 12000,
+        source_db: Annotated[str, Field(description="Optional ISTA SQLite DB hint (e.g. 'ENGB', 'OTHER').")] = "",
     ) -> str:
         """Fetch full readable text, metadata, parsed PIB pinout table (if applicable), and optionally export raw XML/SVG plus embedded technical illustrations/stream media (`export_media=True`) from ISTA+."""
         return _bounded(
@@ -88,10 +97,10 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def ista_wiring_diagram(
-        query: str = "",
-        model_filter: str = "",
-        export_stream_id: int | None = None,
-        limit: int = 15,
+        query: Annotated[str, Field(description="Search query for wiring diagrams, pinouts, or plug images.")] = "",
+        model_filter: Annotated[str, Field(description="Optional BMW series/model filter (e.g. 'F48', 'G20').")] = "",
+        export_stream_id: Annotated[int | None, Field(description="Graphic/SVG/PDF stream asset ID to export directly.")] = None,
+        limit: LimitParam = 15,
     ) -> str:
         """Search BMW wiring diagrams (SSP in ENGB+OTHER), connector pinouts (PIB), and plug images (CON), or export a graphic/SVG/PDF stream asset by ID."""
         if export_stream_id is not None:
@@ -103,14 +112,14 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def ista_component_lookup(
-        component_id: str = "",
-        mode: str = "lookup",
-        doc_id: str = "",
-        highlight_ids: list[str] | None = None,
-        export_highlighted: bool = True,
-        model_filter: str = "",
-        limit: int = 5,
-        include_full_snippets: bool = False,
+        component_id: Annotated[str, Field(description="Component, connector, fuse, or splice ID (e.g. 'A258', 'X258*1B', 'F54').")] = "",
+        mode: Annotated[str, Field(description="Operation mode: 'lookup' or 'inspect_svg'.")] = "lookup",
+        doc_id: Annotated[str, Field(description="SVG wiring diagram document ID for mode='inspect_svg'.")] = "",
+        highlight_ids: Annotated[list[str] | None, Field(description="Optional list of component IDs to CSS-highlight in exported SVG.")] = None,
+        export_highlighted: Annotated[bool, Field(description="Export CSS-highlighted SVG file in mode='inspect_svg'.")] = True,
+        model_filter: Annotated[str, Field(description="Optional BMW series/model filter (e.g. 'F48', 'G20').")] = "",
+        limit: LimitParam = 5,
+        include_full_snippets: Annotated[bool, Field(description="Include verbose full text snippets instead of compact summaries.")] = False,
     ) -> str:
         """BMW Electrical Engineering Workbench: `mode='lookup'` cross-references any component/connector/fuse/splice (`A258`, `X258*1B`, `F54`, `Z7`) across SSP+PIB+EBO+CON+FUB with parsed pinout table (compact snippets by default, `include_full_snippets=True` for verbose); `mode='inspect_svg'` parses an SVG wiring diagram into control units/fuses/connectors/splices/buses AND exports a CSS-highlighted `.svg`!"""
         m = mode.strip().lower()
@@ -138,10 +147,10 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def ista_torques_and_specs(
-        query: str,
-        mode: str = "torques",
-        model_filter: str = "",
-        limit: int = 15,
+        query: QueryParam,
+        mode: Annotated[str, Field(description="Spec category: 'torques' (AZD) or 'fluids' (SBS/TD).")] = "torques",
+        model_filter: Annotated[str, Field(description="Optional BMW series/model filter (e.g. 'F48', 'B48').")] = "",
+        limit: LimitParam = 15,
     ) -> str:
         """Workshop specifications extractor: `mode='torques'` parses BMW tightening torques (AZD + `tigh:` Nm / angle / replace-bolt specs); `mode='fluids'` extracts operating fluids, Longlife oil approvals, fill capacities & technical data (`SBS`/`SI-ENCLOSURE`/`TD`)."""
         m = mode.strip().lower()
@@ -154,11 +163,11 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def ista_fault_lookup(
-        fault_hex: str,
-        sgbd_hint: str = "",
-        model_filter: str = "",
-        search_all_prgs: bool = False,
-        limit: int = 15,
+        fault_hex: Annotated[str, Field(description="BMW hex DTC code (e.g. '8041B6', '140010', '2AAF').")],
+        sgbd_hint: Annotated[str, Field(description="Optional EDIABAS SGBD hint to narrow .prg fault lookup.")] = "",
+        model_filter: Annotated[str, Field(description="Optional BMW series/model filter for ISTA KB hits.")] = "",
+        search_all_prgs: Annotated[bool, Field(description="Scan all installed .prg files instead of targeted SGBDs.")] = False,
+        limit: LimitParam = 15,
     ) -> str:
         """Look up a BMW hex DTC (e.g. 8041B6, 140010) in ISTA+ XML KB (`<FKB>` prioritized, hex + decimal), factory `.prg` SGBD fault tables (optional full PRG scan), AND OpenCAFDMap offline DTC index."""
         fault_err, _, _, _ = parse_fault_hex_query(fault_hex)
@@ -212,8 +221,8 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def ista_calculate_test_plan(
-        fault_codes_hex: list[str],
-        model_filter: str = "",
+        fault_codes_hex: Annotated[list[str], Field(description="List of BMW hex DTC codes (4-digit E-series or 6-digit F/G/U/I).")],
+        model_filter: Annotated[str, Field(description="Optional BMW series/model filter (empty = active vehicle series).")] = "",
     ) -> str:
         """Map BMW hex DTCs (both 4-digit E-series and 6-digit F/G/U/I-series) to factory `.prg` fault descriptions, ISTA+ XML docs (`<FKB>` prioritized), and matching official ABL Testmodule DLLs."""
         eff_model = (model_filter or str(_fresh_vehicle_ctx(arbiter).get("series") or "")).strip()
@@ -334,7 +343,10 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
-    def ista_service_functions_list(query: str = "", limit: int = 50) -> str:
+    def ista_service_functions_list(
+        query: Annotated[str, Field(description="Optional filter substring for ABL DLLs and EDIABAS procedures.")] = "",
+        limit: LimitParam = 50,
+    ) -> str:
         """Search all installed official BMW ISTA+ 4.39+ ABL Testmodule DLLs (cached sub-ms) AND list all universal + F48/UKL2 EDIABAS service procedures."""
         q_clean = (query or "").strip()
         cap = max(1, min(int(limit), 200))
@@ -372,11 +384,11 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def ista_measures_plan(
-        fa_xml_path: str,
-        svt_ist_xml_path: str,
-        istep_target: str = "",
-        exclude_ecus_hex: list[str] | None = None,
-        include_xml: bool = False,
+        fa_xml_path: FaXmlPathParam,
+        svt_ist_xml_path: SvtXmlPathParam,
+        istep_target: Annotated[str, Field(description="Optional target I-Step level (e.g. 'F056-24-03-530'; empty = latest).")] = "",
+        exclude_ecus_hex: Annotated[list[str] | None, Field(description="Optional list of ECU hex addresses to exclude from plan.")] = None,
+        include_xml: Annotated[bool, Field(description="Include raw SVT_soll and TAL XML strings inline in response.")] = False,
     ) -> str:
         """Calculate a programming measures plan (SVT_soll + structured TAL summary + DME 0x12 alert) using shared ISTA/E-Sys PSdZ data_swi, saving XMLs to exports_dir."""
         # Cross-validate FA.xml vs SVT_ist.xml VINs (fail-closed on cross-vehicle mismatch!)

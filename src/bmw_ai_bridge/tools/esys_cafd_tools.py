@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..cheatsheets import (
     CheatsheetCatalog,
@@ -43,6 +45,22 @@ from ..server_helpers import (
     _resolve_safe_export_path,
 )
 from .context import ServerContext
+from .param_types import (
+    BtldParam,
+    CafIdParam,
+    DryRunParam,
+    EnetIpParam,
+    FaXmlPathParam,
+    InterfaceParam,
+    LimitParam,
+    NcdFilePathParam,
+    ProjectParam,
+    QueryParam,
+    SvtXmlPathParam,
+    UseServerParam,
+    VehicleInfoParam,
+    VinParam,
+)
 
 
 def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
@@ -62,41 +80,51 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def esys_cafd_inspect_search(
-        caf_id: str = "",
-        query: str = "",
-        did_filter: str = "",
-        include_xml: bool = False,
-        mode: str = "inspect",
-        fa_xml_path: str = "",
-        svt_xml_path: str = "",
-        ncd_file_path: str = "",
-        blocks_spec: str = "",
-        fwl_paths: list[str] | None = None,
-        swe_id: str = "",
-        ecu_addr: str = "",
-        istep: str = "",
-        btld: str = "",
-        raw_fa_hex: str = "",
-        add_sa: list[str] | None = None,
-        remove_sa: list[str] | None = None,
-        add_e_words: list[str] | None = None,
-        remove_e_words: list[str] | None = None,
-        summary_only: bool = False,
-        offset: int = 0,
-        limit: int = 80,
-        project: str = "",
-        vehicle_info: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        vin: str = "",
-        use_server: bool = False,
-        dry_run: bool = True,
-        untrim: bool = True,
-        include_blocks: bool = False,
-        max_options_per_fn: int = 12,
-        include_series_rules: bool = False,
-        name_entries: list[dict[str, Any]] | None = None,
-        force_override_verified: bool = False,
+        caf_id: CafIdParam = "",
+        query: QueryParam = "",
+        did_filter: Annotated[str, Field(description="Hex DID filter (e.g. '3000', '0x3221').")] = "",
+        include_xml: Annotated[bool, Field(description="Include raw decrypted XML inline in response.")] = False,
+        mode: Annotated[
+            str,
+            Field(description="Operation mode: inspect, decrypt, decode_blocks, generate_ncd, sign_ncd, save_name, etc."),
+        ] = "inspect",
+        fa_xml_path: FaXmlPathParam = "",
+        svt_xml_path: SvtXmlPathParam = "",
+        ncd_file_path: NcdFilePathParam = "",
+        blocks_spec: Annotated[
+            str, Field(description="Raw coding blocks specification string (alternative to ncd_file_path).")
+        ] = "",
+        fwl_paths: Annotated[list[str] | None, Field(description="List of .fwl file paths for fwl_to_ncd conversion.")] = None,
+        swe_id: Annotated[str, Field(description="SWE SGBMID to detect compatible CAFD for.")] = "",
+        ecu_addr: Annotated[str, Field(description="ECU diagnostic hex address hint for detect_caf_for_swe.")] = "",
+        istep: Annotated[str, Field(description="Target I-Step string hint for detect_caf_for_swe.")] = "",
+        btld: BtldParam = "",
+        raw_fa_hex: Annotated[str, Field(description="Raw hex-encoded FA byte stream for parse_fa_stream.")] = "",
+        add_sa: Annotated[list[str] | None, Field(description="SALAPA codes to add when generating NCD.")] = None,
+        remove_sa: Annotated[list[str] | None, Field(description="SALAPA codes to remove when generating NCD.")] = None,
+        add_e_words: Annotated[list[str] | None, Field(description="E-words to add when generating NCD.")] = None,
+        remove_e_words: Annotated[list[str] | None, Field(description="E-words to remove when generating NCD.")] = None,
+        summary_only: Annotated[bool, Field(description="Return datagroup summaries without individual function details.")] = False,
+        offset: Annotated[int, Field(description="Pagination start offset into matched results.")] = 0,
+        limit: LimitParam = 80,
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        vin: VinParam = "",
+        use_server: UseServerParam = False,
+        dry_run: DryRunParam = True,
+        untrim: Annotated[bool, Field(description="Enrich trimmed PSdZData names via OpenCAFDMap.")] = True,
+        include_blocks: Annotated[bool, Field(description="Include raw coding1_blocks hex payloads in generate_ncd output.")] = False,
+        max_options_per_fn: Annotated[int, Field(description="Maximum options returned per function (0 = unlimited).")] = 12,
+        include_series_rules: Annotated[bool, Field(description="Include per-option series_rules condition maps in output.")] = False,
+        name_entries: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="OpenCAFDMap custom name entries for save_name or delete_name."),
+        ] = None,
+        force_override_verified: Annotated[
+            bool, Field(description="Allow save_name to overwrite existing verified OpenCAFDMap names.")
+        ] = False,
     ) -> str:
         """Complete E-Sys CAFD/NCD/FDL toolkit with automatic OpenCAFDMap untrimming (`untrim=True`), short 8-hex CAFD ID auto-resolution (`caf_id='000017BE'`), compact `generate_ncd` (`include_blocks=False`), compact `options` (`max_options_per_fn=12`, `include_series_rules=False`), and writable local OpenCAFDMap RE knowledge base (`save_name`, `list_custom_names`, `delete_name` -> `names/my_names.tsv` with PSdZ coordinate validation & verified/unverified provenance): `inspect`, `decrypt`, `decode_blocks`, `generate_ncd`, `sign_ncd`, `parse_fa_stream`, `info`, `list_targets`, `catalog`, `version`, `properties`, `read_ncd_live`, `ncd_to_fdl`, `fwl_to_ncd`, `verify_ncd`, `detect_caf_for_swe`, `save_name`, `list_custom_names`, `delete_name`."""
         m = mode.lower().strip()
@@ -698,39 +726,50 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def esys_fdl_patch_ncd(
-        caf_id: str = "",
-        patches: list[dict[str, Any]] | None = None,
-        preset: str = "",
-        list_presets: bool = False,
-        cheat_id: str = "",
-        cheat_ids: list[str] | None = None,
-        list_cheatsheets: bool = False,
-        search_cheatsheets: str = "",
-        cheatsheet_series: str = "",
-        save_cheatsheet: bool = False,
-        delete_cheat_id: str = "",
-        cheatsheet_description: str = "",
-        cheatsheet_ecu: str = "",
-        cheatsheet_author: str = "",
-        cheatsheet_file: str = "ai_custom.xml",
-        cheatsheet_overwrite: bool = False,
-        cheatsheet_mode: str = "append",
-        source_before_ncd_path: str = "",
-        did_filter: str = "",
-        validate_with_psdz: bool = True,
-        generate_undo_cheatsheet: bool | None = None,
-        also_save_ocm_names: bool = False,
-        ocm_name_verified: bool = False,
-        ocm_name_comment: str = "",
-        preview_only: bool = False,
-        ncd_file_path: str = "",
-        fa_xml_path: str = "",
-        fa_xml_for_cps: str = "",
-        btld: str = "",
-        svt_xml_path: str = "",
-        out_ncd_file: str = "",
-        mode: str = "auto",
-        require_signed: bool | None = None,
+        caf_id: CafIdParam = "",
+        patches: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="FDL patch dicts (did_hex/function_name, start/end/mask, value_hex/option_name)."),
+        ] = None,
+        preset: Annotated[str, Field(description="Curated F48 coding preset key to apply.")] = "",
+        list_presets: Annotated[bool, Field(description="Return available coding presets and cheatsheet summary.")] = False,
+        cheat_id: Annotated[str, Field(description="Single XML cheatsheet entry ID to apply.")] = "",
+        cheat_ids: Annotated[list[str] | None, Field(description="Multiple XML cheatsheet IDs to merge and apply.")] = None,
+        list_cheatsheets: Annotated[bool, Field(description="List available XML cheatsheet entries and files.")] = False,
+        search_cheatsheets: Annotated[str, Field(description="Keyword query to search XML cheatsheets.")] = "",
+        cheatsheet_series: Annotated[str, Field(description="Series filter or target series for XML cheatsheets.")] = "",
+        save_cheatsheet: Annotated[bool, Field(description="Save patches or NCD diff as XML cheatsheet entry.")] = False,
+        delete_cheat_id: Annotated[str, Field(description="XML cheatsheet entry ID to delete.")] = "",
+        cheatsheet_description: Annotated[str, Field(description="Human-readable title/description for saved cheatsheet entry.")] = "",
+        cheatsheet_ecu: Annotated[str, Field(description="ECU name filter or target ECU for cheatsheet.")] = "",
+        cheatsheet_author: Annotated[str, Field(description="Author filter or author name for saved cheatsheet.")] = "",
+        cheatsheet_file: Annotated[str, Field(description="Target XML filename under cheatsheets directory.")] = "ai_custom.xml",
+        cheatsheet_overwrite: Annotated[bool, Field(description="Overwrite existing cheatsheet entry with same description.")] = False,
+        cheatsheet_mode: Annotated[
+            str, Field(description="Cheatsheet write mode: 'append', 'overwrite_entry', or 'overwrite_file'.")
+        ] = "append",
+        source_before_ncd_path: Annotated[str, Field(description="Baseline .ncd path for auto-diff cheatsheet creation.")] = "",
+        did_filter: Annotated[str, Field(description="Hex DID filter when diffing NCDs for cheatsheet.")] = "",
+        validate_with_psdz: Annotated[bool, Field(description="Validate saved cheatsheet coordinates against PSdZ CAFD.")] = True,
+        generate_undo_cheatsheet: Annotated[
+            bool | None, Field(description="Also save matching [UNDO] cheatsheet entry (None = auto).")
+        ] = None,
+        also_save_ocm_names: Annotated[
+            bool, Field(description="Export discovered parameter names to OpenCAFDMap my_names.tsv.")
+        ] = False,
+        ocm_name_verified: Annotated[bool, Field(description="Mark exported OpenCAFDMap names as verified.")] = False,
+        ocm_name_comment: Annotated[str, Field(description="Optional provenance comment for exported OpenCAFDMap names.")] = "",
+        preview_only: Annotated[bool, Field(description="Compute before/after patch preview without saving output NCD.")] = False,
+        ncd_file_path: NcdFilePathParam = "",
+        fa_xml_path: FaXmlPathParam = "",
+        fa_xml_for_cps: Annotated[str, Field(description="Optional FA XML path used to refresh NCD CPS header.")] = "",
+        btld: BtldParam = "",
+        svt_xml_path: SvtXmlPathParam = "",
+        out_ncd_file: Annotated[str, Field(description="Optional output .ncd path under exports directory.")] = "",
+        mode: Annotated[str, Field(description="Patching backend: 'auto', 'coding1', or 'fdl_xml'.")] = "auto",
+        require_signed: Annotated[
+            bool | None, Field(description="Require valid NCD signature on output (None = backend default).")
+        ] = None,
     ) -> str:
         """Offline FDL editor, re-signer & AI E-Sys XML Cheatsheet Suite PRO (`mode='auto'|'coding1'|'fdl_xml'`): patch parameters (`{function_name?, did_hex?, function_index?, start?, end?, mask?, option_name? | value_hex?}`), preview BEFORE->AFTER changes (`preview_only=True`), apply curated F48 presets (`list_presets=True`), search/filter community XML cheat sheets (`list_cheatsheets=True`, `search_cheatsheets='...'`, `cheatsheet_series='...'`, `cheatsheet_author='...'`), apply ONE or MANY cheat codes in a single NCD with automatic conflict detection (`cheat_id='...'` or `cheat_ids=[...]`), OR create/update/delete PSdZ-validated & OpenCAFDMap-enriched E-Sys XML cheat codes (`save_cheatsheet=True`: manually via `patches` with symbolic OpenCAFDMap resolution, OR auto-reverse-engineered from `source_before_ncd_path` vs `ncd_file_path` / `ncd_file_path` vs `fa_xml_path`, with automatic `[UNDO]` cheat sheet generation, optional `also_save_ocm_names=True` export to `names/my_names.tsv`, and `cheatsheet_mode='append'|'overwrite_entry'|'overwrite_file'`)!"""
         cs_catalog = CheatsheetCatalog(cfg.paths.cheatsheets_dir)
@@ -1355,16 +1394,18 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def esys_diff_compare(
-        mode: str,
-        caf_id: str = "",
-        ncd_file_a: str = "",
-        ncd_file_b: str = "",
-        fa_file_a: str = "",
-        fa_file_b: str = "",
-        svt_file_a: str = "",
-        svt_file_b: str = "",
-        tal_file: str = "",
-        did_filter: str = "",
+        mode: Annotated[
+            str, Field(description="Comparison mode: ncd_vs_ncd, ncd_vs_fa, fa_vs_fa, svt_vs_svt, or inspect_tal.")
+        ],
+        caf_id: CafIdParam = "",
+        ncd_file_a: Annotated[str, Field(description="Path to first (baseline) .ncd file.")] = "",
+        ncd_file_b: Annotated[str, Field(description="Path to second (target) .ncd file.")] = "",
+        fa_file_a: Annotated[str, Field(description="Path to first FA XML file.")] = "",
+        fa_file_b: Annotated[str, Field(description="Path to second FA XML file.")] = "",
+        svt_file_a: Annotated[str, Field(description="Path to first (baseline) SVT XML file.")] = "",
+        svt_file_b: Annotated[str, Field(description="Path to second (target) SVT XML file.")] = "",
+        tal_file: Annotated[str, Field(description="Path to TAL XML file for inspect_tal mode.")] = "",
+        did_filter: Annotated[str, Field(description="Optional hex DID filter for NCD comparison.")] = "",
     ) -> str:
         """Unified offline PSdZ semantic comparison & inspection engine: `ncd_vs_ncd`, `ncd_vs_fa`, `fa_vs_fa` (with English/German SALAPA decode), `svt_vs_svt` (grouped by process class + removed ECUs), or `inspect_tal` (full per-ECU action & DME 0x12 safety breakdown)."""
         m = mode.strip().lower()
@@ -1428,22 +1469,22 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def esys_coding_plan_diff(
-        fa_xml_a: str,
-        caf_id: str,
-        fa_xml_b: str = "",
-        override_type_key: str = "",
-        override_series: str = "",
-        override_time_criteria: str = "",
-        add_sa: list[str] | None = None,
-        remove_sa: list[str] | None = None,
-        add_e_words: list[str] | None = None,
-        remove_e_words: list[str] | None = None,
-        add_ho_words: list[str] | None = None,
-        remove_ho_words: list[str] | None = None,
-        did_filter: str = "",
-        offset: int = 0,
-        limit: int = 100,
-        untrim: bool = True,
+        fa_xml_a: Annotated[str, Field(description="Path to baseline Vehicle Order FA XML file.")],
+        caf_id: CafIdParam,
+        fa_xml_b: Annotated[str, Field(description="Optional target FA XML path to compare against fa_xml_a.")] = "",
+        override_type_key: Annotated[str, Field(description="What-if BMW typeKey override (e.g. 'HT31').")] = "",
+        override_series: Annotated[str, Field(description="What-if BMW series override (e.g. 'F048').")] = "",
+        override_time_criteria: Annotated[str, Field(description="What-if timeCriteria override (e.g. '0719').")] = "",
+        add_sa: Annotated[list[str] | None, Field(description="SALAPA codes to add in what-if FA.")] = None,
+        remove_sa: Annotated[list[str] | None, Field(description="SALAPA codes to remove in what-if FA.")] = None,
+        add_e_words: Annotated[list[str] | None, Field(description="E-words to add in what-if FA.")] = None,
+        remove_e_words: Annotated[list[str] | None, Field(description="E-words to remove in what-if FA.")] = None,
+        add_ho_words: Annotated[list[str] | None, Field(description="HO-words to add in what-if FA.")] = None,
+        remove_ho_words: Annotated[list[str] | None, Field(description="HO-words to remove in what-if FA.")] = None,
+        did_filter: Annotated[str, Field(description="Optional hex DID filter for coding diff.")] = "",
+        offset: Annotated[int, Field(description="Pagination start offset into diff entries.")] = 0,
+        limit: LimitParam = 100,
+        untrim: Annotated[bool, Field(description="Enrich trimmed PSdZData names via OpenCAFDMap.")] = True,
     ) -> str:
         """Compute exact FDL/coding diff via native PSdZ `diff_fa_coding` (either FA A vs FA B, or FA A vs inline what-if overrides like `override_type_key='HT31'`), with automatic OpenCAFDMap untrimming."""
         eff_caf_id, caf_res_meta = _resolve_short_caf_id(caf_id)

@@ -71,6 +71,25 @@ _READ_ONLY_EXACT_JOBS = frozenset({
 })
 
 
+# Explicit allowlist of verified low-risk maintenance/reset/fault-clear mutating jobs
+# that do NOT modify persistent coding, EEPROM, security keys, or flash memory.
+# Any mutating job NOT listed here defaults fail-closed to "coding" (requiring Golden Backup).
+_KNOWN_SERVICE_ACTUATION_JOBS = frozenset({
+    "FS_LOESCHEN",
+    "FS_LOESCHEN_FUNKTIONAL",
+    "IS_LOESCHEN",
+    "IS_LOESCHEN_FUNKTIONAL",
+    "STEUERGERAETE_RESET",
+    "ECU_RESET",
+    "CBS_RESET",
+    "REGENERATION_STARTEN",
+    "REGENERATION_SPERREN",
+    "BATTERIETAUSCH_REGISTRIEREN",
+    "LENKWINKEL_ABGLEICH",
+    "ADAPTIONSWERTE_LOESCHEN",
+})
+
+
 def is_ediabas_job_mutating(job_name: str) -> bool:
     """Strict fail-closed EDIABAS job classifier: read-only ONLY if exact-allowlisted (zero prefix/suffix heuristics)."""
     j = (job_name or "").strip().upper()
@@ -78,3 +97,75 @@ def is_ediabas_job_mutating(job_name: str) -> bool:
         return True
 
     return j not in _READ_ONLY_EXACT_JOBS
+
+
+def classify_ediabas_mutating_risk(job_name: str) -> str:
+    """Fail-closed risk tier classifier for mutating EDIABAS jobs.
+
+    Escalation priority:
+      1. Flash / bootloader keywords -> 'flash'
+      2. Security / VIN / EWS / ISN / SFA / SecOC / cert / token keywords -> 'security_lifecycle'
+      3. FSC / SWT keywords -> 'fsc'
+      4. Coding / EEPROM / memory-write keywords -> 'coding'
+      5. Exact match in `_KNOWN_SERVICE_ACTUATION_JOBS` -> 'service_actuation'
+      6. Fail-closed default for ANY unknown mutating job -> 'coding' (enforces Golden Backup)
+    """
+    j = (job_name or "").strip().upper()
+    if any(
+        tok in j
+        for tok in (
+            "FLASH",
+            "PROGRAMMIER",
+            "BOOT",
+            "BTLD",
+            "SWFL",
+            "AIF_SCHREIBEN",
+            "PROG_START",
+            "PROG_ENDE",
+            "C_PROG_",
+        )
+    ):
+        return "flash"
+    if any(
+        tok in j
+        for tok in (
+            "EWS",
+            "ISN",
+            "SK_SCHREIBEN",
+            "SFA",
+            "C_FG_SCHREIBEN",
+            "FG_NR_SCHREIBEN",
+            "FG_SCHREIBEN",
+            "FAHRGESTELLNUMMER",
+            "VIN_SCHREIBEN",
+            "SECOC",
+            "IPSEC",
+            "MACSEC",
+            "CERT",
+            "ZERTIFIKAT",
+            "TOKEN",
+            "LCS",
+            "ACL",
+            "KEY_SCHREIBEN",
+            "SCHLUESSEL",
+        )
+    ):
+        return "security_lifecycle"
+    if any(tok in j for tok in ("FSC", "SWT")):
+        return "fsc"
+    if any(
+        tok in j
+        for tok in (
+            "CODIER",
+            "CAFD",
+            "FA_SCHREIBEN",
+            "SPEICHER_SCHREIBEN",
+            "EEPROM",
+            "SCHREIBEN",
+            "WRITE",
+        )
+    ):
+        return "coding"
+    if j in _KNOWN_SERVICE_ACTUATION_JOBS:
+        return "service_actuation"
+    return "coding"

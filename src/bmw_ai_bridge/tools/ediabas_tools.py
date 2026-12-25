@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..arbiter import BusConflictError
 from ..diagnostics import extract_unparsed_fault_fields
@@ -11,6 +13,7 @@ from ..mcp_helpers import (
     MUTATING_VEHICLE_ANN,
     RO_LIVE_ANN,
     RO_OFFLINE_ANN,
+    classify_ediabas_mutating_risk,
     err_response,
     is_ediabas_job_mutating,
     json_bounded,
@@ -38,6 +41,24 @@ from ..server_helpers import (
     _resolve_live_ctx,
 )
 from .context import ServerContext
+from .param_types import (
+    AllowDmeFlashParam,
+    AllowEngineRunningParam,
+    ComPortParam,
+    ConfirmPlanHashParam,
+    ConfirmStationaryParam,
+    DryRunOptParam,
+    DryRunParam,
+    EnetIpParam,
+    InterfaceParam,
+    LimitParam,
+    QueryParam,
+    RpmParam,
+    SgbdParam,
+    TimeoutMsParam,
+    VinParam,
+    VoltageParam,
+)
 
 
 def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
@@ -55,11 +76,11 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def ediabas_sgbd_catalog(
-        query: str = "",
-        inspect_sgbd: str = "",
-        job_query: str = "",
-        job_limit: int = 100,
-        limit: int = 50,
+        query: QueryParam = "",
+        inspect_sgbd: Annotated[str, Field(description="SGBD .prg/.grp name to inspect and list BEST/2 jobs.")] = "",
+        job_query: Annotated[str, Field(description="Optional substring filter for listed BEST/2 job names.")] = "",
+        job_limit: Annotated[int, Field(description="Maximum number of jobs to return when inspecting an SGBD.")] = 100,
+        limit: LimitParam = 50,
     ) -> str:
         """Search all 1,433 `.prg` + 433 `.grp` BMW SGBDs in ISTA\\Ecu (cached sub-ms) and list BEST/2 job names with optional `job_query` filter."""
         res = ista_net.call("sgbd_catalog", {"query": query, "inspect_sgbd": inspect_sgbd, "job_query": job_query, "job_limit": job_limit, "limit": limit})
@@ -70,12 +91,12 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def ediabas_sgbd_inspect_deep(
-        sgbd: str,
-        mode: str = "jobs",
-        job_filter: str = "",
-        table_name: str = "",
-        query: str = "",
-        limit: int = 50,
+        sgbd: SgbdParam,
+        mode: Annotated[str, Field(description="Inspection mode: 'jobs' (BEST/2 job metadata) or 'table' (decode tables).")] = "jobs",
+        job_filter: Annotated[str, Field(description="Optional substring filter on job names in mode='jobs'.")] = "",
+        table_name: Annotated[str, Field(description="BEST/2 table name to decode in mode='table' (empty = list tables).")] = "",
+        query: QueryParam = "",
+        limit: LimitParam = 50,
     ) -> str:
         """Offline Tool32-grade BEST/2 `.prg` inspector: `mode='jobs'` parses header `0x90` Job Info (`JOBCOMMENT`, `ARG`/`ARGTYPE`/`ARGCOMMENT`, `RESULT`/`RESULTTYPE`/`RESULTCOMMENT`); `mode='table'` parses header `0x84` Table Directory & decodes any table (`SG_FUNKTIONEN`, `CBSKENNUNG`, `TAB_EMF_VERFAHREN`, `FARTTEXTE`)!"""
         m = mode.strip().lower()
@@ -94,22 +115,22 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def ediabas_run_job(
-        sgbd: str,
-        job: str,
-        args: str = "",
-        result_filter: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        com_port: str = "",
-        vin: str = "",
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        allow_dme_flash: bool = False,
-        allow_engine_running: bool = False,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        timeout_ms: int = 30000,
-        dry_run: bool | None = None,
+        sgbd: SgbdParam,
+        job: Annotated[str, Field(description="EDIABAS job name to execute (e.g. 'IDENT', 'FS_LESEN', 'STATUS_LESEN').")],
+        args: Annotated[str, Field(description="Optional semicolon-separated EDIABAS job arguments (e.g. 'ARG;INMOT').")] = "",
+        result_filter: Annotated[str, Field(description="Optional semicolon-separated EDIABAS result fields to return.")] = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        com_port: ComPortParam = "",
+        vin: VinParam = "",
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        allow_dme_flash: AllowDmeFlashParam = False,
+        allow_engine_running: AllowEngineRunningParam = False,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        timeout_ms: TimeoutMsParam = 30000,
+        dry_run: DryRunOptParam = None,
     ) -> str:
         """Execute any genuine EDIABAS SGBD job via `api64.dll` (checking UDS `JOB_STATUS`). Fail-closed mutating classifier: non-read jobs default to `dry_run=True` and enforce SafetyGate (trusted live voltage/RPM, DME guard, and mandatory `confirm_plan_hash`)."""
         try:
@@ -158,20 +179,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     plan_hash=grant.plan_hash,
                 )
 
-            # Escalate risk tier for flashing/coding/security/FSC EDIABAS jobs so Golden Backup & flash voltage floor are enforced (RT-1)
-            eff_ed_risk: Any = "service_actuation"
-            if any(tok in job_u for tok in ("FLASH", "PROGRAMMIER", "BOOT", "BTLD", "SWFL", "AIF_SCHREIBEN", "PROG_START", "PROG_ENDE", "C_PROG_")):
-                eff_ed_risk = "flash"
-            elif any(tok in job_u for tok in (
-                "EWS", "ISN", "SK_SCHREIBEN", "SFA", "C_FG_SCHREIBEN", "FG_NR_SCHREIBEN", "FG_SCHREIBEN",
-                "FAHRGESTELLNUMMER", "VIN_SCHREIBEN", "SECOC", "IPSEC", "MACSEC", "CERT", "ZERTIFIKAT",
-                "TOKEN", "LCS", "ACL", "KEY_SCHREIBEN", "SCHLUESSEL",
-            )):
-                eff_ed_risk = "security_lifecycle"
-            elif any(tok in job_u for tok in ("FSC", "SWT")):
-                eff_ed_risk = "fsc"
-            elif any(tok in job_u for tok in ("CODIER", "CAFD", "FA_SCHREIBEN")):
-                eff_ed_risk = "coding"
+            # Fail-closed risk tier classification: unknown mutating jobs default to 'coding' (enforcing Golden Backup)
+            eff_ed_risk: Any = classify_ediabas_mutating_risk(job_u)
 
             spec = GuardedPlanSpec(
                 audit_event="ediabas_run_job",
@@ -242,18 +251,18 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_LIVE_ANN)
     @wrap_tool_errors
     def ediabas_live_telemetry(
-        sgbd: str = "",
-        jobs: list[str] | None = None,
-        items: list[dict[str, str]] | None = None,
-        preset: str = "",
-        list_presets: bool = False,
-        samples: int = 1,
-        interval_ms: int = 500,
-        inline_limit: int = 20,
-        interface: str = "ENET",
-        enet_ip: str = "",
-        com_port: str = "",
-        save_export: bool = True,
+        sgbd: SgbdParam = "",
+        jobs: Annotated[list[str] | None, Field(description="List of read-only EDIABAS job names to sample on sgbd.")] = None,
+        items: Annotated[list[dict[str, str]] | None, Field(description="List of {sgbd, job, args?, label?} read-only telemetry probes.")] = None,
+        preset: Annotated[str, Field(description="Built-in multi-ECU telemetry preset name (e.g. 'b48_health').")] = "",
+        list_presets: Annotated[bool, Field(description="Return available telemetry presets without querying the vehicle.")] = False,
+        samples: Annotated[int, Field(description="Number of telemetry samples to collect (1–120).")] = 1,
+        interval_ms: Annotated[int, Field(description="Delay between consecutive samples in milliseconds (0–10000).")] = 500,
+        inline_limit: Annotated[int, Field(description="Max samples returned inline in response (1–50; rest exported).")] = 20,
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        com_port: ComPortParam = "",
+        save_export: Annotated[bool, Field(description="Save full telemetry sample log as JSON under data/exports.")] = True,
     ) -> str:
         """Sample strictly read-only live telemetry via EDIABAS. Supports modern `STATUS_LESEN` with `args` via `items: [{sgbd, job, args, label?}]`, legacy `sgbd`+`jobs`, OR verified multi-ECU `preset` (`b48_health`, `b48_boost_fuel`, `aisin_trans`, `battery_charging`, `chassis_dsc_haldex`)! Blocks any mutating job pre-bus."""
         if list_presets:
@@ -504,17 +513,17 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def ediabas_clear_faults(
-        sgbd_list: list[str],
-        include_info_memory: bool = False,
-        interface: str = "ENET",
-        enet_ip: str = "",
-        com_port: str = "",
-        vin: str = "",
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        dry_run: bool = True,
+        sgbd_list: Annotated[list[str], Field(description="List of SGBD/group names whose fault memories to clear.")],
+        include_info_memory: Annotated[bool, Field(description="Also clear info memory (IS_LOESCHEN) after fault memory.")] = False,
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        com_port: ComPortParam = "",
+        vin: VinParam = "",
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        dry_run: DryRunParam = True,
     ) -> str:
         """2-pass DTC clear across specified SGBDs (read before -> `FS_LOESCHEN` -> optional `IS_LOESCHEN` -> read after) via unified ExecutionOrchestrator with mandatory two-phase `confirm_plan_hash`. Engine/DME SGBDs enforce engine OFF (RPM==0) & safe battery voltage."""
         try:

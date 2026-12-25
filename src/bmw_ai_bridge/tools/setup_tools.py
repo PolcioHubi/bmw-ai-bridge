@@ -6,7 +6,9 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..bmw_dictionaries import (
     _extract_ecu_basevariant,
@@ -40,6 +42,13 @@ from .context import (
     ServerContext,
     _UnresolvedExecutionAbort,
 )
+from .param_types import (
+    ComPortParam,
+    EnetIpParam,
+    InterfaceParam,
+    SeriesHintParam,
+    TimeoutMsParam,
+)
 
 
 def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
@@ -56,7 +65,9 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
-    def bridge_doctor(compact: bool = False) -> str:
+    def bridge_doctor(
+        compact: Annotated[bool, Field(description="Return low-token startup summary instead of full diagnostics.")] = False,
+    ) -> str:
         """Run full environment diagnostics for E-Sys (23.10–26.10+), PSdZData, ISTA+ 4.39+, EDIABAS, compiled workers, external BMW processes, and bus state. Pass `compact=True` for a low-token startup summary."""
         report = run_doctor(cfg)
         bus = arbiter.status(check_external=True)
@@ -103,9 +114,9 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def bridge_setup(
-        enable_ista_programming: bool | None = None,
-        interface_mode: str | None = None,
-        link_data_swi: bool = False,
+        enable_ista_programming: Annotated[bool | None, Field(description="Toggle ISTA+ programming registry flags (None = leave unchanged).")] = None,
+        interface_mode: Annotated[str | None, Field(description="Set EDIABAS interface mode: 'ENET', 'ICOM', or 'DCAN' (None = unchanged).")] = None,
+        link_data_swi: Annotated[bool, Field(description="Create NTFS junction linking PSdZData to ISTA data_swi directory.")] = False,
     ) -> str:
         """Configure ISTA+ programming flags, ENET/ICOM/DCAN interface mode, data_swi NTFS junction, and data directories."""
         res = run_setup(
@@ -119,7 +130,10 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
 
     @mcp.tool(annotations=RO_LIVE_ANN)
     @wrap_tool_errors
-    def vehicle_discover_enet(timeout_ms: int = 1500, probe_com_ports: bool = False) -> str:
+    def vehicle_discover_enet(
+        timeout_ms: TimeoutMsParam = 1500,
+        probe_com_ports: Annotated[bool, Field(description="Test-open detected FTDI USB K+DCAN COM ports non-destructively.")] = False,
+    ) -> str:
         """Broadcast BMW HSFZ (UDP 6811) + DoIP (UDP 13400) discovery packets to auto-detect ENET gateway IP, VIN, MAC, and protocol, AND inspect Windows USB K+DCAN COM ports (VID/PID, FTDI driver, LatencyTimer, optional non-destructive port open check) + EdiabasLib readiness."""
         res = ista_net.call("enet_discover", {"timeout_ms": max(300, min(int(timeout_ms), 5000))}, timeout_s=15.0)
         res["usb_dcan"] = ista_net.dcan_info(probe_open=probe_com_ports)
@@ -129,12 +143,12 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_LIVE_ANN)
     @wrap_tool_errors
     def vehicle_connect(
-        interface: str = "",
-        enet_ip: str = "",
-        com_port: str = "",
-        vin_hint: str = "",
-        series_hint: str = "",
-        auto_discover_enet: bool = True,
+        interface: InterfaceParam = "",
+        enet_ip: EnetIpParam = "",
+        com_port: ComPortParam = "",
+        vin_hint: Annotated[str, Field(description="Optional 17-char or 7-char VIN hint to match vehicle.")] = "",
+        series_hint: SeriesHintParam = "",
+        auto_discover_enet: Annotated[bool, Field(description="Auto-discover ENET gateway IP when enet_ip is empty.")] = True,
     ) -> str:
         """Universally connect to ANY BMW/MINI/Rolls-Royce/Motorrad vehicle via genuine EDIABAS api64.dll (auto-discovering ENET/DoIP v2/v3 IP or FTDI K+DCAN COM port, decoupled vehicle architecture BN2020/E-series/Motorrad, gateway PRG, VIN, KL30 voltage, and engine/BEV RPM)."""
         interface = (interface or cfg.vehicle.default_interface or "ENET").strip()

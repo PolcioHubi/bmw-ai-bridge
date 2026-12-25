@@ -8,7 +8,9 @@ from datetime import (
     timezone,
 )
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..mcp_helpers import (
     FLASH_VEHICLE_ANN,
@@ -45,6 +47,25 @@ from ..server_helpers import (
     _validate_ncd_files_for_ecu,
 )
 from .context import ServerContext
+from .param_types import (
+    AllowDmeFlashParam,
+    ConfirmPlanHashParam,
+    ConfirmStationaryParam,
+    DryRunParam,
+    EcuDiagHexParam,
+    EnetIpParam,
+    FaXmlPathParam,
+    InterfaceParam,
+    ProjectParam,
+    RpmParam,
+    SvtSollXmlPathParam,
+    SvtXmlPathParam,
+    TalXmlPathParam,
+    UseServerParam,
+    VehicleInfoParam,
+    VinReqParam,
+    VoltageParam,
+)
 
 
 def _validate_input_file_path(raw: str, label: str, *, required: bool = True) -> tuple[str, str] | None:
@@ -84,25 +105,25 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def esys_coding_execute(
-        vin: str,
-        fa_xml_path: str,
-        svt_xml_path: str,
-        ecu_diag_hex: str,
-        svt_soll_xml_path: str = "",
-        tal_xml_path: str = "",
-        ncd_paths: list[str] | None = None,
-        coding_type: str = "fa",
-        allow_dme_flash: bool = False,
-        project: str = "",
-        vehicle_info: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        use_server: bool = False,
-        dry_run: bool = True,
+        vin: VinReqParam,
+        fa_xml_path: FaXmlPathParam,
+        svt_xml_path: SvtXmlPathParam,
+        ecu_diag_hex: EcuDiagHexParam,
+        svt_soll_xml_path: SvtSollXmlPathParam = "",
+        tal_xml_path: TalXmlPathParam = "",
+        ncd_paths: Annotated[list[str] | None, Field(description="List of .ncd files for FDL coding.")] = None,
+        coding_type: Annotated[str, Field(description="Coding mode: 'fa' (VO), 'shipment', or 'ncd' (FDL).")] = "fa",
+        allow_dme_flash: AllowDmeFlashParam = False,
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        use_server: UseServerParam = False,
+        dry_run: DryRunParam = True,
     ) -> str:
         """Execute VO (`coding_type='fa'`) or FDL (`coding_type='ncd'`) coding across ANY BMW series via official E-Sys 23.10–26.10+ `-talexecution` with strict `cdDeploy`-only `TAL_FILTER`, DME 0x12/0x13 protection, and SHA-256 content-bound `plan_hash`."""
         ecu_norm = normalize_ecu_hex(ecu_diag_hex)
@@ -462,52 +483,64 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=FLASH_VEHICLE_ANN)
     @wrap_tool_errors
     def esys_tal_execute(
-        vin: str,
-        fa_xml_path: str,
-        svt_soll_xml_path: str,
-        tal_xml_path: str,
-        exclude_ecus_hex: list[str] | None = None,
-        include_ecus_hex: list[str] | None = None,
-        allow_dme_flash: bool = False,
-        allow_bl_update: bool = True,
-        allow_sw_deploy: bool = True,
-        allow_cd_deploy: bool = True,
-        allow_iba_deploy: bool = True,
-        allow_fsc_deploy: bool = False,
-        allow_id_restore: bool = False,
-        allow_id_backup: bool = True,
-        allow_fsc_backup: bool = True,
-        allow_ecu_activate: bool = True,
-        allow_ecu_poll: bool = True,
-        allow_hw_deinstall: bool = False,
-        allow_hw_install: bool = False,
-        allow_hdd_update: bool = False,
-        allow_gateway_table_deploy: bool = False,
-        allow_ecu_mirror_deploy: bool = False,
-        allow_smac_transfer_start: bool = False,
-        allow_smac_transfer_status: bool = False,
-        allow_sfa_deploy: bool = False,
-        coding_type: str = "fa",
-        ncd_paths: list[str] | None = None,
-        parallel_programming: bool = False,
-        check_programming_counter: bool = True,
-        separate_reset_from_coding: bool = False,
-        filter_preprocessing_only: bool = False,
-        enable_expected_sgbmid_check_smac: bool | None = None,
-        use_local_ncd: bool = True,
-        path_ncd: str = "",
-        ignore_bathaf: bool = False,
-        idr_backup_path: str = "",
-        project: str = "",
-        vehicle_info: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        use_server: bool = False,
-        dry_run: bool = True,
+        vin: VinReqParam,
+        fa_xml_path: FaXmlPathParam,
+        svt_soll_xml_path: SvtSollXmlPathParam,
+        tal_xml_path: TalXmlPathParam,
+        exclude_ecus_hex: Annotated[list[str] | None, Field(description="ECU hex addresses to exclude from TAL execution.")] = None,
+        include_ecus_hex: Annotated[list[str] | None, Field(description="ECU hex addresses to exclusively include in TAL.")] = None,
+        allow_dme_flash: AllowDmeFlashParam = False,
+        allow_bl_update: Annotated[bool, Field(description="Allow blFlash bootloader update actions in TAL filter.")] = True,
+        allow_sw_deploy: Annotated[bool, Field(description="Allow swDeploy firmware flash actions in TAL filter.")] = True,
+        allow_cd_deploy: Annotated[bool, Field(description="Allow cdDeploy coding actions in TAL filter.")] = True,
+        allow_iba_deploy: Annotated[bool, Field(description="Allow ibaDeploy owner-manual actions in TAL filter.")] = True,
+        allow_fsc_deploy: Annotated[bool, Field(description="Allow fscDeploy activation-code actions in TAL filter.")] = False,
+        allow_id_restore: Annotated[bool, Field(description="Allow idRestore individual-data restore in TAL filter.")] = False,
+        allow_id_backup: Annotated[bool, Field(description="Allow idBackup individual-data backup in TAL filter.")] = True,
+        allow_fsc_backup: Annotated[bool, Field(description="Allow fscBackup activation-code backup in TAL filter.")] = True,
+        allow_ecu_activate: Annotated[bool, Field(description="Allow ecuActivate post-flash actions in TAL filter.")] = True,
+        allow_ecu_poll: Annotated[bool, Field(description="Allow ecuPoll availability checks in TAL filter.")] = True,
+        allow_hw_deinstall: Annotated[bool, Field(description="Allow hwDeinstall hardware removal actions in TAL filter.")] = False,
+        allow_hw_install: Annotated[bool, Field(description="Allow hwInstall hardware installation actions in TAL filter.")] = False,
+        allow_hdd_update: Annotated[bool, Field(description="Allow hddUpdate head-unit HDD actions in TAL filter.")] = False,
+        allow_gateway_table_deploy: Annotated[
+            bool, Field(description="Allow gatewayTableDeploy routing-table actions in TAL filter.")
+        ] = False,
+        allow_ecu_mirror_deploy: Annotated[
+            bool, Field(description="Allow ecuMirrorDeploy mirror-table actions in TAL filter.")
+        ] = False,
+        allow_smac_transfer_start: Annotated[
+            bool, Field(description="Allow smacTransferStart SMAC actions in TAL filter.")
+        ] = False,
+        allow_smac_transfer_status: Annotated[
+            bool, Field(description="Allow smacTransferStatus SMAC checks in TAL filter.")
+        ] = False,
+        allow_sfa_deploy: Annotated[bool, Field(description="Allow sfaDeploy Secure Feature Activation actions in TAL.")] = False,
+        coding_type: Annotated[str, Field(description="Coding source for cdDeploy: 'fa', 'shipment', or 'ncd'.")] = "fa",
+        ncd_paths: Annotated[list[str] | None, Field(description="List of .ncd files when coding_type='ncd'.")] = None,
+        parallel_programming: Annotated[
+            bool, Field(description="Enable parallel multi-ECU programming during TAL execution.")
+        ] = False,
+        check_programming_counter: Annotated[bool, Field(description="Verify ECU programming counter before flashing.")] = True,
+        separate_reset_from_coding: Annotated[bool, Field(description="Separate ECU reset step from coding deployment.")] = False,
+        filter_preprocessing_only: Annotated[bool, Field(description="Apply TAL filter to preprocessing phase only.")] = False,
+        enable_expected_sgbmid_check_smac: Annotated[
+            bool | None, Field(description="Override expected SGBMID check for SMAC transfers.")
+        ] = None,
+        use_local_ncd: Annotated[bool, Field(description="Use locally stored NCD files for cdDeploy.")] = True,
+        path_ncd: Annotated[str, Field(description="Optional directory path containing local NCD files.")] = "",
+        ignore_bathaf: Annotated[bool, Field(description="Pass -ignoreBATHAF flag to E-Sys batch executor.")] = False,
+        idr_backup_path: Annotated[str, Field(description="Directory path for IDR individual-data backup or restore.")] = "",
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        use_server: UseServerParam = False,
+        dry_run: DryRunParam = True,
     ) -> str:
         """Execute headless E-Sys 23.10–26.10+ TAL flashing across ANY BMW series with XSD-valid `TAL_FILTER`, mandatory DME 0x12 & 0x13 protection, mandatory SHA-256 content-bound `confirm_plan_hash` on live flash, and full granular flash controls."""
         for raw_p, lbl in (

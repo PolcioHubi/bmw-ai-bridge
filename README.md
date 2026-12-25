@@ -232,7 +232,7 @@ If your E-Sys or ISTA+ version hits a build or runtime issue, open a **[Version 
 ## Roadmap
 
 - [x] Full modular SRP refactor across Python, Java 11, C# .NET 4.8, Cockpit UI, and tests (`v0.3.0`, 0 files > 1,800 lines).
-- [x] Multi-wave adversarial audits and fixes across safety, IPC, parsers, ISTA+ KB, and native workers (`289/289` tests passing).
+- [x] Multi-wave adversarial audits and fixes across safety, IPC, parsers, ISTA+ KB, and native workers (`322/322` tests passing).
 - [ ] Live ECU coding write verification (`dry_run=False`) on BMW F48 with external battery maintainer.
 - [ ] Field verification on additional BMW chassis (E/F/G/U/I) and D-CAN hardware via community testing.
 - [ ] Confirm compatibility across the remaining planned ISTA+ (`4.57`–`4.61`) matrix (all 5 E-Sys `22.06`/`23.10`/`24.04`/`25.10`/`26.10` and ISTA+ `4.39.20` + `4.62.11` verified; `4.57.21` community-reported).

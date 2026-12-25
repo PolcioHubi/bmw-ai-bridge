@@ -10,7 +10,9 @@ from datetime import (
     timezone,
 )
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..bmw_dictionaries import (
     describe_svt_xml,
@@ -51,6 +53,12 @@ from ..server_helpers import (
     _validate_idr_backup_vin_shared,
 )
 from .context import ServerContext
+from .param_types import (
+    AllowDmeFlashParam, ConfirmPlanHashParam, ConfirmStationaryParam, DryRunOptParam,
+    DryRunParam, EnetIpParam, FaXmlPathParam, InterfaceParam, ProjectParam, RpmParam,
+    SvtSollXmlPathParam, SvtXmlPathParam, TalXmlPathParam, UseServerParam,
+    VehicleInfoParam, VinParam, VoltageParam,
+)
 
 
 def _validate_opt_paths(paths: list[tuple[str, str]], *, extra_roots: tuple[Path, ...] = ()) -> str | None:
@@ -85,27 +93,27 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def esys_read_vcm(
-        project: str = "",
-        vehicle_info: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        vin: str = "",
-        mode: str = "java_psdz",
-        vcm_target: str = "FA",
-        write_file_path: str = "",
-        istep_shipment: str = "",
-        istep_last: str = "",
-        istep_current: str = "",
-        read_ecu_svt: bool = True,
-        include_swt: bool = False,
-        include_xml: bool = False,
-        smart_vehicle_finder: bool | None = None,
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        use_server: bool = False,
-        dry_run: bool = True,
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        vin: VinParam = "",
+        mode: Annotated[str, Field(description="Execution backend: 'java_psdz', 'psdz_live', or 'batch'.")] = "java_psdz",
+        vcm_target: Annotated[str, Field(description="VCM target to read (FA/SVT/ISTUFEN/VIN/etc.) or WRITE_* (batch).")] = "FA",
+        write_file_path: Annotated[str, Field(description="Input XML file path for VCM WRITE_FA or WRITE_SVTSOLL.")] = "",
+        istep_shipment: Annotated[str, Field(description="Shipment I-Step value for WRITE_ISTUFEN (e.g. 'F056-18-03-520').")] = "",
+        istep_last: Annotated[str, Field(description="Last I-Step value for WRITE_ISTUFEN.")] = "",
+        istep_current: Annotated[str, Field(description="Current I-Step value for WRITE_ISTUFEN.")] = "",
+        read_ecu_svt: Annotated[bool, Field(description="Also read live SVT directly from ECUs (SVT_ist).")] = True,
+        include_swt: Annotated[bool, Field(description="Include SWT/FSC status in live VCM read.")] = False,
+        include_xml: Annotated[bool, Field(description="Include raw FA/SVT XML text inline in response.")] = False,
+        smart_vehicle_finder: Annotated[bool | None, Field(description="Toggle PSdZ Smart Vehicle Finder for DISCOVER (None = default).")] = None,
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        use_server: UseServerParam = False,
+        dry_run: DryRunParam = True,
     ) -> str:
         """Full VCM Master & Backup manager (universal across all BMW series, E-Sys 23.10–26.10+): read FA/SVT/SVT_REF/SVT_SMAC/FP/ISTUFEN/SVTSOLL/VIN/STATUS/VERSIONS/VPC|VCP/BACKUP_* (or DISCOVER with optional `smart_vehicle_finder`) or write FA/ISTUFEN/SVTSOLL (write requires mode='batch' + SafetyGate preflight)."""
         vt = vcm_target.upper().strip()
@@ -521,43 +529,43 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def esys_svt_tal_calculate(
-        fa_xml_path: str = "",
-        svt_ist_xml_path: str = "",
-        target_selector: str = "",
-        vehicle_info: str = "",
-        istep_shipment: str = "",
-        istep_target: str = "",
-        svt_soll_xml_path: str = "",
-        exclude_ecus_hex: list[str] | None = None,
-        include_ecus_hex: list[str] | None = None,
-        kis_exclude_ecus_hex: list[str] | None = None,
-        svt_action: str = "",
-        remove_ecus_hex: list[str] | None = None,
-        keep_ecus_hex: list[str] | None = None,
-        remove_process_classes: list[str] | None = None,
-        set_vin: str = "",
-        out_svt_file: str = "",
-        allow_dme_flash: bool = False,
-        coding_only: bool = False,
-        tal_type: str = "normal",
-        idr_backup_path: str = "",
-        idr_mode: str = "",
-        tal_xml_path: str = "",
-        include_xml: bool = False,
-        use_batch_talcalc: bool = False,
-        apply_approved_bip_ref: bool = False,
-        rsu_test_mode: bool = False,
-        technical_ids: list[str] | None = None,
-        base_path: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        vin: str = "",
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        use_server: bool = False,
-        dry_run: bool | None = None,
+        fa_xml_path: FaXmlPathParam = "",
+        svt_ist_xml_path: SvtXmlPathParam = "",
+        target_selector: Annotated[str, Field(description="PSdZData target selector / project (empty = auto-resolve).")] = "",
+        vehicle_info: VehicleInfoParam = "",
+        istep_shipment: Annotated[str, Field(description="Shipment I-Step (e.g. 'F056-18-03-520'; empty = from VCM/FA).")] = "",
+        istep_target: Annotated[str, Field(description="Target I-Step for SVT_soll/TAL calculation (empty = latest).")] = "",
+        svt_soll_xml_path: SvtSollXmlPathParam = "",
+        exclude_ecus_hex: Annotated[list[str] | None, Field(description="ECU hex addresses to exclude from TAL filter.")] = None,
+        include_ecus_hex: Annotated[list[str] | None, Field(description="ECU hex addresses to exclusively include in TAL filter.")] = None,
+        kis_exclude_ecus_hex: Annotated[list[str] | None, Field(description="ECU hex addresses excluded from KIS SVT_soll calculation.")] = None,
+        svt_action: Annotated[str, Field(description="Offline SVT action: '', 'describe', 'edit', 'programming_protection', or 'find_swe_files'.")] = "",
+        remove_ecus_hex: Annotated[list[str] | None, Field(description="ECU hex addresses to remove in svt_action='edit'.")] = None,
+        keep_ecus_hex: Annotated[list[str] | None, Field(description="ECU hex addresses to keep exclusively in svt_action='edit'.")] = None,
+        remove_process_classes: Annotated[list[str] | None, Field(description="SGBMID process classes to strip in svt_action='edit' (e.g. ['BLFLASH']).")] = None,
+        set_vin: Annotated[str, Field(description="Optional 17-char VIN to write in svt_action='edit'.")] = "",
+        out_svt_file: Annotated[str, Field(description="Optional output path for edited SVT XML file.")] = "",
+        allow_dme_flash: AllowDmeFlashParam = False,
+        coding_only: Annotated[bool, Field(description="Generate coding-only TAL (cdDeploy only, no flash).")] = False,
+        tal_type: Annotated[str, Field(description="TAL calculation type (e.g. 'normal', 'fsc', 'idrestore').")] = "normal",
+        idr_backup_path: Annotated[str, Field(description="Path to IDR backup directory/file for idr_mode operations.")] = "",
+        idr_mode: Annotated[str, Field(description="IDR mode: '', 'restore_offline', 'backup_live', or 'restore_live'.")] = "",
+        tal_xml_path: TalXmlPathParam = "",
+        include_xml: Annotated[bool, Field(description="Include raw SVT_soll/TAL XML text inline in response.")] = False,
+        use_batch_talcalc: Annotated[bool, Field(description="Use E-Sys CLI -talcalculation instead of Java PSdZ.")] = False,
+        apply_approved_bip_ref: Annotated[bool, Field(description="Pass -applyApprovedBIPRef to E-Sys -talcalculation.")] = False,
+        rsu_test_mode: Annotated[bool, Field(description="Enable RSU test mode flag for TAL calculation.")] = False,
+        technical_ids: Annotated[list[str] | None, Field(description="Optional technical IDs for SWE lookup or TAL calculation.")] = None,
+        base_path: Annotated[str, Field(description="Optional PSdZData base path override for find_swe_files.")] = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        vin: VinParam = "",
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        use_server: UseServerParam = False,
+        dry_run: DryRunOptParam = None,
     ) -> str:
         """Calculate SVT_soll and TAL offline via Java PSdZ (with real TALFilter, KIS Exclusion `kis_exclude_ecus_hex`, per-ECU TAL breakdown, DME 0x12 alert, human-readable SVT descriptions, offline SVT-Editor `svt_action='describe'|'edit'`, offline 26.10 programming-protection check `svt_action='programming_protection'`, offline 26.10 SWE file lookup `svt_action='find_swe_files'`, and native PSdZ Idr backup/restore TAL via `idr_mode='restore_offline'|'backup_live'|'restore_live'`) OR official E-Sys `-talcalculation` (supports `apply_approved_bip_ref`)."""
         svt_act = (svt_action or "").strip().lower()

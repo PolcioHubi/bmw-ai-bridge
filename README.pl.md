@@ -232,7 +232,7 @@ Jeśli na Twojej wersji E-Sys lub ISTA+ pojawi się błąd budowania albo urucho
 ## Roadmapa
 
 - [x] Pełny modułowy refaktor SRP w Pythonie, Java 11, C# .NET 4.8, Kokpicie UI i testach (`v0.3.0`, 0 plików > 1 800 linii).
-- [x] Wielofalowe audyty bezpieczeństwa, IPC, parserów, ISTA+ KB oraz workerów natywnych (`289/289` testów na zielono).
+- [x] Wielofalowe audyty bezpieczeństwa, IPC, parserów, ISTA+ KB oraz workerów natywnych (`322/322` testów na zielono).
 - [ ] Weryfikacja zapisu kodowania na żywo (`dry_run=False`) na BMW F48 z podłączonym prostownikiem/zasilaczem.
 - [ ] Testy terenowe na kolejnych seriach BMW (E/F/G/U/I) oraz sprzęcie D-CAN dzięki zgłoszeniom społeczności.
 - [ ] Potwierdzenie zgodności z pozostałą planowaną macierzą ISTA+ (`4.57`–`4.61`) (wszystkie 5 E-Sys `22.06`/`23.10`/`24.04`/`25.10`/`26.10` oraz ISTA+ `4.39.20` + `4.62.11` zweryfikowane; `4.57.21` potwierdzona przez społeczność).

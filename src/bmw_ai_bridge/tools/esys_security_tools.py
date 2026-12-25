@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..bmw_dictionaries import (
     FSC_DESCRIPTIONS,
@@ -54,6 +56,12 @@ from ..server_helpers import (
     _validate_properties_target_binding,
 )
 from .context import ServerContext
+from .param_types import (
+    AllowDmeFlashParam, ConfirmPlanHashParam, ConfirmStationaryParam, DiagAddrsParam,
+    DryRunParam, EcuDiagHexParam, EnetIpParam, FaXmlPathParam, InterfaceParam,
+    ProjectParam, RpmParam, SvtSollXmlPathParam, SvtXmlPathParam, TalXmlPathParam,
+    UseServerParam, VehicleInfoParam, VinParam, VoltageParam,
+)
 
 
 def _resolve_safe_input_path(
@@ -261,25 +269,25 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def esys_fsc_swt(
-        action: str,
-        vin: str = "",
-        ecu_diag_hex: str = "",
-        base_variant: str = "",
-        application_number: str = "",
-        upgrade_index: str = "0001",
-        fsc_file_path: str = "",
-        fa_xml_path: str = "",
-        allow_dme_flash: bool = False,
-        project: str = "",
-        vehicle_info: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        use_server: bool = False,
-        dry_run: bool = True,
+        action: Annotated[str, Field(description="FSC/SWT action: 'describe', 'status', 'write_vin', 'store', 'update', 'upgrade', or 'deactivate'.")],
+        vin: VinParam = "",
+        ecu_diag_hex: EcuDiagHexParam = "",
+        base_variant: Annotated[str, Field(description="ECU base variant name (e.g. 'HU_MGU', 'DME_BAC2').")] = "",
+        application_number: Annotated[str, Field(description="FSC Application Number (AppID) in hex (e.g. '0x00A8').")] = "",
+        upgrade_index: Annotated[str, Field(description="FSC Upgrade Index in hex (default '0001').")] = "0001",
+        fsc_file_path: Annotated[str, Field(description="Path to FSC/SWT certificate or code file.")] = "",
+        fa_xml_path: FaXmlPathParam = "",
+        allow_dme_flash: AllowDmeFlashParam = False,
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        use_server: UseServerParam = False,
+        dry_run: DryRunParam = True,
     ) -> str:
         """Full BMW FSC/SWT manager via official E-Sys 23.10–26.10+ Batch + offline FSC AppID descriptions: `describe` (offline FSC AppID lookup), `status` (`-swtstatus` enriched with FSC descriptions) or `write_vin|store|update|upgrade|deactivate` (auto-generates official `swtaction.properties` with DME 0x12/0x13 lock & FA VIN binding)."""
         act = action.lower().strip()
@@ -470,25 +478,25 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def esys_ecu_advanced(
-        batch_command: str,
-        extra_args: list[str] | None = None,
-        attach_connection_config: bool | None = None,
-        project: str = "",
-        vehicle_info: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        vin: str = "",
-        fa_xml_path: str = "",
-        svt_xml_path: str = "",
-        svt_mode: str = "svtecu",
-        ecu_list: list[str] | None = None,
-        allow_dme_flash: bool = False,
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        use_server: bool = False,
-        dry_run: bool = True,
+        batch_command: Annotated[str, Field(description="E-Sys batch/server command or '-<cmd>' flag (blocks -talexecution/-swtaction).")],
+        extra_args: Annotated[list[str] | None, Field(description="Additional E-Sys batch CLI flag/value pairs.")] = None,
+        attach_connection_config: Annotated[bool | None, Field(description="Override auto-attaching -connection config (None = auto).")] = None,
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        vin: VinParam = "",
+        fa_xml_path: FaXmlPathParam = "",
+        svt_xml_path: SvtXmlPathParam = "",
+        svt_mode: Annotated[str, Field(description="SVT source mode for batch commands (e.g. 'svtecu', 'svt').")] = "svtecu",
+        ecu_list: Annotated[list[str] | None, Field(description="Optional list of target ECU hex addresses or names.")] = None,
+        allow_dme_flash: AllowDmeFlashParam = False,
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        use_server: UseServerParam = False,
+        dry_run: DryRunParam = True,
     ) -> str:
         """100% E-Sys 23.10–26.10+ advanced & server controller: `server_start|server_check|server_open|server_close|server_abort_tal|server_stop|server_reset_lock`, `compare_cvn`, `cvn_calc`, `list_pdx_swe_versions`, `ncd_to_fwl_batch`, `pdx_edit`, or ANY official `-<batch_command>` (blocks `-talexecution`/`-swtaction`, enforces SafetyGate + DME lock)."""
         raw_cmd = batch_command.strip()
@@ -1234,36 +1242,36 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def esys_secure_diagnostics(
-        action: str = "status",
-        operation: str = "",
-        sections: list[str] | None = None,
-        diag_addrs: list[str] | None = None,
-        extra_args: list[str] | None = None,
-        perform_auth_service29: bool = True,
-        unlock_gateway: bool = False,
-        tls_allowed: bool = True,
-        secure_diagnostics_connection: bool = True,
-        project: str = "",
-        vehicle_info: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        vin: str = "",
-        fa_xml_path: str = "",
-        svt_ist_xml_path: str = "",
-        svt_soll_xml_path: str = "",
-        tal_xml_path: str = "",
-        ecu_uids: list[str] | None = None,
-        kds_id: str = "",
-        kds_sp25: bool = False,
-        read_kds_data: bool = False,
-        out_token_file: str = "",
-        allow_dme_flash: bool = False,
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        use_server: bool = False,
-        dry_run: bool = True,
+        action: Annotated[str, Field(description="Action: 'describe_sfa', 'status', 'kds_check', 'token_request', 'batch_read', or 'lifecycle'.")] = "status",
+        operation: Annotated[str, Field(description="SFA Feature ID (for describe_sfa) or security batch/lifecycle command name.")] = "",
+        sections: Annotated[list[str] | None, Field(description="Status sections to read (e.g. ['secoc', 'sfa', 'acl'] or ['all']).")] = None,
+        diag_addrs: DiagAddrsParam = None,
+        extra_args: Annotated[list[str] | None, Field(description="Additional E-Sys batch CLI flag/value pairs.")] = None,
+        perform_auth_service29: Annotated[bool, Field(description="Run UDS Service 0x29 authentication before reading status.")] = True,
+        unlock_gateway: Annotated[bool, Field(description="Attempt gateway unlock during live secure diagnostics.")] = False,
+        tls_allowed: Annotated[bool, Field(description="Allow TLS-encrypted PSdZ diagnostic transport.")] = True,
+        secure_diagnostics_connection: Annotated[bool, Field(description="Enable PSdZ Secure Diagnostics connection mode.")] = True,
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        vin: VinParam = "",
+        fa_xml_path: FaXmlPathParam = "",
+        svt_ist_xml_path: SvtXmlPathParam = "",
+        svt_soll_xml_path: SvtSollXmlPathParam = "",
+        tal_xml_path: TalXmlPathParam = "",
+        ecu_uids: Annotated[list[str] | None, Field(description="Optional list of ECU UIDs for token request or lifecycle ops.")] = None,
+        kds_id: Annotated[str, Field(description="Optional KDS component ID for kds_check.")] = "",
+        kds_sp25: Annotated[bool, Field(description="Use SP25 KDS protocol mode for kds_check.")] = False,
+        read_kds_data: Annotated[bool, Field(description="Read extended KDS component data during kds_check.")] = False,
+        out_token_file: Annotated[str, Field(description="Output path for offline programming token request file.")] = "",
+        allow_dme_flash: AllowDmeFlashParam = False,
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        use_server: UseServerParam = False,
+        dry_run: DryRunParam = True,
     ) -> str:
         """First-class BMW Secure Diagnostics manager (PSdZ + E-Sys 23.10–26.10+ + offline SFA Token descriptions): `action='describe_sfa'` (offline SFA Feature ID lookup); `action='status'` (SecOC, IPsec, MACsec, ACL, SFA with human-readable descriptions, ECU modes/UIDs, CA/CRL certs `cert_ca`/`cert_crl`, NCD2 qualification `ncd_qual`, Service 29); `action='kds_check'` (read-only PSdZ KDS component protection/refurbish check + optional `read_kds_data`); `action='token_request'` (legal offline ProgrammingTokenManagement request export); `action='batch_read'`; `action='lifecycle'` (guarded `security_lifecycle` operations requiring >=13.2V, live measured telemetry, DME protection, Golden Backup & `confirm_plan_hash`)."""
         live_status_sections = [

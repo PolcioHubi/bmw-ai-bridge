@@ -1094,10 +1094,10 @@ def test_external_audit_findings_regressions(cfg, tmp_path, monkeypatch):
         for state in ({"state": "present", "processes": ["E-Sys.exe"], "error": ""},
                       {"state": "unknown", "processes": [], "error": "tasklist rc=1"}):
             monkeypatch.setattr(VehicleBusArbiter, "external_bus_state", staticmethod(lambda s=state: dict(s)))
-            dry = json.loads(tx["ediabas_run_job"].fn(sgbd="bdc", job="ENERGIESPARMODE", args="0x00", vin=vin,
+            dry = json.loads(tx["ediabas_run_job"].fn(sgbd="bdc", job="STEUERGERAETE_RESET", args="", vin=vin,
                                                       voltage_v=13.5, rpm=0, confirm_vehicle_stationary_pn_brake=True, dry_run=True))
             assert dry["ok"] is True and len(dry["plan_hash"]) == 16
-            live = json.loads(tx["ediabas_run_job"].fn(sgbd="bdc", job="ENERGIESPARMODE", args="0x00", vin=vin,
+            live = json.loads(tx["ediabas_run_job"].fn(sgbd="bdc", job="STEUERGERAETE_RESET", args="", vin=vin,
                                                        voltage_v=13.5, rpm=0, confirm_vehicle_stationary_pn_brake=True, dry_run=False, confirm_plan_hash=dry["plan_hash"]))
             assert live["ok"] is False and live["error_code"] == "ERR_BUS_CONFLICT_EXTERNAL", live
 

@@ -6,7 +6,9 @@ import hashlib
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..mcp_helpers import (
     MUTATING_VEHICLE_ANN,
@@ -36,6 +38,24 @@ from ..server_helpers import (
     _stage_nhtsa_safe_fa_for_vcm_write,
 )
 from .context import ServerContext
+from .param_types import (
+    ConfirmPlanHashParam,
+    ConfirmStationaryParam,
+    DiagAddrsParam,
+    DryRunParam,
+    EnetIpParam,
+    FaXmlPathParam,
+    InterfaceParam,
+    LimitParam,
+    ProjectParam,
+    RpmParam,
+    SeriesHintParam,
+    SvtXmlPathParam,
+    UseServerParam,
+    VehicleInfoParam,
+    VinParam,
+    VoltageParam,
+)
 
 
 def _validate_input_file_path(raw: str, label: str) -> tuple[str, str] | None:
@@ -78,34 +98,34 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
     def esys_fa_edit(
-        fa_xml_path: str,
-        vin: str = "",
-        set_type_key: str = "",
-        set_series: str = "",
-        set_time_criteria: str = "",
-        set_colour_code: str = "",
-        set_fabric_code: str = "",
-        add_salapa: list[str] | None = None,
-        remove_salapa: list[str] | None = None,
-        add_e_codes: list[str] | None = None,
-        remove_e_codes: list[str] | None = None,
-        add_ho_codes: list[str] | None = None,
-        remove_ho_codes: list[str] | None = None,
-        validate_with_psdz: bool = True,
-        include_fp_criteria: bool = False,
-        allow_vin_change: bool = False,
-        write_to_vcm: bool = False,
-        write_backup_too: bool = False,
-        project: str = "",
-        vehicle_info: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        confirm_plan_hash: str = "",
-        use_server: bool = False,
-        dry_run: bool = True,
+        fa_xml_path: FaXmlPathParam,
+        vin: VinParam = "",
+        set_type_key: Annotated[str, Field(description="New 4-char BMW typeKey (e.g. 'HT31').")] = "",
+        set_series: Annotated[str, Field(description="New BMW series code (e.g. 'F048').")] = "",
+        set_time_criteria: Annotated[str, Field(description="New 4-digit production timeCriteria (e.g. '0719').")] = "",
+        set_colour_code: Annotated[str, Field(description="New exterior paint colourCode (e.g. '0475').")] = "",
+        set_fabric_code: Annotated[str, Field(description="New interior upholstery fabricCode (e.g. 'KCSW').")] = "",
+        add_salapa: Annotated[list[str] | None, Field(description="SALAPA option codes to add (e.g. ['6CP', '5AS']).")] = None,
+        remove_salapa: Annotated[list[str] | None, Field(description="SALAPA option codes to remove.")] = None,
+        add_e_codes: Annotated[list[str] | None, Field(description="E-words to add to FA.")] = None,
+        remove_e_codes: Annotated[list[str] | None, Field(description="E-words to remove from FA.")] = None,
+        add_ho_codes: Annotated[list[str] | None, Field(description="HO-words to add to FA.")] = None,
+        remove_ho_codes: Annotated[list[str] | None, Field(description="HO-words to remove from FA.")] = None,
+        validate_with_psdz: Annotated[bool, Field(description="Validate edited FA via PSdZ decode_fa_fp.")] = True,
+        include_fp_criteria: Annotated[bool, Field(description="Include full FP criteria_by_category map in response.")] = False,
+        allow_vin_change: Annotated[bool, Field(description="Allow overwriting a different existing VIN in FA header.")] = False,
+        write_to_vcm: Annotated[bool, Field(description="Write validated FA to vehicle VCM Master.")] = False,
+        write_backup_too: Annotated[bool, Field(description="Also write FA to vehicle VCM Backup.")] = False,
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        confirm_plan_hash: ConfirmPlanHashParam = "",
+        use_server: UseServerParam = False,
+        dry_run: DryRunParam = True,
     ) -> str:
         """XSD-compliant universal BMW FA/VO XML editor with mandatory PSdZ validation before live VCM writes, English/German SALAPA diff (`decode_fa_fp`), header `vinLong` sync, and safe VCM Master+Backup write."""
         if vin and vin.strip() and not is_valid_vin(vin):
@@ -544,19 +564,24 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_LIVE_ANN)
     @wrap_tool_errors
     def esys_kis_explorer(
-        action: str,
-        series: str = "",
-        project: str = "",
-        vehicle_info: str = "",
-        istep_shipment: str = "",
-        istep: str = "",
-        fa_xml_path: str = "",
-        svt_xml_path: str = "",
-        diag_addrs: list[str] | None = None,
-        limit: int = 100,
-        interface: str = "ENET",
-        enet_ip: str = "",
-        vin: str = "",
+        action: Annotated[
+            str,
+            Field(
+                description="KIS/PSdZ action: list_isteps, update_horizon, istep_swes, potential_cafds, decode_fa_fp, odx_inspect, live_ecu_health, etc."
+            ),
+        ],
+        series: SeriesHintParam = "",
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
+        istep_shipment: Annotated[str, Field(description="Shipment/factory I-Step string (e.g. 'F056-18-07-530').")] = "",
+        istep: Annotated[str, Field(description="Target or current I-Step string.")] = "",
+        fa_xml_path: FaXmlPathParam = "",
+        svt_xml_path: SvtXmlPathParam = "",
+        diag_addrs: DiagAddrsParam = None,
+        limit: LimitParam = 100,
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        vin: VinParam = "",
     ) -> str:
         """Universal BMW KIS & PSdZ Intelligence Explorer (all 23 installed Baureihenverbunde): offline `list_isteps`, `update_horizon`, `istep_swes`, `potential_cafds`, `potential_swes`, `check_missing_swes`, `decode_fa_fp`, `odx_inspect` (OdxDataAccess: VCM address, HV support ECUs, RSU/PSdZ/MGU protocol map), OR live read-only `live_ecu_health`."""
         act = action.strip().lower()

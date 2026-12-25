@@ -10,7 +10,9 @@ from datetime import (
     timezone,
 )
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..arbiter import (
     BusConflictError,
@@ -53,6 +55,21 @@ from ..server_helpers import (
     _resolve_live_ctx,
 )
 from .context import ServerContext
+from .param_types import (
+    AllowDmeFlashParam,
+    AllowEngineRunningParam,
+    ConfirmStationaryParam,
+    DiagAddrsParam,
+    EnetIpParam,
+    InterfaceParam,
+    ProjectParam,
+    RpmParam,
+    SpeedParam,
+    VehicleInfoParam,
+    VinParam,
+    VinReqParam,
+    VoltageParam,
+)
 
 
 def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
@@ -73,19 +90,19 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_LIVE_ANN)
     @wrap_tool_errors
     def vehicle_snapshot_backup(
-        vin: str,
-        project: str = "",
-        vehicle_info: str = "",
-        interface: str = "ENET",
-        enet_ip: str = "",
-        include_ncds: bool = False,
-        full_backup: bool = False,
-        include_fp: bool = False,
-        include_fsc: bool = False,
-        include_dtc: bool = False,
-        include_isteps: bool = False,
-        offline_fa_xml: str = "",
-        offline_svt_xml: str = "",
+        vin: VinReqParam,
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        include_ncds: Annotated[bool, Field(description="Back up live .ncd coding files from all responding ECUs.")] = False,
+        full_backup: Annotated[bool, Field(description="Enable full backup: NCDs, decoded FP, FSC, DTCs, and I-Steps.")] = False,
+        include_fp: Annotated[bool, Field(description="Include decoded Vehicle Profile (FP_decoded.json) in backup.")] = False,
+        include_fsc: Annotated[bool, Field(description="Include live FSC/SWT status snapshot (FSC_status.json) in backup.")] = False,
+        include_dtc: Annotated[bool, Field(description="Include live multi-ECU DTC snapshot (DTC_snapshot.json) in backup.")] = False,
+        include_isteps: Annotated[bool, Field(description="Include live shipment/last/current I-Steps (ISteps.json) in backup.")] = False,
+        offline_fa_xml: Annotated[str, Field(description="Optional local FA.xml path instead of reading FA live.")] = "",
+        offline_svt_xml: Annotated[str, Field(description="Optional local SVT_ist.xml path instead of reading SVT live.")] = "",
     ) -> str:
         """Create a SHA-256 verified Golden Backup (FA.xml + SVT_ist.xml + optional live `.ncd` coding files + manifest) OR a complete Full Backup (`full_backup=True` adds decoded FP, FSC status with descriptions, live DTC snapshot, and I-Steps) for ANY BMW VIN before coding or flashing. Auto-detects target project and verifies live VIN match."""
         eff_inc_ncds = bool(include_ncds or full_backup)
@@ -830,10 +847,10 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
     def vehicle_backups_manage(
-        vin: str,
-        action: str = "list",
-        backup_dir: str = "",
-        target_ecus_hex: list[str] | None = None,
+        vin: VinReqParam,
+        action: Annotated[str, Field(description="Backup action: 'list', 'verify', or 'rollback_plan'.")] = "list",
+        backup_dir: Annotated[str, Field(description="Specific backup directory path (empty = latest backup for VIN).")] = "",
+        target_ecus_hex: DiagAddrsParam = None,
     ) -> str:
         """Manage & verify Golden Backups for a VIN: `list` (with SHA-256 + XML integrity checks), `verify` (specific backup_dir), or `rollback_plan` (step-by-step FA + NCD restore plan)."""
         act = action.strip().lower()
@@ -1021,22 +1038,22 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def vehicle_safety_preflight(
-        risk: str = "read",
-        vin: str = "",
-        voltage_v: float | None = None,
-        rpm: float | None = None,
-        target_ecus_hex: list[str] | None = None,
-        target_sgbd: str = "",
-        target_job: str = "",
-        allow_dme_flash: bool = False,
-        allow_engine_running: bool = False,
-        vehicle_speed_kmh: float | None = None,
-        gear_position: str = "",
-        confirm_vehicle_stationary_pn_brake: bool = False,
-        action: str = "evaluate",
-        plan_hash: str = "",
-        include_finished: bool = False,
-        operator_verified_ecu_state: bool = False,
+        risk: Annotated[str, Field(description="Risk tier: read, clear_faults, service_actuation, coding, flash, fsc, security_lifecycle.")] = "read",
+        vin: VinParam = "",
+        voltage_v: VoltageParam = None,
+        rpm: RpmParam = None,
+        target_ecus_hex: DiagAddrsParam = None,
+        target_sgbd: Annotated[str, Field(description="Optional target EDIABAS SGBD name for DME/risk checks.")] = "",
+        target_job: Annotated[str, Field(description="Optional target EDIABAS job name for risk classification.")] = "",
+        allow_dme_flash: AllowDmeFlashParam = False,
+        allow_engine_running: AllowEngineRunningParam = False,
+        vehicle_speed_kmh: SpeedParam = None,
+        gear_position: Annotated[str, Field(description="Optional gear selector position (e.g. 'P', 'N', 'D').")] = "",
+        confirm_vehicle_stationary_pn_brake: ConfirmStationaryParam = False,
+        action: Annotated[str, Field(description="Preflight action: evaluate, list_plans, revoke_plan, bus_status, clear_unresolved_bus_state.")] = "evaluate",
+        plan_hash: Annotated[str, Field(description="Execution plan hash (or 'all') for action='revoke_plan'.")] = "",
+        include_finished: Annotated[bool, Field(description="Include completed/expired plans when action='list_plans'.")] = False,
+        operator_verified_ecu_state: Annotated[bool, Field(description="Confirm operator verified ECU state before clearing unresolved bus latch.")] = False,
     ) -> str:
         """Evaluate fail-closed safety checks (voltage window, RPM==0, standstill, VIN, DME 0x12/0x13 lock, verified Golden Backup) OR inspect/manage plans & bus state (`action='list_plans'|'revoke_plan'|'bus_status'|'clear_unresolved_bus_state'`)."""
         act = (action or "evaluate").strip().lower()

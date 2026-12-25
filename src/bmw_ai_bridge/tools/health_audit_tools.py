@@ -9,7 +9,9 @@ from datetime import (
     datetime,
     timezone,
 )
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..arbiter import UnresolvedExecutionError
 from ..bmw_dictionaries import lookup_ecu_description
@@ -55,6 +57,14 @@ from .context import (
     ServerContext,
     _UnresolvedExecutionAbort,
 )
+from .param_types import (
+    ComPortParam,
+    EnetIpParam,
+    InterfaceParam,
+    ProjectParam,
+    SeriesHintParam,
+    VehicleInfoParam,
+)
 
 
 def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
@@ -95,17 +105,17 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_LIVE_ANN)
     @wrap_tool_errors
     def vehicle_health_report(
-        interface: str = "ENET",
-        enet_ip: str = "",
-        com_port: str = "",
-        vin_hint: str = "",
-        scan_mode: str = "auto",
-        include_psdz_ecu_health: bool = False,
-        include_freeze_frames: bool = True,
-        include_ecu_serials: bool = False,
-        model_filter: str = "",
-        project: str = "",
-        vehicle_info: str = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        com_port: ComPortParam = "",
+        vin_hint: Annotated[str, Field(description="Optional 17-char VIN hint to select vehicle or pre-populate report.")] = "",
+        scan_mode: Annotated[str, Field(description="ECU scan mode: 'auto', 'groups', 'f48_prg', 'eseries', or 'motorrad'.")] = "auto",
+        include_psdz_ecu_health: Annotated[bool, Field(description="Also query live PSdZ/E-Sys ECU health and SVT summary.")] = False,
+        include_freeze_frames: Annotated[bool, Field(description="Read DTC freeze-frame environmental data for active faults.")] = True,
+        include_ecu_serials: Annotated[bool, Field(description="Query per-ECU serial numbers and HW/SW identification.")] = False,
+        model_filter: Annotated[str, Field(description="Optional BMW series/model filter for ISTA KB fault enrichment.")] = "",
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
     ) -> str:
         """Universal one-shot BMW Group vehicle health report (E/F/G/U/I/MINI/RR/Motorrad, petrol/diesel/V8/EV): discovery + VIN decode + all-ECU DTC scan (enriched with .prg & ISTA KB + freeze frames) + optional ECU Serial Numbers & HW/SW Info (`include_ecu_serials=True`) + adaptive battery/IBS, CBS & powertrain snapshots, saved as Markdown + JSON."""
         try:
@@ -815,14 +825,14 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
     @mcp.tool(annotations=RO_LIVE_ANN)
     @wrap_tool_errors
     def vehicle_pre_purchase_audit(
-        interface: str = "ENET",
-        enet_ip: str = "",
-        com_port: str = "",
-        vin_hint: str = "",
-        series_hint: str = "",
-        include_psdz_forensics: bool = True,
-        project: str = "",
-        vehicle_info: str = "",
+        interface: InterfaceParam = "ENET",
+        enet_ip: EnetIpParam = "",
+        com_port: ComPortParam = "",
+        vin_hint: Annotated[str, Field(description="Optional 17-char VIN hint for vehicle selection and cross-ECU check.")] = "",
+        series_hint: SeriesHintParam = "",
+        include_psdz_forensics: Annotated[bool, Field(description="Include live PSdZ/E-Sys SVT and flash-counter forensic checks.")] = True,
+        project: ProjectParam = "",
+        vehicle_info: VehicleInfoParam = "",
     ) -> str:
         """One-shot 100% read-only Used BMW Pre-Purchase & Anti-Tamper Forensic Audit: cross-ECU VIN consistency check, KOMBI/GWSZ/EGS odometer vs Diesel DDE operating hours plausibility, ACSM EDR crash data, BDC battery pre-damage history, per-ECU flash/programming counters (tuned DME or swapped ECU detection), ZF 8HP clutch adaptations, Diesel DPF/SCR & EV HV SoH snapshot, saved as Markdown + JSON."""
         try:
