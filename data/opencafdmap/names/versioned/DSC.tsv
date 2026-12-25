@@ -1,0 +1,19 @@
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+00001A33	3000	6	7	11111111b	0D64	GG_2NH_SBRE	BimmerOSS: CAF selection rules: C_Cp_Vorderachse for 2NH M Sport brake / K-word SBRE	005_000_000
+00001A33	3000	8	9	11111111b	06F9	GG_2NH_SBRE	BimmerOSS: CAF selection rules: C_Cp_Hinterachse for 2NH M Sport brake / K-word SBRE	005_000_000
+00001A33	3000	16	16	11111111b	09	F87_CP	BimmerOSS: CAF selection rules: C_Variante_Fahrzeug_e for F87 M2 Competition (S55, 2U71/2U72/2U73/2T73)	005_000_000
+00001A33	3000	16	16	11111111b	0A	F82_CS	BimmerOSS: CAF selection rules: C_Variante_Fahrzeug_e for F82 M4 CS (3S71/3S72/3S73, zeit >= 07/17)	005_000_000
+00001A33	3000	16	16	11111111b	0B	F80_CS	BimmerOSS: CAF selection rules: C_Variante_Fahrzeug_e for F80 M3 CS (W:9MR)	005_000_000
+00001A33	3000	16	16	11111111b	0C	F87_CS	BimmerOSS: CAF selection rules: C_Variante_Fahrzeug_e for F87 M2 CS (1J31/1J32/1J33)	005_000_000
+00001A33	3000	18	18	00001111b	04	GG_2NH_SBRE	BimmerOSS: CAF selection rules: C_Variante_Bremssattel_vorne_e for F87 2NH / F8x K-word SBRE	005_000_000
+00001A33	3000	18	18	00001111b	05	GG_CS	BimmerOSS: CAF selection rules: C_Variante_Bremssattel_vorne_e for F82 CS / F80 CS steel brakes	005_000_000
+00001A33	3000	18	18	00001111b	06	CSiC_CS	BimmerOSS: CAF selection rules: C_Variante_Bremssattel_vorne_e for F87 / F82 CS / F80 CS 2NK CCB	005_000_000
+00001A33	3000	19	19	00001111b	03	GG_2NH_SBRE	BimmerOSS: CAF selection rules: C_Variante_Bremssattel_hinten_e for F87 2NH / F8x K-word SBRE	005_000_000
+00001A33	3000	28	28	00000111b	04	F8x_M2C	BimmerOSS: CAF selection rules: F80/F82/F83 and F87 non-CS	005_000_000
+00001A33	3000	28	28	00000111b	06	F87_CS	BimmerOSS: CAF selection rules: F87 M2 CS (1J31/1J32/1J33)	005_000_000
+00001A33	3004	7	7	00001111b	0F	2NH_SBRE_Bremse	BimmerOSS: CAF selection rules: C_BBV_Korrekturfaktor_VA_c for 2NH / K-word SBRE	005_000_000
+00001A33	3004	7	7	11110000b	0C	CSiC_Bremse	BimmerOSS: CAF selection rules: C_BBV_Korrekturfaktor_HA_c for 2NK CCB	005_000_000
+00001A33	3004	21	21	11111111b	7D	2NH_SBRE_GG	BimmerOSS: CAF selection rules: C_BBV_INIT_DISTANZ_HA_c for 2NH / K-word SBRE	005_000_000
+00001A33	3004	21	21	11111111b	FA	CSiC_2NK	BimmerOSS: CAF selection rules: C_BBV_INIT_DISTANZ_HA_c for 2NK CCB	005_000_000
+00001A33	3004	23	23	11111111b	7D	2NH_SBRE_GG	BimmerOSS: CAF selection rules: C_BBV_MAX_DISTANZ_HA_c for 2NH / K-word SBRE	005_000_000
+00001A33	3004	23	23	11111111b	FA	CSiC_2NK	BimmerOSS: CAF selection rules: C_BBV_MAX_DISTANZ_HA_c for 2NK CCB	005_000_000

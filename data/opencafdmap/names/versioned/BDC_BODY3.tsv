@@ -1,0 +1,16 @@
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+# 00007083 (BDC_BODY3) remote engine start: the only two fields of this CAFD whose rule is option 1CR alone, on the same bit
+# in all 91 versions checked (016_100_011 - 034_085_012). Issue #29.
+00007083	3020	0	0	01000000b		TCM_REMOTE_START	BMW's coding rule: 01 only with option 1CR (Remote Engine Start); E-Sys Plus's list has this name at this field (issue #29)	016-034
+00007083	3020	0	0	01000000b	00	nicht_aktiv		016-034
+00007083	3020	0	0	01000000b	01	aktiv		016-034
+00007083	30D0	0	0	00100000b		RCM_ENABLE_REMOTE_ENGINESTART	BMW's coding rule: 01 only with option 1CR (Remote Engine Start); E-Sys Plus's list has this name at this field (issue #29)	016-034
+00007083	30D0	0	0	00100000b	00	nicht_aktiv		016-034
+00007083	30D0	0	0	00100000b	01	aktiv		016-034
+# Settings that option 1CR (Remote Engine Start) changes, found through BMW's coding rules (issue #29).
+00007083	3110	7	7	00000001b		ASP_STANDHEIZUNG	BMW's coding rule for this field uses option 1CR (Remote Engine Start); E-Sys Plus's list has this name for it	019_132_200-034
+00007083	3110	7	7	00000001b	00	nicht_aktiv		019_132_200-034
+00007083	3110	7	7	00000001b	01	aktiv		019_132_200-034
+00007083	3142	6	6	00010000b		LRE_LHZ_VOKO	BMW's coding rule for this field uses option 1CR (Remote Engine Start); E-Sys Plus's list has this name for it	019_132_200-034
+00007083	3142	6	6	00010000b	00	nicht_aktiv		019_132_200-034
+00007083	3142	6	6	00010000b	01	aktiv		019_132_200-034

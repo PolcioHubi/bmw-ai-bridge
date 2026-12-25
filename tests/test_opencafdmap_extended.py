@@ -689,6 +689,23 @@ def test_store_definitions_untrimmed_fallback_layout(tmp_path: Path) -> None:
     assert g_tr is not None and g_tr.name == "TransferredFallbackGroup" and g_tr.verified is False
 
 
+def test_store_ignores_values_upstream_has_no_name_for(tmp_path: Path) -> None:
+    """Upstream lists every value a field can take; the ones no source names are called '?', which is not a name."""
+    _write_gz_text(
+        tmp_path / "untrimmed" / "transferred" / "0000ABCF.tsv.gz",
+        "# kind\taddress\tlayout_hash\tstart\tend\tmask\tvalue_hex\tname\n"
+        "F\t3000\tabcd1234\t0\t0\t11111111b\t\tSomeFunction\n"
+        "V\t3000\tabcd1234\t0\t0\t11111111b\t00\tnicht_aktiv\n"
+        "V\t3000\tabcd1234\t0\t0\t11111111b\t8A\t?\n",
+    )
+    tbl = OpenCafdMapStore(tmp_path).get_table("0000ABCF")
+    assert tbl is not None
+    known = tbl.resolve_value("3000", "abcd1234", 0, 0, "11111111b", "00")
+    assert known is not None and known.name == "nicht_aktiv" and known.verified is False
+    assert tbl.resolve_value("3000", "abcd1234", 0, 0, "11111111b", "8A") is None
+    assert set(tbl.all_value_names_for_function("3000", "abcd1234", 0, 0, "11111111b")) == {"00"}
+
+
 def test_enrich_fa_decode_attaches_option_window_warnings_and_fp_summary(
     real_ocm_store: OpenCafdMapStore,
 ) -> None:

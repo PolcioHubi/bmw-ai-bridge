@@ -1,0 +1,5 @@
+# cafd_id	address	start	end	mask	value_hex	name	comment	versions
+# Settings that option 1CR (Remote Engine Start) changes, found through BMW's coding rules (issue #29).
+00001D92	3002	6	6	00100000b		DWA Motor Remote	BMW's coding rule for this field uses option 1CR (Remote Engine Start); E-Sys Plus's list has this name for it	003_017-006
+00001D92	3002	6	6	00100000b	00	nicht aktiv		003_017-006
+00001D92	3002	6	6	00100000b	01	aktiv		003_017-006

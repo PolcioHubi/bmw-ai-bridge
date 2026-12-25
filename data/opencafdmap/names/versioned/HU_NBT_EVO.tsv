@@ -114,3 +114,7 @@
 # internal/fixed bytes (real CAFD positions, single allowed value; named for documentation):
 00001EF6	3005	30	30	11111111b		ENDIANESS_ADAPTED	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified); byte fixed to 00, not user-codeable	006_008_006-006_064_014
 00001EF6	3005	31	31	11111111b		PADDING3	sysetshellevo descriptor; firmware token, v006.064.002 (DB-verified); padding, fixed to FF, not user-codeable	006_008_006-006_064_014
+# Settings that option 1CR (Remote Engine Start) changes, found through BMW's coding rules (issue #29).
+00001EF6	3000	58	58	01000000b		HVAC_REMOTE_ENGINE_START	BMW's coding rule for this field uses option 1CR (Remote Engine Start); E-Sys Plus's list has this name for it	006_028-006
+00001EF6	3000	58	58	01000000b	00	nicht_aktiv		006_028-006
+00001EF6	3000	58	58	01000000b	01	aktiv		006_028-006

@@ -1,8 +1,18 @@
 # cafd_id	address	start	end	mask	value_hex	name	comment	versions
 000007C3	3000					DataSetSelector	BimmerOSS: E-Sys FDL tree	019_000_000
 000007C3	3000	0	0	11111111b		DSS TASC	BimmerOSS: E-Sys FDL tree; field coordinates agree with Open CAFD Map's raw reference	019_000_000
+000007C3	3000	0	0	11111111b	04	F080	BimmerOSS: CAF selection rules: F80 M3 (non-CS)	019_000_000
 000007C3	3000	0	0	11111111b	05	F082	BimmerOSS: E-Sys FDL tree	019_000_000
+000007C3	3000	0	0	11111111b	06	F083	BimmerOSS: CAF selection rules: F83 M4 Cabrio	019_000_000
+000007C3	3000	0	0	11111111b	0B	F087	BimmerOSS: CAF selection rules: F87 M2 (N55)	019_000_000
 000007C3	3000	0	0	11111111b	0C	F082GTS	BimmerOSS: E-Sys FDL tree; CAF selection rules also use this value for CS profiles	019_000_000
+000007C3	3000	0	0	11111111b	0D	F087_CP	BimmerOSS: CAF selection rules: F87 M2 Competition (S55, 2U71/2U72/2U73/2T73)	019_000_000
+000007C3	3000	0	0	11111111b	0E	F087_CS	BimmerOSS: CAF selection rules: F87 M2 CS (S55, 1J31/1J32/1J33)	019_000_000
 000007C3	3000	1	1	11111111b		DSS IPM	BimmerOSS: E-Sys FDL tree; field coordinates agree with Open CAFD Map's raw reference	019_000_000
+000007C3	3000	1	1	11111111b	04	F080	BimmerOSS: CAF selection rules: F80 M3 (non-CS)	019_000_000
 000007C3	3000	1	1	11111111b	05	F082	BimmerOSS: E-Sys FDL tree	019_000_000
+000007C3	3000	1	1	11111111b	06	F083	BimmerOSS: CAF selection rules: F83 M4 Cabrio	019_000_000
+000007C3	3000	1	1	11111111b	0B	F087	BimmerOSS: CAF selection rules: F87 M2 (N55)	019_000_000
 000007C3	3000	1	1	11111111b	0C	F082GTS	BimmerOSS: E-Sys FDL tree; CAF selection rules also use this value for CS profiles	019_000_000
+000007C3	3000	1	1	11111111b	0D	F087_CP	BimmerOSS: CAF selection rules: F87 M2 Competition (S55, 2U71/2U72/2U73/2T73)	019_000_000
+000007C3	3000	1	1	11111111b	0E	F087_CS	BimmerOSS: CAF selection rules: F87 M2 CS (S55, 1J31/1J32/1J33)	019_000_000
