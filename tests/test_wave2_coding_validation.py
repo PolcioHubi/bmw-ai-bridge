@@ -169,6 +169,20 @@ def _setup_env(
     return orch, tools, {"work": work, "fa": fa_file, "svt_ist": svt_ist_file}
 
 
+def _write_generated_tal_if_calc(args: list[str], *, dry_run: bool, ecu: str = "40", vin: str = VIN_A) -> None:
+    if dry_run or len(args) < 2 or args[0] != "-talcalculation":
+        return
+    tc_txt = Path(args[1]).read_text(encoding="ascii")
+    for line in tc_txt.splitlines():
+        if line.startswith("GENERATED_TAL = "):
+            gen_p = Path(line.split("=", 1)[1].strip())
+            gen_p.parent.mkdir(parents=True, exist_ok=True)
+            gen_p.write_text(
+                f'<tal vin="{vin}"><talLine diagAddress="{ecu}"><cdDeploy/></talLine></tal>',
+                encoding="utf-8",
+            )
+
+
 def _record_fresh_telemetry(orch: ExecutionOrchestrator) -> None:
     orch.arbiter.record_vehicle_context(
         vin=VIN_A,
@@ -298,6 +312,7 @@ class TestA01FinalTelemetryFreshness:
                 if not kw.get("dry_run") and args:
                     if args[0] == "-talcalculation":
                         live_calcs.append(list(args))
+                        _write_generated_tal_if_calc(args, dry_run=False)
                         # Simulate slow -talcalculation exceeding telemetry TTL!
                         clock[0] += 30.0
                     elif args[0] == "-talexecution":
@@ -481,7 +496,14 @@ class TestA02PositiveParsedSvtMatch:
         orch, tools, files = _setup_env(tmp_path / "e2e", monkeypatch)
         try:
             _record_fresh_telemetry(orch)
-            monkeypatch.setattr(orch.esys_cli, "run_batch", lambda args, **kw: {"ok": True, "exit_code": 0})
+            monkeypatch.setattr(
+                orch.esys_cli,
+                "run_batch",
+                lambda args, **kw: (
+                    _write_generated_tal_if_calc(args, dry_run=bool(kw.get("dry_run", True)))
+                    or {"ok": True, "exit_code": 0}
+                ),
+            )
             r_min_dry = json.loads(
                 tools["esys_coding_execute"].fn(
                     vin=VIN_A,
@@ -568,7 +590,14 @@ class TestA03SeparateIstBackupVsSollTarget:
         )
         try:
             _record_fresh_telemetry(orch)
-            monkeypatch.setattr(orch.esys_cli, "run_batch", lambda args, **kw: {"ok": True, "exit_code": 0})
+            monkeypatch.setattr(
+                orch.esys_cli,
+                "run_batch",
+                lambda args, **kw: (
+                    _write_generated_tal_if_calc(args, dry_run=bool(kw.get("dry_run", True)))
+                    or {"ok": True, "exit_code": 0}
+                ),
+            )
 
             svt_soll_v2 = files["work"] / "SVT_soll_v2.xml"
             svt_soll_v2.write_text(

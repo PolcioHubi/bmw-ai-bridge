@@ -562,6 +562,53 @@ final class PsdzSessionManager {
 
     static TargetSelector resolveTargetSelector(String project, String vehicleInfo, String istepHint) throws Exception {
         TargetSelector[] all = connFactory != null ? connFactory.getTargetSelectors() : null;
+        return resolveTargetSelectorFromArray(all, project, vehicleInfo, istepHint);
+    }
+
+    private static boolean isFullProjectName(String p, TargetSelector[] all) {
+        if (p == null || p.isBlank()) return false;
+        if (p.contains("_")) return true;
+        if (all != null) {
+            for (TargetSelector ts : all) {
+                if (ts != null && ts.getProject() != null && p.equalsIgnoreCase(ts.getProject())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesSeriesOrVerbund(TargetSelector ts, String candUp) {
+        if (ts == null || candUp == null || candUp.isBlank()) return false;
+        String projUp = ts.getProject() != null ? ts.getProject().toUpperCase(Locale.ROOT) : "";
+        if (projUp.equals(candUp) || projUp.startsWith(candUp + "_")) return true;
+        if (ts.getVehicleInfo() != null && (ts.getVehicleInfo().equalsIgnoreCase(candUp)
+                || ts.getVehicleInfo().equalsIgnoreCase(candUp + "_DIRECT"))) {
+            return true;
+        }
+        return ts.getBaureihenverbund() != null && ts.getBaureihenverbund().equalsIgnoreCase(candUp);
+    }
+
+    private static TargetSelector pickBestTargetSelector(List<TargetSelector> pool, boolean wantDirect) {
+        TargetSelector bestPref = null;
+        TargetSelector bestAny = null;
+        for (TargetSelector ts : pool) {
+            if (ts == null) continue;
+            if (bestAny == null || compareTargetSelectors(ts, bestAny) > 0) {
+                bestAny = ts;
+            }
+            if (ts.isDirect() == wantDirect && (bestPref == null || compareTargetSelectors(ts, bestPref) > 0)) {
+                bestPref = ts;
+            }
+        }
+        return bestPref != null ? bestPref : bestAny;
+    }
+
+    static TargetSelector resolveTargetSelectorFromArray(
+            TargetSelector[] all,
+            String project,
+            String vehicleInfo,
+            String istepHint) {
         String p = (project != null) ? project.trim() : "";
         String v = (vehicleInfo != null) ? vehicleInfo.trim() : "";
         String hint = (istepHint != null) ? istepHint.trim() : "";
@@ -570,69 +617,137 @@ final class PsdzSessionManager {
             return null;
         }
 
-        if (all != null && all.length > 0) {
+        if (all == null || all.length == 0) {
             if (!p.isEmpty() && !v.isEmpty()) {
-                for (TargetSelector ts : all) {
-                    if (ts != null && p.equalsIgnoreCase(ts.getProject()) && v.equalsIgnoreCase(ts.getVehicleInfo())) {
-                        return ts;
-                    }
-                }
-            }
-            boolean wantDirect = v.toUpperCase(Locale.ROOT).endsWith("_DIRECT");
-            // Prefer exact I-Step hint match (e.g. "S18A-25-07-530" -> project "S18A_25_07_530")
-            if (!hint.isEmpty()) {
-                String hintProj = hint.replace('-', '_').toUpperCase(Locale.ROOT);
-                TargetSelector bestHintPref = null;
-                TargetSelector bestHintAny = null;
-                for (TargetSelector ts : all) {
-                    if (ts == null || ts.getProject() == null) continue;
-                    String projUp = ts.getProject().toUpperCase(Locale.ROOT);
-                    if (projUp.equals(hintProj) || projUp.startsWith(hintProj + "_")) {
-                        if (!v.isEmpty() && ts.getVehicleInfo() != null && v.equalsIgnoreCase(ts.getVehicleInfo())) {
-                            return ts;
-                        }
-                        if (bestHintAny == null || compareTargetSelectors(ts, bestHintAny) > 0) bestHintAny = ts;
-                        if (ts.isDirect() == wantDirect && (bestHintPref == null || compareTargetSelectors(ts, bestHintPref) > 0)) {
-                            bestHintPref = ts;
-                        }
-                    }
-                }
-                if (bestHintPref != null) return bestHintPref;
-                if (bestHintAny != null) return bestHintAny;
-            }
-            String rawPrefix = !p.isEmpty() ? p : (!v.isEmpty() ? v.replaceAll("(?i)_DIRECT$", "") : (hint.contains("-") ? hint.substring(0, hint.indexOf('-')) : hint));
-            String[] candidates = new String[] { rawPrefix, PsdzSvtTalKisService.mapSeriesToVerbund(rawPrefix) };
-            for (String cand : candidates) {
-                if (cand == null || cand.isBlank()) continue;
-                String candUp = cand.trim().toUpperCase(Locale.ROOT);
-                TargetSelector bestPref = null;
-                TargetSelector bestAny = null;
-                for (TargetSelector ts : all) {
-                    if (ts == null) continue;
-                    String projUp = ts.getProject() != null ? ts.getProject().toUpperCase(Locale.ROOT) : "";
-                    boolean projMatches = projUp.equals(candUp) || projUp.startsWith(candUp + "_");
-                    boolean matches = projMatches
-                        || (ts.getVehicleInfo() != null && (ts.getVehicleInfo().equalsIgnoreCase(candUp) || ts.getVehicleInfo().equalsIgnoreCase(candUp + "_DIRECT")))
-                        || (ts.getBaureihenverbund() != null && ts.getBaureihenverbund().equalsIgnoreCase(candUp));
-                    if (matches) {
-                        if (bestAny == null || compareTargetSelectors(ts, bestAny) > 0) {
-                            bestAny = ts;
-                        }
-                        if (ts.isDirect() == wantDirect && (bestPref == null || compareTargetSelectors(ts, bestPref) > 0)) {
-                            bestPref = ts;
-                        }
-                    }
-                }
-                if (bestPref != null) return bestPref;
-                if (bestAny != null) return bestAny;
+                return new TargetSelector(p, v);
             }
             return null;
         }
 
-        if (!p.isEmpty() && !v.isEmpty()) {
-            return new TargetSelector(p, v);
+        List<TargetSelector> candidates = new ArrayList<>();
+        for (TargetSelector ts : all) {
+            if (ts != null) candidates.add(ts);
         }
-        return null;
+        if (candidates.isEmpty()) {
+            return (!p.isEmpty() && !v.isEmpty()) ? new TargetSelector(p, v) : null;
+        }
+
+        boolean wantDirect = v.toUpperCase(Locale.ROOT).endsWith("_DIRECT");
+        boolean explicitFullProject = !p.isEmpty() && isFullProjectName(p, all);
+
+        // P1-33 Step 1: Narrow candidates by explicit project FIRST (distinguishing full project vs series shorthand).
+        if (!p.isEmpty()) {
+            List<TargetSelector> projFiltered = new ArrayList<>();
+            if (explicitFullProject) {
+                for (TargetSelector ts : candidates) {
+                    if (ts.getProject() != null && p.equalsIgnoreCase(ts.getProject())) {
+                        projFiltered.add(ts);
+                    }
+                }
+            } else {
+                String pUp = p.toUpperCase(Locale.ROOT);
+                String verbund = PsdzSvtTalKisService.mapSeriesToVerbund(p);
+                String verbUp = (verbund != null && !verbund.isBlank()) ? verbund.trim().toUpperCase(Locale.ROOT) : null;
+                for (TargetSelector ts : candidates) {
+                    if (matchesSeriesOrVerbund(ts, pUp) || (verbUp != null && matchesSeriesOrVerbund(ts, verbUp))) {
+                        projFiltered.add(ts);
+                    }
+                }
+            }
+            if (projFiltered.isEmpty()) {
+                throw new IllegalArgumentException(
+                    "TargetSelector selection failed: explicit project='" + p
+                        + "' (full_project=" + explicitFullProject + ", vehicle_info='" + v
+                        + "', istep_hint='" + hint + "') matched no installed PSdZ target selector."
+                );
+            }
+            candidates = projFiltered;
+        }
+
+        // P1-33 Step 2: Narrow candidates by explicit vehicle_info next.
+        if (!v.isEmpty()) {
+            List<TargetSelector> vExact = new ArrayList<>();
+            for (TargetSelector ts : candidates) {
+                if (ts.getVehicleInfo() != null && v.equalsIgnoreCase(ts.getVehicleInfo())) {
+                    vExact.add(ts);
+                }
+            }
+            if (!vExact.isEmpty()) {
+                candidates = vExact;
+            } else if (!p.isEmpty()) {
+                throw new IllegalArgumentException(
+                    "TargetSelector selection failed: explicit project='" + p
+                        + "' combined with vehicle_info='" + v
+                        + "' (istep_hint='" + hint + "') matched no installed PSdZ target selector."
+                );
+            } else {
+                String vBase = v.replaceAll("(?i)_DIRECT$", "").trim().toUpperCase(Locale.ROOT);
+                String vVerb = PsdzSvtTalKisService.mapSeriesToVerbund(vBase);
+                String vVerbUp = (vVerb != null && !vVerb.isBlank()) ? vVerb.trim().toUpperCase(Locale.ROOT) : null;
+                List<TargetSelector> vPrefix = new ArrayList<>();
+                for (TargetSelector ts : candidates) {
+                    if (matchesSeriesOrVerbund(ts, vBase) || (vVerbUp != null && matchesSeriesOrVerbund(ts, vVerbUp))) {
+                        vPrefix.add(ts);
+                    }
+                }
+                if (vPrefix.isEmpty()) {
+                    return null;
+                }
+                candidates = vPrefix;
+            }
+        }
+
+        // P1-33 Step 3: Apply I-Step hint ONLY within the narrowed candidate set; fail explicitly on conflict!
+        if (!hint.isEmpty()) {
+            String hintProj = hint.replace('-', '_').toUpperCase(Locale.ROOT);
+            String hintSeriesRaw = hint.contains("-")
+                ? hint.substring(0, hint.indexOf('-')).trim()
+                : (hint.contains("_") ? hint.substring(0, hint.indexOf('_')).trim() : hint);
+            String hintSeriesUp = hintSeriesRaw.toUpperCase(Locale.ROOT);
+            String hintVerb = PsdzSvtTalKisService.mapSeriesToVerbund(hintSeriesRaw);
+            String hintVerbUp = (hintVerb != null && !hintVerb.isBlank()) ? hintVerb.trim().toUpperCase(Locale.ROOT) : null;
+            boolean hintLooksLikeFullIstep = hint.contains("-") || hint.contains("_");
+
+            List<TargetSelector> hintExact = new ArrayList<>();
+            for (TargetSelector ts : candidates) {
+                String projUp = ts.getProject() != null ? ts.getProject().toUpperCase(Locale.ROOT) : "";
+                if (projUp.equals(hintProj) || projUp.startsWith(hintProj + "_")) {
+                    hintExact.add(ts);
+                }
+            }
+            if (!hintExact.isEmpty()) {
+                return pickBestTargetSelector(hintExact, wantDirect);
+            }
+
+            // Explicit full project vs conflicting I-Step hint -> explicit error BEFORE TAL/ODX/connection
+            if (explicitFullProject && hintLooksLikeFullIstep) {
+                throw new IllegalArgumentException(
+                    "TargetSelector conflict: explicit project='" + p
+                        + "' conflicts with istep_hint='" + hint
+                        + "' (vehicle_info='" + v + "'). Pass a matching project/istep_target or omit project to use automatic I-Step selection."
+                );
+            }
+
+            // Narrow by hint series/verbund within existing candidates
+            List<TargetSelector> hintSeriesMatches = new ArrayList<>();
+            for (TargetSelector ts : candidates) {
+                if (matchesSeriesOrVerbund(ts, hintSeriesUp) || (hintVerbUp != null && matchesSeriesOrVerbund(ts, hintVerbUp))) {
+                    hintSeriesMatches.add(ts);
+                }
+            }
+            if (!hintSeriesMatches.isEmpty()) {
+                return pickBestTargetSelector(hintSeriesMatches, wantDirect);
+            }
+            if (!p.isEmpty() || !v.isEmpty()) {
+                throw new IllegalArgumentException(
+                    "TargetSelector conflict: explicit selection project='" + p
+                        + "', vehicle_info='" + v + "' conflicts with istep_hint='" + hint + "'."
+                );
+            }
+            return null;
+        }
+
+        return pickBestTargetSelector(candidates, wantDirect);
     }
 
     private static int compareTargetSelectors(TargetSelector a, TargetSelector b) {

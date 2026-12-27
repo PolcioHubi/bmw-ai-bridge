@@ -1067,7 +1067,7 @@ def test_ediabas_scanner_opencafdmap_dtc_fallback_and_addr_retry(
     assert fault_a["opencafdmap_dtc_hits"][0]["ecu_addr"] == "0x40"
     assert fault_a["description"]
 
-    # Case B: ECU addr 0x63 has no 8041B6 hit -> retries WITHOUT ecu_addr and still resolves
+    # Case B: ECU addr 0x63 has no 8041B6 hit -> retries WITHOUT ecu_addr; P1-43 puts cross-ECU match in description_suggestions (not direct description)
     spy_retry = _SpyOcmStore(real_ocm_store)
     scanner_b = EdiabasScanner(_FakeScannerNet(0x63), ista_kb=_EmptyKb(), ocm_store=spy_retry)
     summary_b = scanner_b.scan_ecus(
@@ -1081,8 +1081,11 @@ def test_ediabas_scanner_opencafdmap_dtc_fallback_and_addr_retry(
     assert len(summary_b.faults_summary) == 1
     fault_b = summary_b.faults_summary[0]
     assert spy_retry.calls == [("8041B6", "0x63"), ("8041B6", "")]
-    assert len(fault_b["opencafdmap_dtc_hits"]) > 0
-    assert fault_b["description"]
+    assert "opencafdmap_dtc_hits" not in fault_b
+    assert not fault_b.get("description")
+    suggestions = fault_b.get("description_suggestions") or []
+    assert len(suggestions) > 0
+    assert all(s.get("ecu_match") is False for s in suggestions)
 
 
 def test_cockpit_ui_api_ista_fault_offline_fallback_and_invalid_hex(

@@ -19,6 +19,7 @@ from ..arbiter import (
     UnresolvedExecutionError,
 )
 from ..bmw_dictionaries import enrich_fsc_output
+from ..file_io import atomic_write_text_durable
 from ..mcp_helpers import (
     RO_OFFLINE_ANN,
     WRITE_LOCAL_ANN,
@@ -31,10 +32,15 @@ from ..orchestrator import (
     _assert_no_symlink_or_junction,
     extract_series_from_fa as _extract_series_from_fa,
 )
+from ..orchestrator.post_exec import (
+    attach_session_close_to_result,
+    is_session_close_unresolved,
+)
 from ..presets import UNIVERSAL_SCAN_GROUPS
 from ..safety import (
     OperationRisk,
     _extract_sgbd_stem,
+    extract_cafd_id_and_version,
     extract_fa_xml_vins,
     extract_svt_xml_vins,
     is_valid_vin,
@@ -54,6 +60,7 @@ from ..server_helpers import (
     _resolve_esys_target,
     _resolve_live_ctx,
 )
+from ..server_helpers.coding_validation import resolve_coding_backup_cafds
 from .context import ServerContext
 from .param_types import (
     AllowDmeFlashParam,
@@ -190,6 +197,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
         ts = f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')}_{unique_tag().rsplit('_', 1)[-1]}"
         out_dir = vin_dir / ts
         out_dir.mkdir(parents=False, exist_ok=False)
+        base_published = False
         try:
             manifest: dict[str, Any] = {
                 "ok": False,
@@ -601,11 +609,49 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                                     },
                                 )
 
-            # Optional Full Backup extras (FP, FSC with descriptions, I-Steps, live DTC snapshot) — all SHA-256 hashed in manifest!
+            # Optional Full Backup extras (FP, FSC with descriptions, I-Steps) — all SHA-256 hashed in manifest!
             _write_vcm_backup_extras()
+
+            # P1-19: Verify and atomically publish the base backup (FA + SVT + NCD + VCM extras)
+            # BEFORE acquiring the separate EDIABAS bus lease for the optional DTC scan.
+            manifest["ok"] = True
+            manifest["manifest_version"] = 1
+            if any(
+                manifest.get(k) is v
+                for k, v in (
+                    ("fp_decode_ok", False),
+                    ("isteps_backup_ok", False),
+                    ("fsc_backup_ok", False),
+                    ("isteps_partial", True),
+                    ("svt_direct_read_failed", True),
+                )
+            ):
+                manifest["extras_partial_failure"] = True
+                manifest["partial"] = True
+            safety.sign_backup_manifest(manifest)
+            manifest_path = out_dir / "golden_manifest.json"
+            atomic_write_text_durable(manifest_path, _json(manifest))
+            base_verification = safety.verify_backup_dir(out_dir, expected_vin=vin_clean)
+            if not base_verification.get("ok"):
+                shutil.rmtree(out_dir, ignore_errors=True)
+                safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "ok": False, "verification": base_verification})
+                err_detail = (
+                    base_verification.get("error")
+                    or "; ".join(base_verification.get("hash_errors") or [])
+                    or "; ".join(base_verification.get("xml_errors") or [])
+                    or "unknown verification failure"
+                )
+                return err_response(
+                    "ERR_BACKUP_CORRUPT",
+                    f"Golden Backup failed post-write verification and was discarded: {err_detail}",
+                    extra={"verification": base_verification},
+                )
+            base_published = True
 
             dtc_backup_failed_err = ""
             dtc_backup_err_code = "ERR_DTC_BACKUP_FAILED"
+            dtc_manifest_dirty = False
+            dtc_session_close: dict[str, Any] | None = None
             if eff_inc_dtc and needs_live:
                 try:
                     fa_bkp_series = _extract_series_from_fa(str(manifest["files"].get("fa_xml") or ""))
@@ -715,13 +761,17 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                         vin=vin_clean,
                         fn=_scan_dtc_with_vin_check,
                     )
+                    raw_sc = (
+                        dtc_summary.get("session_close")
+                        if isinstance(dtc_summary, dict)
+                        else getattr(dtc_summary, "session_close", None)
+                    )
+                    if isinstance(raw_sc, dict):
+                        dtc_session_close = raw_sc
                     if isinstance(dtc_summary, dict) and "__vin_error__" in dtc_summary:
                         ve_code, ve_msg, obs_vin = dtc_summary["__vin_error__"]
-                        has_prior_valid = bool("fa_xml" in manifest["files"] or "svt_ist_xml" in manifest["files"])
-                        if not has_prior_valid:
-                            shutil.rmtree(out_dir, ignore_errors=True)
-                            return err_response(ve_code, ve_msg)
-                        # Preserve prior valid FA/SVT/NCD backup data while refusing to attach foreign/unverified DTCs!
+                        # Base backup is already verified & atomically published on disk; preserve it
+                        # without attaching foreign/unverified DTCs!
                         dtc_backup_err_code = ve_code
                         dtc_backup_failed_err = ve_msg
                         manifest["dtc_snapshot_status"] = "skipped_vin_unverified"
@@ -734,17 +784,20 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                             **({"observed_vin": obs_vin} if obs_vin else {}),
                         }
                         manifest.setdefault("backup_warnings", []).append(ve_msg)
+                        dtc_manifest_dirty = True
                     elif isinstance(dtc_summary, dict):
                         dtc_backup_failed_err = f"EDIABAS init failed during DTC snapshot: {dtc_summary.get('error_text') or dtc_summary.get('error') or 'init_failed'}"
                         manifest["dtc_snapshot_status"] = "failed"
                         manifest["dtc_backup"] = {"ok": False, "error": dtc_backup_failed_err}
                         manifest.setdefault("backup_warnings", []).append(dtc_backup_failed_err)
+                        dtc_manifest_dirty = True
                     elif not dtc_summary.init_ok:
                         init_dtc = dtc_summary.init_result or {}
                         dtc_backup_failed_err = f"EDIABAS init failed during DTC snapshot: {init_dtc.get('error_text') or init_dtc.get('error') or 'init_failed'}"
                         manifest["dtc_snapshot_status"] = "failed"
                         manifest["dtc_backup"] = {"ok": False, "error": dtc_backup_failed_err}
                         manifest.setdefault("backup_warnings", []).append(dtc_backup_failed_err)
+                        dtc_manifest_dirty = True
                     else:
                         dtc_snap = [
                             {
@@ -776,7 +829,8 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                         )
                         if dtc_snap:
                             dtc_p = out_dir / "DTC_snapshot.json"
-                            dtc_p.write_text(
+                            atomic_write_text_durable(
+                                dtc_p,
                                 _json({
                                     "vin": vin_clean,
                                     "vin_verified_in_ediabas_session": True,
@@ -790,10 +844,10 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                                     "dtc_failed_ecus": dtc_summary.dtc_failed_ecus,
                                     "ecus": dtc_snap,
                                 }),
-                                encoding="utf-8",
                             )
                             manifest["files"]["dtc_snapshot_json"] = str(dtc_p)
                             manifest["sha256"]["dtc_snapshot_json"] = sha256_file(dtc_p)
+                            dtc_manifest_dirty = True
                             if has_dtc_errors:
                                 dtc_backup_failed_err = (
                                     f"DTC snapshot incomplete (scan_status={dtc_summary.scan_status}, "
@@ -836,71 +890,163 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                             manifest["dtc_snapshot_status"] = "failed"
                             manifest["dtc_backup"] = {"ok": False, "vin_verified": True, "ecus_read": 0, "error": dtc_backup_failed_err}
                             manifest.setdefault("backup_warnings", []).append(dtc_backup_failed_err)
-                except (UnresolvedExecutionError, BusConflictError):
-                    raise
+                            dtc_manifest_dirty = True
+                except UnresolvedExecutionError as unres_exc:
+                    # P1-19: Preserve verified base backup AND preserve the UNKNOWN bus lock!
+                    unres_msg = f"Optional DTC snapshot ended in UNKNOWN state ({unres_exc}); bus remains latched and verified base backup was preserved in backup_dir."
+                    manifest["dtc_snapshot_status"] = "failed_unknown"
+                    manifest["dtc_partial_failure"] = True
+                    manifest["partial"] = True
+                    manifest["dtc_backup"] = {
+                        "ok": False,
+                        "status": "failed_unknown",
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "error": str(unres_exc),
+                    }
+                    manifest.setdefault("backup_warnings", []).append(unres_msg)
+                    try:
+                        safety.write_audit(
+                            "vehicle_snapshot_backup",
+                            {
+                                "vin": vin_clean,
+                                "backup_dir": str(out_dir),
+                                "ok": False,
+                                "base_backup_preserved": True,
+                                "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                                "error": str(unres_exc),
+                            },
+                        )
+                    except OSError as audit_exc:
+                        manifest.setdefault("backup_warnings", []).append(f"Audit log write failed (base backup preserved): {audit_exc}")
+                    manifest_extra = {k: v for k, v in manifest.items() if k != "ok"}
+                    return err_response(
+                        "ERR_EXECUTION_STATE_UNKNOWN",
+                        unres_msg,
+                        extra={
+                            "partial": True,
+                            "execution_state": "UNKNOWN",
+                            "bus_latched_unresolved": True,
+                            "unresolved_operation": getattr(unres_exc, "latch", None) or arbiter.get_unresolved_operation(),
+                            "base_backup_preserved": True,
+                            "manifest_path": str(manifest_path),
+                            "verification": base_verification,
+                            **manifest_extra,
+                        },
+                    )
+                except BusConflictError as bc_exc:
+                    # P1-19: Preserve verified base backup when the separate DTC lease is denied!
+                    bc_msg = f"Optional DTC snapshot failed due to bus conflict ({bc_exc}); verified base backup was preserved in backup_dir."
+                    manifest["dtc_snapshot_status"] = "failed_bus_conflict"
+                    manifest["dtc_partial_failure"] = True
+                    manifest["partial"] = True
+                    manifest["dtc_backup"] = {
+                        "ok": False,
+                        "status": "failed_bus_conflict",
+                        "error_code": "ERR_BUS_CONFLICT",
+                        "error": str(bc_exc),
+                    }
+                    manifest.setdefault("backup_warnings", []).append(bc_msg)
+                    try:
+                        safety.write_audit(
+                            "vehicle_snapshot_backup",
+                            {
+                                "vin": vin_clean,
+                                "backup_dir": str(out_dir),
+                                "ok": False,
+                                "base_backup_preserved": True,
+                                "error_code": "ERR_BUS_CONFLICT",
+                                "error": str(bc_exc),
+                            },
+                        )
+                    except OSError as audit_exc:
+                        manifest.setdefault("backup_warnings", []).append(f"Audit log write failed (base backup preserved): {audit_exc}")
+                    manifest_extra = {k: v for k, v in manifest.items() if k != "ok"}
+                    return err_response(
+                        "ERR_BUS_CONFLICT",
+                        bc_msg,
+                        extra={
+                            "partial": True,
+                            "base_backup_preserved": True,
+                            "manifest_path": str(manifest_path),
+                            "verification": base_verification,
+                            **manifest_extra,
+                        },
+                    )
                 except Exception as exc:
                     dtc_backup_failed_err = f"DTC snapshot failed: {exc}"
                     manifest["dtc_snapshot_status"] = "failed"
                     manifest["dtc_backup"] = {"ok": False, "error": dtc_backup_failed_err}
                     manifest.setdefault("backup_warnings", []).append(dtc_backup_failed_err)
+                    dtc_manifest_dirty = True
+                if isinstance(dtc_session_close, dict):
+                    if isinstance(manifest.get("dtc_backup"), dict):
+                        manifest["dtc_backup"]["session_close"] = dtc_session_close
+                    if is_session_close_unresolved(dtc_session_close) or dtc_session_close.get("ok") is False:
+                        sc_err_txt = str(dtc_session_close.get("error") or "EDIABAS session close failed or ended in UNKNOWN state.")
+                        manifest.setdefault("backup_warnings", []).append(f"DTC snapshot EDIABAS session_close: {sc_err_txt}")
+                        dtc_manifest_dirty = True
 
-            manifest["ok"] = True
-            manifest["dtc_partial_failure"] = bool(dtc_backup_failed_err)
-            if (
-                manifest.get("fp_decode_ok") is False
-                or manifest.get("isteps_backup_ok") is False
-                or manifest.get("fsc_backup_ok") is False
-                or manifest.get("isteps_partial") is True
-                or manifest.get("svt_direct_read_failed") is True
-                or manifest.get("dtc_partial_failure") is True
-            ):
-                if manifest.get("dtc_partial_failure") is not True or any(
-                    manifest.get(k) is v
-                    for k, v in (
-                        ("fp_decode_ok", False),
-                        ("isteps_backup_ok", False),
-                        ("fsc_backup_ok", False),
-                        ("isteps_partial", True),
-                        ("svt_direct_read_failed", True),
+            verification = base_verification
+            if dtc_manifest_dirty:
+                manifest["manifest_version"] = 2
+                manifest["dtc_partial_failure"] = bool(dtc_backup_failed_err)
+                if manifest["dtc_partial_failure"]:
+                    manifest["partial"] = True
+                safety.sign_backup_manifest(manifest)
+                atomic_write_text_durable(manifest_path, _json(manifest))
+                verification = safety.verify_backup_dir(out_dir, expected_vin=vin_clean)
+                if not verification.get("ok"):
+                    # Keep the directory intact if base was already published, but fail closed and report error.
+                    err_detail = (
+                        verification.get("error")
+                        or "; ".join(verification.get("hash_errors") or [])
+                        or "; ".join(verification.get("xml_errors") or [])
+                        or "unknown verification failure"
                     )
-                ):
-                    manifest["extras_partial_failure"] = True
-                manifest["partial"] = True
-            safety.sign_backup_manifest(manifest)
-            manifest_path = out_dir / "golden_manifest.json"
-            manifest_path.write_text(_json(manifest), encoding="utf-8")
-            verification = safety.verify_backup_dir(out_dir, expected_vin=vin_clean)
-            if not verification.get("ok"):
-                shutil.rmtree(out_dir, ignore_errors=True)
-                safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "ok": False, "verification": verification})
-                err_detail = (
-                    verification.get("error")
-                    or "; ".join(verification.get("hash_errors") or [])
-                    or "; ".join(verification.get("xml_errors") or [])
-                    or "unknown verification failure"
-                )
-                return err_response(
-                    "ERR_BACKUP_CORRUPT",
-                    f"Golden Backup failed post-write verification and was discarded: {err_detail}",
-                    extra={"verification": verification},
-                )
+                    return err_response(
+                        "ERR_BACKUP_CORRUPT",
+                        f"Updated Golden Backup manifest failed verification: {err_detail}",
+                        extra={"backup_dir": str(out_dir), "manifest_path": str(manifest_path), "verification": verification},
+                    )
             if dtc_backup_failed_err:
+                sc_audit_fields: dict[str, Any] = {}
+                if isinstance(dtc_session_close, dict):
+                    sc_audit_fields["session_close_ok"] = bool(dtc_session_close.get("ok"))
+                    if dtc_session_close.get("execution_state"):
+                        sc_audit_fields["session_close_execution_state"] = dtc_session_close["execution_state"]
+                    if "bus_latched_unresolved" in dtc_session_close:
+                        sc_audit_fields["session_close_bus_latched"] = bool(dtc_session_close["bus_latched_unresolved"])
                 try:
-                    safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "backup_dir": str(out_dir), "ok": False, "error_code": dtc_backup_err_code, "error": dtc_backup_failed_err})
+                    safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "backup_dir": str(out_dir), "ok": False, "base_backup_preserved": True, "error_code": dtc_backup_err_code, "error": dtc_backup_failed_err, **sc_audit_fields})
                 except OSError as audit_exc:
                     manifest.setdefault("backup_warnings", []).append(f"Audit log write failed (backup preserved): {audit_exc}")
+                manifest_extra = {k: v for k, v in manifest.items() if k != "ok"}
+                extra_err_payload: dict[str, Any] = {"partial": True, "base_backup_preserved": True, "manifest_path": str(manifest_path), "verification": verification, **manifest_extra}
+                if isinstance(dtc_session_close, dict):
+                    attach_session_close_to_result(extra_err_payload, dtc_session_close)
                 return err_response(
                     dtc_backup_err_code,
                     f"{dtc_backup_failed_err} (verified FA/SVT/NCD files were preserved in backup_dir without unverified/empty DTC_snapshot.json).",
-                    extra={"manifest_path": str(manifest_path), "verification": verification, **manifest},
+                    extra=extra_err_payload,
                 )
+            sc_ok_audit_fields: dict[str, Any] = {}
+            if isinstance(dtc_session_close, dict):
+                sc_ok_audit_fields["session_close_ok"] = bool(dtc_session_close.get("ok"))
+                if dtc_session_close.get("execution_state"):
+                    sc_ok_audit_fields["session_close_execution_state"] = dtc_session_close["execution_state"]
+                if "bus_latched_unresolved" in dtc_session_close:
+                    sc_ok_audit_fields["session_close_bus_latched"] = bool(dtc_session_close["bus_latched_unresolved"])
             try:
-                safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "backup_dir": str(out_dir), "ok": verification.get("ok"), "ncd_count": manifest["ncd_count"]})
+                safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "backup_dir": str(out_dir), "ok": verification.get("ok"), "ncd_count": manifest["ncd_count"], **sc_ok_audit_fields})
             except OSError as audit_exc:
                 manifest.setdefault("backup_warnings", []).append(f"Audit log write failed (verified backup preserved): {audit_exc}")
-            return _json({"manifest_path": str(manifest_path), "verification": verification, **manifest})
+            final_payload: dict[str, Any] = {"manifest_path": str(manifest_path), "verification": verification, **manifest}
+            if isinstance(dtc_session_close, dict):
+                attach_session_close_to_result(final_payload, dtc_session_close)
+            return _json(final_payload)
         except Exception:
-            shutil.rmtree(out_dir, ignore_errors=True)
+            if not base_published:
+                shutil.rmtree(out_dir, ignore_errors=True)
             raise
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
@@ -918,15 +1064,14 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
             return err_response("ERR_INVALID_INPUT", f"Invalid VIN '{vin}' (must be 17 alphanumeric characters)")
 
         if act == "list":
-            try:
-                items = safety.list_backups(vin_clean, raise_on_dir_error=True)
-            except OSError as exc:
+            list_res = safety.list_backups_with_status(vin_clean)
+            if not list_res.get("ok"):
                 return err_response(
-                    "ERR_BACKUP_DIR_UNREADABLE",
-                    f"Cannot read backup directory for VIN {vin_clean}: {exc}",
-                    extra={"vin": vin_clean},
+                    str(list_res.get("error_code") or "ERR_BACKUP_DIR_UNREADABLE"),
+                    str(list_res.get("error") or f"Cannot read backup directory for VIN {vin_clean}"),
+                    extra={k: v for k, v in list_res.items() if k not in ("ok", "error_code", "error")},
                 )
-            return _json({"ok": True, "vin": vin_clean, "count": len(items), "backups": items})
+            return _json(list_res)
 
         if backup_dir and act in ("verify", "rollback_plan"):
             try:
@@ -935,30 +1080,129 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                 return err_response("ERR_INVALID_INPUT", str(exc))
 
         if act == "verify":
-            bdir = Path(backup_dir) if backup_dir else safety.find_latest_backup(vin_clean)
-            if (not bdir or not bdir.exists()) and not backup_dir:
-                listed = safety.list_backups(vin_clean)
-                if listed:
-                    cand_dir = listed[0].get("path") or listed[0].get("backup_dir")
-                    if cand_dir:
-                        bdir = Path(str(cand_dir))
+            bdir: Path | None = None
+            if backup_dir:
+                bdir = Path(backup_dir)
+            else:
+                try:
+                    bdir = safety.find_latest_backup(vin_clean, raise_on_dir_error=True)
+                except OSError as exc:
+                    return err_response(
+                        "ERR_BACKUP_DIR_UNREADABLE",
+                        f"Cannot access backup directory for VIN {vin_clean}: {exc}",
+                        extra={"vin": vin_clean, "status": "permission_denied" if isinstance(exc, PermissionError) else "dir_unreadable", "complete": False},
+                    )
+                if not bdir or not bdir.exists():
+                    list_res = safety.list_backups_with_status(vin_clean)
+                    if not list_res.get("ok"):
+                        return err_response(
+                            str(list_res.get("error_code") or "ERR_BACKUP_DIR_UNREADABLE"),
+                            str(list_res.get("error") or f"Cannot read backup directory for VIN {vin_clean}"),
+                            extra={k: v for k, v in list_res.items() if k not in ("ok", "error_code", "error")},
+                        )
+                    listed = list_res.get("backups") or []
+                    if listed:
+                        cand_dir = listed[0].get("path") or listed[0].get("backup_dir")
+                        if cand_dir:
+                            bdir = Path(str(cand_dir))
             if not bdir or not bdir.exists():
                 return err_response("ERR_BACKUP_MISSING", f"No backup directory found for VIN {vin_clean}")
             res = safety.verify_backup_dir(bdir, expected_vin=vin_clean)
             return _json(res)
 
         if act == "rollback_plan":
+            fa_backup_required = bool(getattr(cfg.safety, "require_golden_backup", True))
             ncd_backup_required = (
-                bool(getattr(cfg.safety, "require_golden_backup", True))
+                fa_backup_required
                 and bool(getattr(cfg.safety, "require_ncd_backup_for_coding", True))
             )
             protected_dme = set(_protected_dme_addrs(cfg))
             explicit_mode = target_ecus_hex is not None
             selected_over_newer: Path | None = None
+
+            def _req_cafds_for_ecu(svt_path: Path | None, ecu_norm_h: str) -> tuple[list[str], list[tuple[str, str]]]:
+                if svt_path is None or not svt_path.exists() or not ecu_norm_h:
+                    return [], []
+                spec_strs, parse_err = resolve_coding_backup_cafds(svt_path, ecu_norm_h)
+                if parse_err or not spec_strs:
+                    return [], []
+                specs: list[tuple[str, str]] = []
+                for tok in spec_strs:
+                    cid, cver = extract_cafd_id_and_version(tok)
+                    if cid:
+                        specs.append((cid, cver))
+                return spec_strs, specs
+
+            def _backup_covers_ecus_per_ecu(
+                binfo: dict[str, Any],
+                ecus_norm_set: set[str],
+                cafds_by_ecu: dict[str, list[tuple[str, str]]],
+            ) -> bool:
+                if not ecus_norm_set:
+                    has_any_b, _, _ = safety._evaluate_backup_ncd_coverage(binfo, set(), [])
+                    return has_any_b
+                for ea in sorted(ecus_norm_set):
+                    has_any_e, miss_e, miss_c = safety._evaluate_backup_ncd_coverage(
+                        binfo, {ea}, cafds_by_ecu.get(ea, [])
+                    )
+                    if not has_any_e or miss_e or miss_c:
+                        return False
+                return True
+
+            def _find_fresh_backup_for_single_ecu(
+                ecu_norm_h: str,
+                req_strs: list[str],
+                req_specs: list[tuple[str, str]],
+            ) -> tuple[Path | None, list[str]]:
+                if not ecu_norm_h:
+                    return None, []
+                cand = safety.find_latest_backup(
+                    vin_clean,
+                    require_both_fa_svt=True,
+                    max_age_hours=cfg.safety.backup_max_age_hours,
+                    require_valid_created_utc=True,
+                    require_any_ncd=True,
+                    required_ncd_ecus={ecu_norm_h},
+                    required_ncd_cafds=set(req_strs) if req_strs else None,
+                )
+                if cand is None:
+                    return None, []
+                c_ver = safety.verify_backup_dir(cand, expected_vin=vin_clean)
+                c_age = float(c_ver.get("age_hours_exact", c_ver.get("age_hours", 0.0)))
+                has_c, miss_ce, miss_cc = safety._evaluate_backup_ncd_coverage(
+                    c_ver, {ecu_norm_h}, req_specs
+                )
+                if not (
+                    c_ver.get("ok")
+                    and c_ver.get("has_both_fa_and_svt")
+                    and c_ver.get("created_utc_valid")
+                    and c_age <= float(cfg.safety.backup_max_age_hours)
+                    and has_c
+                    and not miss_ce
+                    and not miss_cc
+                ):
+                    return None, []
+                ncd_paths_e: list[str] = []
+                for a_entry in c_ver.get("verified_ncds") or []:
+                    if not isinstance(a_entry, dict):
+                        continue
+                    if normalize_ecu_hex(str(a_entry.get("ecu_norm") or a_entry.get("ecu_hex") or "")) == ecu_norm_h:
+                        ap = str(a_entry.get("path") or "")
+                        if ap:
+                            ncd_paths_e.append(ap)
+                return cand, sorted(dict.fromkeys(ncd_paths_e))
+
             if backup_dir:
                 bdir = Path(backup_dir)
             else:
-                latest_any = safety.find_latest_backup(vin_clean)
+                try:
+                    latest_any = safety.find_latest_backup(vin_clean, raise_on_dir_error=True)
+                except OSError as exc:
+                    return err_response(
+                        "ERR_BACKUP_DIR_UNREADABLE",
+                        f"Cannot access backup directory for VIN {vin_clean}: {exc}",
+                        extra={"vin": vin_clean, "status": "permission_denied" if isinstance(exc, PermissionError) else "dir_unreadable", "complete": False},
+                    )
                 bdir = latest_any
                 if bdir is not None and ncd_backup_required:
                     hint_ecus: set[str] | None = None
@@ -979,33 +1223,43 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                         and bool(latest_ver.get("created_utc_valid"))
                         and latest_age_exact <= float(cfg.safety.backup_max_age_hours)
                     )
+                    lv_svt_p: Path | None = None
                     svt_hint_ecus: set[str] = set()
-                    if not explicit_mode and latest_ver.get("ok"):
+                    if latest_ver.get("ok"):
                         lv_paths = latest_ver.get("verified_file_paths") or {}
                         lv_svt_raw = lv_paths.get("svt_ist_xml") or lv_paths.get("svt_vcm_xml") or ""
                         if lv_svt_raw and Path(str(lv_svt_raw)).exists():
-                            try:
-                                svt_hint_ecus = {
-                                    normalize_ecu_hex(a)
-                                    for a in _extract_ecus_from_svt(Path(str(lv_svt_raw)))
-                                    if normalize_ecu_hex(a) and normalize_ecu_hex(a) not in protected_dme
-                                }
-                            except ET.ParseError:
-                                svt_hint_ecus = set()
+                            lv_svt_p = Path(str(lv_svt_raw))
+                            if not explicit_mode:
+                                try:
+                                    svt_hint_ecus = {
+                                        normalize_ecu_hex(a)
+                                        for a in _extract_ecus_from_svt(lv_svt_p)
+                                        if normalize_ecu_hex(a) and normalize_ecu_hex(a) not in protected_dme
+                                    }
+                                except ET.ParseError:
+                                    svt_hint_ecus = set()
                     check_ecus = hint_ecus if hint_ecus is not None else svt_hint_ecus
-                    has_any_l, miss_l, _ = safety._evaluate_backup_ncd_coverage(latest_ver, check_ecus, [])
-                    latest_covers_all = latest_fresh and has_any_l and not miss_l
+                    check_cafds_map = {
+                        ea: _req_cafds_for_ecu(lv_svt_p, ea)[1]
+                        for ea in check_ecus
+                    }
+                    latest_covers_all = latest_fresh and _backup_covers_ecus_per_ecu(latest_ver, check_ecus, check_cafds_map)
                     if not latest_covers_all:
                         ncd_cand: Path | None = None
                         if check_ecus:
-                            ncd_cand = safety.find_latest_backup(
-                                vin_clean,
-                                require_both_fa_svt=True,
-                                max_age_hours=cfg.safety.backup_max_age_hours,
-                                require_valid_created_utc=True,
-                                require_any_ncd=True,
-                                required_ncd_ecus=check_ecus,
-                            )
+                            for cand_p, cand_info in safety._list_verified_backup_pairs(vin_clean):
+                                c_age = float(cand_info.get("age_hours_exact", cand_info.get("age_hours", 0.0)))
+                                if (
+                                    cand_info.get("ok")
+                                    and cand_info.get("has_both_fa_and_svt")
+                                    and cand_info.get("created_utc_valid")
+                                    and c_age <= float(cfg.safety.backup_max_age_hours)
+                                    and _backup_covers_ecus_per_ecu(cand_info, check_ecus, check_cafds_map)
+                                ):
+                                    ncd_cand = cand_p
+                                    break
+                        has_any_l, _, _ = safety._evaluate_backup_ncd_coverage(latest_ver, set(), [])
                         if ncd_cand is None and not explicit_mode and not (latest_fresh and has_any_l):
                             ncd_cand = safety.find_latest_backup(
                                 vin_clean,
@@ -1056,17 +1310,44 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                     f"Latest backup ({selected_over_newer.name}) lacked required verified NCD coverage under SafetyGate policy; "
                     f"selected non-expired verified backup ({bdir.name}) instead."
                 )
+
+            ver_age_exact = float(ver.get("age_hours_exact", ver.get("age_hours", 0.0)))
+            selected_backup_fresh = (
+                bool(ver.get("ok"))
+                and bool(ver.get("has_both_fa_and_svt"))
+                and bool(ver.get("created_utc_valid"))
+                and ver_age_exact <= float(cfg.safety.backup_max_age_hours)
+            )
+            # P1-18: Evaluate freshness via SafetyGate rules (without registering a plan) and resolve current SVT_ist
+            latest_fresh_bdir = safety.find_latest_backup(
+                vin_clean,
+                require_both_fa_svt=True,
+                max_age_hours=cfg.safety.backup_max_age_hours,
+                require_valid_created_utc=True,
+            )
+            current_svt_p: Path | None = None
+            if selected_backup_fresh and svt_p is not None and svt_p.exists():
+                current_svt_p = svt_p
+            elif latest_fresh_bdir is not None:
+                lf_ver = ver if latest_fresh_bdir == bdir else safety.verify_backup_dir(latest_fresh_bdir, expected_vin=vin_clean)
+                lf_paths = lf_ver.get("verified_file_paths") or {}
+                lf_svt_raw = lf_paths.get("svt_ist_xml") or lf_paths.get("svt_vcm_xml") or ""
+                if lf_svt_raw and Path(str(lf_svt_raw)).exists():
+                    current_svt_p = Path(str(lf_svt_raw))
+            current_svt_available = current_svt_p is not None
+            eff_svt_p = current_svt_p if current_svt_p is not None else svt_p
+
             svt_ecus: list[str] = []
-            if svt_p is not None and svt_p.exists():
+            if eff_svt_p is not None and eff_svt_p.exists():
                 try:
-                    ET.parse(svt_p)
+                    ET.parse(eff_svt_p)
                 except ET.ParseError as exc:
                     return err_response(
                         "ERR_BACKUP_CORRUPT",
-                        f"Verified SVT XML '{svt_p.name}' could not be parsed for rollback ECU discovery: {exc}",
+                        f"Verified SVT XML '{eff_svt_p.name}' could not be parsed for rollback ECU discovery: {exc}",
                         extra={"verification": ver},
                     )
-                svt_ecus = _extract_ecus_from_svt(svt_p)
+                svt_ecus = _extract_ecus_from_svt(eff_svt_p)
             svt_ecus_norm = {normalize_ecu_hex(a) for a in svt_ecus if normalize_ecu_hex(a)}
             raw_ecus = explicit_req if explicit_mode else svt_ecus
             ecus = [e for e in raw_ecus if normalize_ecu_hex(e) not in protected_dme]
@@ -1084,86 +1365,148 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                 rollback_warnings.append(
                     "No ECU diagnostic addresses found in verified SVT; pass explicit target_ecus_hex to generate per-ECU VO-coding steps (refusing to invent a default 0x40 target)."
                 )
-            requested_norm = {normalize_ecu_hex(e) for e in ecus if normalize_ecu_hex(e)}
-            # Always resolve NCDs from the SHA-256-verified golden_manifest.json ncd_<diag_addr>_<cafd> map
-            # (NEVER guess ECU addresses from raw filesystem names like ECU_40_BASE_CAFD.ncd!).
-            ncd_files: list[str] = []
-            ncd_covered_norm: set[str] = set()
-            for entry in ver.get("verified_ncds") or []:
-                if not isinstance(entry, dict):
-                    continue
-                ecu_norm = normalize_ecu_hex(str(entry.get("ecu_norm") or entry.get("ecu_hex") or ""))
-                p_str = str(entry.get("path") or "")
-                if not p_str or not ecu_norm:
-                    continue  # fail-closed: skip unmapped NCDs
-                if ecu_norm in protected_dme:
-                    continue
-                if requested_norm and ecu_norm not in requested_norm:
-                    continue
-                ncd_files.append(p_str)
-                ncd_covered_norm.add(ecu_norm)
-            ncd_files = sorted(dict.fromkeys(ncd_files))
-            ncd_target_ecus = [e for e in ecus if normalize_ecu_hex(e) in ncd_covered_norm]
-            missing_ncd_ecus = [e for e in ecus if normalize_ecu_hex(e) not in ncd_covered_norm]
-            ecus_not_in_svt = [
-                e for e in missing_ncd_ecus
-                if svt_ecus_norm and normalize_ecu_hex(e) not in svt_ecus_norm
-            ]
-            vo_eligible_ecus = [
-                e for e in missing_ncd_ecus
-                if not svt_ecus_norm or normalize_ecu_hex(e) in svt_ecus_norm
-            ]
-            if ecus_not_in_svt:
-                rollback_warnings.append(
-                    f"Requested ECU(s) {ecus_not_in_svt} are NOT present in verified SVT ({svt_p.name if svt_p else 'SVT'}); skipping VO-coding fallback for unverified ECU(s) (#147)."
-                )
-            ver_age_exact = float(ver.get("age_hours_exact", ver.get("age_hours", 0.0)))
-            selected_backup_fresh = (
-                bool(ver.get("has_both_fa_and_svt"))
-                and bool(ver.get("created_utc_valid"))
-                and ver_age_exact <= float(cfg.safety.backup_max_age_hours)
+
+            # P1-18: Evaluate EVERY requested target ECU against SVT_ist (missing ECU -> blocked_steps, ready_for_execution=False)
+            ecus_not_in_svt: list[str] = (
+                [e for e in ecus if (not svt_ecus_norm or normalize_ecu_hex(e) not in svt_ecus_norm)]
+                if explicit_mode
+                else []
             )
+            svt_present_ecus = [e for e in ecus if e not in ecus_not_in_svt]
+
+            # Extract required CAFD versions per-ECU from current SVT_ist (never pool across ECUs!)
+            required_cafds_by_ecu: dict[str, list[str]] = {}
+            required_cafd_specs_by_ecu: dict[str, list[tuple[str, str]]] = {}
+            for e in svt_present_ecus:
+                en = normalize_ecu_hex(e)
+                if not en:
+                    continue
+                r_strs, r_specs = _req_cafds_for_ecu(eff_svt_p, en)
+                if r_strs:
+                    required_cafds_by_ecu[e] = [s.upper() for s in r_strs]
+                    required_cafd_specs_by_ecu[en] = r_specs
+
+            # Evaluate per-ECU and per-exact-CAFD-version NCD coverage in the selected backup
+            ncd_files: list[str] = []
+            ncd_target_ecus: list[str] = []
+            missing_ncd_ecus: list[str] = []
+            missing_ncd_cafds_by_ecu: dict[str, list[str]] = {}
+            for e in svt_present_ecus:
+                en = normalize_ecu_hex(e)
+                if not en:
+                    continue
+                req_specs = required_cafd_specs_by_ecu.get(en, [])
+                has_any_e, miss_e, miss_c = safety._evaluate_backup_ncd_coverage(ver, {en}, req_specs)
+                if has_any_e and not miss_e and not miss_c:
+                    ncd_target_ecus.append(e)
+                    for entry in ver.get("verified_ncds") or []:
+                        if not isinstance(entry, dict):
+                            continue
+                        entry_norm = normalize_ecu_hex(str(entry.get("ecu_norm") or entry.get("ecu_hex") or ""))
+                        p_str = str(entry.get("path") or "")
+                        if p_str and entry_norm == en:
+                            ncd_files.append(p_str)
+                else:
+                    missing_ncd_ecus.append(e)
+                    if miss_c:
+                        missing_ncd_cafds_by_ecu[e] = list(miss_c)
+            ncd_files = sorted(dict.fromkeys(ncd_files))
+            vo_eligible_ecus = list(missing_ncd_ecus)
+
             steps: list[dict[str, Any]] = []
             blocked_steps: list[str] = []
             alternate_ncd_backups: dict[str, dict[str, Any]] = {}
+
+            # P1-18: Evaluate FA backup freshness using SafetyGate rules (without registering a plan)
             if fa_p is not None and fa_p.exists():
-                steps.append({
+                fa_step: dict[str, Any] = {
                     "step": 1,
                     "action": "restore_vcm_fa",
                     "tool": "esys_read_vcm",
-                    "ready": True,
-                    "blocked_by_safety_policy": False,
                     "params_preview": {"mode": "batch", "vcm_target": "WRITE_MASTER_FA", "write_file_path": str(fa_p), "vin": vin_clean, "dry_run": True},
+                }
+                if not fa_backup_required or selected_backup_fresh:
+                    fa_step["ready"] = True
+                    fa_step["blocked_by_safety_policy"] = False
+                elif latest_fresh_bdir is not None:
+                    fa_step["ready"] = True
+                    fa_step["blocked_by_safety_policy"] = False
+                    fa_step["safety_backup_dir"] = str(latest_fresh_bdir)
+                    fa_step["note"] = (
+                        f"Selected backup ({bdir.name}) is expired/stale (age={ver_age_exact:.4f}h, max={cfg.safety.backup_max_age_hours}h), "
+                        f"but non-expired verified backup ({latest_fresh_bdir.name}) satisfies SafetyGate FA freshness."
+                    )
+                    rollback_warnings.append(str(fa_step["note"]))
+                else:
+                    fa_step["ready"] = False
+                    fa_step["blocked_by_safety_policy"] = True
+                    fa_step["blocker_reason"] = (
+                        f"SafetyGate blocks VCM FA restore: selected backup ({bdir.name}) does not satisfy freshness/created_utc requirements "
+                        f"(age={ver_age_exact:.4f}h, max={cfg.safety.backup_max_age_hours}h, created_utc_valid={ver.get('created_utc_valid')}) "
+                        f"and no other non-expired verified Golden Backup exists for VIN {vin_clean}."
+                    )
+                    fa_step["required_before_execution"] = (
+                        f"Run vehicle_snapshot_backup(vin='{vin_clean}') before restoring VCM FA."
+                    )
+                    blocked_steps.append("restore_vcm_fa")
+                    rollback_warnings.append(str(fa_step["blocker_reason"]))
+                steps.append(fa_step)
+
+            for missing_ecu in ecus_not_in_svt:
+                action_miss = f"verify_target_ecu_{missing_ecu}"
+                miss_reason = (
+                    f"Requested ECU {missing_ecu} is NOT present in verified SVT ({eff_svt_p.name if eff_svt_p else 'SVT_ist'}); "
+                    "cannot verify required CAFD versions or execute restore safely."
+                )
+                steps.append({
+                    "step": len(steps) + 1,
+                    "action": action_miss,
+                    "tool": "vehicle_snapshot_backup",
+                    "target_ecu_hex": missing_ecu,
+                    "ready": False,
+                    "blocked_by_safety_policy": True,
+                    "blocker_reason": miss_reason,
+                    "required_before_execution": f"Run vehicle_snapshot_backup(vin='{vin_clean}', include_ncds=True) to capture current SVT_ist and verify ECU {missing_ecu}.",
                 })
+                blocked_steps.append(action_miss)
+                rollback_warnings.append(miss_reason)
+
             if ncd_files:
                 ncd_step: dict[str, Any] = {
                     "step": len(steps) + 1,
                     "action": "restore_ncd_fdl",
                     "tool": "esys_coding_execute",
-                    "target_ecus_hex": ncd_target_ecus or [f"0x{a.upper()}" for a in sorted(ncd_covered_norm)],
+                    "target_ecus_hex": ncd_target_ecus,
                     "available_ncds": ncd_files,
                     "note": "Use coding_type='ncd' with the exact ECU's backed-up .ncd file (protected DME addresses excluded by default).",
                 }
                 if ncd_backup_required and not selected_backup_fresh:
-                    fresh_ncd_cov = safety.find_latest_backup(
-                        vin_clean,
-                        require_both_fa_svt=True,
-                        max_age_hours=cfg.safety.backup_max_age_hours,
-                        require_valid_created_utc=True,
-                        require_any_ncd=True,
-                        required_ncd_ecus=ncd_covered_norm,
-                    )
-                    if fresh_ncd_cov is not None:
+                    # Check EACH ECU individually (never pool NCD coverage across different ECUs!)
+                    fresh_dirs_by_ecu: dict[str, str] = {}
+                    uncovered_fresh_ecus: list[str] = []
+                    for n_ecu in ncd_target_ecus:
+                        n_en = normalize_ecu_hex(n_ecu)
+                        r_strs_n = [s.lower() for s in required_cafds_by_ecu.get(n_ecu, [])]
+                        r_specs_n = required_cafd_specs_by_ecu.get(n_en, [])
+                        f_cand, f_ncds = _find_fresh_backup_for_single_ecu(n_en, r_strs_n, r_specs_n)
+                        if f_cand is not None:
+                            fresh_dirs_by_ecu[n_ecu] = str(f_cand)
+                            alternate_ncd_backups[n_ecu] = {"backup_dir": str(f_cand), "ncd_files": f_ncds}
+                        else:
+                            uncovered_fresh_ecus.append(n_ecu)
+                    if not uncovered_fresh_ecus and fresh_dirs_by_ecu:
                         ncd_step["ready"] = True
                         ncd_step["blocked_by_safety_policy"] = False
-                        ncd_step["safety_ncd_backup_dir"] = str(fresh_ncd_cov)
+                        unique_dirs = sorted(set(fresh_dirs_by_ecu.values()))
+                        ncd_step["safety_ncd_backup_dir"] = unique_dirs[0] if len(unique_dirs) == 1 else unique_dirs
                     else:
                         ncd_step["ready"] = False
                         ncd_step["blocked_by_safety_policy"] = True
+                        ncd_step["missing_ncd_ecus"] = uncovered_fresh_ecus
                         ncd_step["blocker_reason"] = (
                             f"Selected backup ({bdir.name}) does not satisfy SafetyGate freshness/created_utc requirements "
                             f"(age={ver_age_exact:.4f}h, max={cfg.safety.backup_max_age_hours}h, created_utc_valid={ver.get('created_utc_valid')}) "
-                            "and no other non-expired verified backup covers the required NCDs."
+                            f"and no non-expired verified backup covers all required CAFD versions for ECU(s) {uncovered_fresh_ecus}."
                         )
                         blocked_steps.append("restore_ncd_fdl")
                         rollback_warnings.append(str(ncd_step["blocker_reason"]))
@@ -1171,11 +1514,12 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                     ncd_step["ready"] = True
                     ncd_step["blocked_by_safety_policy"] = False
                 steps.append(ncd_step)
+
             if vo_eligible_ecus:
                 if ncd_files:
                     rollback_warnings.append(
-                        f"Backup has verified NCD files only for {ncd_target_ecus}; missing NCDs for {vo_eligible_ecus} — "
-                        + ("evaluated VO coding fallback step(s) against SafetyGate NCD coverage policy." if (fa_p and fa_p.exists() and svt_p and svt_p.exists()) else "FA/SVT unavailable for VO fallback!")
+                        f"Backup has complete verified NCD coverage only for {ncd_target_ecus}; missing/incomplete NCDs for {vo_eligible_ecus} — "
+                        + ("evaluated VO coding fallback step(s) against SafetyGate per-ECU CAFD coverage policy." if (fa_p and fa_p.exists() and svt_p and svt_p.exists()) else "FA/SVT unavailable for VO fallback!")
                     )
                 if fa_p is not None and fa_p.exists() and svt_p is not None and svt_p.exists():
                     fdl_caveat = (
@@ -1183,42 +1527,16 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                     for ecu_addr in vo_eligible_ecus:
                         ecu_norm_vo = normalize_ecu_hex(ecu_addr)
+                        req_strs_vo = [s.lower() for s in required_cafds_by_ecu.get(ecu_addr, [])]
+                        req_specs_vo = required_cafd_specs_by_ecu.get(ecu_norm_vo, [])
                         alt_bdir: Path | None = None
                         alt_ncds_for_ecu: list[str] = []
                         if ncd_backup_required and ecu_norm_vo:
-                            alt_bdir = safety.find_latest_backup(
-                                vin_clean,
-                                require_both_fa_svt=True,
-                                max_age_hours=cfg.safety.backup_max_age_hours,
-                                require_valid_created_utc=True,
-                                require_any_ncd=True,
-                                required_ncd_ecus={ecu_norm_vo},
+                            alt_bdir, alt_ncds_for_ecu = _find_fresh_backup_for_single_ecu(
+                                ecu_norm_vo, req_strs_vo, req_specs_vo
                             )
-                            if alt_bdir is not None:
-                                alt_ver = safety.verify_backup_dir(alt_bdir, expected_vin=vin_clean)
-                                alt_age_exact = float(alt_ver.get("age_hours_exact", alt_ver.get("age_hours", 0.0)))
-                                has_alt_ncd, alt_miss_ecus, _ = safety._evaluate_backup_ncd_coverage(
-                                    alt_ver, {ecu_norm_vo}, []
-                                )
-                                if (
-                                    alt_ver.get("ok")
-                                    and alt_ver.get("has_both_fa_and_svt")
-                                    and alt_ver.get("created_utc_valid")
-                                    and alt_age_exact <= float(cfg.safety.backup_max_age_hours)
-                                    and has_alt_ncd
-                                    and not alt_miss_ecus
-                                ):
-                                    for a_entry in alt_ver.get("verified_ncds") or []:
-                                        if not isinstance(a_entry, dict):
-                                            continue
-                                        if normalize_ecu_hex(str(a_entry.get("ecu_norm") or a_entry.get("ecu_hex") or "")) == ecu_norm_vo:
-                                            ap = str(a_entry.get("path") or "")
-                                            if ap:
-                                                alt_ncds_for_ecu.append(ap)
-                                    alt_ncds_for_ecu = sorted(dict.fromkeys(alt_ncds_for_ecu))
-                                else:
-                                    alt_bdir = None
                         action_name = f"restore_vo_coding_{ecu_addr}"
+                        miss_cafds_vo = missing_ncd_cafds_by_ecu.get(ecu_addr, [])
                         vo_step: dict[str, Any] = {
                             "step": len(steps) + 1,
                             "action": action_name,
@@ -1238,8 +1556,8 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                             if alt_ncds_for_ecu:
                                 vo_step["alternate_ncd_files"] = alt_ncds_for_ecu
                             vo_step["note"] = (
-                                f"Selected backup ({bdir.name}) lacks verified NCD for {ecu_addr}, but non-expired verified backup "
-                                f"({alt_bdir.name}) satisfies SafetyGate NCD coverage. Prefer coding_type='ncd' with the verified NCD(s) "
+                                f"Selected backup ({bdir.name}) lacks complete verified NCD coverage for {ecu_addr}, but non-expired verified backup "
+                                f"({alt_bdir.name}) satisfies SafetyGate per-ECU CAFD coverage. Prefer coding_type='ncd' with the verified NCD(s) "
                                 f"in {alt_bdir} to restore custom FDL changes; {fdl_caveat}"
                             )
                             alternate_ncd_backups[ecu_addr] = {
@@ -1247,16 +1565,19 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                                 "ncd_files": alt_ncds_for_ecu,
                             }
                             rollback_warnings.append(
-                                f"{action_name}: selected backup ({bdir.name}) lacks verified NCD for {ecu_addr}; "
-                                f"older non-expired verified backup ({alt_bdir.name}) covers {ecu_addr} (prefer NCD restore for custom FDL; {fdl_caveat})"
+                                f"{action_name}: selected backup ({bdir.name}) lacks complete verified NCD coverage for {ecu_addr}; "
+                                f"non-expired verified backup ({alt_bdir.name}) covers {ecu_addr} (prefer NCD restore for custom FDL; {fdl_caveat})"
                             )
                         else:
                             vo_step["ready"] = False
                             vo_step["blocked_by_safety_policy"] = True
                             vo_step["missing_ncd_ecus"] = [ecu_addr]
+                            if miss_cafds_vo:
+                                vo_step["missing_ncd_cafds"] = miss_cafds_vo
+                            cafd_detail = f" (missing required CAFD version(s): {', '.join(miss_cafds_vo)})" if miss_cafds_vo else ""
                             vo_step["blocker_reason"] = (
                                 f"SafetyGate blocks coding for {ecu_addr}: no non-expired verified Golden Backup "
-                                f"(max age {cfg.safety.backup_max_age_hours}h) contains a SHA-256-verified NCD for {ecu_addr}."
+                                f"(max age {cfg.safety.backup_max_age_hours}h) contains SHA-256-verified NCD(s) for all required CAFD versions on {ecu_addr}{cafd_detail}."
                             )
                             vo_step["required_before_execution"] = (
                                 f"Run vehicle_snapshot_backup(vin='{vin_clean}', include_ncds=True) before running esys_coding_execute for {ecu_addr}."
@@ -1265,12 +1586,30 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                             blocked_steps.append(action_name)
                             rollback_warnings.append(f"{action_name} BLOCKED by SafetyGate policy: {vo_step['blocker_reason']} {fdl_caveat}")
                         steps.append(vo_step)
+
+            verification_required = (not current_svt_available) or bool(ecus_not_in_svt)
+            if not current_svt_available:
+                rollback_warnings.append(
+                    "Current SVT_ist data is missing or expired; live SVT verification is required before executing rollback steps."
+                )
+            offline_complete = bool(
+                ver.get("ok")
+                and ver.get("has_both_fa_and_svt")
+                and not ecus_not_in_svt
+                and not missing_ncd_ecus
+                and not missing_ncd_cafds_by_ecu
+            )
+            ready_for_execution = (not bool(blocked_steps)) and (not verification_required)
+
             steps.append({"step": len(steps) + 1, "action": "clear_transient_faults", "tool": "ediabas_clear_faults"})
             return _json({
                 "ok": True,
                 "vin": vin_clean,
                 "backup_dir": str(bdir),
-                "ready_for_execution": not bool(blocked_steps),
+                "offline_complete": offline_complete,
+                "current_svt_available": current_svt_available,
+                "verification_required": verification_required,
+                "ready_for_execution": ready_for_execution,
                 "blocked_by_safety_policy": bool(blocked_steps),
                 **({"blocked_steps": blocked_steps} if blocked_steps else {}),
                 **({"selected_over_newer_incomplete_backup": str(selected_over_newer)} if selected_over_newer is not None else {}),
@@ -1280,6 +1619,8 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                 "protected_dme_excluded": [f"0x{a.upper()}" for a in sorted(protected_dme)],
                 "ncd_covered_ecus": ncd_target_ecus,
                 "missing_ncd_ecus": missing_ncd_ecus,
+                **({"required_cafds_by_ecu": required_cafds_by_ecu} if required_cafds_by_ecu else {}),
+                **({"missing_ncd_cafds_by_ecu": missing_ncd_cafds_by_ecu} if missing_ncd_cafds_by_ecu else {}),
                 **({"ecus_not_in_svt": ecus_not_in_svt} if ecus_not_in_svt else {}),
                 "warnings": rollback_warnings,
                 "rollback_steps": steps,
@@ -1319,7 +1660,13 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
             return _json({"ok": True, "bus": arbiter.status(check_external=True), "unresolved_operation": arbiter.get_unresolved_operation()})
         if act == "clear_unresolved_bus_state":
             clr = arbiter.clear_unresolved_operation(operator_verified_ecu_state=operator_verified_ecu_state)
-            safety.write_audit("bus_unresolved_clear", {"ok": clr.get("ok"), "cleared": clr.get("cleared"), "operator_verified_ecu_state": operator_verified_ecu_state})
+            try:
+                safety.write_audit("bus_unresolved_clear", {"ok": clr.get("ok"), "cleared": clr.get("cleared"), "operator_verified_ecu_state": operator_verified_ecu_state})
+            except Exception as audit_err:
+                clr = dict(clr)
+                clr["audit_write_ok"] = False
+                clr["audit_write_error"] = f"{type(audit_err).__name__}: {audit_err}"
+                clr["post_publish_error"] = {"stage": "audit_log", "error": f"{type(audit_err).__name__}: {audit_err}"}
             return _json(clr)
         if act != "evaluate":
             return err_response("ERR_INVALID_INPUT", f"Unknown action '{action}'. Valid: 'evaluate', 'list_plans', 'revoke_plan', 'bus_status', 'clear_unresolved_bus_state'.")
@@ -1351,22 +1698,13 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
             require_measured=(r != "read"),
             risk=r,
         )
-        live_spd = fresh_pf.get("vehicle_speed_kmh") if fresh_pf.get("speed_source") == "live_ediabas" else None
-        live_gear = str(fresh_pf.get("gear_position") or "") if fresh_pf.get("gear_source") == "live_ediabas" else ""
         enforce_live = (r != "read") and bool(getattr(cfg.safety, "require_measured_telemetry_for_live_writes", True))
-        eff_speed = live_spd if enforce_live else (vehicle_speed_kmh if vehicle_speed_kmh is not None else live_spd)
-        eff_gear = live_gear if enforce_live else (gear_position or live_gear)
-        pf_disc_ecus = fresh_pf.get("discovered_ecus") or {}
-        pf_raw_has_egs = fresh_pf.get("has_egs")
-        pf_dt = str(fresh_pf.get("drivetrain") or "").strip().lower()
-        if isinstance(pf_raw_has_egs, bool):
-            pf_has_egs: bool | None = pf_raw_has_egs
-        elif isinstance(pf_disc_ecus, dict) and any(k in pf_disc_ecus for k in ("g_egs", "d_egs")):
-            pf_has_egs = True
-        elif str(fresh_pf.get("architecture") or "").strip().upper() == "MOTORRAD" or pf_dt == "bev":
-            pf_has_egs = False
-        else:
-            pf_has_egs = None
+        snap_pf = orch.resolve_standstill_snapshot(
+            fresh_pf,
+            trust_only_live=enforce_live,
+            fallback_speed_kmh=vehicle_speed_kmh,
+            fallback_gear_position=gear_position,
+        )
         res = safety.evaluate_preflight(
             risk=r,
             vin=eff_vin or vin,
@@ -1377,14 +1715,23 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
             target_job=target_job,
             allow_dme_flash=allow_dme_flash,
             allow_engine_running=allow_engine_running,
-            vehicle_speed_kmh=eff_speed,
-            gear_position=eff_gear,
-            has_egs=pf_has_egs,
+            vehicle_speed_kmh=snap_pf["vehicle_speed_kmh"],
+            gear_position=snap_pf["gear_position"],
+            gear_conflict=snap_pf["gear_conflict"],
+            has_egs=snap_pf["has_egs"],
             confirm_vehicle_stationary_pn_brake=confirm_vehicle_stationary_pn_brake,
-            drivetrain=pf_dt,
+            drivetrain=snap_pf["drivetrain"],
             discovered_dme_sgbd=is_disc_dme_pf,
             telemetry_verified=tel_verified,
             telemetry_source=tel_source,
             register_plan=False,
         )
-        return _json({"ok": res.passed, "note": "Diagnostic preflight only; run target tool with dry_run=True to obtain its execution confirm_plan_hash.", **res.to_dict()})
+        pf_dict = res.to_dict()
+        pf_dict["plan_registered"] = False
+        pf_dict["plan_hash"] = ""
+        return _json({
+            "ok": res.passed,
+            "note": "Diagnostic preflight only; run target tool with dry_run=True to obtain its execution confirm_plan_hash.",
+            "telemetry_sources": snap_pf["sources"],
+            **pf_dict,
+        })

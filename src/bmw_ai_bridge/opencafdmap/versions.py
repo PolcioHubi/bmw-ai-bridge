@@ -162,6 +162,61 @@ def version_specs_overlap(spec_a: str, spec_b: str) -> bool:
     return False
 
 
+def _triplet_ordinal(t: tuple[int, int, int]) -> int:
+    return t[0] * 1_000_000 + t[1] * 1_000 + t[2]
+
+
+def _merged_ordinal_intervals(spec: str) -> list[tuple[int, int]]:
+    raw = (spec or "").strip()
+    if not raw:
+        return [(_triplet_ordinal(_MIN_VERSION_TRIPLET), _triplet_ordinal(_MAX_VERSION_TRIPLET))]
+    items = _parse_version_spec_items(raw)
+    if not items:
+        return []
+    ords = sorted((_triplet_ordinal(lo), _triplet_ordinal(hi)) for lo, hi in items)
+    merged: list[tuple[int, int]] = [ords[0]]
+    for lo, hi in ords[1:]:
+        p_lo, p_hi = merged[-1]
+        if lo <= p_hi + 1:
+            merged[-1] = (p_lo, max(p_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def version_spec_span_size(spec: str) -> int:
+    """Returns the total number of (maj, sub, pat) triplets covered by `spec` (smaller = more specific)."""
+    intervals = _merged_ordinal_intervals(spec)
+    return sum((hi - lo + 1) for lo, hi in intervals)
+
+
+def version_spec_is_exact_single(spec: str, caf_version: tuple[int, int, int] | None) -> bool:
+    """Returns True iff `spec` matches ONLY the single exact version `caf_version`."""
+    if caf_version is None:
+        return False
+    raw = (spec or "").strip()
+    if not raw:
+        return False
+    intervals = _merged_ordinal_intervals(raw)
+    target = _triplet_ordinal(caf_version)
+    return len(intervals) == 1 and intervals[0] == (target, target)
+
+
+def version_spec_is_subset(narrow_spec: str, wide_spec: str) -> bool:
+    """Returns True iff every version covered by `narrow_spec` is also covered by `wide_spec`."""
+    if not (wide_spec or "").strip():
+        return True
+    narrow_iv = _merged_ordinal_intervals(narrow_spec)
+    wide_iv = _merged_ordinal_intervals(wide_spec)
+    if not narrow_iv or not wide_iv:
+        return False
+    for n_lo, n_hi in narrow_iv:
+        covered = any(w_lo <= n_lo and n_hi <= w_hi for w_lo, w_hi in wide_iv)
+        if not covered:
+            return False
+    return True
+
+
 def _sanitize_tsv_cell(val: Any) -> str:
     return re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", str(val or "")).strip()
 
@@ -250,5 +305,8 @@ __all__ = [
     "parse_strict_int",
     "validate_versions_spec",
     "version_matches_spec",
+    "version_spec_is_exact_single",
+    "version_spec_is_subset",
+    "version_spec_span_size",
     "version_specs_overlap",
 ]

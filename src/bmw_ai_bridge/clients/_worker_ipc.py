@@ -35,31 +35,43 @@ def read_log_tail(path: Path, max_bytes: int = 4096) -> str:
         return ""
 
 
-def kill_process_tree(pid: int) -> None:
-    """Force-terminates a Windows process tree via `taskkill /T /F /PID`."""
+def kill_process_tree(pid: int) -> bool:
+    """Force-terminates a Windows process tree via `taskkill /T /F /PID`.
+
+    Returns True ONLY when `taskkill` confirms exit code 0 for the full tree.
+    """
     if not pid or pid <= 0:
-        return
+        return False
     try:
-        subprocess.run(
+        cp = subprocess.run(
             ["taskkill", "/T", "/F", "/PID", str(pid)],
             capture_output=True,
             timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        return bool(getattr(cp, "returncode", None) == 0)
     except Exception:
-        pass
+        return False
 
 
 def terminate_and_reap_process(
     proc: subprocess.Popen[Any],
     *,
     kill_tree_fn: Callable[[int], Any] | None = None,
-) -> None:
-    """Kills a live worker process tree with `taskkill` + `terminate`/`kill` fallback and always reaps it."""
-    (kill_tree_fn or kill_process_tree)(proc.pid)
+) -> dict[str, bool]:
+    """Kills a live worker process tree with `taskkill` + `terminate`/`kill` fallback and always reaps it.
+
+    Returns confirmed cleanup state: `tree_terminated` is True ONLY when BOTH full-tree kill
+    returned True AND the parent process exited (`proc.poll() is not None`).
+    """
+    tree_kill_confirmed = False
+    try:
+        tree_res = (kill_tree_fn or kill_process_tree)(proc.pid)
+        tree_kill_confirmed = tree_res is True
+    except Exception:
+        tree_kill_confirmed = False
     try:
         proc.wait(timeout=2.0)
-        return
     except Exception:
         pass
     if proc.poll() is None:
@@ -69,7 +81,6 @@ def terminate_and_reap_process(
             pass
         try:
             proc.wait(timeout=2.0)
-            return
         except Exception:
             pass
     if proc.poll() is None:
@@ -81,6 +92,12 @@ def terminate_and_reap_process(
             proc.wait(timeout=2.0)
         except Exception:
             pass
+    parent_exited = proc.poll() is not None
+    return {
+        "tree_terminated": bool(tree_kill_confirmed and parent_exited),
+        "tree_kill_confirmed": tree_kill_confirmed,
+        "parent_exited": parent_exited,
+    }
 
 
 def close_proc_streams(proc: subprocess.Popen[str], stderr_f: TextIO | None = None) -> None:
@@ -219,9 +236,12 @@ class BusGuardMixin:
 
     @staticmethod
     def _is_unresolved_result(res: dict[str, Any]) -> bool:
+        ec = str(res.get("error_code") or "").strip().upper()
         return (
-            res.get("process_left_running") is True
+            res.get("unresolved") is True
+            or res.get("process_left_running") is True
             or res.get("detach_worker") is True
             or str(res.get("execution_state") or "").strip().upper() == "UNKNOWN"
-            or str(res.get("error_code") or "") == "ERR_EXECUTION_STATE_UNKNOWN"
+            or str(res.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
+            or ec in ("ERR_EXECUTION_STATE_UNKNOWN", "ERR_EDIABAS_RESULT_UNKNOWN")
         )

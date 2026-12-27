@@ -27,6 +27,7 @@ import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
@@ -464,7 +465,319 @@ final class PsdzPathXmlUtils {
     }
 
     static Integer optInt(JsonObject obj, String key) {
-        return obj != null && obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsInt() : null;
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) {
+            return null;
+        }
+        JsonElement el = obj.get(key);
+        if (!el.isJsonPrimitive()) {
+            throw new IllegalArgumentException("Expected integer for '" + key + "', got non-primitive JSON value: " + el);
+        }
+        com.google.gson.JsonPrimitive prim = el.getAsJsonPrimitive();
+        if (prim.isBoolean()) {
+            throw new IllegalArgumentException("Expected integer for '" + key + "', got boolean: " + el);
+        }
+        java.math.BigInteger bi;
+        if (prim.isNumber()) {
+            try {
+                bi = prim.getAsBigDecimal().toBigIntegerExact();
+            } catch (ArithmeticException | NumberFormatException ex) {
+                throw new IllegalArgumentException("Expected exact integer for '" + key + "', got non-integer number: " + el);
+            }
+        } else {
+            String s = prim.getAsString().trim();
+            if (s.isEmpty()) {
+                return null;
+            }
+            if (!s.matches("^[+-]?[0-9]+$")) {
+                throw new IllegalArgumentException("Expected integer for '" + key + "', got string: '" + prim.getAsString() + "'");
+            }
+            bi = new java.math.BigInteger(s, 10);
+        }
+        if (bi.compareTo(java.math.BigInteger.valueOf(Integer.MIN_VALUE)) < 0
+            || bi.compareTo(java.math.BigInteger.valueOf(Integer.MAX_VALUE)) > 0) {
+            throw new IllegalArgumentException("Integer out of 32-bit range for '" + key + "': " + el);
+        }
+        return bi.intValue();
+    }
+
+    static Integer optNonNegativeInt(JsonObject obj, String key) {
+        Integer v = optInt(obj, key);
+        if (v != null && v < 0) {
+            throw new IllegalArgumentException("Parameter '" + key + "' must be >= 0, got: " + v);
+        }
+        return v;
+    }
+
+    static Integer resolvePatchIndexAlias(JsonObject po, int patchIdx) {
+        Integer fnIdx = optNonNegativeInt(po, "function_index");
+        Integer idx = optNonNegativeInt(po, "index");
+        if (fnIdx != null && idx != null && !fnIdx.equals(idx)) {
+            throw new IllegalArgumentException(
+                "Patch[" + patchIdx + "] has conflicting function_index (" + fnIdx + ") and index (" + idx + ")"
+            );
+        }
+        return fnIdx != null ? fnIdx : idx;
+    }
+
+    static String resolvePatchGroupAlias(JsonObject po, boolean allowNonHexGroup, int patchIdx) {
+        if (po == null) return null;
+        String[] keys = new String[]{"did_hex", "group_id", "group", "did", "storage_did"};
+        String firstKey = null;
+        String firstRaw = null;
+        String firstCmp = null;
+        for (String k : keys) {
+            String raw = optString(po, k);
+            if (raw == null || raw.isBlank()) continue;
+            String trimmed = raw.trim();
+            String cmp = canonicalGroupAliasForCompare(trimmed, allowNonHexGroup);
+            if (firstKey == null) {
+                firstKey = k;
+                firstRaw = trimmed;
+                firstCmp = cmp;
+            } else if (!firstCmp.equalsIgnoreCase(cmp)) {
+                throw new IllegalArgumentException(
+                    "Patch[" + patchIdx + "] has conflicting group/DID aliases: "
+                    + firstKey + "='" + firstRaw + "' vs " + k + "='" + trimmed + "'"
+                );
+            }
+        }
+        return firstRaw;
+    }
+
+    private static String canonicalGroupAliasForCompare(String raw, boolean allowNonHexGroup) {
+        String clean = raw.trim();
+        String bare = clean.replaceFirst("(?i)^0x", "");
+        if (!bare.isEmpty() && bare.matches("^[0-9A-Fa-f]{1,8}$")) {
+            return normalizeDidHex(clean);
+        }
+        if (!allowNonHexGroup) {
+            return normalizeDidHex(clean);
+        }
+        return clean.toUpperCase(Locale.ROOT);
+    }
+
+    static String normalizeStrictHex(String hex, String contextLabel) {
+        if (hex == null || hex.isBlank()) {
+            throw new IllegalArgumentException(contextLabel + " hex value is empty");
+        }
+        String clean = hex.trim().replaceFirst("(?i)^0x", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
+        if (clean.isEmpty() || !clean.matches("^[0-9A-F]+$")) {
+            throw new IllegalArgumentException(contextLabel + " invalid hex value: '" + hex + "'");
+        }
+        if ((clean.length() & 1) != 0) {
+            clean = "0" + clean;
+        }
+        return clean;
+    }
+
+    static void verifyExpectedCafdPrefix(com.bmw.psdz.api.data.SGBMID sgbmId, JsonObject obj, String contextLabel) {
+        if (sgbmId == null || obj == null) return;
+        String exp1 = optString(obj, "expected_cafd_prefix");
+        String exp2 = optString(obj, "cafd_prefix");
+        String c1 = canonicalCafdPrefix(exp1);
+        String c2 = canonicalCafdPrefix(exp2);
+        if (c1 != null && c2 != null && !c1.equals(c2)) {
+            throw new IllegalArgumentException(
+                contextLabel + ": conflicting expected_cafd_prefix ('" + exp1 + "') and cafd_prefix ('" + exp2 + "')"
+            );
+        }
+        String expected = c1 != null ? c1 : c2;
+        String rawExpected = c1 != null ? exp1 : exp2;
+        if (expected == null) return;
+        String actualId = String.format("%08X", sgbmId.getIDAsLong() & 0xFFFFFFFFL);
+        if (!actualId.startsWith(expected)) {
+            throw new IllegalArgumentException(
+                contextLabel + ": CAFD family mismatch — expected prefix '" + rawExpected
+                + "' (canonical '" + expected + "'), got CAFD " + sgbmId + " (ID " + actualId + ")"
+            );
+        }
+    }
+
+    private static String canonicalCafdPrefix(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String s = raw.trim().toUpperCase(Locale.ROOT);
+        if (s.startsWith("CAFD_") || s.startsWith("CAFD-")) {
+            s = s.substring(5);
+        } else if (s.startsWith("CAFD")) {
+            s = s.substring(4);
+        }
+        if (s.startsWith("0X")) {
+            s = s.substring(2);
+        }
+        int dotIdx = s.indexOf('.');
+        if (dotIdx > 0) s = s.substring(0, dotIdx);
+        int usIdx = s.indexOf('_');
+        if (usIdx > 0) s = s.substring(0, usIdx);
+        if (s.isEmpty() || s.length() > 8 || !s.matches("^[0-9A-F]+$")) {
+            throw new IllegalArgumentException("Invalid cafd_prefix: '" + raw + "'");
+        }
+        return s;
+    }
+
+    static java.math.BigInteger parseMaskHexStrict(String maskStr) {
+        if (maskStr == null || maskStr.isBlank()) return null;
+        String t = maskStr.trim().replaceAll("\\s+", "");
+        String hx = (t.startsWith("0x") || t.startsWith("0X")) ? t.substring(2)
+            : ((t.endsWith("h") || t.endsWith("H")) ? t.substring(0, t.length() - 1) : t);
+        if (hx.isEmpty() || !hx.matches("^[0-9A-Fa-f]+$")) {
+            throw new IllegalArgumentException("Malformed hex bitmask: '" + maskStr + "'");
+        }
+        java.math.BigInteger val = new java.math.BigInteger(hx, 16);
+        if (val.signum() <= 0) {
+            throw new IllegalArgumentException("Zero or negative bitmask is invalid: '" + maskStr + "'");
+        }
+        return val;
+    }
+
+    static java.math.BigInteger parseMaskBinStrict(String maskStr) {
+        if (maskStr == null || maskStr.isBlank()) return null;
+        String t = maskStr.trim().replaceAll("\\s+", "");
+        String bits = (t.startsWith("0b") || t.startsWith("0B")) ? t.substring(2)
+            : ((t.endsWith("b") || t.endsWith("B")) ? t.substring(0, t.length() - 1) : t);
+        if (bits.isEmpty() || !bits.matches("^[01]+$")) {
+            throw new IllegalArgumentException("Malformed binary bitmask: '" + maskStr + "'");
+        }
+        java.math.BigInteger val = new java.math.BigInteger(bits, 2);
+        if (val.signum() <= 0) {
+            throw new IllegalArgumentException("Zero or negative binary bitmask is invalid: '" + maskStr + "'");
+        }
+        return val;
+    }
+
+    static java.math.BigInteger parsePatchMaskStringStrict(String maskStr) {
+        if (maskStr == null || maskStr.isBlank()) return null;
+        String t = maskStr.trim().replaceAll("\\s+", "");
+        if (t.startsWith("0x") || t.startsWith("0X") || t.endsWith("h") || t.endsWith("H")) {
+            return parseMaskHexStrict(t);
+        }
+        if (t.startsWith("0b") || t.startsWith("0B") || t.matches("^[01]{2,}[bB]$") || t.matches("^[01]{4,}$")) {
+            return parseMaskBinStrict(t);
+        }
+        if (t.matches("^[0-9]+$")) {
+            java.math.BigInteger val = new java.math.BigInteger(t, 10);
+            if (val.signum() <= 0) {
+                throw new IllegalArgumentException("Zero or negative bitmask is invalid: '" + maskStr + "'");
+            }
+            return val;
+        }
+        if (t.matches("^[0-9A-Fa-f]+$")) {
+            return parseMaskHexStrict(t);
+        }
+        throw new IllegalArgumentException("Unparseable bitmask in 'mask': '" + maskStr + "'");
+    }
+
+    static java.math.BigInteger parseMaskBigIntStrict(String maskStr) {
+        if (maskStr == null || maskStr.isBlank()) return null;
+        String t = maskStr.trim().replaceAll("\\s+", "");
+        java.math.BigInteger val;
+        if (t.startsWith("0x") || t.startsWith("0X")) {
+            String hx = t.substring(2);
+            if (hx.isEmpty() || !hx.matches("^[0-9A-Fa-f]+$")) {
+                throw new IllegalArgumentException("Malformed hex bitmask: '" + maskStr + "'");
+            }
+            val = new java.math.BigInteger(hx, 16);
+        } else if (t.endsWith("h") || t.endsWith("H")) {
+            String hx = t.substring(0, t.length() - 1);
+            if (hx.isEmpty() || !hx.matches("^[0-9A-Fa-f]+$")) {
+                throw new IllegalArgumentException("Malformed hex bitmask: '" + maskStr + "'");
+            }
+            val = new java.math.BigInteger(hx, 16);
+        } else if (t.matches("^[01]{2,}b$")) {
+            val = new java.math.BigInteger(t.substring(0, t.length() - 1), 2);
+        } else if (t.matches("^[0-9A-Fa-f]+$")) {
+            val = new java.math.BigInteger(t, 16);
+        } else {
+            throw new IllegalArgumentException("Unparseable bitmask: '" + maskStr + "'");
+        }
+        if (val.signum() <= 0) {
+            throw new IllegalArgumentException("Zero or negative bitmask is invalid: '" + maskStr + "'");
+        }
+        return val;
+    }
+
+    static java.math.BigInteger parsePatchMaskField(JsonElement el, String fieldName) {
+        if (el == null || el.isJsonNull()) return null;
+        if (!el.isJsonPrimitive()) {
+            throw new IllegalArgumentException("Invalid non-primitive mask value in '" + fieldName + "': " + el);
+        }
+        com.google.gson.JsonPrimitive prim = el.getAsJsonPrimitive();
+        if (prim.isBoolean()) {
+            throw new IllegalArgumentException("Invalid boolean mask value in '" + fieldName + "': " + el);
+        }
+        if ("mask_bin".equals(fieldName)) {
+            if (!prim.isString()) {
+                throw new IllegalArgumentException("mask_bin must be a binary string, got: " + el);
+            }
+            return parseMaskBinStrict(prim.getAsString());
+        }
+        if ("mask_hex".equals(fieldName) || "mask_canonical_hex".equals(fieldName)) {
+            if (prim.isNumber()) {
+                return requirePositiveExactBigInt(prim, fieldName, el);
+            }
+            return parseMaskHexStrict(prim.getAsString());
+        }
+        if ("mask_int".equals(fieldName)) {
+            if (prim.isNumber()) {
+                return requirePositiveExactBigInt(prim, fieldName, el);
+            }
+            String s = prim.getAsString().trim();
+            if (s.isEmpty()) return null;
+            if (!s.matches("^[0-9]+$")) {
+                throw new IllegalArgumentException("Invalid mask_int string: '" + prim.getAsString() + "'");
+            }
+            java.math.BigInteger bi = new java.math.BigInteger(s, 10);
+            if (bi.signum() <= 0) throw new IllegalArgumentException("mask_int must be strictly positive: " + el);
+            return bi;
+        }
+        if (prim.isNumber()) {
+            return requirePositiveExactBigInt(prim, fieldName, el);
+        }
+        String s = prim.getAsString().trim();
+        return s.isEmpty() ? null : parsePatchMaskStringStrict(s);
+    }
+
+    private static java.math.BigInteger requirePositiveExactBigInt(com.google.gson.JsonPrimitive prim, String fieldName, JsonElement el) {
+        java.math.BigInteger bi;
+        try {
+            bi = prim.getAsBigDecimal().toBigIntegerExact();
+        } catch (ArithmeticException | NumberFormatException ex) {
+            throw new IllegalArgumentException("Invalid non-integer numeric mask in '" + fieldName + "': " + el);
+        }
+        if (bi.signum() <= 0) {
+            throw new IllegalArgumentException("Mask value must be strictly positive in '" + fieldName + "': " + el);
+        }
+        return bi;
+    }
+
+    static java.math.BigInteger extractPatchMaskSpec(JsonObject po) {
+        if (po == null) return null;
+        String[] fields = new String[]{"mask_canonical_hex", "mask_int", "mask", "mask_hex", "mask_bin"};
+        java.math.BigInteger agreed = null;
+        String agreedField = null;
+        java.math.BigInteger preferred = null;
+        for (String f : fields) {
+            if (!po.has(f) || po.get(f).isJsonNull()) continue;
+            JsonElement el = po.get(f);
+            if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString() && el.getAsString().trim().isEmpty()) {
+                continue;
+            }
+            java.math.BigInteger parsed = parsePatchMaskField(el, f);
+            if (parsed == null) continue;
+            if (agreed == null) {
+                agreed = parsed;
+                agreedField = f;
+            } else if (!agreed.equals(parsed)) {
+                throw new IllegalArgumentException(
+                    "Conflicting mask specifications on patch: " + agreedField + "=0x"
+                    + agreed.toString(16).toUpperCase(Locale.ROOT) + " vs " + f + "=0x"
+                    + parsed.toString(16).toUpperCase(Locale.ROOT)
+                );
+            }
+            if (preferred == null && ("mask_canonical_hex".equals(f) || "mask_int".equals(f))) {
+                preferred = parsed;
+            }
+        }
+        return preferred != null ? preferred : agreed;
     }
 
     static boolean optBool(JsonObject obj, String key, boolean fallback) {
@@ -713,5 +1026,62 @@ final class PsdzPathXmlUtils {
             out[i] = (byte) ((hi << 4) | lo);
         }
         return out;
+    }
+
+    static String classifyMetadataBlockKind(
+            String didHex,
+            String datagroupClass,
+            String datagroupName,
+            String signDidHex,
+            String tlidDidHex) {
+        if (didHex != null) {
+            if (signDidHex != null && signDidHex.equalsIgnoreCase(didHex)) return "SIGNATURE";
+            if (tlidDidHex != null && tlidDidHex.equalsIgnoreCase(didHex)) return "TL_ID";
+        }
+        if (datagroupClass != null) {
+            String cls = datagroupClass.trim().toUpperCase(Locale.ROOT);
+            if ("SIGNATURE".equals(cls) || "TL_ID".equals(cls)) return cls;
+        }
+        if (datagroupName != null) {
+            String nm = datagroupName.trim().toUpperCase(Locale.ROOT);
+            if ("SIGNATURE".equals(nm) || "TL_ID".equals(nm)) return nm;
+        }
+        return null;
+    }
+
+    /**
+     * P1-27: Compute semantic_equal ONLY when comparison_evidence is true AND real decoded functions
+     * were compared (never from byte-only advanced fallback, 0 compared functions, or unmatched filter).
+     */
+    static void annotateSemanticEqual(
+            Map<String, Object> out,
+            boolean hasComparisonEvidence,
+            int comparedFunctions,
+            boolean rawBytesFallbackOnly,
+            boolean filterUnmatched,
+            int functionalDiffsCount) {
+        if (out == null) return;
+        if (filterUnmatched) {
+            out.put("semantic_equal", null);
+            out.put("semantic_equal_reason", "did_filter_unmatched");
+            return;
+        }
+        if (!hasComparisonEvidence) {
+            out.put("semantic_equal", null);
+            out.put("semantic_equal_reason", "no_comparison_evidence");
+            return;
+        }
+        if (rawBytesFallbackOnly) {
+            out.put("semantic_equal", null);
+            out.put("semantic_equal_reason", "raw_bytes_only_no_function_decoder");
+            return;
+        }
+        if (comparedFunctions <= 0) {
+            out.put("semantic_equal", null);
+            out.put("semantic_equal_reason", "no_compared_functions");
+            return;
+        }
+        out.put("semantic_equal", functionalDiffsCount == 0);
+        out.remove("semantic_equal_reason");
     }
 }

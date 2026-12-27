@@ -830,23 +830,30 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 env=os.environ.copy(),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            tree_terminated = False
             try:
                 stdout, stderr = proc.communicate(timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
+                cleanup_info = _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
                 try:
                     stdout, stderr = proc.communicate(timeout=2)
                 except Exception:
                     stdout, stderr = "", ""
-                if proc.poll() is not None:
+                parent_exited = proc.poll() is not None
+                if parent_exited:
                     for fh in (proc.stdout, proc.stderr):
                         if fh is not None:
                             try:
                                 fh.close()
                             except Exception:
                                 pass
-                if proc.poll() is None:
+                tree_terminated = bool(
+                    isinstance(cleanup_info, dict)
+                    and cleanup_info.get("tree_terminated") is True
+                    and parent_exited
+                )
+                if not tree_terminated:
                     process_left_running = True
             except BaseException as exc:
                 _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
@@ -941,9 +948,15 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                             f"Live E-Sys -server batch command timed out after {timeout_s}s; killing the thin CLI forwarder "
                             "does not stop the persistent E-Sys Batch Server JVM on the vehicle bus (execution_state=UNKNOWN)."
                             if server_still_running
-                            else f"Read-only E-Sys batch command timed out after {timeout_s}s and process (PID {proc.pid}) could NOT be confirmed terminated."
+                            else (
+                                f"Read-only E-Sys batch command timed out after {timeout_s}s; parent process exited, "
+                                f"but full process tree termination for PID {proc.pid} could NOT be confirmed (execution_state=UNKNOWN)."
+                                if proc.poll() is not None
+                                else f"Read-only E-Sys batch command timed out after {timeout_s}s and process (PID {proc.pid}) could NOT be confirmed terminated."
+                            )
                         )
                     ),
+                    "tree_terminated": False,
                     "dry_run": False,
                     "use_server": use_server,
                     "elapsed_s": elapsed,
@@ -958,7 +971,10 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             res_to: dict[str, Any] = {
                 "ok": False,
                 "timed_out": True,
+                "execution_state": "FAILED",
                 "error_code": "ERR_WORKER_TIMEOUT",
+                "process_left_running": False,
+                "tree_terminated": True,
                 "error": f"Read-only E-Sys batch command timed out after {timeout_s}s and process tree was terminated.",
                 "dry_run": False,
                 "use_server": use_server,

@@ -10,6 +10,7 @@ from .versions import (
     norm_mask_bin,
     norm_value_hex,
     version_matches_spec,
+    version_spec_span_size,
     version_specs_overlap,
 )
 
@@ -73,11 +74,12 @@ class _CafdTable:
     tr_vals: dict[tuple[str, str, int, int, str, str], str] = field(default_factory=dict)
 
     # Cheatsheet FDL names TSV (verified=True for known coordinates), live XML cheatsheets (verified=False) & legacy TSV
+    # XML cheatsheet entries preserve (coord_key, cafd_version, NameHit/comment, source_file, incomplete) (P1-41).
     cs_funcs: dict[tuple[str, int, int, str], NameHit] = field(default_factory=dict)
     cs_vals: dict[tuple[str, int, int, str, str], NameHit] = field(default_factory=dict)
-    cs_xml_funcs: dict[tuple[str, int, int, str], NameHit] = field(default_factory=dict)
-    cs_xml_vals: dict[tuple[str, int, int, str, str], NameHit] = field(default_factory=dict)
-    cs_xml_comments: dict[tuple[str, int, int, str], str] = field(default_factory=dict)
+    cs_xml_funcs: list[tuple[tuple[str, int, int, str], str, NameHit, str, bool]] = field(default_factory=list)
+    cs_xml_vals: list[tuple[tuple[str, int, int, str, str], str, NameHit, str, bool]] = field(default_factory=list)
+    cs_xml_comments: list[tuple[tuple[str, int, int, str], str, str, str, bool]] = field(default_factory=list)
     legacy_groups: dict[str, NameHit] = field(default_factory=dict)
     legacy_funcs: dict[tuple[str, int, int, str], NameHit] = field(default_factory=dict)
     legacy_vals: dict[tuple[str, int, int, str, str], NameHit] = field(default_factory=dict)
@@ -135,30 +137,184 @@ class _CafdTable:
 
     @staticmethod
     def _match_ver(items: list[tuple[Any, str, NameHit]], key: Any, caf_version: tuple[int, int, int] | None) -> NameHit | None:
+        """Selects the most specific version-matched NameHit deterministically; refuses silent order-dependent picks on equal-specificity conflicts (P1-40)."""
         if caf_version is None:
             return None
+        matches: list[tuple[int, str, NameHit]] = []
         for k, spec, hit in items:
             if k == key and version_matches_spec(caf_version, spec):
-                return hit
-        return None
+                matches.append((version_spec_span_size(spec), spec, hit))
+        if not matches:
+            return None
+        min_span = min(m[0] for m in matches)
+        narrowest = [m for m in matches if m[0] == min_span]
+        unique_names = {m[2].name for m in narrowest}
+        if len(unique_names) > 1:
+            return None
+        narrowest.sort(key=lambda m: (m[1], m[2].name, m[2].source, m[2].comment))
+        return narrowest[0][2]
+
+    @staticmethod
+    def _resolve_cs_xml_items(
+        items: list[tuple[Any, str, NameHit, str, bool]],
+        key: Any,
+        caf_version: tuple[int, int, int] | None,
+    ) -> tuple[NameHit | None, list[dict[str, Any]]]:
+        """Version- and completeness-aware XML cheatsheet resolver (P1-41).
+
+        - Excludes `incomplete=True` entries from active resolution.
+        - Filters by `caf_version` (exact/matching version preferred over unversioned).
+        - Never auto-substitutes when version is unknown and version-pinned entries exist, or when
+          multiple complete entries disagree on the name; instead returns deterministic candidates.
+        """
+        ver_exact: list[tuple[str, NameHit, str]] = []
+        unversioned: list[tuple[str, NameHit, str]] = []
+        other_ver: list[tuple[str, NameHit, str]] = []
+        for k, item_ver, hit, src_file, is_inc in items:
+            if k != key or is_inc:
+                continue
+            iv = (item_ver or "").strip()
+            if not iv:
+                unversioned.append((iv, hit, src_file))
+            elif caf_version is not None and version_matches_spec(caf_version, iv):
+                ver_exact.append((iv, hit, src_file))
+            else:
+                other_ver.append((iv, hit, src_file))
+
+        def _fmt_cands(pool: list[tuple[str, NameHit, str]]) -> list[dict[str, Any]]:
+            seen: set[tuple[str, str, str]] = set()
+            out: list[dict[str, Any]] = []
+            for iv, h, sf in sorted(pool, key=lambda x: (x[2], x[0], x[1].name)):
+                sig = (sf, iv, h.name)
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                out.append({
+                    "name": h.name,
+                    "source": h.source,
+                    "source_file": sf,
+                    "cafd_version": iv or None,
+                    "verified": h.verified,
+                    **({"comment": h.comment} if h.comment else {}),
+                })
+            return out
+
+        if caf_version is None:
+            if other_ver:
+                return None, _fmt_cands(other_ver + unversioned)
+            active = unversioned
+        else:
+            active = ver_exact if ver_exact else unversioned
+
+        if not active:
+            return None, []
+        unique_names = {h.name for _, h, _ in active}
+        if len(unique_names) == 1:
+            active.sort(key=lambda x: (x[2], x[0], x[1].name, x[1].comment))
+            return active[0][1], []
+        return None, _fmt_cands(active)
+
+    def _resolve_cs_xml_comment(
+        self,
+        fkey: tuple[str, int, int, str],
+        caf_version: tuple[int, int, int] | None,
+    ) -> str:
+        ver_exact: list[tuple[str, str, str]] = []
+        unversioned: list[tuple[str, str, str]] = []
+        other_ver: list[tuple[str, str, str]] = []
+        for k, item_ver, comm, src_file, is_inc in self.cs_xml_comments:
+            if k != fkey or is_inc or not comm:
+                continue
+            iv = (item_ver or "").strip()
+            if not iv:
+                unversioned.append((iv, comm, src_file))
+            elif caf_version is not None and version_matches_spec(caf_version, iv):
+                ver_exact.append((iv, comm, src_file))
+            else:
+                other_ver.append((iv, comm, src_file))
+        if caf_version is None:
+            if other_ver:
+                return ""
+            active = unversioned
+        else:
+            active = ver_exact if ver_exact else unversioned
+        if not active:
+            return ""
+        unique_comms = {c for _, c, _ in active}
+        if len(unique_comms) == 1:
+            return active[0][1]
+        return ""
+
+    def get_cs_xml_candidates(
+        self,
+        addr: str,
+        start: int,
+        end: int,
+        mask_bin: str,
+        caf_version: tuple[int, int, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Returns deterministic XML cheatsheet candidates when a function has unresolved/ambiguous XML hints (P1-41)."""
+        a = norm_did_addr(addr)
+        mk = norm_mask_bin(mask_bin)
+        fkey = (a, int(start), int(end), mk)
+        hit, cands = self._resolve_cs_xml_items(self.cs_xml_funcs, fkey, caf_version)
+        return [] if hit is not None else cands
+
+    def get_cs_xml_value_candidates(
+        self,
+        addr: str,
+        start: int,
+        end: int,
+        mask_bin: str,
+        value_hex: str,
+        caf_version: tuple[int, int, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Returns deterministic XML cheatsheet option candidates when an option has unresolved/ambiguous XML hints (P1-41)."""
+        a = norm_did_addr(addr)
+        mk = norm_mask_bin(mask_bin)
+        vh = norm_value_hex(value_hex)
+        if not vh:
+            return []
+        vkey = (a, int(start), int(end), mk, vh)
+        hit, cands = self._resolve_cs_xml_items(self.cs_xml_vals, vkey, caf_version)
+        return [] if hit is not None else cands
 
     def _lookup_comment(self, fkey: tuple[str, int, int, str], caf_version: tuple[int, int, int] | None) -> tuple[str, str, bool]:
         if caf_version is not None:
-            for k, spec, comm, ver_flag in self.my_ver_comments:
-                if k == fkey and version_matches_spec(caf_version, spec):
+            my_c_matches = [
+                (version_spec_span_size(spec), spec, comm, ver_flag)
+                for k, spec, comm, ver_flag in self.my_ver_comments
+                if k == fkey and version_matches_spec(caf_version, spec)
+            ]
+            if my_c_matches:
+                min_sp = min(m[0] for m in my_c_matches)
+                narrow = [m for m in my_c_matches if m[0] == min_sp]
+                if len({m[2] for m in narrow}) == 1:
+                    narrow.sort(key=lambda m: (m[1], m[2]))
+                    _, _, comm, ver_flag = narrow[0]
                     return comm, ("local_verified" if ver_flag else "local_re_hypothesis"), ver_flag
         if fkey in self.my_comments:
             comm, ver_flag = self.my_comments[fkey]
             return comm, ("local_verified" if ver_flag else "local_re_hypothesis"), ver_flag
         if caf_version is not None:
-            for k, spec, comm in self.ver_comm_comments:
-                if k == fkey and version_matches_spec(caf_version, spec):
+            vc_matches = [
+                (version_spec_span_size(spec), spec, comm)
+                for k, spec, comm in self.ver_comm_comments
+                if k == fkey and version_matches_spec(caf_version, spec)
+            ]
+            if vc_matches:
+                min_sp = min(m[0] for m in vc_matches)
+                vc_narrow = [m for m in vc_matches if m[0] == min_sp]
+                if len({m[2] for m in vc_narrow}) == 1:
+                    vc_narrow.sort(key=lambda m: (m[1], m[2]))
+                    comm = vc_narrow[0][2]
                     return comm, "community_versioned", not _is_unverified_comment(comm)
         if fkey in self.comm_comments:
             comm_c = self.comm_comments[fkey]
             return comm_c, "community_comment", not _is_unverified_comment(comm_c)
-        if fkey in self.cs_xml_comments:
-            return self.cs_xml_comments[fkey], "cheatsheet_xml", False
+        xml_comm = self._resolve_cs_xml_comment(fkey, caf_version)
+        if xml_comm:
+            return xml_comm, "cheatsheet_xml", False
         return "", "", False
 
     def _resolve_official_tier(
@@ -205,7 +361,7 @@ class _CafdTable:
         legacy: dict[Any, NameHit],
         caf_version: tuple[int, int, int] | None,
         cs: dict[Any, NameHit] | None = None,
-        cs_xml: dict[Any, NameHit] | None = None,
+        cs_xml: list[tuple[Any, str, NameHit, str, bool]] | None = None,
         bmw_field: dict[Any, str] | None = None,
         bmw_fallback_key: Any | None = None,
         tr_fallback_key: Any | None = None,
@@ -246,8 +402,10 @@ class _CafdTable:
             return NameHit(tr[tr_fallback_key], "transferred", False)
         if cs is not None and key in cs:
             return cs[key]
-        if cs_xml is not None and key in cs_xml:
-            return cs_xml[key]
+        if cs_xml is not None:
+            xml_hit, _ = self._resolve_cs_xml_items(cs_xml, key, caf_version)
+            if xml_hit is not None:
+                return xml_hit
         if bmw_field is not None and key in bmw_field:
             return NameHit(bmw_field[key], "bmw_field_match", False)
         if key in legacy:
@@ -457,17 +615,26 @@ class _CafdTable:
             if vh and vh not in out:
                 out[vh] = hit
 
-        if caf_version is not None:
-            for (ma, mst, men, mmk, vh), spec, hit in self.my_ver_v_vals:
-                if ma == a and mst == st and men == en and mmk == mk and version_matches_spec(caf_version, spec):
-                    _put(vh, hit)
+        def _put_ver_list(items: list[tuple[tuple[str, int, int, str, str], str, NameHit]]) -> None:
+            if caf_version is None:
+                return
+            by_vh: dict[str, list[tuple[tuple[str, int, int, str, str], str, NameHit]]] = {}
+            for item in items:
+                (ia, ist, ien, imk, vh), _spec, _hit = item
+                if ia == a and ist == st and ien == en and imk == mk:
+                    by_vh.setdefault(vh, []).append(item)
+            for vh, sub in by_vh.items():
+                if vh in out:
+                    continue
+                matched = self._match_ver(sub, (a, st, en, mk, vh), caf_version)
+                if matched is not None:
+                    _put(vh, matched)
+
+        _put_ver_list(self.my_ver_v_vals)
         for (ma, mst, men, mmk, vh), hit in self.my_v_vals.items():
             if ma == a and mst == st and men == en and mmk == mk:
                 _put(vh, hit)
-        if caf_version is not None:
-            for (va, vst, ven, vmk, vh), spec, hit in self.ver_comm_vals:
-                if va == a and vst == st and ven == en and vmk == mk and version_matches_spec(caf_version, spec):
-                    _put(vh, hit)
+        _put_ver_list(self.ver_comm_vals)
         for (ca, cst, cen, cmk, vh), hit in self.comm_vals.items():
             if ca == a and cst == st and cen == en and cmk == mk:
                 _put(vh, hit)
@@ -481,17 +648,11 @@ class _CafdTable:
         for (sa, sst, sen, smk, vh), hit in self.cs_vals.items():
             if sa == a and sst == st and sen == en and smk == mk and hit.verified:
                 _put(vh, hit)
-        if caf_version is not None:
-            for (ma, mst, men, mmk, vh), spec, hit in self.my_ver_u_vals:
-                if ma == a and mst == st and men == en and mmk == mk and version_matches_spec(caf_version, spec):
-                    _put(vh, hit)
+        _put_ver_list(self.my_ver_u_vals)
         for (ma, mst, men, mmk, vh), hit in self.my_u_vals.items():
             if ma == a and mst == st and men == en and mmk == mk:
                 _put(vh, hit)
-        if caf_version is not None:
-            for (va, vst, ven, vmk, vh), spec, hit in self.ver_comm_u_vals:
-                if va == a and vst == st and ven == en and vmk == mk and version_matches_spec(caf_version, spec):
-                    _put(vh, hit)
+        _put_ver_list(self.ver_comm_u_vals)
         for (ca, cst, cen, cmk, vh), hit in self.comm_u_vals.items():
             if ca == a and cst == st and cen == en and cmk == mk:
                 _put(vh, hit)
@@ -502,9 +663,17 @@ class _CafdTable:
         for (sa, sst, sen, smk, vh), hit in self.cs_vals.items():
             if sa == a and sst == st and sen == en and smk == mk:
                 _put(vh, hit)
-        for (za, zst, zen, zmk, vh), hit in self.cs_xml_vals.items():
-            if za == a and zst == st and zen == en and zmk == mk:
-                _put(vh, hit)
+        xml_vhs = sorted({
+            vh
+            for (za, zst, zen, zmk, vh), _iv, _h, _sf, is_inc in self.cs_xml_vals
+            if za == a and zst == st and zen == en and zmk == mk and not is_inc
+        })
+        for vh in xml_vhs:
+            if vh in out:
+                continue
+            xml_hit, _ = self._resolve_cs_xml_items(self.cs_xml_vals, (a, st, en, mk, vh), caf_version)
+            if xml_hit is not None:
+                _put(vh, xml_hit)
         for (fa, fst, fen, fmk, vh), nm in self.bmw_field_vals.items():
             if fa == a and fst == st and fen == en and fmk == mk:
                 _put(vh, NameHit(nm, "bmw_field_match", False))

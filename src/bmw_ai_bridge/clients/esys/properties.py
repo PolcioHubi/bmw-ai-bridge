@@ -14,25 +14,42 @@ from .constants import (
 )
 
 
-def _prop_val(val: str, *, field_name: str = "property") -> str:
-    """Rejects newline/CR/NUL injection and escapes backslashes & non-ASCII for Java .properties (ISO-8859-1)."""
-    s = str(val or "").strip()
-    if any(ch in s for ch in ("\r", "\n", "\x00")):
-        raise ValueError(f"Illegal newline/NUL character in E-Sys {field_name}: {s!r}")
+def escape_java_prop_str(s: str, *, is_key: bool = False) -> str:
+    """Shared Java .properties encoder (ISO-8859-1): escapes backslashes, controls, non-ASCII, and non-BMP via UTF-16 surrogate pairs (P2-07)."""
     out: list[str] = []
-    for ch in s:
+    for idx, ch in enumerate(s):
         if ch == "\\":
             out.append("\\\\")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\f":
+            out.append("\\f")
+        elif is_key and ch in ("=", ":", " ", "#", "!"):
+            out.append("\\" + ch)
+        elif not is_key and idx == 0 and ch == " ":
+            out.append("\\ ")
         elif ord(ch) > 0xFFFF:
             u16 = ch.encode("utf-16-be")
             hi = (u16[0] << 8) | u16[1]
             lo = (u16[2] << 8) | u16[3]
             out.append(f"\\u{hi:04x}\\u{lo:04x}")
-        elif ord(ch) > 0x7E:
+        elif ord(ch) < 0x20 or ord(ch) > 0x7E:
             out.append(f"\\u{ord(ch):04x}")
         else:
             out.append(ch)
     return "".join(out)
+
+
+def _prop_val(val: str, *, field_name: str = "property") -> str:
+    """Rejects newline/CR/NUL injection and escapes backslashes, controls & non-ASCII/non-BMP via shared UTF-16 surrogate encoder (P2-07)."""
+    s = str(val or "").strip()
+    if any(ch in s for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Illegal newline/NUL character in E-Sys {field_name}: {s!r}")
+    return escape_java_prop_str(s, is_key=False)
 
 
 def _resolve_safe_local_path(p: str | Path, *, reject_semicolon: bool = False) -> str:

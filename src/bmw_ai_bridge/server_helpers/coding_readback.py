@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -23,14 +24,19 @@ from .ncd_staging import (
 from .transport import _build_psdz_live_params
 
 
+_VO_METADATA_CLASSES: frozenset[str] = frozenset({"SIGNATURE", "TL_ID"})
+
+
 @dataclass(frozen=True)
 class DiffNcdEvaluation:
-    """Structured outcome of evaluating a Java worker `diff_ncd` payload (A08)."""
+    """Structured outcome of evaluating a Java worker `diff_ncd` payload (A08, P1-15)."""
 
     status: Literal["match", "mismatch", "evidence_missing", "error"]
     diff_count: int
     diffs: list[dict[str, Any]]
     reason: str = ""
+    metadata_diff_count: int = 0
+    metadata_diffs: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,11 +53,16 @@ class _VerifiedReadbackNcd:
 
 @dataclass(frozen=True)
 class _WrittenNcdMeta:
-    """Snapshot path paired with persistent source path and precomputed SHA-256 (A09)."""
+    """Snapshot/staged path paired with persistent source path, SHA-256, and verified staging identity (A09, P1-14)."""
 
     snap_path: Path
     source_path: str
     precomputed_sha256: str
+    ecu_hex: str = ""
+    cafd_id: str = ""
+    full_sgbmid: str = ""
+    staged_path: Path | None = None
+    btld8: str = ""
 
 
 def _opt_int(val: Any) -> int | None:
@@ -130,8 +141,25 @@ def _extract_header_cafd_info(path: Path) -> tuple[tuple[str, int, int, int] | N
     return hdr_sgbmid, hdr_cafds, size_bytes
 
 
-def evaluate_diff_ncd_result(diff_res: Any) -> DiffNcdEvaluation:
-    """Evaluates Java worker `diff_ncd` response requiring positive comparison evidence for a match (A08)."""
+def _is_vo_metadata_diff_entry(entry: dict[str, Any]) -> bool:
+    """Returns True ONLY when a diff entry belongs strictly to SIGNATURE or TL_ID metadata blocks (P1-15)."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("raw_mismatch") or entry.get("unmapped_block"):
+        return False
+    dg_cls = str(entry.get("datagroup_class") or "").strip().upper()
+    if dg_cls:
+        return dg_cls in _VO_METADATA_CLASSES
+    dg_name = str(entry.get("datagroup") or "").strip().upper()
+    return dg_name in _VO_METADATA_CLASSES
+
+
+def evaluate_diff_ncd_result(
+    diff_res: Any,
+    *,
+    separate_metadata_diffs: bool = False,
+) -> DiffNcdEvaluation:
+    """Evaluates Java worker `diff_ncd` response requiring positive comparison evidence for a match (A08, P1-15)."""
     if not isinstance(diff_res, dict) or not diff_res.get("ok"):
         err = (
             str(diff_res.get("error") or "diff_ncd returned ok=False")
@@ -163,6 +191,78 @@ def evaluate_diff_ncd_result(diff_res: Any) -> DiffNcdEvaluation:
 
     total_count = parsed_count + raw_count
     combined_entries = [*diffs_list, *raw_blocks_list]
+
+    comp_ev = diff_res.get("comparison_evidence")
+    compared_blocks = _opt_int(diff_res.get("compared_blocks"))
+    compared_functions = _opt_int(diff_res.get("compared_functions"))
+    total_functions = _opt_int(diff_res.get("total_functions"))
+    eff_functions = compared_functions if compared_functions is not None else total_functions
+    coding_mode = str(diff_res.get("coding_mode") or "").strip().lower()
+    config_compared_blocks = _opt_int(
+        diff_res.get("config_compared_blocks")
+        if "config_compared_blocks" in diff_res
+        else diff_res.get("data_blocks_compared")
+    )
+
+    if separate_metadata_diffs and total_count > 0:
+        meta_entries = [e for e in combined_entries if _is_vo_metadata_diff_entry(e)]
+        cfg_entries = [e for e in combined_entries if not _is_vo_metadata_diff_entry(e)]
+        # If numeric counts exceed itemized entries, treat the unexplained remainder as config mismatch (fail-closed)
+        unexplained = max(0, total_count - len(combined_entries))
+        if cfg_entries or unexplained > 0:
+            return DiffNcdEvaluation(
+                status="mismatch",
+                diff_count=len(cfg_entries) + unexplained,
+                diffs=cfg_entries,
+                reason="coding_differences_detected",
+                metadata_diff_count=len(meta_entries),
+                metadata_diffs=tuple(meta_entries),
+            )
+        # All detected diffs are strictly SIGNATURE / TL_ID metadata diffs.
+        # Verify positive user/configuration data was actually compared (fail-closed on missing user data).
+        if comp_ev is False:
+            return DiffNcdEvaluation(
+                status="evidence_missing",
+                diff_count=0,
+                diffs=[],
+                reason="comparison_evidence_missing: diff_ncd reported comparison_evidence=False",
+                metadata_diff_count=len(meta_entries),
+                metadata_diffs=tuple(meta_entries),
+            )
+        if config_compared_blocks is not None and config_compared_blocks <= 0:
+            return DiffNcdEvaluation(
+                status="evidence_missing",
+                diff_count=0,
+                diffs=[],
+                reason="comparison_evidence_missing: no user/configuration data blocks were compared (metadata-only NCD)",
+                metadata_diff_count=len(meta_entries),
+                metadata_diffs=tuple(meta_entries),
+            )
+        meta_dids = {str(e.get("did_hex") or "").strip().lower() for e in meta_entries if e.get("did_hex")}
+        min_meta_blocks = max(1, len(meta_dids))
+        has_user_data_evidence = (
+            (config_compared_blocks is not None and config_compared_blocks > 0)
+            or (eff_functions is not None and eff_functions > 0)
+            or (compared_blocks is not None and compared_blocks > min_meta_blocks)
+        )
+        if not has_user_data_evidence:
+            return DiffNcdEvaluation(
+                status="evidence_missing",
+                diff_count=0,
+                diffs=[],
+                reason="comparison_evidence_missing: no configuration/user data blocks compared alongside metadata diffs",
+                metadata_diff_count=len(meta_entries),
+                metadata_diffs=tuple(meta_entries),
+            )
+        return DiffNcdEvaluation(
+            status="match",
+            diff_count=0,
+            diffs=[],
+            reason="config_match_metadata_diffs_only",
+            metadata_diff_count=len(meta_entries),
+            metadata_diffs=tuple(meta_entries),
+        )
+
     if total_count > 0:
         return DiffNcdEvaluation(
             status="mismatch",
@@ -173,19 +273,19 @@ def evaluate_diff_ncd_result(diff_res: Any) -> DiffNcdEvaluation:
 
     # Check explicit lack of comparison evidence BEFORE matches_target=False so 0-block empty comparisons
     # are surfaced as comparison_evidence_missing (ERR_READBACK_FAILED) rather than false match or ambiguous mismatch.
-    comp_ev = diff_res.get("comparison_evidence")
-    compared_blocks = _opt_int(diff_res.get("compared_blocks"))
-    compared_functions = _opt_int(diff_res.get("compared_functions"))
-    total_functions = _opt_int(diff_res.get("total_functions"))
-    eff_functions = compared_functions if compared_functions is not None else total_functions
-    coding_mode = str(diff_res.get("coding_mode") or "").strip().lower()
-
     if comp_ev is False:
         return DiffNcdEvaluation(
             status="evidence_missing",
             diff_count=0,
             diffs=[],
             reason="comparison_evidence_missing: diff_ncd reported comparison_evidence=False",
+        )
+    if separate_metadata_diffs and config_compared_blocks is not None and config_compared_blocks <= 0:
+        return DiffNcdEvaluation(
+            status="evidence_missing",
+            diff_count=0,
+            diffs=[],
+            reason="comparison_evidence_missing: no user/configuration data blocks were compared",
         )
     if compared_blocks is not None and compared_blocks <= 0:
         return DiffNcdEvaluation(
@@ -276,8 +376,22 @@ def _count_diff_ncd_changes(diff_res: dict[str, Any]) -> tuple[int, list[dict[st
     return 0, []
 
 
-def _resolve_written_ncd_identity(w_path: Path, source_path: str) -> tuple[str, str, str | None]:
-    """Verifies non-empty written NCD content and resolves strict `(cafd_id, full_sgbmid, error)` (A07)."""
+def _resolve_written_ncd_identity(
+    w_path: Path,
+    source_path: str,
+    *,
+    verified_sgbmid: str = "",
+    verified_ecu: str = "",
+    target_ecu: str = "",
+) -> tuple[str, str, str | None]:
+    """Verifies non-empty written NCD content and resolves strict `(cafd_id, full_sgbmid, error)` (A07, P1-14)."""
+    if verified_ecu and target_ecu and normalize_ecu_hex(verified_ecu) != normalize_ecu_hex(target_ecu):
+        return (
+            "",
+            "",
+            f"Verified staging ECU binding 0x{normalize_ecu_hex(verified_ecu).upper()} disagrees with "
+            f"target ECU 0x{normalize_ecu_hex(target_ecu).upper()} for '{Path(source_path).name}'.",
+        )
     try:
         if not w_path.is_file():
             return "", "", f"Written NCD snapshot not found: '{source_path}'."
@@ -304,6 +418,38 @@ def _resolve_written_ncd_identity(w_path: Path, source_path: str) -> tuple[str, 
             "",
             f"Written NCD '{Path(source_path).name}' filename CAFD '{fn_cid}' disagrees with binary header CAFD {sorted(hdr_cafds)}.",
         )
+
+    handoff_sgbmid = _parse_full_sgbmid(verified_sgbmid) if verified_sgbmid else None
+    if handoff_sgbmid is not None:
+        if hdr_sgbmid is not None and hdr_sgbmid != handoff_sgbmid:
+            return (
+                hdr_sgbmid[0],
+                "",
+                f"Written NCD '{Path(source_path).name}' binary header SGBMID '{_format_full_sgbmid(hdr_sgbmid)}' "
+                f"disagrees with verified staging SGBMID '{_format_full_sgbmid(handoff_sgbmid)}'.",
+            )
+        if fn_sgbmid is not None and fn_sgbmid != handoff_sgbmid:
+            return (
+                fn_sgbmid[0],
+                "",
+                f"Written NCD '{Path(source_path).name}' filename SGBMID '{_format_full_sgbmid(fn_sgbmid)}' "
+                f"disagrees with verified staging SGBMID '{_format_full_sgbmid(handoff_sgbmid)}'.",
+            )
+        if hdr_cafds and hdr_cafds != {handoff_sgbmid[0]}:
+            return (
+                handoff_sgbmid[0],
+                "",
+                f"Written NCD '{Path(source_path).name}' binary header CAFD {sorted(hdr_cafds)} "
+                f"disagrees with verified staging CAFD '{handoff_sgbmid[0]}'.",
+            )
+        if fn_cid and fn_cid != handoff_sgbmid[0]:
+            return (
+                handoff_sgbmid[0],
+                "",
+                f"Written NCD '{Path(source_path).name}' filename CAFD '{fn_cid}' "
+                f"disagrees with verified staging CAFD '{handoff_sgbmid[0]}'.",
+            )
+        return handoff_sgbmid[0], _format_full_sgbmid(handoff_sgbmid), None
 
     eff_sgbmid = hdr_sgbmid or fn_sgbmid
     if eff_sgbmid is None:
@@ -433,34 +579,65 @@ def _build_written_ncd_metas(
     source_ncd_paths: list[str] | None,
     artifact_hashes: dict[str, Any] | None,
     verified_path_map: dict[str, str] | None,
+    verified_ncd_handoff: Sequence[Any] | None = None,
 ) -> tuple[list[_WrittenNcdMeta], list[dict[str, Any]]]:
-    """Maps temporary snapshot paths back to persistent source paths and verified SHA-256 digests (A09)."""
+    """Maps temporary snapshot/staged paths back to persistent source paths, SHA-256 digests, and verified staging identity (A09, P1-14)."""
     snap_to_src = {str(snap): str(src) for src, snap in (verified_path_map or {}).items()}
     art_ncds_raw = (artifact_hashes or {}).get("ncds")
     art_ncds: list[dict[str, Any]] = (
         [e for e in art_ncds_raw if isinstance(e, dict)] if isinstance(art_ncds_raw, list) else []
     )
     src_list = list(source_ncd_paths or [])
+    handoff_list = list(verified_ncd_handoff or [])
 
     metas: list[_WrittenNcdMeta] = []
     records: list[dict[str, Any]] = []
     for idx, raw_snap in enumerate(snap_ncds_live):
         snap_str = str(raw_snap)
         art_entry = art_ncds[idx] if idx < len(art_ncds) else {}
+        ho = handoff_list[idx] if idx < len(handoff_list) else None
+        ho_src = (ho.get("source_path") if isinstance(ho, dict) else getattr(ho, "source_path", "")) if ho is not None else ""
+        ho_staged = (ho.get("staged_path") if isinstance(ho, dict) else getattr(ho, "staged_path", "")) if ho is not None else ""
+        ho_sha = (ho.get("sha256") if isinstance(ho, dict) else getattr(ho, "sha256", "")) if ho is not None else ""
+        ho_ecu = (ho.get("ecu_hex") if isinstance(ho, dict) else getattr(ho, "ecu_hex", "")) if ho is not None else ""
+        ho_cid = (ho.get("cafd_id") if isinstance(ho, dict) else getattr(ho, "cafd_id", "")) if ho is not None else ""
+        ho_sgbmid = (ho.get("full_sgbmid") if isinstance(ho, dict) else getattr(ho, "full_sgbmid", "")) if ho is not None else ""
+        ho_btld = (ho.get("btld8") if isinstance(ho, dict) else getattr(ho, "btld8", "")) if ho is not None else ""
+
         src_path = (
-            snap_to_src.get(snap_str)
+            str(ho_src or "")
+            or snap_to_src.get(snap_str)
             or (str(art_entry.get("path") or "") if art_entry else "")
             or (str(src_list[idx]) if idx < len(src_list) else "")
             or snap_str
         )
-        pre_sha = str(art_entry.get("sha256") or "") if art_entry else ""
-        metas.append(_WrittenNcdMeta(snap_path=Path(snap_str), source_path=src_path, precomputed_sha256=pre_sha))
-        records.append(
-            {
-                "written_ncd_source": src_path,
-                "written_ncd_sha256": pre_sha or None,
-            }
+        pre_sha = str(ho_sha or "") or (str(art_entry.get("sha256") or "") if art_entry else "")
+        staged_p = Path(str(ho_staged)) if ho_staged else None
+        metas.append(
+            _WrittenNcdMeta(
+                snap_path=Path(snap_str),
+                source_path=src_path,
+                precomputed_sha256=pre_sha,
+                ecu_hex=str(ho_ecu or ""),
+                cafd_id=str(ho_cid or ""),
+                full_sgbmid=str(ho_sgbmid or ""),
+                staged_path=staged_p,
+                btld8=str(ho_btld or ""),
+            )
         )
+        rec: dict[str, Any] = {
+            "written_ncd_source": src_path,
+            "written_ncd_sha256": pre_sha or None,
+        }
+        if ho_staged:
+            rec["staged_ncd"] = str(ho_staged)
+        if ho_ecu:
+            rec["ecu_hex"] = f"0x{normalize_ecu_hex(ho_ecu).upper()}" if normalize_ecu_hex(ho_ecu) else ho_ecu
+        if ho_cid:
+            rec["cafd_id"] = ho_cid
+        if ho_sgbmid:
+            rec["cafd_sgbmid"] = ho_sgbmid
+        records.append(rec)
     return metas, records
 
 
@@ -473,8 +650,9 @@ def _compare_ncd_pair(
     expected_path: Path,
     readback_path: Path,
     expected_sha_hint: str = "",
+    separate_metadata_diffs: bool = False,
 ) -> dict[str, Any]:
-    """Compares an already identity-verified non-empty expected NCD against read-back NCD (A07, A08, A09)."""
+    """Compares an already identity-verified non-empty expected NCD against read-back NCD (A07, A08, A09, P1-15)."""
     try:
         exp_sha = sha256_file(expected_path)
         rb_sha = sha256_file(readback_path)
@@ -484,6 +662,8 @@ def _compare_ncd_pair(
             "method": "sha256_exact",
             "diff_count": 0,
             "diffs": [],
+            "metadata_diff_count": 0,
+            "metadata_diffs": [],
             "expected_sha256": expected_sha_hint or None,
             "readback_sha256": None,
             "error": f"Local file read/SHA-256 error during read-back comparison: {exc}",
@@ -495,6 +675,8 @@ def _compare_ncd_pair(
             "method": "sha256_exact",
             "diff_count": 0,
             "diffs": [],
+            "metadata_diff_count": 0,
+            "metadata_diffs": [],
             "expected_sha256": exp_sha,
             "readback_sha256": rb_sha,
         }
@@ -513,6 +695,8 @@ def _compare_ncd_pair(
             "method": "diff_ncd",
             "diff_count": 0,
             "diffs": [],
+            "metadata_diff_count": 0,
+            "metadata_diffs": [],
             "expected_sha256": exp_sha,
             "readback_sha256": rb_sha,
             "error": f"diff_ncd raised {type(exc).__name__}: {exc}",
@@ -524,13 +708,17 @@ def _compare_ncd_pair(
         except Exception:
             pass
 
-    ev = evaluate_diff_ncd_result(diff_res)
+    ev = evaluate_diff_ncd_result(diff_res, separate_metadata_diffs=separate_metadata_diffs)
+    meta_list = list(ev.metadata_diffs)
     if ev.status == "match":
         return {
             "status": "match",
             "method": "diff_ncd",
             "diff_count": 0,
             "diffs": [],
+            "metadata_diff_count": ev.metadata_diff_count,
+            "metadata_diffs": meta_list,
+            "reason": ev.reason,
             "expected_sha256": exp_sha,
             "readback_sha256": rb_sha,
         }
@@ -540,6 +728,8 @@ def _compare_ncd_pair(
             "method": "diff_ncd",
             "diff_count": ev.diff_count,
             "diffs": ev.diffs,
+            "metadata_diff_count": ev.metadata_diff_count,
+            "metadata_diffs": meta_list,
             "expected_sha256": exp_sha,
             "readback_sha256": rb_sha,
         }
@@ -548,11 +738,51 @@ def _compare_ncd_pair(
         "method": "diff_ncd",
         "diff_count": 0,
         "diffs": [],
+        "metadata_diff_count": ev.metadata_diff_count,
+        "metadata_diffs": meta_list,
         "expected_sha256": exp_sha,
         "readback_sha256": rb_sha,
         "reason": "comparison_evidence_missing" if ev.status == "evidence_missing" else "diff_ncd_error",
         "error": ev.reason,
     }
+
+
+def _check_vo_ncd_integrity(
+    *,
+    esys_java: Any,
+    eff_fa_path: str,
+    full_sgbmid: str,
+    readback_path: Path,
+) -> tuple[str, str]:
+    """Runs independent `verify_ncd` integrity check without ever treating unverified signature as valid (P1-15)."""
+    try:
+        v_res = esys_java.call(
+            "verify_ncd",
+            {"fa_file": eff_fa_path, "caf": full_sgbmid, "ncd_file": str(readback_path)},
+            timeout_s=60.0,
+        )
+    except UnresolvedExecutionError:
+        raise
+    except Exception as exc:
+        return "unverified", f"verify_ncd unavailable ({type(exc).__name__}: {exc})"
+
+    if not isinstance(v_res, dict) or not v_res.get("ok"):
+        err = (
+            str(v_res.get("error") or "verify_ncd returned ok=False")
+            if isinstance(v_res, dict)
+            else "verify_ncd returned non-dict response"
+        )
+        return "unverified", err
+
+    for flag_key in ("signature_valid", "valid", "verified"):
+        val = v_res.get(flag_key)
+        if val is True:
+            return "verified", f"verify_ncd confirmed {flag_key}=True"
+        if val is False:
+            detail = str(v_res.get("reason") or v_res.get("error") or f"verify_ncd reported {flag_key}=False")
+            return "invalid", detail
+
+    return "unverified", "verify_ncd did not explicitly confirm signature validity"
 
 
 def _fail_readback(
@@ -673,8 +903,12 @@ def _verify_fa_coding_readback(
 
     comparisons: list[dict[str, Any]] = []
     all_diffs: list[dict[str, Any]] = []
+    all_metadata_diffs: list[dict[str, Any]] = []
     total_diff_count = 0
+    total_metadata_diff_count = 0
     has_verification_error = False
+    has_integrity_invalid = False
+    has_integrity_unverified = False
     has_unverified_ref = False
     unverified_reasons: list[str] = []
 
@@ -813,7 +1047,30 @@ def _verify_fa_coding_readback(
             full_sgbmid=full_sgbmid,
             expected_path=gen_path,
             readback_path=rb_item.path,
+            separate_metadata_diffs=True,
         )
+        meta_cnt = int(cmp_res.get("metadata_diff_count") or 0)
+        meta_list = list(cmp_res.get("metadata_diffs") or [])
+        total_metadata_diff_count += meta_cnt
+        if meta_list:
+            all_metadata_diffs.extend(meta_list)
+
+        integrity_status = "not_checked"
+        integrity_detail = ""
+        if cmp_res["status"] == "match" and meta_cnt > 0:
+            integrity_status, integrity_detail = _check_vo_ncd_integrity(
+                esys_java=esys_java,
+                eff_fa_path=eff_fa_path,
+                full_sgbmid=full_sgbmid,
+                readback_path=rb_item.path,
+            )
+            if integrity_status == "invalid":
+                has_integrity_invalid = True
+            elif integrity_status == "unverified":
+                has_integrity_unverified = True
+        elif cmp_res["status"] == "match":
+            integrity_status = "exact_match"
+
         entry: dict[str, Any] = {
             "cafd_id": cid,
             "cafd_sgbmid": full_sgbmid,
@@ -824,8 +1081,14 @@ def _verify_fa_coding_readback(
             "reference_available": True,
             "method": cmp_res["method"],
             "diff_count": cmp_res["diff_count"],
-            "match": cmp_res["status"] == "match",
+            "config_match": cmp_res["status"] == "match",
+            "metadata_diff_count": meta_cnt,
+            "metadata_diffs": meta_list,
+            "integrity_status": integrity_status,
+            "match": cmp_res["status"] == "match" and integrity_status != "invalid",
         }
+        if integrity_detail:
+            entry["integrity_detail"] = integrity_detail
         if cmp_res["status"] == "mismatch":
             total_diff_count += int(cmp_res["diff_count"])
             all_diffs.extend(cmp_res["diffs"])
@@ -836,10 +1099,31 @@ def _verify_fa_coding_readback(
             entry["error"] = cmp_res.get("error")
             if cmp_res.get("reason"):
                 entry["reason"] = cmp_res["reason"]
+        elif meta_cnt > 0:
+            if integrity_status == "verified":
+                entry["compliance_status"] = "verified_with_metadata_diffs"
+            elif integrity_status == "invalid":
+                entry["compliance_status"] = "integrity_failed"
+                entry["error"] = f"Independent NCD integrity check failed: {integrity_detail}"
+            else:
+                entry["compliance_status"] = "config_matched_integrity_unverified"
         else:
             entry["compliance_status"] = "verified"
         comparisons.append(entry)
 
+    overall_integrity = (
+        "invalid"
+        if has_integrity_invalid
+        else (
+            "unverified"
+            if has_integrity_unverified
+            else (
+                "verified"
+                if any(c.get("integrity_status") == "verified" for c in comparisons)
+                else ("exact_match" if comparisons and all(c.get("integrity_status") == "exact_match" for c in comparisons) else "not_checked")
+            )
+        )
+    )
     rb_summary: dict[str, Any] = {
         "enabled": True,
         "readable": True,
@@ -849,6 +1133,14 @@ def _verify_fa_coding_readback(
         "saved_ncds": ecu_saved_ncds,
         "comparisons": comparisons,
         "diffs": all_diffs,
+        "metadata_diffs": all_metadata_diffs,
+        "metadata_diff_count": total_metadata_diff_count,
+        "config_match": (
+            True
+            if (comparisons and total_diff_count == 0 and not has_verification_error and not has_unverified_ref)
+            else (False if total_diff_count > 0 else None)
+        ),
+        "integrity_status": overall_integrity,
     }
     if ignored_foreign:
         rb_summary["ignored_foreign_ncds"] = ignored_foreign
@@ -878,6 +1170,24 @@ def _verify_fa_coding_readback(
         out_live["rollback_hint"] = rollback_hint
         out_live["error_code"] = "ERR_READBACK_FAILED"
         out_live["error"] = f"Coding write finished, but post-write VO (FA) read-back verification failed: {err_details}"
+    elif has_integrity_invalid:
+        err_details = "; ".join(
+            str(c.get("integrity_detail") or c.get("error") or "integrity check failed")
+            for c in comparisons
+            if c.get("integrity_status") == "invalid"
+        )
+        rb_summary["verified"] = False
+        rb_summary["compliance_status"] = "integrity_failed"
+        rb_summary["rollback_hint"] = rollback_hint
+        out_live["ok"] = False
+        out_live["readback_verified"] = False
+        out_live["compliance_status"] = "integrity_failed"
+        out_live["rollback_hint"] = rollback_hint
+        out_live["error_code"] = "ERR_READBACK_INTEGRITY_FAILED"
+        out_live["error"] = (
+            f"VO (FA) coding configuration matched on ECU {ecu_diag_hex}, but independent NCD integrity/signature "
+            f"verification failed ({err_details}). Write was NOT retried."
+        )
     elif has_unverified_ref or not comparisons:
         note = (
             f"Coding write finished and ECU {ecu_diag_hex} NCD read-back succeeded (readable), "
@@ -890,6 +1200,24 @@ def _verify_fa_coding_readback(
         out_live["ok"] = True
         out_live["readback_verified"] = False
         out_live["compliance_status"] = "unverified_read_only"
+    elif total_metadata_diff_count > 0 and has_integrity_unverified:
+        note = (
+            f"VO (FA) coding configuration matched on ECU {ecu_diag_hex} with {total_metadata_diff_count} "
+            "metadata-only difference(s) (SIGNATURE/TL_ID), but independent signature/integrity verification "
+            "could not confirm validity. Write was NOT retried."
+        )
+        rb_summary["verified"] = False
+        rb_summary["compliance_status"] = "config_matched_integrity_unverified"
+        rb_summary["note"] = note
+        out_live["ok"] = True
+        out_live["readback_verified"] = False
+        out_live["compliance_status"] = "config_matched_integrity_unverified"
+    elif total_metadata_diff_count > 0:
+        rb_summary["verified"] = True
+        rb_summary["compliance_status"] = "verified_with_metadata_diffs"
+        out_live["ok"] = True
+        out_live["readback_verified"] = True
+        out_live["compliance_status"] = "verified_with_metadata_diffs"
     else:
         rb_summary["verified"] = True
         rb_summary["compliance_status"] = "verified"
@@ -919,6 +1247,8 @@ def run_coding_readback_verification(
     source_ncd_paths: list[str] | None = None,
     artifact_hashes: dict[str, Any] | None = None,
     verified_path_map: dict[str, str] | None = None,
+    verified_ncd_handoff: Sequence[Any] | None = None,
+    use_server: bool = False,
     readback_dir: Path | None = None,
     settle_s: float = 1.5,
 ) -> dict[str, Any]:
@@ -928,12 +1258,29 @@ def run_coding_readback_verification(
         source_ncd_paths=source_ncd_paths,
         artifact_hashes=artifact_hashes,
         verified_path_map=verified_path_map,
+        verified_ncd_handoff=verified_ncd_handoff,
     )
+
+    rb_dir = readback_dir or (cfg.paths.exports_dir / f"readback_{safe_filename_slug(ecu_diag_hex)}_{unique_tag()}")
+    # P1-16 defense-in-depth: NEVER open a competing second PSdZ connection when Batch Server session is active!
+    if use_server:
+        return _fail_readback(
+            out_live=out_live,
+            ecu_diag_hex=ecu_diag_hex,
+            eff_type=eff_type,
+            readback_dir=rb_dir,
+            rollback_hint=rollback_hint,
+            error_msg=(
+                "Refusing to open a second competing PSdZ connection for post-write read-back while "
+                "use_server=True Batch Server session is active. Write was NOT retried."
+            ),
+            readable=False,
+            compliance_status="unsupported_batch_server_readback",
+            written_records=written_records,
+        )
 
     if settle_s > 0:
         time.sleep(settle_s)
-
-    rb_dir = readback_dir or (cfg.paths.exports_dir / f"readback_{safe_filename_slug(ecu_diag_hex)}_{unique_tag()}")
     try:
         rb_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -1126,12 +1473,23 @@ def run_coding_readback_verification(
         out_live["readback_verification"] = rb_ship
         return out_live
 
-    # FDL (`ncd`) read-back verification (A07 + A08 + A09)
-    written_resolved: list[tuple[_WrittenNcdMeta, str, str, str | None]] = []
+    # FDL (`ncd`) read-back verification (A07 + A08 + A09 + P1-14)
+    written_resolved: list[tuple[_WrittenNcdMeta, Path, str, str, str | None]] = []
     expected_id_counts: Counter[str] = Counter()
     for idx, meta in enumerate(written_metas):
-        w_cid, full_sgbmid, w_err = _resolve_written_ncd_identity(meta.snap_path, meta.source_path)
-        written_resolved.append((meta, w_cid, full_sgbmid, w_err))
+        eff_written_path = (
+            meta.staged_path
+            if (meta.staged_path is not None and meta.staged_path.is_file())
+            else meta.snap_path
+        )
+        w_cid, full_sgbmid, w_err = _resolve_written_ncd_identity(
+            eff_written_path,
+            meta.source_path,
+            verified_sgbmid=meta.full_sgbmid,
+            verified_ecu=meta.ecu_hex,
+            target_ecu=ecu_norm,
+        )
+        written_resolved.append((meta, eff_written_path, w_cid, full_sgbmid, w_err))
         if w_cid:
             expected_id_counts[w_cid] += 1
             written_records[idx]["cafd_id"] = w_cid
@@ -1144,13 +1502,15 @@ def run_coding_readback_verification(
     has_readback_error = False
     total_diff_count = 0
 
-    for meta, w_cid, full_sgbmid, w_err in written_resolved:
+    for meta, eff_written_path, w_cid, full_sgbmid, w_err in written_resolved:
         base_entry: dict[str, Any] = {
             "cafd_id": w_cid,
             "cafd_sgbmid": full_sgbmid or None,
             "written_ncd": meta.source_path,
             "written_ncd_source": meta.source_path,
             "written_ncd_sha256": meta.precomputed_sha256 or None,
+            **({"staged_ncd": str(meta.staged_path)} if meta.staged_path is not None else {}),
+            **({"ecu_hex": f"0x{normalize_ecu_hex(meta.ecu_hex).upper()}"} if normalize_ecu_hex(meta.ecu_hex) else {}),
         }
         if w_err is not None:
             all_matched = False
@@ -1213,7 +1573,7 @@ def run_coding_readback_verification(
             ocm=ocm,
             cafd_id=w_cid,
             full_sgbmid=full_sgbmid,
-            expected_path=meta.snap_path,
+            expected_path=eff_written_path,
             readback_path=rb_item.path,
             expected_sha_hint=meta.precomputed_sha256,
         )

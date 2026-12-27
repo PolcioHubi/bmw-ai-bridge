@@ -23,6 +23,7 @@ import java.util.Map;
  *   - PsdzNcdDiffService
  *   - PsdzFaService
  *   - PsdzSvtTalKisService
+ *   - PsdzKisService
  *   - PsdzLiveVehicleService
  *   - PsdzSecurityService
  */
@@ -473,7 +474,7 @@ public final class EsysPsdzWorker {
                 res = PsdzSvtTalKisService.handleDiffSvt(req);
                 break;
             case "kis_lookup":
-                res = PsdzSvtTalKisService.handleKisLookup(req);
+                res = PsdzKisService.handleKisLookup(req);
                 break;
             case "live_discover_vehicles":
                 res = PsdzLiveVehicleService.handleLiveDiscoverVehicles(req);

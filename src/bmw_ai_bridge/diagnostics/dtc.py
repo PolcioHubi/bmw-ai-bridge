@@ -62,11 +62,13 @@ def is_unresolved_response(res: Any) -> bool:
         return False
     ec = str(res.get("error_code") or "").strip().upper()
     return (
-        res.get("process_left_running") is True
+        res.get("unresolved") is True
+        or res.get("process_left_running") is True
         or res.get("detach_worker") is True
         or res.get("bus_latched_unresolved") is True
-        or (res.get("timed_out") is True and res.get("process_left_running") is not False)
+        or (res.get("timed_out") is True and (res.get("process_left_running") is not False or res.get("tree_terminated") is False))
         or str(res.get("execution_state") or "").strip().upper() == "UNKNOWN"
-        or ec == "ERR_EXECUTION_STATE_UNKNOWN"
-        or (ec == "ERR_WORKER_TIMEOUT" and res.get("process_left_running") is not False)
+        or str(res.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
+        or ec in ("ERR_EXECUTION_STATE_UNKNOWN", "ERR_EDIABAS_RESULT_UNKNOWN")
+        or (ec == "ERR_WORKER_TIMEOUT" and (res.get("process_left_running") is not False or res.get("tree_terminated") is False))
     )

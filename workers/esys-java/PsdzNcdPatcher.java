@@ -534,6 +534,7 @@ final class PsdzNcdPatcher {
     static Map<String, Object> handlePatchNcd(JsonObject req) throws Exception {
         String cafTarget = PsdzPathXmlUtils.reqString(req, "caf");
         SGBMID sgbmId = PsdzSessionManager.resolveSgbmId(cafTarget);
+        PsdzPathXmlUtils.verifyExpectedCafdPrefix(sgbmId, req, "patch_ncd");
         Document cafDoc = PsdzCafdInspector.loadCafDoc(cafTarget);
         Map<String, Object> parsedCaf = PsdzCafdInspector.extractCafStructure(cafDoc, null);
         String patchGen = String.valueOf(parsedCaf.getOrDefault("coding_generation", "coding1"));
@@ -567,15 +568,17 @@ final class PsdzNcdPatcher {
             String faXmlTmp = PsdzPathXmlUtils.readXmlFileSafely(faFile);
             FA fa = PsdzFaService.loadFaFromXml(faXmlTmp);
             PsdzFaService.applyFaMutations(fa, req);
-            FP fp = PsdzFaService.generateFpSafe(fa);
-            NCD[] ncds = generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, fa, fp);
+            String explicitVinGen = PsdzPathXmlUtils.optString(req, "vin");
+            PsdzFaService.VinPrepResult vinPrep = PsdzFaService.prepareFaWithExplicitVin(
+                fa, PsdzFaService.extractRawHeaderVin(faXmlTmp), explicitVinGen
+            );
+            FP fp = PsdzFaService.generateFpSafe(vinPrep.faCopy);
+            NCD[] ncds = generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, vinPrep.faCopy, fp);
             if (ncds == null || ncds.length == 0 || ncds[0] == null) {
                 throw new IllegalStateException("PSdZ generateNoVehicleNCD returned empty result for " + sgbmId);
             }
             baseNcd = ncds[0];
-            String explicitVinGen = PsdzPathXmlUtils.optString(req, "vin");
-            String rawVinGen = (explicitVinGen != null && !explicitVinGen.isBlank()) ? explicitVinGen : PsdzFaService.extractRawHeaderVin(faXmlTmp);
-            restoreAuthenticCoding1CpsIfZero(baseNcd, rawVinGen, explicitVinGen != null && !explicitVinGen.isBlank());
+            restoreAuthenticCoding1CpsIfZero(baseNcd, vinPrep.targetVin, explicitVinGen != null && !explicitVinGen.isBlank());
         } else if (blocksSpec != null && !blocksSpec.isBlank()) {
             baseNcd = PsdzCafdInspector.buildNcdFromBlocks(sgbmId, cafDoc, PsdzCafdInspector.parseBlocksSpec(blocksSpec));
         } else {
@@ -588,9 +591,10 @@ final class PsdzNcdPatcher {
             );
         }
 
-        // Clone coding1 entries into mutable byte buffers keyed by normalized DID hex
+        // Clone coding1 entries into mutable byte buffers AND immutable original snapshots (for UNDO before_hex)
         Map<String, NCD.Coding1NcdEntry> entryByDid = new LinkedHashMap<>();
         Map<String, byte[]> blockDataByDid = new LinkedHashMap<>();
+        Map<String, byte[]> origBlockDataByDid = new LinkedHashMap<>();
         if (baseNcd.getUserDataCoding1() != null) {
             for (NCD.Coding1NcdEntry e : baseNcd.getUserDataCoding1()) {
                 String didHex = String.format("0x%04X", e.getBlockAddress());
@@ -601,6 +605,7 @@ final class PsdzNcdPatcher {
                 }
                 entryByDid.put(didHex, e);
                 blockDataByDid.put(didHex, copy);
+                origBlockDataByDid.put(didHex, Arrays.copyOf(copy, copy.length));
             }
         }
 
@@ -615,17 +620,19 @@ final class PsdzNcdPatcher {
                 throw new IllegalArgumentException("Patch at index " + pIdx + " is not a JSON object");
             }
             JsonObject po = el.getAsJsonObject();
+            PsdzPathXmlUtils.verifyExpectedCafdPrefix(sgbmId, po, "patch_ncd[" + pIdx + "]");
             String fnNameReq = PsdzPathXmlUtils.optString(po, "function_name");
             if (fnNameReq == null || fnNameReq.isBlank()) fnNameReq = PsdzPathXmlUtils.optString(po, "name");
-            String didFilterReq = PsdzPathXmlUtils.optString(po, "did_hex");
-            if (didFilterReq == null || didFilterReq.isBlank()) didFilterReq = PsdzPathXmlUtils.optString(po, "group_id");
-            if (didFilterReq == null || didFilterReq.isBlank()) didFilterReq = PsdzPathXmlUtils.optString(po, "group");
-            if (didFilterReq == null || didFilterReq.isBlank()) didFilterReq = PsdzPathXmlUtils.optString(po, "did");
+            String didFilterReq = PsdzPathXmlUtils.resolvePatchGroupAlias(po, false, pIdx);
             String normDid = (didFilterReq != null && !didFilterReq.isBlank()) ? PsdzPathXmlUtils.normalizeDidHex(didFilterReq) : null;
-            Integer fnIndexReq = PsdzPathXmlUtils.optInt(po, "function_index");
-            if (fnIndexReq == null) fnIndexReq = PsdzPathXmlUtils.optInt(po, "index");
-            Integer startReq = PsdzPathXmlUtils.optInt(po, "start");
-            Integer endReq = PsdzPathXmlUtils.optInt(po, "end");
+            Integer fnIndexReq = PsdzPathXmlUtils.resolvePatchIndexAlias(po, pIdx);
+            Integer startReq = PsdzPathXmlUtils.optNonNegativeInt(po, "start");
+            Integer endReq = PsdzPathXmlUtils.optNonNegativeInt(po, "end");
+            if (startReq != null && endReq != null && startReq > endReq) {
+                throw new IllegalArgumentException(
+                    "Patch[" + pIdx + "] has inverted bounds: start (" + startReq + ") > end (" + endReq + ")"
+                );
+            }
             BigInteger maskReqBig = PsdzNcdDiffService.extractPatchMaskSpec(po);
             boolean hasExplicitCoords = (normDid != null && startReq != null);
             boolean allowTrimmedCoordFallback = PsdzPathXmlUtils.optBool(po, "allow_trimmed_coord_fallback", hasExplicitCoords);
@@ -784,8 +791,18 @@ final class PsdzNcdPatcher {
                     );
                 }
                 targetValueHex = matchedVals.iterator().next();
+                if (valueHexReq != null && !valueHexReq.isBlank()) {
+                    String optNorm = PsdzPathXmlUtils.normalizeStrictHex(targetValueHex, "Patch #" + pIdx + " option");
+                    String valNorm = PsdzPathXmlUtils.normalizeStrictHex(valueHexReq, "Patch #" + pIdx);
+                    if (!optNorm.equalsIgnoreCase(valNorm)) {
+                        throw new IllegalArgumentException(
+                            "Patch #" + pIdx + " conflicting option_name '" + optionNameReq + "' (resolves to 0x" + optNorm
+                            + ") and value_hex '" + valueHexReq + "' (0x" + valNorm + ") for function '" + resolvedFnName + "' in " + didHex
+                        );
+                    }
+                }
             } else {
-                targetValueHex = valueHexReq.trim();
+                targetValueHex = PsdzPathXmlUtils.normalizeStrictHex(valueHexReq, "Patch #" + pIdx);
             }
 
             // Detect overlapping bit-coordinate conflicts before applying any mutation (A05)
@@ -806,7 +823,8 @@ final class PsdzNcdPatcher {
             String resolvedFnName = (String) pp[8];
             String targetValueHex = (String) pp[9];
 
-            String beforeHex = PsdzNcdDiffService.extractFunctionValueHex(blockBytes, start, end, mask, maskBin);
+            byte[] origBlockBytes = origBlockDataByDid.get(didHex);
+            String beforeHex = PsdzNcdDiffService.extractFunctionValueHex(origBlockBytes, start, end, mask, maskBin);
             String beforeOption = PsdzNcdDiffService.matchOptionName(matchedFn, beforeHex);
             PsdzNcdDiffService.patchFunctionValueBytes(blockBytes, start, end, mask, maskBin, targetValueHex);
             String afterHex = PsdzNcdDiffService.extractFunctionValueHex(blockBytes, start, end, mask, maskBin);
@@ -1102,6 +1120,7 @@ final class PsdzNcdPatcher {
     static Map<String, Object> handlePatchFdl(JsonObject req) throws Exception {
         String cafTarget = PsdzPathXmlUtils.reqString(req, "caf");
         SGBMID sgbmId = PsdzSessionManager.resolveSgbmId(cafTarget);
+        PsdzPathXmlUtils.verifyExpectedCafdPrefix(sgbmId, req, "patch_fdl");
         if (!req.has("patches") || !req.get("patches").isJsonArray()) {
             throw new IllegalArgumentException("Missing required parameter: patches (JSON array)");
         }
@@ -1127,15 +1146,18 @@ final class PsdzNcdPatcher {
             String faXmlTmp = PsdzPathXmlUtils.readXmlFileSafely(faFile);
             faForGen = PsdzFaService.loadFaFromXml(faXmlTmp);
             PsdzFaService.applyFaMutations(faForGen, req);
+            String explicitVinGen = PsdzPathXmlUtils.optString(req, "vin");
+            PsdzFaService.VinPrepResult vinPrep = PsdzFaService.prepareFaWithExplicitVin(
+                faForGen, PsdzFaService.extractRawHeaderVin(faXmlTmp), explicitVinGen
+            );
+            faForGen = vinPrep.faCopy;
             fpForGen = PsdzFaService.generateFpSafe(faForGen);
             NCD[] ncds = generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, faForGen, fpForGen);
             if (ncds == null || ncds.length == 0 || ncds[0] == null) {
                 throw new IllegalStateException("PSdZ generateNoVehicleNCD returned empty result for " + sgbmId);
             }
             baseNcd = ncds[0];
-            String explicitVinGen = PsdzPathXmlUtils.optString(req, "vin");
-            String rawVinGen = (explicitVinGen != null && !explicitVinGen.isBlank()) ? explicitVinGen : PsdzFaService.extractRawHeaderVin(faXmlTmp);
-            restoreAuthenticCoding1CpsIfZero(baseNcd, rawVinGen, explicitVinGen != null && !explicitVinGen.isBlank());
+            restoreAuthenticCoding1CpsIfZero(baseNcd, vinPrep.targetVin, explicitVinGen != null && !explicitVinGen.isBlank());
         } else if (blocksSpec != null && !blocksSpec.isBlank()) {
             Document cafDocTmp = PsdzCafdInspector.loadCafDoc(cafTarget);
             baseNcd = PsdzCafdInspector.buildNcdFromBlocks(sgbmId, cafDocTmp, PsdzCafdInspector.parseBlocksSpec(blocksSpec));
@@ -1264,10 +1286,8 @@ final class PsdzNcdPatcher {
                 throw new IllegalArgumentException("patches[" + pIdx + "] must be a JSON object");
             }
             JsonObject po = patchesArr.get(pIdx).getAsJsonObject();
-            String wantDid = PsdzPathXmlUtils.optString(po, "did_hex");
-            if (wantDid == null || wantDid.isBlank()) wantDid = PsdzPathXmlUtils.optString(po, "group_id");
-            if (wantDid == null || wantDid.isBlank()) wantDid = PsdzPathXmlUtils.optString(po, "group");
-            if (wantDid == null || wantDid.isBlank()) wantDid = PsdzPathXmlUtils.optString(po, "did");
+            PsdzPathXmlUtils.verifyExpectedCafdPrefix(sgbmId, po, "patch_fdl[" + pIdx + "]");
+            String wantDid = PsdzPathXmlUtils.resolvePatchGroupAlias(po, true, pIdx);
             String normDid = (wantDid != null && !wantDid.isBlank()) ? PsdzPathXmlUtils.normalizeDidHex(wantDid) : null;
             String wantGroupRaw = (wantDid != null && !wantDid.isBlank()) ? wantDid.trim() : null;
             String wantNameRaw = PsdzPathXmlUtils.optString(po, "function_name");
@@ -1278,10 +1298,14 @@ final class PsdzNcdPatcher {
                     "FDL patch[" + pIdx + "] cannot match trimmed placeholder function_name='.'; use did_hex + function_index or start instead."
                 );
             }
-            Integer wantIndex = PsdzPathXmlUtils.optInt(po, "function_index");
-            if (wantIndex == null) wantIndex = PsdzPathXmlUtils.optInt(po, "index");
-            Integer wantStart = PsdzPathXmlUtils.optInt(po, "start");
-            Integer wantEnd = PsdzPathXmlUtils.optInt(po, "end");
+            Integer wantIndex = PsdzPathXmlUtils.resolvePatchIndexAlias(po, pIdx);
+            Integer wantStart = PsdzPathXmlUtils.optNonNegativeInt(po, "start");
+            Integer wantEnd = PsdzPathXmlUtils.optNonNegativeInt(po, "end");
+            if (wantStart != null && wantEnd != null && wantStart > wantEnd) {
+                throw new IllegalArgumentException(
+                    "FDL patch[" + pIdx + "] has inverted bounds: start (" + wantStart + ") > end (" + wantEnd + ")"
+                );
+            }
             BigInteger wantMask = PsdzNcdDiffService.extractPatchMaskSpec(po);
             boolean hasExplicitFdlCoords = (wantGroupRaw != null && wantStart != null);
             boolean allowTrimmedCoordFallback = PsdzPathXmlUtils.optBool(po, "allow_trimmed_coord_fallback", hasExplicitFdlCoords);
@@ -1453,13 +1477,18 @@ final class PsdzNcdPatcher {
                     );
                 }
                 resolvedHex = matchedOptHexes.iterator().next();
-            } else {
-                String cleanH = wantHex.trim().replaceFirst("(?i)^0x", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
-                if (cleanH.isEmpty() || !cleanH.matches("^[0-9A-F]+$")) {
-                    throw new IllegalArgumentException("FDL patch[" + pIdx + "] invalid hex value: '" + wantHex + "'");
+                if (wantHex != null && !wantHex.isBlank()) {
+                    String optNorm = PsdzPathXmlUtils.normalizeStrictHex(resolvedHex, "FDL patch[" + pIdx + "] option");
+                    String valNorm = PsdzPathXmlUtils.normalizeStrictHex(wantHex, "FDL patch[" + pIdx + "]");
+                    if (!optNorm.equalsIgnoreCase(valNorm)) {
+                        throw new IllegalArgumentException(
+                            "FDL patch[" + pIdx + "] conflicting option_name '" + wantOpt + "' (resolves to 0x" + optNorm
+                            + ") and value_hex '" + wantHex + "' (0x" + valNorm + ") on function '" + matchedFn.getAttribute("name") + "'"
+                        );
+                    }
                 }
-                if ((cleanH.length() & 1) != 0) cleanH = "0" + cleanH;
-                resolvedHex = cleanH;
+            } else {
+                resolvedHex = PsdzPathXmlUtils.normalizeStrictHex(wantHex, "FDL patch[" + pIdx + "]");
                 NodeList fnKids = matchedFn.getChildNodes();
                 for (int k = 0; k < fnKids.getLength(); k++) {
                     if (fnKids.item(k).getNodeType() != Node.ELEMENT_NODE) continue;
@@ -1549,42 +1578,57 @@ final class PsdzNcdPatcher {
     static Map<String, Object> handleGenerateNcd(JsonObject req) throws Exception {
         String faFile = PsdzPathXmlUtils.reqString(req, "fa_file");
         String cafTarget = PsdzPathXmlUtils.reqString(req, "caf");
+        SGBMID sgbmId = PsdzSessionManager.resolveSgbmId(cafTarget);
+        PsdzPathXmlUtils.verifyExpectedCafdPrefix(sgbmId, req, "generate_ncd");
         String faXml = PsdzPathXmlUtils.readXmlFileSafely(faFile);
         FA fa = PsdzFaService.loadFaFromXml(faXml);
         PsdzFaService.applyFaMutations(fa, req);
-
-        FP fp = PsdzFaService.generateFpSafe(fa);
-        SGBMID sgbmId = PsdzSessionManager.resolveSgbmId(cafTarget);
-
-        NCD[] ncds = generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, fa, fp);
         String explicitVinGen = PsdzPathXmlUtils.optString(req, "vin");
-        String rawVinGen = (explicitVinGen != null && !explicitVinGen.isBlank()) ? explicitVinGen : PsdzFaService.extractRawHeaderVin(faXml);
-        boolean cpsPlaceholderZero = false;
-        if (ncds != null && ncds.length > 0 && ncds[0] != null) {
-            restoreAuthenticCoding1CpsIfZero(ncds[0], rawVinGen, explicitVinGen != null && !explicitVinGen.isBlank());
+        PsdzFaService.VinPrepResult vinPrep = PsdzFaService.prepareFaWithExplicitVin(
+            fa, PsdzFaService.extractRawHeaderVin(faXml), explicitVinGen
+        );
+
+        FP fp = PsdzFaService.generateFpSafe(vinPrep.faCopy);
+        NCD[] ncds = generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, vinPrep.faCopy, fp);
+        boolean genOk = ncds != null && ncds.length > 0 && ncds[0] != null;
+        boolean cpsPlaceholderZero = true;
+        boolean isAdvGen = false;
+        boolean cpsVerified = false;
+        if (genOk) {
+            isAdvGen = PsdzCafdInspector.isAdvancedCodingNcd(ncds[0]);
+            restoreAuthenticCoding1CpsIfZero(ncds[0], vinPrep.targetVin, explicitVinGen != null && !explicitVinGen.isBlank());
             cpsPlaceholderZero = isPlaceholderZeroCps(ncds[0].getCodingProofStamp());
+            cpsVerified = !cpsPlaceholderZero && vinPrep.targetVin != null
+                && cpsMatchesVin(ncds[0].getCodingProofStamp(), vinPrep.targetVin, isAdvGen);
         }
+        boolean vinBound = genOk && cpsVerified;
+        boolean draftOnly = !vinBound;
         String outNcdFile = PsdzPathXmlUtils.optString(req, "out_ncd_file");
         boolean wroteNcd = false;
-        if (outNcdFile != null && !outNcdFile.isBlank() && ncds != null && ncds.length > 0 && ncds[0] != null) {
+        if (outNcdFile != null && !outNcdFile.isBlank() && genOk) {
             PsdzCafdInspector.writeNcdToFile(ncds[0], outNcdFile);
             wroteNcd = true;
         }
 
-        boolean genOk = ncds != null && ncds.length > 0 && ncds[0] != null;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", genOk);
         if (!genOk) {
             out.put("error", "PSdZ generateNoVehicleNCD returned empty/null result for " + sgbmId);
         }
-        if (cpsPlaceholderZero) {
-            boolean isAdvGen = genOk && PsdzCafdInspector.isAdvancedCodingNcd(ncds[0]);
-            out.put("cps_placeholder_zero", true);
+        out.put("vin_bound", vinBound);
+        out.put("draft_only", draftOnly);
+        out.put("cps_verified", cpsVerified);
+        out.put("sdk_vin_applied", vinPrep.sdkVinApplied);
+        if (vinPrep.targetVin != null) {
+            out.put("target_vin", vinPrep.targetVin);
+        }
+        if (cpsPlaceholderZero || draftOnly) {
+            out.put("cps_placeholder_zero", cpsPlaceholderZero);
             out.put(
                 "warning",
                 isAdvGen
-                    ? "Generated Coding 2/3 NCD carries a placeholder all-zero CPS (ECE/RoW VIN); do not flash directly without live CPS stamping."
-                    : "Generated Coding 1 NCD carries a placeholder all-zero CPS (missing or invalid VIN); pass a valid 17-char VIN or stamp CPS before coding."
+                    ? "Generated Coding 2/3 NCD is draft_only=true (vin_bound=false, cps_verified=false); SDK did not bind VIN/CPS — do not flash directly."
+                    : "Generated Coding 1 NCD is draft_only=true (vin_bound=false, cps_verified=false); pass a valid 17-char VIN or stamp CPS before coding."
             );
         }
         out.put("sgbmid", sgbmId.toString());
@@ -1593,7 +1637,7 @@ final class PsdzNcdPatcher {
         if (genOk) {
             out.put("coding_generation", PsdzCafdInspector.detectNcdCodingGeneration(ncds[0], genCafGen));
         }
-        out.put("fa", PsdzFaService.summarizeFa(fa, PsdzFaService.extractRawHeaderVin(faXml)));
+        out.put("fa", PsdzFaService.summarizeFa(vinPrep.faCopy, vinPrep.targetVin != null ? vinPrep.targetVin : PsdzFaService.extractRawHeaderVin(faXml)));
         out.put("ncd_count", ncds != null ? ncds.length : 0);
         if (wroteNcd) {
             out.put("out_ncd_file", outNcdFile);

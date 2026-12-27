@@ -242,10 +242,12 @@ def _expand_model_filter_fts(model_filter: str) -> str:
     return " AND ".join(clauses)
 
 
-def parse_fault_hex_query(fault_hex: str) -> tuple[dict[str, Any] | None, str, str, list[str]]:
-    """Validates and expands a BMW 16-bit/24-bit DTC hex string into normalized hex, decimal, and prioritized FTS search terms.
+def build_dtc_lookup_variants(fault_hex: str) -> tuple[dict[str, Any] | None, str, str, list[str]]:
+    """Validates a 1-to-8 hex digit BMW DTC and returns `(error_or_none, original_hex, dec_str, hex_variants)`.
 
-    Returns `(error_payload_or_none, display_hex, dec_str, terms)`.
+    Preserves the caller's original hex width (e.g. '2AAF', '02AAF', '002AAF', '00002AAF', 'A')
+    as `original_hex` and places it first in `hex_variants`, followed by canonical stripped/4/6/8-digit
+    variants so Python and C# PRG/ABL lookups agree across leading-zero widths (P1-46).
     """
     norm = (fault_hex or "").strip().upper().removeprefix("0X")
     if not norm:
@@ -275,25 +277,26 @@ def parse_fault_hex_query(fault_hex: str) -> tuple[dict[str, Any] | None, str, s
         )
     val = int(stripped, 16)
     dec_str = str(val)
-    hex_variants: list[str] = []
-    if len(norm) <= 6:
-        hex_variants.append(norm)
-    if stripped not in hex_variants:
-        hex_variants.append(stripped)
+    candidates: list[str] = [norm, stripped]
     if len(stripped) <= 4:
-        h4 = stripped.zfill(4)
-        if h4 not in hex_variants:
-            hex_variants.append(h4)
+        candidates.append(stripped.zfill(4))
     if len(stripped) <= 6:
-        h6 = stripped.zfill(6)
-        if h6 not in hex_variants:
-            hex_variants.append(h6)
-    if norm not in hex_variants:
-        hex_variants.append(norm)
+        candidates.append(stripped.zfill(6))
+    candidates.append(stripped.zfill(8))
+    hex_variants = [t for t in dict.fromkeys(candidates) if t]
+    return None, norm, dec_str, hex_variants
 
+
+def parse_fault_hex_query(fault_hex: str) -> tuple[dict[str, Any] | None, str, str, list[str]]:
+    """Validates and expands a BMW 16-bit/24-bit DTC hex string into normalized hex, decimal, and prioritized FTS search terms.
+
+    Returns `(error_payload_or_none, display_hex, dec_str, terms)`.
+    """
+    err, display_hex, dec_str, hex_variants = build_dtc_lookup_variants(fault_hex)
+    if err is not None:
+        return err, display_hex, dec_str, []
     # Prioritize exact hex variants BEFORE decimal mentions so incidental numbers never displace exact hex DTC cards (#528)
     terms = [t for t in dict.fromkeys(hex_variants + [dec_str]) if t]
-    display_hex = stripped if len(norm) > 6 else norm
     return None, display_hex, dec_str, terms
 
 

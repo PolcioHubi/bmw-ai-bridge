@@ -144,7 +144,7 @@ final class PsdzCafdInspector {
      * caf_V01xx00.xsd (datagroup/storageInfo) = coding1, caf_V020300.xsd (groups/data/function) = coding2,
      * caf_V030400.xsd (adds structHash/functionCrc/dataCrc64/asilCrcRef) = coding3.
      */
-    private static String detectCafCodingGeneration(Document cafDoc) {
+    static String detectCafCodingGeneration(Document cafDoc) {
         String ver = extractCafSchemaVersion(cafDoc);
         if (ver != null) {
             String major = ver.split("\\.")[0].replaceFirst("^0+(?=\\d)", "");
@@ -558,6 +558,9 @@ final class PsdzCafdInspector {
 
         // Also compute factory NCD from FA+FP so caller gets exact factory diff alongside verification
         List<Map<String, Object>> factoryDiffs = new ArrayList<>();
+        List<Map<String, Object>> metadataDiffBlocks = new ArrayList<>();
+        int configBlocksChecked = 0;
+        int metadataBlocksChecked = 0;
         String factoryDiffError = null;
         try {
             NCD[] factoryNcds = PsdzNcdPatcher.generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, fa, fp);
@@ -565,6 +568,9 @@ final class PsdzCafdInspector {
                 if (isAdvancedCodingNcd(ncd) || isAdvancedCodingNcd(factoryNcds[0])) {
                     byte[] facAdv = factoryNcds[0].getUserDataAdvancedCoding();
                     byte[] candAdv = ncd.getUserDataAdvancedCoding();
+                    if ((facAdv != null && facAdv.length > 0) || (candAdv != null && candAdv.length > 0)) {
+                        configBlocksChecked = 1;
+                    }
                     if (!Arrays.equals(facAdv, candAdv)) {
                         Map<String, Object> diff = new LinkedHashMap<>();
                         diff.put("coding_mode", "advanced");
@@ -575,15 +581,20 @@ final class PsdzCafdInspector {
                 } else if (factoryNcds[0].getUserDataCoding1() != null) {
                     int signAddr = extractCafSignBlockAddress(cafDoc);
                     int tlidAddr = extractCafTlidBlockAddress(cafDoc);
+                    String signDidHex = signAddr != 0 ? String.format("0x%04X", signAddr) : null;
+                    String tlidDidHex = tlidAddr != 0 ? String.format("0x%04X", tlidAddr) : null;
                     Set<String> seenFactoryDids = new LinkedHashSet<>();
                     for (NCD.Coding1NcdEntry fe : factoryNcds[0].getUserDataCoding1()) {
                         if (fe == null || fe.getUserData() == null) continue;
                         int blkAddr = fe.getBlockAddress();
                         String didHex = String.format("0x%04X", blkAddr);
                         seenFactoryDids.add(didHex);
-                        // Exclude SIGNATURE & TL_ID system blocks from user-coding factory diffs (generateNoVehicleNCD leaves SIGNATURE zeroed & TL_ID tester-local!)
-                        if ((signAddr != 0 && blkAddr == signAddr) || (tlidAddr != 0 && blkAddr == tlidAddr)) {
-                            continue;
+                        String metaKind = (signAddr != 0 && blkAddr == signAddr) ? "SIGNATURE"
+                            : ((tlidAddr != 0 && blkAddr == tlidAddr) ? "TL_ID" : null);
+                        if (metaKind != null) {
+                            metadataBlocksChecked++;
+                        } else {
+                            configBlocksChecked++;
                         }
                         byte[] cand = blocks.get(didHex);
                         if (cand == null) {
@@ -594,7 +605,13 @@ final class PsdzCafdInspector {
                             diff.put("candidate_len", 0);
                             diff.put("factory_hex", PsdzPathXmlUtils.bytesToHex(fe.getUserData()));
                             diff.put("candidate_hex", null);
-                            factoryDiffs.add(diff);
+                            if (metaKind != null) {
+                                diff.put("metadata_block", true);
+                                diff.put("metadata_kind", metaKind);
+                                metadataDiffBlocks.add(diff);
+                            } else {
+                                factoryDiffs.add(diff);
+                            }
                         } else if (!Arrays.equals(cand, fe.getUserData())) {
                             Map<String, Object> diff = new LinkedHashMap<>();
                             diff.put("did_hex", didHex);
@@ -602,26 +619,38 @@ final class PsdzCafdInspector {
                             diff.put("candidate_len", cand.length);
                             diff.put("factory_hex", PsdzPathXmlUtils.bytesToHex(fe.getUserData()));
                             diff.put("candidate_hex", PsdzPathXmlUtils.bytesToHex(cand));
-                            factoryDiffs.add(diff);
+                            if (metaKind != null) {
+                                diff.put("metadata_block", true);
+                                diff.put("metadata_kind", metaKind);
+                                metadataDiffBlocks.add(diff);
+                            } else {
+                                factoryDiffs.add(diff);
+                            }
                         }
                     }
-                    // Also report extra blocks present only in candidate NCD (excluding SIGNATURE / TL_ID system blocks)
-                    String signDidHex = signAddr != 0 ? String.format("0x%04X", signAddr) : null;
-                    String tlidDidHex = tlidAddr != 0 ? String.format("0x%04X", tlidAddr) : null;
+                    // Also report extra blocks present only in candidate NCD (separating SIGNATURE / TL_ID metadata from config)
                     for (Map.Entry<String, byte[]> ce : blocks.entrySet()) {
                         String candDid = ce.getKey();
-                        if ((signDidHex != null && signDidHex.equalsIgnoreCase(candDid))
-                            || (tlidDidHex != null && tlidDidHex.equalsIgnoreCase(candDid))) {
-                            continue;
+                        if (seenFactoryDids.contains(candDid)) continue;
+                        String metaKind = (signDidHex != null && signDidHex.equalsIgnoreCase(candDid)) ? "SIGNATURE"
+                            : ((tlidDidHex != null && tlidDidHex.equalsIgnoreCase(candDid)) ? "TL_ID" : null);
+                        if (metaKind != null) {
+                            metadataBlocksChecked++;
+                        } else {
+                            configBlocksChecked++;
                         }
-                        if (!seenFactoryDids.contains(candDid)) {
-                            Map<String, Object> diff = new LinkedHashMap<>();
-                            diff.put("did_hex", candDid);
-                            diff.put("extra_in_candidate", true);
-                            diff.put("factory_len", 0);
-                            diff.put("candidate_len", ce.getValue() != null ? ce.getValue().length : 0);
-                            diff.put("factory_hex", null);
-                            diff.put("candidate_hex", PsdzPathXmlUtils.bytesToHex(ce.getValue()));
+                        Map<String, Object> diff = new LinkedHashMap<>();
+                        diff.put("did_hex", candDid);
+                        diff.put("extra_in_candidate", true);
+                        diff.put("factory_len", 0);
+                        diff.put("candidate_len", ce.getValue() != null ? ce.getValue().length : 0);
+                        diff.put("factory_hex", null);
+                        diff.put("candidate_hex", PsdzPathXmlUtils.bytesToHex(ce.getValue()));
+                        if (metaKind != null) {
+                            diff.put("metadata_block", true);
+                            diff.put("metadata_kind", metaKind);
+                            metadataDiffBlocks.add(diff);
+                        } else {
                             factoryDiffs.add(diff);
                         }
                     }
@@ -634,13 +663,26 @@ final class PsdzCafdInspector {
         }
 
         boolean verifyOk = verified && factoryDiffError == null;
+        boolean configEqual = (factoryDiffError == null) && (configBlocksChecked > 0) && factoryDiffs.isEmpty();
+        boolean metadataOnlyDiffs = configEqual && !metadataDiffBlocks.isEmpty();
+        String integrityStatus = verified
+            ? (ncd.isValid() ? "verified" : "psdz_verified_flag_invalid")
+            : "unverified_or_rejected";
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", verifyOk);
         out.put("caf", sgbmId.toString());
         out.put("verified_against_caf_and_fp", verified);
         out.put("ncd_valid_flag", ncd.isValid());
         out.put("obd_crc32", ncd.getOBDCRC32());
+        out.put("integrity_status", integrityStatus);
         out.put("blocks_checked", blocks.size());
+        out.put("config_blocks_checked", configBlocksChecked);
+        out.put("metadata_blocks_checked", metadataBlocksChecked);
+        out.put("config_equal", factoryDiffError == null ? configEqual : null);
+        out.put("functional_diffs_count", factoryDiffError == null ? factoryDiffs.size() : null);
+        out.put("metadata_only_diffs", factoryDiffError == null ? metadataOnlyDiffs : null);
+        out.put("metadata_diff_count", factoryDiffError == null ? metadataDiffBlocks.size() : null);
+        out.put("metadata_diff_blocks", metadataDiffBlocks);
         out.put("factory_diff_count", factoryDiffError == null ? factoryDiffs.size() : null);
         out.put("factory_diffs", factoryDiffs);
         if (factoryDiffError != null) {
@@ -695,8 +737,9 @@ final class PsdzCafdInspector {
             res.put("caf_version", maj + "_" + sub + "_" + pat);
         }
 
+        String cafCodingGen = detectCafCodingGeneration(doc);
         res.put("caf_schema_version", extractCafSchemaVersion(doc));
-        res.put("coding_generation", detectCafCodingGeneration(doc));
+        res.put("coding_generation", cafCodingGen);
 
         NodeList sweHeaders = PsdzPathXmlUtils.elementsByLocalName(doc, "sweHeader");
         int unitHexWidth = 2;
@@ -831,6 +874,9 @@ final class PsdzCafdInspector {
                 Map<String, Object> fm = new LinkedHashMap<>();
                 fm.put("index", fns.size());
                 fm.put("name", fnName);
+                fm.put("coding_schema", "coding1");
+                String ncdDt1 = child.getAttribute("ncdDataType");
+                fm.put("ncd_data_type", (ncdDt1 != null && !ncdDt1.isBlank()) ? ncdDt1.trim() : (isWordCaf ? "WORD" : "BYTE"));
                 fm.put("start", start);
                 fm.put("end", end);
                 fm.put("mask", mask);
@@ -944,9 +990,10 @@ final class PsdzCafdInspector {
             String fnId = child.getAttribute("id");
             if (fnId != null && !fnId.isBlank()) fm.put("id", fnId);
             fm.put("group_id", gKey);
-            fm.put("coding_schema", "coding23");
+            String fnSchema23 = ("coding2".equals(cafCodingGen) || "coding3".equals(cafCodingGen)) ? cafCodingGen : "coding23";
+            fm.put("coding_schema", fnSchema23);
             String ncdDataType = child.getAttribute("ncdDataType");
-            if (ncdDataType != null && !ncdDataType.isBlank()) fm.put("ncd_data_type", ncdDataType.trim());
+            fm.put("ncd_data_type", (ncdDataType != null && !ncdDataType.isBlank()) ? ncdDataType.trim() : "UNKNOWN");
             String asilCrcRef = child.getAttribute("asilCrcRef");
             if (asilCrcRef != null && !asilCrcRef.isBlank()) fm.put("asil_crc_ref", asilCrcRef.trim());
             Element si23 = PsdzPathXmlUtils.firstChildElement(child, "storageInfo");

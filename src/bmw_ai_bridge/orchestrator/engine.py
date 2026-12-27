@@ -18,6 +18,7 @@ from ..config import BridgeConfig
 from ..diagnostics import EdiabasScanner
 from ..presets import resolve_bmw_platform
 from ..safety import OperationRisk, PreflightResult, SafetyGate, _extract_sgbd_stem, normalize_ecu_hex
+from ..safety.standstill import evaluate_standstill, resolve_has_egs
 from .models import (
     GuardedPlanSpec,
     LiveExecutionGrant,
@@ -26,9 +27,21 @@ from .models import (
     _detect_unresolved_execution,
     _interface_family,
     _is_compatible_cached_target,
-    _is_serial_interface,
     _valid_pid,
     extract_series_from_fa,
+)
+from .post_exec import (
+    attach_session_close_to_result,
+    bus_guard_on_unresolved,
+    detach_active_worker_for_latch,
+    detect_unresolved_mutating_result as _detect_unresolved_mutating_result,
+    handle_clear_in_flight_failure,
+    handle_dry_run_unresolved_result,
+    handle_live_unresolved_result,
+    handle_readonly_unresolved_result,
+    latch_unresolved_result as _latch_unresolved_result,
+    record_live_post_exec_audit,
+    release_ediabas_session_and_capture,
 )
 from .snapshots import capture_artifact_snapshots, cleanup_snapshot_dir, safe_file_sha
 
@@ -96,45 +109,7 @@ class ExecutionOrchestrator:
         params: dict[str, Any],
         res: dict[str, Any],
     ) -> None:
-        """By-construction post-call auto-latch: immediately latches the bus on ANY UNKNOWN / detached live outcome."""
-        if engine == "ista_net":
-            owner: BusOwner = "ista_operation" if cmd in ("ista_test_automation", "ista_run_ta", "ista_run_abl") else "ediabas"
-            default_proc = "TestAutomation.exe" if owner == "ista_operation" else "BmwIstaBridge.exe"
-        elif engine == "esys_java":
-            owner = "esys"
-            default_proc = "java.exe"
-        else:
-            owner = "esys"
-            default_proc = "E-Sys.exe"
-        pid_int = _valid_pid(res.get("pid"))
-        proc_name = str(res.get("process_name") or "").strip() or default_proc
-        vin_val = str(params.get("vin") or "").strip().upper()
-        if not vin_val:
-            try:
-                vin_val = str((self.arbiter.last_vehicle() or {}).get("vin") or "").strip().upper()
-            except Exception:
-                vin_val = ""
-        err_code = str(res.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN")
-        reason = str(
-            res.get("error")
-            or f"Live '{engine}:{cmd}' returned unresolved execution state (execution_state={res.get('execution_state')})."
-        )
-        latch = self.arbiter.mark_unresolved_operation(
-            operation=f"{engine}:{cmd}",
-            owner=owner,
-            process_name=proc_name,
-            pid=pid_int,
-            vin=vin_val,
-            error_code=err_code,
-            reason=reason,
-        )
-        persisted_ok = bool(latch.get("persisted"))
-        res["bus_latched_unresolved"] = persisted_ok
-        if not persisted_ok:
-            res["bus_latch_persist_failed"] = True
-            res["bus_latch_error"] = str(latch.get("persist_error") or "Failed to persist unresolved bus latch.")
-        res["unresolved_operation"] = latch
-        res["ok"] = False
+        bus_guard_on_unresolved(self.arbiter, engine, cmd, params, res)
 
     def _install_client_bus_guards(self) -> None:
         for engine_name, client in (
@@ -159,59 +134,15 @@ class ExecutionOrchestrator:
         vin_hint: str = "",
         stage_dir_path: str = "",
     ) -> dict[str, Any] | None:
-        """Single Source of Truth for latching UNKNOWN/left-running live results without clobbering an existing latch."""
-        if not isinstance(res, dict):
-            return None
-        hit = _detect_unresolved_execution(res)
-        if hit is None:
-            return None
-        existing = self.arbiter.get_unresolved_operation()
-        prev_unres = res.get("unresolved_operation")
-        existing_nonce = str((existing or {}).get("latch_nonce") or "")
-        res_nonce = str(prev_unres.get("latch_nonce") or "") if isinstance(prev_unres, dict) else ""
-        already_latched = bool(
-            existing
-            and existing.get("active")
-            and (
-                res.get("bus_latched_unresolved") is True
-                or hit.get("bus_latched_unresolved") is True
-                or (bool(existing_nonce) and res_nonce == existing_nonce)
-            )
-        )
-        if already_latched and existing is not None:
-            if stage_dir_path:
-                self.arbiter.attach_unresolved_stage_dir(stage_dir_path)
-                refreshed = self.arbiter.get_unresolved_operation()
-                if refreshed and refreshed.get("active"):
-                    existing = refreshed
-            existing_out = dict(existing)
-            if isinstance(prev_unres, dict) and isinstance(prev_unres.get("persisted"), bool):
-                persisted_ok = prev_unres["persisted"]
-                if not persisted_ok and prev_unres.get("persist_error") and "persist_error" not in existing_out:
-                    existing_out["persist_error"] = prev_unres["persist_error"]
-            elif isinstance(existing_out.get("persisted"), bool):
-                persisted_ok = existing_out["persisted"]
-            else:
-                persisted_ok = not bool(getattr(self.arbiter, "_persist_failure_error", ""))
-            existing_out["persisted"] = persisted_ok
-            res.setdefault("bus_latched_unresolved", bool(existing_out["persisted"]))
-            res["unresolved_operation"] = existing_out
-            return existing_out
-        pid_i = _valid_pid(hit.get("pid"), res.get("pid"))
-        proc_name = str(hit.get("process_name") or res.get("process_name") or default_proc)
-        reason = str(hit.get("error") or hit.get("error_text") or res.get("error") or "Live call returned UNKNOWN/timeout")
-        lt = self.arbiter.mark_unresolved_operation(
+        return _latch_unresolved_result(
+            self.arbiter,
+            res,
             owner=owner,
             operation=operation,
-            reason=reason,
-            pid=pid_i,
-            process_name=proc_name,
-            vin=vin_hint,
+            default_proc=default_proc,
+            vin_hint=vin_hint,
             stage_dir_path=stage_dir_path,
         )
-        res["bus_latched_unresolved"] = bool(lt.get("persisted"))
-        res["unresolved_operation"] = lt
-        return lt
 
     def protected_dme_addrs(self) -> list[str]:
         if not getattr(self.cfg.safety, "protect_dme", True):
@@ -228,14 +159,10 @@ class ExecutionOrchestrator:
         return out or ["12", "13"]
 
     def _effective_telemetry_max_age(self, risk: OperationRisk = "coding") -> float:
-        """Returns strict bounded telemetry TTL (default 15s, hard cap 30s; flash/security_lifecycle hard cap 10s)."""
-        raw_max_age = getattr(self.cfg.safety, "telemetry_max_age_seconds", None)
-        try:
-            cfg_age = float(raw_max_age) if raw_max_age is not None else 15.0
-        except (TypeError, ValueError):
-            cfg_age = 15.0
-        hard_cap = 10.0 if risk in ("flash", "security_lifecycle") else 30.0
-        return max(0.5, min(cfg_age, hard_cap))
+        """Returns strict bounded telemetry TTL via shared config helper (default 15s, hard cap 30s; flash/security_lifecycle hard cap 10s, P2-02)."""
+        from ..config import effective_telemetry_max_age_seconds
+
+        return effective_telemetry_max_age_seconds(self.cfg.safety, risk)
 
     def assert_telemetry_fresh_before_mutation(
         self,
@@ -331,8 +258,8 @@ class ExecutionOrchestrator:
             elif self.cfg.safety.require_engine_off and live_r != 0.0:
                 return _stale(f"engine_running({live_r:.0f}RPM)")
 
-        live_speed = (
-            _finite_float(fresh_ctx.get("vehicle_speed_kmh"))
+        raw_live_speed = (
+            fresh_ctx.get("vehicle_speed_kmh")
             if fresh_ctx.get("speed_source") == "live_ediabas"
             else None
         )
@@ -342,23 +269,34 @@ class ExecutionOrchestrator:
             else ""
         )
         live_gear_conflict = str(fresh_ctx.get("gear_conflict") or "").strip()
-        if live_gear_conflict:
-            return _stale(f"gear_conflict({live_gear_conflict})")
-        if live_speed is not None:
-            if abs(live_speed) > 0.5:
-                return _stale(f"vehicle_moving({live_speed:.2f}km/h)")
-        elif not spec.confirm_vehicle_stationary_pn_brake:
-            return _stale("vehicle_speed_expired_or_missing")
-        if live_gear:
-            if live_gear not in {"P", "N", "PARK", "NEUTRAL"}:
-                return _stale(f"gear_not_park_neutral({live_gear})")
-        elif not spec.confirm_vehicle_stationary_pn_brake:
-            has_egs_val = fresh_ctx.get("has_egs")
-            speed_zero_ok = live_speed is not None and abs(live_speed) <= 0.5
-            if not (has_egs_val is False and speed_zero_ok):
-                return _stale("gear_position_expired_or_missing")
+        st_eval = evaluate_standstill(
+            risk=spec.risk,
+            vehicle_speed_kmh=raw_live_speed,
+            gear_position=live_gear,
+            gear_conflict=live_gear_conflict or None,
+            has_egs=resolve_has_egs(fresh_ctx),
+            confirm_vehicle_stationary_pn_brake=spec.confirm_vehicle_stationary_pn_brake,
+            allow_engine_running=spec.allow_engine_running,
+            target_sgbd=spec.target_sgbd,
+            fallback_sgbd=spec.fallback_sgbd,
+            target_job=spec.target_job,
+            target_sgbds=spec.target_sgbds,
+            target_jobs=spec.target_jobs,
+            telemetry_verified=True,
+            require_measured_telemetry=True,
+        )
+        if not st_eval.passed:
+            return _stale(st_eval.failure_reason or "standstill_check_failed")
 
         return None
+
+    def make_freshness_checker(
+        self,
+        spec: GuardedPlanSpec,
+        ctx: ResolvedExecutionContext,
+    ) -> Callable[[], dict[str, Any] | None]:
+        """Returns a zero-arg callable that re-checks original telemetry freshness without refreshing timestamps (P0-03)."""
+        return lambda: self.assert_telemetry_fresh_before_mutation(spec, ctx)
 
     def fresh_vehicle_ctx(
         self,
@@ -634,16 +572,7 @@ class ExecutionOrchestrator:
             if disc_ecus.get(k)
         }
         dyn_engine_prgs.discard("")
-        raw_has_egs = fresh_ctx.get("has_egs")
-        eff_dt_egs = str(fresh_ctx.get("drivetrain") or "").strip().lower()
-        if isinstance(raw_has_egs, bool):
-            has_egs: bool | None = raw_has_egs
-        elif isinstance(disc_ecus, dict) and any(k in disc_ecus for k in ("g_egs", "d_egs")):
-            has_egs = True
-        elif str(fresh_ctx.get("architecture") or "").strip().upper() == "MOTORRAD" or eff_dt_egs == "bev":
-            has_egs = False
-        else:
-            has_egs = None
+        has_egs = resolve_has_egs(fresh_ctx)
         cand_stems = {
             _extract_sgbd_stem(sg)
             for sg in (spec.target_sgbd, spec.fallback_sgbd, *(spec.target_sgbds or []))
@@ -670,17 +599,16 @@ class ExecutionOrchestrator:
             snapshot_lists=snapshot_lists,
         )
         trust_only_live = (not dry_run) and bool(self.cfg.safety.require_measured_telemetry_for_live_writes)
-        eff_speed = (
-            fresh_ctx.get("vehicle_speed_kmh")
-            if fresh_ctx.get("speed_source") == "live_ediabas"
-            else (None if trust_only_live else spec.vehicle_speed_kmh)
+        standstill_snap = self.resolve_standstill_snapshot(
+            fresh_ctx,
+            trust_only_live=trust_only_live,
+            fallback_speed_kmh=spec.vehicle_speed_kmh,
+            fallback_gear_position=spec.gear_position,
         )
-        eff_gear = (
-            str(fresh_ctx.get("gear_position") or "")
-            if fresh_ctx.get("gear_source") == "live_ediabas"
-            else ("" if trust_only_live else spec.gear_position)
-        )
-        eff_gear_conflict = str(fresh_ctx.get("gear_conflict") or "").strip() or None
+        eff_speed = standstill_snap["vehicle_speed_kmh"]
+        eff_gear = standstill_snap["gear_position"]
+        eff_gear_conflict = standstill_snap["gear_conflict"]
+        has_egs = standstill_snap["has_egs"]
         extra_pf_kwargs: dict[str, Any] = {}
         supports_gear_conflict_kw = False
         try:
@@ -729,6 +657,62 @@ class ExecutionOrchestrator:
             )
             pf.checks.append({"name": "gear_conflict_absent", "ok": False, "gear_conflict": eff_gear_conflict})
         return ctx_obj, p_payload, pf
+
+    @staticmethod
+    def resolve_standstill_snapshot(
+        fresh_ctx: dict[str, Any],
+        *,
+        trust_only_live: bool,
+        fallback_speed_kmh: float | None = None,
+        fallback_gear_position: str = "",
+    ) -> dict[str, Any]:
+        """Unified standstill telemetry snapshot (speed, gear, gear_conflict, has_egs, sources) shared by guarded & diagnostic preflight (P1-26)."""
+        live_speed = fresh_ctx.get("vehicle_speed_kmh") if fresh_ctx.get("speed_source") == "live_ediabas" else None
+        live_gear = str(fresh_ctx.get("gear_position") or "") if fresh_ctx.get("gear_source") == "live_ediabas" else ""
+        if trust_only_live:
+            eff_speed = live_speed
+            eff_gear = live_gear
+            speed_src = "live_ediabas" if live_speed is not None else "missing_live"
+            gear_src = "live_ediabas" if live_gear else "missing_live"
+        else:
+            if live_speed is not None:
+                eff_speed = live_speed
+                speed_src = "live_ediabas"
+            elif fallback_speed_kmh is not None:
+                eff_speed = fallback_speed_kmh
+                speed_src = "caller_supplied"
+            else:
+                eff_speed = None
+                speed_src = "none"
+            if live_gear:
+                eff_gear = live_gear
+                gear_src = "live_ediabas"
+            elif fallback_gear_position:
+                eff_gear = str(fallback_gear_position)
+                gear_src = "caller_supplied"
+            else:
+                eff_gear = ""
+                gear_src = "none"
+        eff_gear_conflict = str(fresh_ctx.get("gear_conflict") or "").strip() or None
+        gear_conflict_src = (
+            str(fresh_ctx.get("gear_source") or "live_ediabas")
+            if eff_gear_conflict
+            else "none"
+        )
+        return {
+            "vehicle_speed_kmh": eff_speed,
+            "gear_position": eff_gear,
+            "gear_conflict": eff_gear_conflict,
+            "has_egs": resolve_has_egs(fresh_ctx),
+            "drivetrain": str(fresh_ctx.get("drivetrain") or "").strip().lower(),
+            "sources": {
+                "voltage_source": str(fresh_ctx.get("voltage_source") or "none"),
+                "rpm_source": str(fresh_ctx.get("rpm_source") or "none"),
+                "speed_source": speed_src,
+                "gear_source": gear_src,
+                "gear_conflict_source": gear_conflict_src,
+            },
+        }
 
     _EXECUTE_INSTR_RE = re.compile(r"(?:dry_run\s*=\s*false|confirm_plan_hash)", re.IGNORECASE)
 
@@ -799,22 +783,39 @@ class ExecutionOrchestrator:
                     f"Failed to re-verify artifact file/directory after dry-run for '{spec.op}': {post_art_err}"
                 )
         registered_hash = ""
+        plan_reg_full_err = ""
         if explicit_ok and not failed_steps and not unresolved_dry and not timed_out_dry and preflight.passed and not artifact_drift_err:
-            plan_hash = self.safety.register_plan(plan_payload, risk=spec.risk, vin=ctx.vin, ttl_s=spec.ttl_s)
-            registered_hash = plan_hash
-            preflight.plan_hash = plan_hash
-            res["plan_hash"] = plan_hash
-            res["plan_registered"] = True
-            res["plan_ttl_seconds"] = int(spec.ttl_s)
-        else:
+            from ..safety.plans import PlanRegistryFullError
+
+            try:
+                plan_hash = self.safety.register_plan(plan_payload, risk=spec.risk, vin=ctx.vin, ttl_s=spec.ttl_s)
+            except PlanRegistryFullError as reg_exc:
+                plan_reg_full_err = str(reg_exc)
+            else:
+                registered_hash = plan_hash
+                preflight.plan_hash = plan_hash
+                preflight.plan_registered = True
+                preflight.diagnostic_digest = ""
+                res["plan_hash"] = plan_hash
+                res["plan_registered"] = True
+                res["plan_ttl_seconds"] = int(spec.ttl_s)
+        if not registered_hash:
             res["ok"] = False
             res["plan_registered"] = False
             res.pop("plan_hash", None)
             res.pop("plan_ttl_seconds", None)
             preflight.plan_hash = ""
+            preflight.plan_registered = False
+            preflight.diagnostic_digest = ""
             remediation_next_step = (
                 "Inspect the dry-run error details and resolve the issue, then re-run with dry_run=True to prepare a new execution plan."
             )
+            if plan_reg_full_err:
+                res["error_code"] = "ERR_PLAN_REGISTRY_FULL"
+                res["error"] = plan_reg_full_err
+                remediation_next_step = (
+                    "Revoke or execute pending plans via vehicle_safety_status(action='revoke_all_plans') and re-run dry_run=True."
+                )
             if artifact_drift_err:
                 res["blocked_by_safety"] = True
                 res["error_code"] = "ERR_ARTIFACT_CHANGED_DURING_DRY_RUN"
@@ -833,56 +834,12 @@ class ExecutionOrchestrator:
                     "Resolve all SafetyGate preflight blockers (see 'preflight.blockers'), then re-run with dry_run=True to prepare a new execution plan."
                 )
             if unresolved_dry:
-                hit_dict = unresolved_dry if isinstance(unresolved_dry, dict) else {}
-                existing_latch = self.arbiter.status().get("unresolved_operation")
-                res_unres = res.get("unresolved_operation")
-                existing_nonce = str(existing_latch.get("latch_nonce") or "") if isinstance(existing_latch, dict) else ""
-                res_nonce = str(res_unres.get("latch_nonce") or "") if isinstance(res_unres, dict) else ""
-                already_latched = bool(
-                    isinstance(existing_latch, dict)
-                    and existing_latch.get("active")
-                    and (
-                        res.get("bus_latched_unresolved") is True
-                        or hit_dict.get("bus_latched_unresolved") is True
-                        or (bool(existing_nonce) and res_nonce == existing_nonce)
-                    )
-                )
-                if already_latched and isinstance(existing_latch, dict):
-                    latch_dry = dict(existing_latch)
-                    if isinstance(res_unres, dict) and isinstance(res_unres.get("persisted"), bool):
-                        latch_dry["persisted"] = res_unres["persisted"]
-                        if not res_unres["persisted"] and res_unres.get("persist_error") and "persist_error" not in latch_dry:
-                            latch_dry["persist_error"] = res_unres["persist_error"]
-                else:
-                    pid_raw = hit_dict.get("pid") if hit_dict.get("pid") is not None else res.get("pid")
-                    pid_int = (
-                        int(pid_raw)
-                        if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) and pid_raw > 0
-                        else None
-                    )
-                    proc_nm = str(hit_dict.get("process_name") or res.get("process_name") or "")
-                    latch_dry = self.arbiter.mark_unresolved_operation(
-                        owner=spec.bus_owner,
-                        operation=f"{spec.op}:dry_run",
-                        reason=f"Dry-run for '{spec.op}' ended in unresolved/timed-out state ({unresolved_dry or 'timed_out'}).",
-                        vin=ctx.vin,
-                        pid=pid_int,
-                        process_name=proc_nm,
-                    )
-                res["bus_latched_unresolved"] = bool(latch_dry.get("persisted", True))
-                if latch_dry.get("persisted") is False:
-                    res["bus_latch_persist_failed"] = True
-                res["unresolved_operation"] = latch_dry
-                res["execution_state"] = "UNKNOWN"
-                res.setdefault("error_code", "ERR_DRY_RUN_UNRESOLVED")
-                res.setdefault(
-                    "error",
-                    f"Dry-run for '{spec.op}' timed out or ended in an unresolved state ({unresolved_dry or 'timed_out'}); no executable plan_hash was registered and bus is latched.",
-                )
-                remediation_next_step = (
-                    "Verify ECU/worker state and clear the unresolved bus latch via "
-                    "vehicle_safety_preflight(action='clear_unresolved_bus_state', operator_verified_ecu_state=True), "
-                    "then re-run with dry_run=True."
+                remediation_next_step = handle_dry_run_unresolved_result(
+                    self.arbiter,
+                    res,
+                    unresolved_dry,
+                    spec=spec,
+                    ctx=ctx,
                 )
             nested_only = [s for s in failed_steps if s != "root"]
             if nested_only:
@@ -1111,6 +1068,7 @@ class ExecutionOrchestrator:
         consumed_hash = ""
         audit_vin = ctx_pre.vin
         session_close_info: dict[str, Any] | None = None
+        arbiter_clear_failed_info: dict[str, Any] | None = None
         res: dict[str, Any] | None = None
         try:
             with self.arbiter.acquire(
@@ -1375,56 +1333,42 @@ class ExecutionOrchestrator:
                             except Exception:
                                 pass
                             raise
-                    # If a live operation ended in UNKNOWN state (e.g. TestAutomation/E-Sys left running after timeout),
-                    # latch the vehicle bus persistently BEFORE releasing the lease so no subsequent call can collide!
-                    unres_hit = _detect_unresolved_execution(res)
+                    # If a live operation ended in UNKNOWN state (e.g. TestAutomation/E-Sys left running after timeout,
+                    # or EDIABAS post-send read loss / missing JOB_STATUS / unresolved=True),
+                    # latch the vehicle bus persistently BEFORE releasing the lease and preserve the in-flight marker!
+                    unres_hit = _detect_unresolved_mutating_result(res, bus_owner=spec.bus_owner)
                     if unres_hit is not None:
-                        if in_flight_marker_id:
-                            self.arbiter.release_active_in_flight_owner(in_flight_marker_id)
                         keep_stage_dir = True
-                        cur_latch = self.arbiter.get_unresolved_operation()
-                        already_latched = bool(
-                            cur_latch
-                            and cur_latch.get("active")
-                            and (res.get("bus_latched_unresolved") is True or unres_hit.get("bus_latched_unresolved") is True)
+                        handle_live_unresolved_result(
+                            res,
+                            unres_hit,
+                            self.arbiter,
+                            spec=spec,
+                            ctx=ctx,
+                            default_proc_name=default_proc_name,
+                            stage_dir_path=stage_dir_path,
+                            in_flight_marker_id=in_flight_marker_id,
                         )
-                        if already_latched and cur_latch is not None:
-                            # Preserve exact worker PID/creation_time/nonce from client-level latch; only attach deferred stage_dir
-                            if stage_dir_path is not None:
-                                self.arbiter.attach_unresolved_stage_dir(str(stage_dir_path))
-                            res["bus_latched_unresolved"] = True
-                            res.setdefault("unresolved_operation", cur_latch)
-                        else:
-                            pid_int_live = _valid_pid(unres_hit.get("pid"), res.get("pid"))
-                            hit_proc = str(unres_hit.get("process_name") or res.get("process_name") or "").strip() or default_proc_name
-                            latch = self.arbiter.mark_unresolved_operation(
+                    elif in_flight_marker_id:
+                        # B04 + P1-24: Clear durable in_flight_operation marker; surface persistence failure without retrying ECU op!
+                        if not self.arbiter.clear_in_flight_operation(marker_id=in_flight_marker_id):
+                            arbiter_clear_failed_info = handle_clear_in_flight_failure(
+                                res,
+                                self.arbiter,
+                                marker_id=in_flight_marker_id,
                                 operation=spec.bus_operation,
                                 owner=spec.bus_owner,
-                                process_name=hit_proc,
-                                pid=pid_int_live,
                                 vin=ctx.vin,
-                                error_code=str(unres_hit.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
-                                reason=str(unres_hit.get("error") or f"Live operation '{spec.bus_operation}' ended in UNKNOWN execution state."),
-                                stage_dir_path=str(stage_dir_path) if stage_dir_path is not None else "",
+                                ecu_ok=bool(res.get("ok")),
                             )
-                            persisted_ok = bool(latch.get("persisted"))
-                            res["bus_latched_unresolved"] = persisted_ok
-                            if not persisted_ok:
-                                res["bus_latch_persist_failed"] = True
-                                res["bus_latch_error"] = str(latch.get("persist_error") or "Failed to persist unresolved bus latch.")
-                            res["unresolved_operation"] = latch
-                        res["ok"] = False
-                    elif in_flight_marker_id:
-                        # B04: Resolved outcome (NOT UNKNOWN / NOT crash) -> atomically clear durable in_flight_operation marker!
-                        self.arbiter.clear_in_flight_operation(marker_id=in_flight_marker_id)
                 finally:
                     cleanup_snapshot_dir(stage_dir_path, keep=keep_stage_dir)
                     session_close_info = self._release_ediabas_session_and_capture(
                         owner=spec.bus_owner,
                         vin=audit_vin,
                     )
-                    if session_close_info is not None and isinstance(res, dict):
-                        res["session_close"] = session_close_info
+                    if session_close_info is not None:
+                        attach_session_close_to_result(res, session_close_info)
             exec_ok = bool(res.get("ok"))
             res["dry_run"] = False
             res["risk"] = spec.risk
@@ -1437,28 +1381,18 @@ class ExecutionOrchestrator:
         finally:
             if consumed_hash:
                 dur_ms = int(round((time.monotonic() - t0) * 1000.0))
-                self.safety.mark_plan_outcome(consumed_hash, ok=exec_ok)
-                try:
-                    audit_payload: dict[str, Any] = {
-                        "phase": "live",
-                        "op": spec.op,
-                        "risk": spec.risk,
-                        "vin": audit_vin,
-                        "plan_hash": consumed_hash,
-                        "ok": exec_ok,
-                        "duration_ms": dur_ms,
-                        **({"error": err_msg} if err_msg else {}),
-                    }
-                    if session_close_info is not None:
-                        audit_payload["session_close_ok"] = bool(session_close_info.get("ok"))
-                        if session_close_info.get("execution_state"):
-                            audit_payload["session_close_execution_state"] = session_close_info["execution_state"]
-                        if "bus_latched_unresolved" in session_close_info:
-                            audit_payload["session_close_bus_latched"] = bool(session_close_info["bus_latched_unresolved"])
-                    self.safety.write_audit(spec.audit_event, audit_payload)
-                except OSError as audit_err:
-                    if isinstance(res, dict):
-                        res["audit_write_error"] = str(audit_err)
+                record_live_post_exec_audit(
+                    self.safety,
+                    spec=spec,
+                    consumed_hash=consumed_hash,
+                    audit_vin=audit_vin,
+                    exec_ok=exec_ok,
+                    dur_ms=dur_ms,
+                    err_msg=err_msg,
+                    session_close_info=session_close_info,
+                    arbiter_clear_failed_info=arbiter_clear_failed_info,
+                    res=res,
+                )
 
     def _release_ediabas_session_and_capture(
         self,
@@ -1466,70 +1400,13 @@ class ExecutionOrchestrator:
         owner: BusOwner,
         vin: str = "",
     ) -> dict[str, Any] | None:
-        """Releases EDIABAS session after a live op and explicitly surfaces any UNKNOWN close latch (B11).
-
-        Keeps confirmed task outcome separate and never treats 'no worker running' as an error.
-        """
-        if owner not in ("ediabas", "ista_operation") or not hasattr(self.ista_net, "release_ediabas_session"):
-            return None
-        if self.arbiter.get_unresolved_operation() is not None:
-            return None
-        rel_exc_msg = ""
-        rel_res: Any = None
-        try:
-            rel_res = self.ista_net.release_ediabas_session()
-        except Exception as rel_exc:  # noqa: BLE001
-            rel_exc_msg = f"{type(rel_exc).__name__}: {rel_exc}"
-        after_latch = self.arbiter.get_unresolved_operation()
-        if after_latch is None and isinstance(rel_res, dict) and _detect_unresolved_execution(rel_res) is not None:
-            self.latch_unresolved_result(
-                rel_res,
-                owner=owner,
-                operation="ediabas:ediabas_end",
-                default_proc="BmwIstaBridge.exe",
-                vin_hint=vin,
-            )
-            after_latch = self.arbiter.get_unresolved_operation()
-        if after_latch is not None and after_latch.get("active"):
-            persisted_ok = (
-                bool(after_latch["persisted"])
-                if isinstance(after_latch.get("persisted"), bool)
-                else not bool(getattr(self.arbiter, "_persist_failure_error", ""))
-            )
-            out_sc: dict[str, Any] = {
-                "ok": False,
-                "execution_state": "UNKNOWN",
-                "bus_latched_unresolved": persisted_ok,
-                "unresolved_operation": dict(after_latch),
-                "error_code": str(after_latch.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
-                "error": str(
-                    after_latch.get("reason")
-                    or rel_exc_msg
-                    or "EDIABAS session close (ediabas_end) ended in UNKNOWN execution state; vehicle bus is latched."
-                ),
-            }
-            if not persisted_ok:
-                out_sc["bus_latch_persist_failed"] = True
-                out_sc["bus_latch_error"] = str(
-                    after_latch.get("persist_error")
-                    or getattr(self.arbiter, "_persist_failure_error", "")
-                    or "Failed to persist unresolved bus latch."
-                )
-            return out_sc
-        if isinstance(rel_res, dict):
-            if rel_res.get("ok") is False:
-                return {
-                    "ok": False,
-                    "released": bool(rel_res.get("released")),
-                    "execution_state": str(rel_res.get("execution_state") or "FAILED"),
-                    "error": str(rel_res.get("error") or rel_exc_msg or "EDIABAS session close failed."),
-                }
-            if rel_res.get("released") is True:
-                return {"ok": True, "released": True, "execution_state": "RESOLVED"}
-            return None
-        if rel_res is True:
-            return {"ok": True, "released": True, "execution_state": "RESOLVED"}
-        return None
+        return release_ediabas_session_and_capture(
+            self.ista_net,
+            self.arbiter,
+            self.latch_unresolved_result,
+            owner=owner,
+            vin=vin,
+        )
 
     def _detach_active_worker_for_latch(
         self,
@@ -1539,45 +1416,14 @@ class ExecutionOrchestrator:
         default_proc_name: str = "",
         close_stdin: bool = True,
     ) -> tuple[int | None, str]:
-        """Thread-safely captures & detaches the active (or just-detached) worker for the matching transport channel."""
-        want_dcan = _is_serial_interface(interface)
-        try:
-            if bus_owner in ("ediabas", "ista_operation"):
-                detach_fn = getattr(self.ista_net, "detach_active_or_last_worker", None)
-                if callable(detach_fn):
-                    pid, pname = detach_fn(dcan=want_dcan, close_stdin=close_stdin)
-                    if isinstance(pid, int) and pid > 0:
-                        return pid, (str(pname or "").strip() or default_proc_name or "BmwIstaBridge.exe")
-                # Fallback for test doubles/mocks without detach_active_or_last_worker
-                chan_order = (
-                    ((True, getattr(self.ista_net, "_dcan_proc", None)), (False, getattr(self.ista_net, "_proc", None)))
-                    if want_dcan
-                    else ((False, getattr(self.ista_net, "_proc", None)), (True, getattr(self.ista_net, "_dcan_proc", None)))
-                )
-                for is_dcan, cand_p in chan_order:
-                    if cand_p is not None and cand_p.poll() is None and isinstance(getattr(cand_p, "pid", None), int):
-                        cleanup_fn = getattr(self.ista_net, "_cleanup_handles", None)
-                        if callable(cleanup_fn):
-                            try:
-                                cleanup_fn(kill_if_alive=False, dcan=is_dcan, close_stdin=close_stdin)
-                            except TypeError:
-                                cleanup_fn(kill_if_alive=False, dcan=is_dcan)
-                        return int(cand_p.pid), default_proc_name or "BmwIstaBridge.exe"
-            elif bus_owner == "esys":
-                detach_fn = getattr(self.esys_java, "detach_active_or_last_worker", None)
-                if callable(detach_fn):
-                    pid, pname = detach_fn()
-                    if isinstance(pid, int) and pid > 0:
-                        return pid, (str(pname or "").strip() or "java.exe")
-                jp = getattr(self.esys_java, "_proc", None)
-                if jp is not None and jp.poll() is None and isinstance(getattr(jp, "pid", None), int):
-                    cleanup_fn = getattr(self.esys_java, "_cleanup_handles", None)
-                    if callable(cleanup_fn):
-                        cleanup_fn(kill_if_alive=False)
-                    return int(jp.pid), "java.exe"
-        except Exception:
-            pass
-        return None, default_proc_name
+        return detach_active_worker_for_latch(
+            self.ista_net,
+            self.esys_java,
+            bus_owner,
+            interface=interface,
+            default_proc_name=default_proc_name,
+            close_stdin=close_stdin,
+        )
 
     def make_scanner(self, *, owner: BusOwner = "ediabas", vin_hint: str = "") -> EdiabasScanner:
         """Creates a unified EdiabasScanner wired to this orchestrator's ISTA client, KB, and fail-closed bus arbiter."""
@@ -1685,39 +1531,22 @@ class ExecutionOrchestrator:
                     res = dict(res)
                     unres_hit = _find_ro_unresolved(res)
                     if unres_hit is not None:
-                        cur_latch = self.arbiter.get_unresolved_operation()
-                        if (
-                            cur_latch
-                            and cur_latch.get("active")
-                            and (res.get("bus_latched_unresolved") is True or unres_hit.get("bus_latched_unresolved") is True)
-                        ):
-                            res["bus_latched_unresolved"] = True
-                            res.setdefault("unresolved_operation", cur_latch)
-                        else:
-                            pid_int_ro = _valid_pid(unres_hit.get("pid"), res.get("pid"))
-                            hit_proc = str(unres_hit.get("process_name") or res.get("process_name") or "").strip() or default_proc
-                            latch = self.arbiter.mark_unresolved_operation(
-                                operation=operation,
-                                owner=owner,
-                                process_name=hit_proc,
-                                pid=pid_int_ro,
-                                vin=(vin or "").strip().upper(),
-                                error_code=str(unres_hit.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
-                                reason=str(unres_hit.get("error") or f"Read-only operation '{operation}' ended in UNKNOWN execution state."),
-                            )
-                            res["bus_latched_unresolved"] = bool(latch.get("persisted"))
-                            if not latch.get("persisted"):
-                                res["bus_latch_persist_failed"] = True
-                                res["bus_latch_error"] = str(latch.get("persist_error") or "Failed to persist unresolved bus latch.")
-                            res["unresolved_operation"] = latch
-                        res["ok"] = False
+                        handle_readonly_unresolved_result(
+                            res,
+                            unres_hit,
+                            self.arbiter,
+                            operation=operation,
+                            owner=owner,
+                            default_proc=default_proc,
+                            vin=vin,
+                        )
             finally:
                 ro_close = self._release_ediabas_session_and_capture(
                     owner=owner,
                     vin=(vin or "").strip().upper(),
                 )
-                if ro_close is not None and isinstance(res, dict):
-                    res["session_close"] = ro_close
+                if ro_close is not None:
+                    attach_session_close_to_result(res, ro_close)
             return res
 
     def list_execution_plans(self, *, include_finished: bool = False) -> dict[str, Any]:
@@ -1727,12 +1556,25 @@ class ExecutionOrchestrator:
     def revoke_execution_plan(self, plan_hash: str) -> dict[str, Any]:
         if plan_hash.strip().lower() == "all":
             n = self.safety.revoke_all_plans()
-            self.safety.write_audit("plan_revoked", {"plan_hash": "all", "revoked_count": n})
-            return {"ok": True, "revoked_count": n}
+            out: dict[str, Any] = {"ok": True, "revoked_count": n}
+            try:
+                self.safety.write_audit("plan_revoked", {"plan_hash": "all", "revoked_count": n})
+            except Exception as audit_err:
+                out["audit_write_ok"] = False
+                out["audit_write_error"] = f"{type(audit_err).__name__}: {audit_err}"
+                out["post_publish_error"] = {"stage": "audit_log", "error": f"{type(audit_err).__name__}: {audit_err}"}
+            return out
+        h_norm = plan_hash.strip().lower()
         ok = self.safety.revoke_plan(plan_hash)
+        out = {"ok": ok, "plan_hash": h_norm, "revoked": ok}
         if ok:
-            self.safety.write_audit("plan_revoked", {"plan_hash": plan_hash.strip().lower()})
-        return {"ok": ok, "plan_hash": plan_hash.strip().lower(), "revoked": ok}
+            try:
+                self.safety.write_audit("plan_revoked", {"plan_hash": h_norm})
+            except Exception as audit_err:
+                out["audit_write_ok"] = False
+                out["audit_write_error"] = f"{type(audit_err).__name__}: {audit_err}"
+                out["post_publish_error"] = {"stage": "audit_log", "error": f"{type(audit_err).__name__}: {audit_err}"}
+        return out
 
     def close(self) -> None:
         for obj in (self.ista_kb, self.ista_net, self.esys_java):

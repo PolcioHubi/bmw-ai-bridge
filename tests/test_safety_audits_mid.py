@@ -2288,6 +2288,16 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
         def _fake_esys_batch(args, **kw):
             if not kw.get("dry_run", True):
                 live_esys_calls.append(list(args))
+                if len(args) >= 2 and args[0] == "-talcalculation":
+                    tc_txt = Path(args[1]).read_text(encoding="ascii")
+                    for line in tc_txt.splitlines():
+                        if line.startswith("GENERATED_TAL = "):
+                            gen_p = Path(line.split("=", 1)[1].strip())
+                            gen_p.parent.mkdir(parents=True, exist_ok=True)
+                            gen_p.write_text(
+                                f'<tal vin="{vin}"><talLine diagAddress="40"><cdDeploy/></talLine></tal>',
+                                encoding="utf-8",
+                            )
             return {"ok": True, "dry_run": kw.get("dry_run", True), "exit_code": 0}
 
         monkeypatch.setattr(orch.esys_cli, "_run_batch_inner", _fake_esys_batch)

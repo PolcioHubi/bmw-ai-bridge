@@ -20,8 +20,8 @@ from ..diagnostics import (
     AuditVerdictBuilder,
     expand_powertrain_groups,
 )
+from ..file_io import atomic_write_text
 from ..mcp_helpers import (
-    RO_LIVE_ANN,
     err_response,
     extract_first_value,
     extract_numeric_value,
@@ -29,6 +29,7 @@ from ..mcp_helpers import (
     safe_filename_slug,
     unique_tag,
 )
+from ..mcp_helpers.responses import SNAPSHOT_WRITE_LOCAL_ANN
 from ..orchestrator import _detect_unresolved_execution
 from ..presets import (
     F48_ECU_MAP,
@@ -53,6 +54,13 @@ from ..server_helpers import (
     _resolve_live_ctx,
     _select_discovered_enet_vehicle,
 )
+from ..server_helpers.prepurchase_helpers import (
+    build_prepurchase_dtc_observations,
+    evaluate_cross_ecu_vins,
+    evaluate_prepurchase_dtc_verdict,
+    render_prepurchase_markdown,
+)
+from ..server_helpers.vin_telemetry import assess_ediabas_telemetry_completeness
 from .context import (
     ServerContext,
     _UnresolvedExecutionAbort,
@@ -102,7 +110,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             return
         arbiter.clear_vehicle_context()
 
-    @mcp.tool(annotations=RO_LIVE_ANN)
+    @mcp.tool(annotations=SNAPSHOT_WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def vehicle_health_report(
         interface: InterfaceParam = "ENET",
@@ -281,16 +289,22 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     ("d_kombi", "STATUS_KLEMMENSPANNUNG", ""),
                     ("d_kombi", "STATUS_BATTERIESPANNUNG", ""),
                 ]
+            hr_telemetry_read_loss: dict[str, str] = {}
             saw_zero_volt = False
             for v_sgbd, v_job, v_args in volt_probes:
                 vp = ista_net.call("ediabas_job", {"sgbd": v_sgbd, "job": v_job, "args": v_args, "interface": interface, "remote_host": eff_ip})
                 lt_vp = _latch_if_unresolved(vp, owner="ediabas", operation=f"hr_volt_{v_sgbd}_{v_job}", default_proc="BmwIstaBridge.exe")
                 if lt_vp is not None:
                     return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN voltage probe '{v_sgbd}.{v_job}'; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_vp})
-                if not vp.get("ok"):
+                vp_a = assess_ediabas_telemetry_completeness(vp)
+                if vp_a.has_data_loss:
+                    hr_telemetry_read_loss["voltage"] = f"{v_sgbd}.{v_job}: {vp_a.reason}"
+                    continue
+                if not vp_a.trusted:
                     continue
                 v_volts = _extract_voltage_v(vp)
                 if v_volts is not None:
+                    hr_telemetry_read_loss.pop("voltage", None)
                     if v_volts > 0.0:
                         volt_v = v_volts
                         volt_measured_mono = time.monotonic()
@@ -313,9 +327,14 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 lt_rp = _latch_if_unresolved(rp, owner="ediabas", operation=f"hr_rpm_{r_job}", default_proc="BmwIstaBridge.exe")
                 if lt_rp is not None:
                     return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN RPM probe '{r_job}'; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_rp})
-                if rp.get("ok"):
+                rp_a = assess_ediabas_telemetry_completeness(rp)
+                if rp_a.has_data_loss:
+                    hr_telemetry_read_loss["rpm"] = f"{motor_grp}.{r_job}: {rp_a.reason}"
+                    continue
+                if rp_a.trusted:
                     rv = _extract_engine_rpm(rp)
                     if rv is not None:
+                        hr_telemetry_read_loss.pop("rpm", None)
                         rpm = rv
                         rpm_measured_mono = time.monotonic()
                         break
@@ -333,9 +352,14 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                         lt_rp2 = _latch_if_unresolved(rp2, owner="ediabas", operation=f"hr_rpm2_{r_job}", default_proc="BmwIstaBridge.exe")
                         if lt_rp2 is not None:
                             return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN {motor2_grp_hr} RPM probe; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_rp2})
-                        if rp2.get("ok"):
+                        rp2_a = assess_ediabas_telemetry_completeness(rp2)
+                        if rp2_a.has_data_loss:
+                            hr_telemetry_read_loss["rpm_bank2"] = f"{motor2_grp_hr}.{r_job}: {rp2_a.reason}"
+                            continue
+                        if rp2_a.trusted:
                             rv2 = _extract_engine_rpm(rp2)
                             if rv2 is not None:
+                                hr_telemetry_read_loss.pop("rpm_bank2", None)
                                 rpm2_hr = rv2
                                 break
                     if rpm is None:
@@ -357,6 +381,9 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             # Never synthesize rpm=0.0 from IFH-0009 + wheel speed (PHEV with unresponsive DME can have running ICE!)
             report["voltage_v"] = volt_v
             report["rpm"] = rpm
+            if hr_telemetry_read_loss:
+                report["telemetry_read_loss"] = hr_telemetry_read_loss
+                report["warnings"].append(f"EDIABAS telemetry read loss ({hr_telemetry_read_loss}); affected metrics invalidated.")
             if hr_speed_kmh is not None:
                 report["vehicle_speed_kmh"] = hr_speed_kmh
 
@@ -741,9 +768,11 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
         vin_slug = safe_filename_slug(report["vin"] or "UNKNOWN_VIN")
         json_p = cfg.paths.exports_dir / f"health_report_{vin_slug}_{tag}.json"
         md_p = cfg.paths.exports_dir / f"health_report_{vin_slug}_{tag}.md"
+        local_files_written: list[str] = []
         try:
-            json_p.write_text(_json(report), encoding="utf-8")
+            atomic_write_text(json_p, _json(report), encoding="utf-8")
             report["export_json_path"] = str(json_p)
+            local_files_written.append(str(json_p))
             export_status["json"] = "ok"
         except OSError as j_exc:
             export_status["json"] = f"error: {j_exc}"
@@ -803,14 +832,18 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             for w_item in report["warnings"]:
                 md_lines.append(f"- **WARNING:** {w_item}")
         try:
-            md_p.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+            atomic_write_text(md_p, "\n".join(md_lines) + "\n", encoding="utf-8")
             report["export_md_path"] = str(md_p)
+            local_files_written.append(str(md_p))
             export_status["markdown"] = "ok"
         except OSError as md_exc:
             export_status["markdown"] = f"error: {md_exc}"
             report["export_md_error"] = str(md_exc)
             report["warnings"].append(f"Markdown health report export failed: {md_exc}")
         report["export_status"] = export_status
+        report["export_complete"] = export_status.get("json") == "ok" and export_status.get("markdown") == "ok"
+        report["local_files_written"] = local_files_written
+        report["export_scope"] = "health_report_json_md" if local_files_written else "none"
         if ui_bus is not None:
             rec_fn = getattr(ui_bus, "record_health_snapshot", None)
             if callable(rec_fn):
@@ -822,7 +855,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             report["warnings"].append(report["audit_warning"])
         return _bounded(report, prefix="health_report")
 
-    @mcp.tool(annotations=RO_LIVE_ANN)
+    @mcp.tool(annotations=SNAPSHOT_WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def vehicle_pre_purchase_audit(
         interface: InterfaceParam = "ENET",
@@ -1068,59 +1101,23 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 responding = aud_scan.responding_ecus
                 dtc_reads_ok = aud_scan.dtc_reads_ok
                 dtc_reads_failed = aud_scan.dtc_reads_failed
-                dtc_failed_ecus: list[str] = []
-                for e in aud_scan.ecus:
-                    if not e.responding:
-                        continue
-                    eff_prg = str(e.extra.get("eff_prg") or e.sgbd or e.group)
-                    ecu_key = f"{e.group}({eff_prg})"
-                    fault_codes: list[str] = []
-                    for f in e.faults:
-                        if f.get("fault_hex"):
-                            fault_codes.append(str(f["fault_hex"]))
-                        elif f.get("unparsed_dtc"):
-                            raw_c = str(f.get("raw_code") or "").strip()
-                            fault_codes.append(f"UNPARSED:{raw_c}" if raw_c else "UNPARSED")
-                    if not e.dtc_read_ok:
-                        dtc_failed_ecus.append(ecu_key)
-                        audit.setdefault("dtc_read_errors", {})[ecu_key] = e.dtc_read_error or "FS_LESEN failed"
-                        # Preserve any DTCs decoded from a partial ECU read (#506)
-                        if fault_codes:
-                            audit.setdefault("dtc_codes_by_ecu", {})[ecu_key] = fault_codes
-                            if e.group == airbag_grp:
-                                vb.warn(
-                                    "acsm_fault_memory",
-                                    f"ACSM/Airbag ({eff_prg}) has {len(fault_codes)} stored fault(s) from partial read ({fault_codes[:5]}) — inspect crash/restraint history.",
-                                )
-                        continue
-                    audit["dtc_counts_by_ecu"][ecu_key] = len(fault_codes)
-                    if fault_codes:
-                        audit.setdefault("dtc_codes_by_ecu", {})[ecu_key] = fault_codes
-                    if e.group == airbag_grp and fault_codes:
-                        vb.warn(
-                            "acsm_fault_memory",
-                            f"ACSM/Airbag ({eff_prg}) has {len(fault_codes)} stored fault(s) ({fault_codes[:5]}) — inspect crash/restraint history.",
-                        )
+                dtc_bundle = build_prepurchase_dtc_observations(aud_scan, airbag_grp=airbag_grp)
+                dtc_failed_ecus = dtc_bundle["dtc_failed_ecus"]
+                audit["dtc_observations_by_ecu"] = dtc_bundle["observations"]
+                audit["dtc_summary"] = dtc_bundle["dtc_summary"]
+                audit["dtc_counts_by_ecu"] = dtc_bundle["dtc_counts_by_ecu"]
+                audit["dtc_observed_counts_by_ecu"] = dtc_bundle["dtc_observed_counts_by_ecu"]
+                if dtc_bundle["dtc_codes_by_ecu"]:
+                    audit["dtc_codes_by_ecu"] = dtc_bundle["dtc_codes_by_ecu"]
+                if dtc_bundle["dtc_read_errors"]:
+                    audit["dtc_read_errors"] = dtc_bundle["dtc_read_errors"]
+                for acsm_w in dtc_bundle["acsm_warnings"]:
+                    vb.warn("acsm_fault_memory", acsm_w)
 
                 # 2. Cross-ECU VIN consistency check (fail-closed via AuditVerdictBuilder):
-                unique_vin17: dict[str, list[str]] = {}
-                unique_vin7: dict[str, list[str]] = {}
-                short_vin_ecus: list[str] = []
-                invalid_vin_ecus: list[str] = []
-                for ecu_lbl, v_val in audit["ecu_vins"].items():
-                    vc = (v_val or "").strip().upper()
-                    if not vc or len(set(vc)) <= 1 or set(vc) <= set("0FXY* "):
-                        continue
-                    if is_valid_vin(vc):
-                        unique_vin17.setdefault(vc, []).append(ecu_lbl)
-                    elif len(vc) == 17:
-                        invalid_vin_ecus.append(f"{ecu_lbl}={vc}")
-                        continue
-                    elif len(vc) == 7:
-                        short_vin_ecus.append(f"{ecu_lbl}={vc}")
-                    v7 = vc[-7:] if len(vc) >= 7 else vc
-                    if v7 and len(set(v7)) > 1 and not set(v7) <= set("0FXY* "):
-                        unique_vin7.setdefault(v7, []).append(ecu_lbl)
+                unique_vin17, unique_vin7, short_vin_ecus, invalid_vin_ecus = evaluate_cross_ecu_vins(
+                    audit["ecu_vins"]
+                )
                 if invalid_vin_ecus:
                     vb.warn(
                         "vin_format_valid",
@@ -1674,14 +1671,16 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             )
 
         full_vin17_ecu_count = sum(len(ecus) for ecus in unique_vin17.values())
-        total_dtcs = sum(audit["dtc_counts_by_ecu"].values())
-        if total_dtcs > 0:
-            vb.warn(
-                "zero_stored_dtcs",
-                f"Detected {total_dtcs} stored DTC(s) across ECU(s) ({audit.get('dtc_codes_by_ecu') or audit['dtc_counts_by_ecu']}); inspect faults before purchase.",
-            )
-        elif audit["ok"] and audit.get("dtc_reads_ok", 0) >= 1 and audit.get("dtc_reads_failed", 0) == 0 and not aud_scan.budget_exceeded:
-            vb.ok("zero_stored_dtcs", "0 stored DTCs across all scanned ECUs.")
+        evaluate_prepurchase_dtc_verdict(
+            vb,
+            dtc_summary=audit.get("dtc_summary") or {},
+            dtc_codes_by_ecu=audit.get("dtc_codes_by_ecu") or {},
+            dtc_counts_by_ecu=audit.get("dtc_counts_by_ecu") or {},
+            audit_ok=bool(audit["ok"]),
+            dtc_reads_ok=int(audit.get("dtc_reads_ok") or 0),
+            dtc_reads_failed=int(audit.get("dtc_reads_failed") or 0),
+            budget_exceeded=bool(aud_scan.budget_exceeded),
+        )
 
         # Strict fail-closed PASS criteria enforced by AuditVerdictBuilder!
         sufficient_coverage = (
@@ -1718,48 +1717,32 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
         audit["required_checks_total"] = verdict_bundle["required_checks_total"]
         audit["required_checks_ok"] = verdict_bundle["required_checks_ok"]
 
-        aud_export_status: dict[str, str] = {}
-        try:
-            cfg.paths.exports_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as mk_exc:
-            audit["warnings"].append(f"Exports directory creation failed: {mk_exc}")
-        tag = unique_tag()
         vin_slug = safe_filename_slug(audit["vin"] or "UNKNOWN_VIN")
-        json_p = cfg.paths.exports_dir / f"pre_purchase_audit_{vin_slug}_{tag}.json"
-        md_p = cfg.paths.exports_dir / f"pre_purchase_audit_{vin_slug}_{tag}.md"
+        aud_export_status: dict[str, str] = {}
+        aud_files_written: list[str] = []
+        tag_aud = unique_tag()
+        aud_json_p = cfg.paths.exports_dir / f"pre_purchase_audit_{vin_slug}_{tag_aud}.json"
+        aud_md_p = cfg.paths.exports_dir / f"pre_purchase_audit_{vin_slug}_{tag_aud}.md"
         try:
-            json_p.write_text(_json(audit), encoding="utf-8")
-            audit["export_json_path"] = str(json_p)
+            atomic_write_text(aud_json_p, _json(audit), encoding="utf-8")
+            audit["export_json_path"] = str(aud_json_p)
+            aud_files_written.append(str(aud_json_p))
             aud_export_status["json"] = "ok"
         except OSError as j_exc:
             aud_export_status["json"] = f"error: {j_exc}"
-            audit["warnings"].append(f"Pre-purchase JSON export failed: {j_exc}")
-        md_lines = [
-            f"# BMW Pre-Purchase Forensic Audit — {vin_slug}{'' if audit.get('vin_verified') else ' (VIN UNVERIFIED)'}",
-            f"- **Verdict:** `{audit['verdict']}`",
-            f"- **Timestamp (UTC):** {audit['created_utc']}",
-            f"- **ECU Scan Status:** `{audit.get('scan_status', 'unknown')}` ({audit.get('responding_ecus', 0)}/{audit.get('probed_ecus', 0)} ECUs, coverage {float(audit.get('coverage_ratio') or 0.0):.1%})",
-            f"- **Odometer Sources:** {audit['odometer_sources'] or 'N/A'}",
-            f"- **Engine Operating Hours:** {audit['operating_hours']} h | **Implied Avg Speed:** {audit['implied_avg_speed_kmh']} km/h",
-            f"- **Cross-ECU VINs:** {audit['ecu_vins'] or 'N/A'}",
-            "",
-            "## Red Flags",
-            *(f"- **RED FLAG:** {rf}" for rf in (audit["red_flags"] or ["None detected."])),
-            "",
-            "## Warnings",
-            *(f"- {w}" for w in (audit["warnings"] or ["None."])),
-            "",
-            "## DTC Counts by ECU",
-            *(f"- `{k}`: {v}" for k, v in audit["dtc_counts_by_ecu"].items()),
-        ]
+            audit.setdefault("warnings", []).append(f"Pre-purchase JSON export failed: {j_exc}")
         try:
-            md_p.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-            audit["export_md_path"] = str(md_p)
+            atomic_write_text(aud_md_p, render_prepurchase_markdown(audit, vin_slug), encoding="utf-8")
+            audit["export_md_path"] = str(aud_md_p)
+            aud_files_written.append(str(aud_md_p))
             aud_export_status["markdown"] = "ok"
         except OSError as md_exc:
             aud_export_status["markdown"] = f"error: {md_exc}"
-            audit["warnings"].append(f"Pre-purchase Markdown export failed: {md_exc}")
+            audit.setdefault("warnings", []).append(f"Pre-purchase Markdown export failed: {md_exc}")
         audit["export_status"] = aud_export_status
+        audit["export_complete"] = aud_export_status.get("json") == "ok" and aud_export_status.get("markdown") == "ok"
+        audit["local_files_written"] = aud_files_written
+        audit["export_scope"] = "pre_purchase_audit_json_md" if aud_files_written else "none"
         try:
             safety.write_audit("vehicle_pre_purchase_audit", {"vin": vin_slug, "verdict": audit["verdict"], "red_flags": len(audit["red_flags"])})
         except OSError as audit_exc:

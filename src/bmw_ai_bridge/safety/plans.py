@@ -49,27 +49,51 @@ class ExecutionPlanRecord:
 # Alias for callers importing PlanRecord from safety.plans
 PlanRecord = ExecutionPlanRecord
 
+DEFAULT_MAX_PLAN_RECORDS = 256
+
+
+class PlanRegistryFullError(RuntimeError):
+    """Raised when all execution plan ledger slots are occupied by active pending plans (P2-09)."""
+
 
 class PlanLedger:
     """Thread-safe TTL one-shot execution plan-hash ledger."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_records: int = DEFAULT_MAX_PLAN_RECORDS) -> None:
         self._plan_lock = threading.Lock()
         self._plans: dict[str, ExecutionPlanRecord] = {}
+        self._max_records = max(1, int(max_records))
 
     def compute_plan_hash(self, payload: dict[str, Any]) -> str:
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
-    def _prune_old_plans_locked(self, now_mono: float, *, max_records: int = 256) -> None:
-        # Mark expired pending plans and bound in-memory ledger size
+    def _refresh_expired_locked(self, now_mono: float) -> None:
         for rec in self._plans.values():
             if rec.status == "pending" and rec.expires_at_mono <= now_mono:
                 rec.status = "expired"
-        if len(self._plans) > max_records:
-            ordered = sorted(self._plans.items(), key=lambda kv: kv[1].expires_at_mono)
-            for k, _ in ordered[: len(self._plans) - max_records]:
-                self._plans.pop(k, None)
+
+    def _prune_old_plans_locked(
+        self,
+        now_mono: float,
+        *,
+        max_records: int | None = None,
+        reserve_slots: int = 0,
+    ) -> None:
+        # Refresh expired pending plans under lock, then evict finished (expired/consumed/revoked)
+        # records BEFORE ever considering active pending plans (active pending plans are never evicted, P2-09).
+        self._refresh_expired_locked(now_mono)
+        eff_max = self._max_records if max_records is None else max(1, int(max_records))
+        target_cap = max(0, eff_max - max(0, int(reserve_slots)))
+        if len(self._plans) <= target_cap:
+            return
+        finished = sorted(
+            ((k, rec) for k, rec in self._plans.items() if rec.status != "pending"),
+            key=lambda kv: kv[1].expires_at_mono,
+        )
+        to_evict = len(self._plans) - target_cap
+        for k, _ in finished[:to_evict]:
+            self._plans.pop(k, None)
 
     def register_plan(
         self,
@@ -83,6 +107,8 @@ class PlanLedger:
 
         Every dry-run gets a NEW random token bound to the canonical content hash, so re-registering an identical
         payload can NEVER resurrect a previously consumed/revoked/expired one-shot authorization.
+        Reserves capacity before inserting (never exceeds max_records) and raises PlanRegistryFullError if all
+        slots are occupied by active pending plans (P2-09).
         """
         content_hash = self.compute_plan_hash(payload)
         now_mono = time.monotonic()
@@ -92,7 +118,12 @@ class PlanLedger:
         eff_vin = (vin or str(payload.get("vin") or "")).strip().upper()
         op_name = str(payload.get("op") or "unknown")
         with self._plan_lock:
-            self._prune_old_plans_locked(now_mono)
+            self._prune_old_plans_locked(now_mono, reserve_slots=1)
+            if len(self._plans) >= self._max_records:
+                raise PlanRegistryFullError(
+                    f"Execution plan registry is full ({len(self._plans)}/{self._max_records} active pending plans). "
+                    "Revoke or execute pending plans before registering a new plan."
+                )
             while True:
                 ph = hashlib.sha256(f"{content_hash}|{secrets.token_hex(16)}".encode("utf-8")).hexdigest()[:16]
                 if ph not in self._plans:
@@ -212,7 +243,9 @@ class PlanLedger:
 
     def revoke_plan(self, plan_hash: str) -> bool:
         ph = (plan_hash or "").strip().lower()
+        now_mono = time.monotonic()
         with self._plan_lock:
+            self._refresh_expired_locked(now_mono)
             rec = self._plans.get(ph)
             if rec is not None and rec.status == "pending":
                 rec.status = "revoked"
@@ -221,7 +254,9 @@ class PlanLedger:
 
     def revoke_all_plans(self) -> int:
         count = 0
+        now_mono = time.monotonic()
         with self._plan_lock:
+            self._refresh_expired_locked(now_mono)
             for rec in self._plans.values():
                 if rec.status == "pending":
                     rec.status = "revoked"

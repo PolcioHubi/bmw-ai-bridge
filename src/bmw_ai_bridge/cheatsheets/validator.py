@@ -5,7 +5,15 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from typing import Any
 
-from ..cafd_norm import parse_bitmask, parse_strict_int
+from .. import cafd_norm as _cafd_norm
+from ..cafd_norm import (
+    INT32_MAX,
+    extract_canonical_patch_mask,
+    extract_logical_value_from_raw_buffer,
+    parse_bitmask,
+    parse_strict_int,
+    validate_patch_span_limits,
+)
 from ..file_io import (
     atomic_write_bytes,
     atomic_write_text,
@@ -18,6 +26,7 @@ from .models import (
     CheatsheetPatch,
     _build_patch_signature,
     _extract_cafd_version,
+    _is_coding23_group_id,
     _is_word_memory_layout,
     _normalize_hex_bytes,
     _split_series,
@@ -99,7 +108,7 @@ def patches_from_diff_ncd(
         raw_mh = str(d.get("mask_hex") or "").strip()
         if not raw_mb and raw_mh and not raw_mh.lower().startswith("0x"):
             raw_mh = f"0x{raw_mh}"
-        mask_bin, _ = parse_bitmask(raw_mb or raw_mh)
+        mask_bin, mask_int = parse_bitmask(raw_mb or raw_mh)
         fn_name = "" if d.get("name_verified") is False else str(d.get("function_name") or "").strip()
         if fn_name and set(fn_name) == {"."}:
             fn_name = ""
@@ -107,21 +116,56 @@ def patches_from_diff_ncd(
         if direction == "b_is_target":
             target_hex = str(d.get("value_b_hex") or "").strip().upper()
             before_hex = str(d.get("value_a_hex") or "").strip().upper()
+            before_raw_hex = str(d.get("value_a_raw_hex") or d.get("before_raw_hex") or "").strip().upper()
         else:
             target_hex = str(d.get("value_a_hex") or "").strip().upper()
             before_hex = str(d.get("value_b_hex") or "").strip().upper()
+            before_raw_hex = str(d.get("value_b_raw_hex") or d.get("before_raw_hex") or "").strip().upper()
 
         if not target_hex:
             skipped.append(f"Skipped {did_hex}@{start}: missing target hex value")
             continue
 
+        st_i = int(start)
+        en_i = int(end) if end is not None else st_i
+        ml_d = str(d.get("memory_layout") or "").strip().upper()
+        unit_b_d = 2 if (_is_word_memory_layout(ml_d) or (en_i == st_i and len(mask_bin) == 16)) else 1
+        span_bytes_d = (en_i - st_i + 1) * unit_b_d
+        is_c23_d = str(d.get("coding_schema") or "").strip().lower() == "coding23"
+
+        # P1-10: normalize raw multi-byte buffer values to logical shifted values when partial explicit mask is used
+        if mask_int and mask_int > 0 and not is_c23_d and span_bytes_d > 1 and (len(mask_bin) > unit_b_d * 8 or mask_int > ((1 << (unit_b_d * 8)) - 1)):
+            shift_d = (mask_int & -mask_int).bit_length() - 1
+            for _lbl, _val in (("target", target_hex), ("before", before_hex)):
+                _cl = _normalize_hex_bytes(_val)
+                if _cl:
+                    _iv = int(_cl, 16)
+                    if ((_iv << shift_d) & ~mask_int) != 0 and (len(_cl) // 2) == span_bytes_d:
+                        _log_v = extract_logical_value_from_raw_buffer(_cl, mask_int, span_bytes=span_bytes_d, is_coding23=False)
+                        if _lbl == "target":
+                            target_hex = _log_v
+                        else:
+                            before_hex = _log_v
+            if before_raw_hex and not before_hex:
+                try:
+                    before_hex = extract_logical_value_from_raw_buffer(
+                        before_raw_hex, mask_int, span_bytes=span_bytes_d, is_coding23=False
+                    )
+                except ValueError as exc_b:
+                    skipped.append(f"Skipped UNDO at {did_hex}@{st_i}..{en_i}: {exc_b}")
+                    before_hex = ""
+
         base_entry: dict[str, Any] = {
             "did_hex": did_hex,
-            "start": int(start),
-            "end": int(end) if end is not None else int(start),
+            "start": st_i,
+            "end": en_i,
         }
         if mask_bin:
             base_entry["mask"] = f"{mask_bin}b"
+        if ml_d:
+            base_entry["memory_layout"] = ml_d
+        if is_c23_d:
+            base_entry["coding_schema"] = "coding23"
         if fn_name:
             base_entry["function_name"] = fn_name
 
@@ -147,11 +191,196 @@ def patches_from_diff_ncd(
     return apply_patches, undo_patches, skipped
 
 
+def normalize_patch_did_aliases(patch: dict[str, Any], *, context: str = "") -> str:
+    """Normalizes `did_hex` / `group` / `did` / `group_id` / `storage_did` aliases and rejects conflicting values (P1-04)."""
+    prefix = f"{context}: " if context else ""
+    found: list[tuple[str, str]] = []
+    for ak in ("did_hex", "group", "did", "group_id", "storage_did"):
+        if ak not in patch:
+            continue
+        raw_v = patch[ak]
+        if raw_v is None or (isinstance(raw_v, str) and not raw_v.strip()):
+            continue
+        if isinstance(raw_v, bool) or isinstance(raw_v, float):
+            raise ValueError(f"{prefix}{ak} must be a hex DID or group ID, not {type(raw_v).__name__}.")
+        norm = normalize_did_hex(raw_v)
+        if not norm:
+            s_v = str(raw_v).strip()
+            if _is_coding23_group_id(s_v):
+                norm = s_v
+            else:
+                raise ValueError(f"{prefix}invalid {ak} value {raw_v!r}.")
+        found.append((ak, norm))
+    if not found:
+        return ""
+    first_k, first_v = found[0]
+    for cur_k, cur_v in found[1:]:
+        if cur_v.upper() != first_v.upper():
+            raise ValueError(
+                f"{prefix}conflicting group/DID aliases: {first_k}='{first_v}' vs {cur_k}='{cur_v}'."
+            )
+    patch["did_hex"] = first_v
+    for ak in ("group", "did", "group_id", "storage_did"):
+        patch.pop(ak, None)
+    return first_v
+
+
+def _dg_length_bytes(dg: dict[str, Any] | None) -> int | None:
+    if not isinstance(dg, dict):
+        return None
+    for k in ("length", "byte_length", "size_bytes", "data_length"):
+        v = dg.get(k)
+        if v is not None and str(v).strip() != "":
+            try:
+                iv = int(v)
+                if iv > 0:
+                    return iv
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _resolve_option_name_in_caf_fn(mfn: dict[str, Any], opt_name: str) -> tuple[str | None, str | None]:
+    """Resolves `option_name` against a CAF function's options. Returns `(canonical_hex, error_msg)` (P1-03)."""
+    target = (opt_name or "").strip().lower()
+    if not target:
+        return None, None
+    raw_opts = mfn.get("options") or mfn.get("auspraegungen") or []
+    if not isinstance(raw_opts, list) or not raw_opts:
+        return None, f"option_name '{opt_name}' cannot be resolved (no options listed in CAF function)."
+    matched_hexes: set[str] = set()
+    matched_name_only = False
+    for opt_item in raw_opts:
+        if isinstance(opt_item, dict):
+            if opt_item.get("name_verified") is False:
+                continue
+            on = str(opt_item.get("name") or opt_item.get("option_name") or "").strip()
+            if on and on != "." and on.lower() == target:
+                oh = _normalize_hex_bytes(str(opt_item.get("value_hex") or opt_item.get("hex") or opt_item.get("value") or ""))
+                if oh:
+                    matched_hexes.add(oh.upper())
+                else:
+                    matched_name_only = True
+        elif isinstance(opt_item, str) and opt_item.strip() and opt_item.strip() != ".":
+            if opt_item.strip().lower() == target:
+                matched_name_only = True
+    if len(matched_hexes) == 1:
+        return next(iter(matched_hexes)), None
+    if len(matched_hexes) > 1:
+        return None, f"option_name '{opt_name}' is ambiguous in CAF function (maps to multiple values: {sorted(matched_hexes)})."
+    if matched_name_only:
+        return None, f"option_name '{opt_name}' matched an option without a hex value in CAF function."
+    return None, f"option_name '{opt_name}' is not present in CAF function options."
+
+
+def validate_and_normalize_patch_inputs(
+    patches: list[Any],
+    *,
+    max_span_bytes: int | None = None,
+    max_total_bit_ops: int | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Strict MCP-boundary validation & canonicalization of patch dicts (P1-01, P1-04, P1-05, P1-06)."""
+    eff_max_span = _cafd_norm.MAX_PATCH_SPAN_BYTES if max_span_bytes is None else int(max_span_bytes)
+    eff_max_ops = _cafd_norm.MAX_PATCHSET_BIT_OPS if max_total_bit_ops is None else int(max_total_bit_ops)
+    normalized: list[dict[str, Any]] = []
+    errors: list[str] = []
+    total_bit_ops = 0
+
+    for idx, raw_p in enumerate(patches):
+        ctx = f"Patch #{idx}"
+        if not isinstance(raw_p, dict):
+            errors.append(f"{ctx}: must be a JSON object.")
+            continue
+        p = dict(raw_p)
+        # P1-04: normalize group/DID aliases and detect conflicts
+        try:
+            normalize_patch_did_aliases(p, context=ctx)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+
+        # P1-05: strict integer validation for start, end, function_index, index
+        req_start: int | None = None
+        req_end: int | None = None
+        try:
+            if "start" in p and p["start"] is not None and str(p["start"]).strip() != "":
+                req_start = parse_strict_int(p["start"], field_name="start", context=ctx, min_value=0, max_value=INT32_MAX)
+                p["start"] = req_start
+            if "end" in p and p["end"] is not None and str(p["end"]).strip() != "":
+                req_end = parse_strict_int(p["end"], field_name="end", context=ctx, min_value=0, max_value=INT32_MAX)
+                p["end"] = req_end
+            if req_end is not None and req_start is None:
+                raise ValueError(f"{ctx}: end ({req_end}) requires start to be specified.")
+            if req_start is not None and req_end is not None and req_end < req_start:
+                raise ValueError(f"{ctx}: end ({req_end}) cannot be less than start ({req_start}).")
+
+            fn_idx_vals: list[tuple[str, int]] = []
+            for ik in ("function_index", "index"):
+                if ik in p and p[ik] is not None and str(p[ik]).strip() != "":
+                    iv = parse_strict_int(p[ik], field_name=ik, context=ctx, min_value=0, max_value=INT32_MAX)
+                    p[ik] = iv
+                    fn_idx_vals.append((ik, iv))
+            if len(fn_idx_vals) == 2 and fn_idx_vals[0][1] != fn_idx_vals[1][1]:
+                raise ValueError(
+                    f"{ctx}: conflicting index fields function_index={fn_idx_vals[0][1]} vs index={fn_idx_vals[1][1]}."
+                )
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+
+        # P1-01: strict per-field mask parsing + conflict check + canonicalization
+        try:
+            mask_bin, mask_int = extract_canonical_patch_mask(p, context=ctx, max_bits=eff_max_span * 8)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        if mask_int is not None and mask_bin:
+            p["mask"] = f"{mask_bin}b"
+            p.pop("mask_bin", None)
+            p.pop("mask_hex", None)
+
+        # P1-06: span width & total patch-set bit-operation cost cap BEFORE any bit shifts
+        ml_raw = str(p.get("memory_layout") or "").strip().upper()
+        is_word = _is_word_memory_layout(ml_raw) or (
+            req_start is not None
+            and (req_end is None or req_end == req_start)
+            and bool(mask_bin)
+            and len(mask_bin) == 16
+        )
+        unit_bytes = 2 if is_word else 1
+        if req_start is not None:
+            eff_end = req_end if req_end is not None else req_start
+            try:
+                span_bytes = validate_patch_span_limits(
+                    req_start,
+                    eff_end,
+                    unit_bytes=unit_bytes,
+                    max_span_bytes=eff_max_span,
+                    context=ctx,
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
+            total_bit_ops += span_bytes * 8
+        else:
+            total_bit_ops += 8
+        if total_bit_ops > eff_max_ops:
+            errors.append(
+                f"{ctx}: cumulative patch-set bit-operation cost ({total_bit_ops}) exceeds limit ({eff_max_ops})."
+            )
+            continue
+
+        normalized.append(p)
+
+    return normalized, errors
+
+
 def validate_and_enrich_patches_with_caf(
     patches: list[dict[str, Any]],
     caf_inspect_by_did: dict[str, dict[str, Any]],
     *,
     require_value: bool = True,
+    allow_trimmed_option_label: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Validates patches against real PSdZ `inspect_caf` datagroups, blocks SYSTEM DIDs, and auto-fills start/end/mask.
 
@@ -159,21 +388,24 @@ def validate_and_enrich_patches_with_caf(
     """
     enriched: list[dict[str, Any]] = []
     errors: list[str] = []
+    total_bit_ops = 0
 
     for idx, raw_p in enumerate(patches):
         if not isinstance(raw_p, dict):
             errors.append(f"Patch #{idx} is not an object.")
             continue
         p = dict(raw_p)
-        raw_did_str = str(p.get("did_hex") or p.get("group") or p.get("did") or "").strip()
-        did_norm = normalize_did_hex(raw_did_str)
+        try:
+            did_norm = normalize_patch_did_aliases(p, context=f"Patch #{idx}")
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
         dg = caf_inspect_by_did.get(did_norm.upper()) if did_norm else None
-        if dg is None and raw_did_str:
+        if dg is None and did_norm:
             # Support non-hex Coding 2/3 <group id> keys (e.g. 'DATA', 'G_3000', 'FUNC_01')
-            cand_dg = caf_inspect_by_did.get(raw_did_str.upper())
+            cand_dg = caf_inspect_by_did.get(did_norm.upper())
             if cand_dg is not None and str(cand_dg.get("datagroup_class") or "").strip().upper() == "CODING23_GROUP":
                 dg = cand_dg
-                did_norm = raw_did_str
         if not did_norm:
             errors.append(f"Patch #{idx}: missing valid did_hex.")
             continue
@@ -194,9 +426,9 @@ def validate_and_enrich_patches_with_caf(
         req_end: int | None = None
         try:
             if p.get("start") is not None and str(p.get("start")).strip() != "":
-                req_start = parse_strict_int(p["start"], field_name="start", min_value=0)
+                req_start = parse_strict_int(p["start"], field_name="start", min_value=0, max_value=INT32_MAX)
             if p.get("end") is not None and str(p.get("end")).strip() != "":
-                req_end = parse_strict_int(p["end"], field_name="end", min_value=0)
+                req_end = parse_strict_int(p["end"], field_name="end", min_value=0, max_value=INT32_MAX)
         except (TypeError, ValueError) as exc:
             errors.append(f"Patch #{idx}: invalid start/end coordinate ({exc}).")
             continue
@@ -206,22 +438,14 @@ def validate_and_enrich_patches_with_caf(
         if req_start is not None and req_end is not None and req_end < req_start:
             errors.append(f"Patch #{idx}: end ({req_end}) cannot be less than start ({req_start}).")
             continue
-        raw_mask_obj: Any = None
-        raw_mask_key = ""
-        for mk_k in ("mask", "mask_bin", "mask_hex"):
-            if mk_k in p and p[mk_k] is not None and str(p[mk_k]).strip() != "":
-                raw_mask_obj = p[mk_k]
-                raw_mask_key = mk_k
-                break
-        if isinstance(raw_mask_obj, bool):
-            errors.append(f"Patch #{idx}: invalid boolean bitmask {raw_mask_obj!r}.")
-            continue
-        req_mask_raw = str(raw_mask_obj).strip() if raw_mask_obj is not None else ""
-        if raw_mask_key == "mask_hex" and req_mask_raw and not req_mask_raw.lower().startswith("0x"):
-            req_mask_raw = f"0x{req_mask_raw}"
-        req_mask_bin, req_mask_int = parse_bitmask(req_mask_raw)
-        if req_mask_raw and (req_mask_int is None or req_mask_int <= 0):
-            errors.append(f"Patch #{idx}: invalid or zero bitmask '{req_mask_raw}'.")
+        try:
+            req_mask_bin, req_mask_int = extract_canonical_patch_mask(
+                p,
+                context=f"Patch #{idx}",
+                max_bits=_cafd_norm.MAX_PATCH_SPAN_BYTES * 8,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
             continue
 
         def _fn_mask_int(fn_obj: dict[str, Any]) -> tuple[str, int]:
@@ -324,9 +548,49 @@ def validate_and_enrich_patches_with_caf(
         if require_value and not val_hex_raw and not opt_name_raw:
             errors.append(f"Patch #{idx}: missing target value (provide value_hex or option_name).")
             continue
-        if opt_name_raw and not val_hex_raw:
+        # P1-03: when option_name is provided (alone OR alongside value_hex), resolve against exact CAF and require agreement
+        if opt_name_raw:
             raw_opts = mfn.get("options") or mfn.get("auspraegungen") or []
-            if isinstance(raw_opts, list) and raw_opts:
+            if val_hex_raw:
+                resolved_opt_hex, opt_err = _resolve_option_name_in_caf_fn(mfn, opt_name_raw)
+                cleaned_user_hex = _normalize_hex_bytes(val_hex_raw)
+                if not cleaned_user_hex:
+                    errors.append(f"Patch #{idx}: invalid value_hex '{val_hex_raw}'.")
+                    continue
+                if opt_err:
+                    # Allow newly coined human-readable option labels during OCM export ONLY when CAF options are trimmed placeholders
+                    all_opts_trimmed = isinstance(raw_opts, list) and all(
+                        (
+                            not isinstance(o, dict)
+                            or not str(o.get("name") or o.get("option_name") or "").strip()
+                            or str(o.get("name") or o.get("option_name") or "").strip() == "."
+                            or bool(re.fullmatch(r"wert[_-]?\d+", str(o.get("name") or o.get("option_name") or "").strip(), re.IGNORECASE))
+                        )
+                        for o in raw_opts
+                    )
+                    if allow_trimmed_option_label and all_opts_trimmed and "is not present in CAF function options" in opt_err:
+                        p["value_hex"] = cleaned_user_hex
+                        p["resolved_option_name"] = opt_name_raw
+                        p.pop("option_name", None)
+                    else:
+                        errors.append(f"Patch #{idx}: {opt_err}")
+                        continue
+                else:
+                    if resolved_opt_hex is not None and int(resolved_opt_hex, 16) != int(cleaned_user_hex, 16):
+                        errors.append(
+                            f"Patch #{idx}: option_name '{opt_name_raw}' resolves to 0x{resolved_opt_hex} in CAF, "
+                            f"which conflicts with explicit value_hex '0x{cleaned_user_hex}'."
+                        )
+                        continue
+                    # Keep canonical value_hex and preserve option_name descriptively only
+                    p["value_hex"] = cleaned_user_hex
+                    p["resolved_option_name"] = opt_name_raw
+                    p.pop("option_name", None)
+            elif isinstance(raw_opts, list) and raw_opts:
+                resolved_opt_hex, opt_err = _resolve_option_name_in_caf_fn(mfn, opt_name_raw)
+                if opt_err and "ambiguous" in opt_err:
+                    errors.append(f"Patch #{idx}: {opt_err}")
+                    continue
                 known_opt_names: set[str] = set()
                 for opt_item in raw_opts:
                     if isinstance(opt_item, dict):
@@ -348,6 +612,26 @@ def validate_and_enrich_patches_with_caf(
             or str(dg.get("datagroup_class") or "").strip().upper() == "CODING23_GROUP"
         )
         ncd_data_type_fn = str(mfn.get("ncd_data_type") or "").strip().lower()
+        # P1-06: validate span width against CAF group length and working cap BEFORE any bit shifts
+        if m_start is not None and m_end is not None:
+            try:
+                span_bytes_v = validate_patch_span_limits(
+                    m_start,
+                    m_end,
+                    unit_bytes=unit_bytes,
+                    group_length_bytes=_dg_length_bytes(dg),
+                    max_span_bytes=_cafd_norm.MAX_PATCH_SPAN_BYTES,
+                    context=f"Patch #{idx}",
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
+            total_bit_ops += span_bytes_v * 8
+            if total_bit_ops > _cafd_norm.MAX_PATCHSET_BIT_OPS:
+                errors.append(
+                    f"Patch #{idx}: cumulative patch-set bit-operation cost ({total_bit_ops}) exceeds limit ({_cafd_norm.MAX_PATCHSET_BIT_OPS})."
+                )
+                continue
         if val_hex_raw:
             cleaned = _normalize_hex_bytes(val_hex_raw)
             if not cleaned:
@@ -623,40 +907,42 @@ def _fn_mask_from_caf_obj(fn_obj: dict[str, Any]) -> tuple[str, int]:
 
 
 def _extract_patch_mask(p: dict[str, Any]) -> tuple[str, int | None]:
-    for mk_k in ("mask", "mask_bin", "mask_hex"):
-        if mk_k in p and p[mk_k] is not None and str(p[mk_k]).strip() != "":
-            raw_obj = p[mk_k]
-            if isinstance(raw_obj, bool):
-                return "", None
-            raw_s = str(raw_obj).strip()
-            if mk_k == "mask_hex" and raw_s and not raw_s.lower().startswith("0x"):
-                raw_s = f"0x{raw_s}"
-            mb, mi = parse_bitmask(raw_s)
-            return mb, mi
-    return "", None
+    try:
+        return extract_canonical_patch_mask(p, max_bits=_cafd_norm.MAX_PATCH_SPAN_BYTES * 8)
+    except ValueError:
+        return "", None
 
 
 def resolve_patches_against_caf_struct(
     patches: list[dict[str, Any]],
     caf_struct: dict[str, Any] | None,
+    *,
+    errors: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolves symbolic function_name / function_index / option_name patches against PSdZ `inspect_caf` datagroups
-    into concrete `(did_hex, start, end, mask, value_hex)` coordinates while preserving 1:1 ordering."""
+    into concrete `(did_hex, start, end, mask, value_hex)` coordinates while propagating `coding_schema`, `ncd_data_type`,
+    `memory_layout`, and validating `option_name` vs `value_hex` agreement (P1-02, P1-03, P1-04, P1-06)."""
     if not caf_struct or not isinstance(caf_struct.get("datagroups"), list):
         return [dict(p) if isinstance(p, dict) else p for p in patches]
 
     caf_ml = str(caf_struct.get("memory_layout") or "").strip()
+    caf_schema = str(caf_struct.get("coding_schema") or "").strip().lower()
     dgs = [dg for dg in caf_struct["datagroups"] if isinstance(dg, dict)]
     out: list[dict[str, Any]] = []
 
-    for raw_p in patches:
+    for idx_p, raw_p in enumerate(patches):
         if not isinstance(raw_p, dict):
             out.append(raw_p)
             continue
         p = dict(raw_p)
-        raw_did = str(p.get("did_hex") or p.get("group") or p.get("did") or "").strip()
-        did_norm = normalize_did_hex(raw_did) if raw_did else ""
-        did_match_key = (did_norm or raw_did).upper()
+        try:
+            did_norm = normalize_patch_did_aliases(p, context=f"Patch #{idx_p}")
+        except ValueError as exc:
+            if errors is not None:
+                errors.append(str(exc))
+            out.append(p)
+            continue
+        did_match_key = did_norm.upper()
         fn_name = str(p.get("function_name") or p.get("name") or "").strip()
         if fn_name == ".":
             fn_name = ""
@@ -664,34 +950,31 @@ def resolve_patches_against_caf_struct(
         fn_idx: int | None = None
         if fn_idx_raw is not None and str(fn_idx_raw).strip() != "":
             try:
-                fn_idx = parse_strict_int(fn_idx_raw, field_name="function_index", min_value=0)
-            except (TypeError, ValueError):
-                fn_idx = None
+                fn_idx = parse_strict_int(fn_idx_raw, field_name="function_index", min_value=0, max_value=INT32_MAX)
+            except (TypeError, ValueError) as exc:
+                if errors is not None:
+                    errors.append(f"Patch #{idx_p}: {exc}")
+                out.append(p)
+                continue
         req_start: int | None = None
         req_end: int | None = None
         try:
             if p.get("start") is not None and str(p.get("start")).strip() != "":
-                req_start = parse_strict_int(p["start"], field_name="start", min_value=0)
+                req_start = parse_strict_int(p["start"], field_name="start", min_value=0, max_value=INT32_MAX)
             if p.get("end") is not None and str(p.get("end")).strip() != "":
-                req_end = parse_strict_int(p["end"], field_name="end", min_value=0)
-        except (TypeError, ValueError):
-            req_start = None
-            req_end = None
-        _, req_mask_int = _extract_patch_mask(p)
-        has_val_hex = bool(str(p.get("value_hex") or "").strip())
-        opt_name = str(p.get("option_name") or "").strip()
-
-        needs_lookup = (
-            (req_start is None and (bool(fn_name) or fn_idx is not None))
-            or (not did_match_key and bool(fn_name))
-            or (req_start is not None and req_mask_int is None)
-            or (bool(opt_name) and not has_val_hex)
-            or (_is_word_memory_layout(caf_ml) and not p.get("memory_layout"))
-        )
-        if not needs_lookup:
+                req_end = parse_strict_int(p["end"], field_name="end", min_value=0, max_value=INT32_MAX)
+        except (TypeError, ValueError) as exc:
+            if errors is not None:
+                errors.append(f"Patch #{idx_p}: {exc}")
             out.append(p)
             continue
+        _, req_mask_int = _extract_patch_mask(p)
+        val_hex_str = _normalize_hex_bytes(str(p.get("value_hex") or "").strip())
+        has_val_hex = bool(val_hex_str)
+        opt_name = str(p.get("option_name") or "").strip()
 
+        # P1-02 & P1-03: ALWAYS look up matching CAF function even when full coordinates are supplied,
+        # so coding_schema, ncd_data_type, memory_layout, group length, and option_name vs value_hex are verified.
         matches: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for dg in dgs:
             dg_raw_did = str(dg.get("did_hex") or "").strip()
@@ -748,21 +1031,73 @@ def resolve_patches_against_caf_struct(
             eff_ml = str(mdg.get("memory_layout") or mfn.get("memory_layout") or caf_ml).strip()
             if _is_word_memory_layout(eff_ml) and not p.get("memory_layout"):
                 p["memory_layout"] = eff_ml.upper()
-            if opt_name and not has_val_hex:
-                raw_opts = mfn.get("options") or mfn.get("auspraegungen") or []
-                matched_hexes: set[str] = set()
-                for opt_item in raw_opts:
-                    if not isinstance(opt_item, dict):
-                        continue
-                    on = str(opt_item.get("name") or opt_item.get("option_name") or "").strip()
-                    if on and on.lower() == opt_name.lower():
-                        oh = _normalize_hex_bytes(str(opt_item.get("value_hex") or opt_item.get("hex") or opt_item.get("value") or ""))
-                        if oh:
-                            matched_hexes.add(oh)
-                if len(matched_hexes) == 1:
-                    p["value_hex"] = next(iter(matched_hexes))
-        elif _is_word_memory_layout(caf_ml) and not p.get("memory_layout"):
-            p["memory_layout"] = caf_ml.upper()
+            # P1-02: propagate exact coding_schema and ncd_data_type from matched CAF function/group
+            fn_schema = str(mfn.get("coding_schema") or "").strip().lower()
+            dg_class = str(mdg.get("datagroup_class") or "").strip().upper()
+            if fn_schema in ("coding1", "coding23"):
+                p["coding_schema"] = fn_schema
+            elif dg_class == "CODING23_GROUP" or caf_schema == "coding23":
+                p["coding_schema"] = "coding23"
+            elif caf_schema == "coding1":
+                p["coding_schema"] = "coding1"
+            else:
+                p.setdefault("coding_schema", "coding1")
+            fn_dt = str(mfn.get("ncd_data_type") or "").strip().lower()
+            if fn_dt:
+                p["ncd_data_type"] = fn_dt
+            # P1-06: check against CAF datagroup length if known
+            dg_len = _dg_length_bytes(mdg)
+            if dg_len is not None and p.get("start") is not None:
+                st_chk = int(p["start"])
+                en_chk = int(p["end"]) if p.get("end") is not None else st_chk
+                u_b = 2 if _is_word_memory_layout(p.get("memory_layout") or eff_ml) else 1
+                try:
+                    validate_patch_span_limits(st_chk, en_chk, unit_bytes=u_b, group_length_bytes=dg_len, context=f"Patch #{idx_p}")
+                except ValueError as exc:
+                    if errors is not None:
+                        errors.append(str(exc))
+            # P1-03: resolve option_name against exact CAF function (both alone and alongside value_hex)
+            if opt_name:
+                resolved_hex, opt_err = _resolve_option_name_in_caf_fn(mfn, opt_name)
+                if has_val_hex:
+                    if opt_err:
+                        if errors is not None:
+                            errors.append(f"Patch #{idx_p}: {opt_err}")
+                    elif resolved_hex is not None and int(resolved_hex, 16) != int(val_hex_str, 16):
+                        if errors is not None:
+                            errors.append(
+                                f"Patch #{idx_p}: option_name '{opt_name}' resolves to 0x{resolved_hex} in CAF, "
+                                f"conflicting with value_hex '0x{val_hex_str}'."
+                            )
+                    else:
+                        # Single canonical value_hex passed to worker; preserve option_name descriptively only
+                        p["value_hex"] = val_hex_str
+                        p["resolved_option_name"] = opt_name
+                        p.pop("option_name", None)
+                else:
+                    if opt_err:
+                        if errors is not None and ("ambiguous" in opt_err or "not present" in opt_err):
+                            errors.append(f"Patch #{idx_p}: {opt_err}")
+                    elif resolved_hex is not None:
+                        p["value_hex"] = resolved_hex
+                        p["resolved_option_name"] = opt_name
+                        p.pop("option_name", None)
+        else:
+            if _is_word_memory_layout(caf_ml) and not p.get("memory_layout"):
+                p["memory_layout"] = caf_ml.upper()
+            if caf_schema in ("coding1", "coding23") and not p.get("coding_schema"):
+                p["coding_schema"] = caf_schema
+            if opt_name and has_val_hex and errors is not None:
+                if len(matches) == 0:
+                    errors.append(
+                        f"Patch #{idx_p}: cannot verify option_name '{opt_name}' against value_hex '0x{val_hex_str}' "
+                        "(no matching function found in CAF)."
+                    )
+                else:
+                    errors.append(
+                        f"Patch #{idx_p}: cannot verify option_name '{opt_name}' against value_hex '0x{val_hex_str}' "
+                        f"(ambiguous match: {len(matches)} functions in CAF)."
+                    )
 
         out.append(p)
     return out
@@ -772,10 +1107,14 @@ def _compute_patch_byte_bits(
     patch: dict[str, Any],
     *,
     default_memory_layout: str = "",
+    default_coding_schema: str = "",
 ) -> dict[str, Any]:
     """Computes exact byte-offset bitmask & bit-value footprint for a patch (supports byte & multi-byte/word spans)."""
-    raw_did = str(patch.get("did_hex") or patch.get("group") or patch.get("did") or "").strip()
-    did_norm = normalize_did_hex(raw_did) or raw_did
+    p_copy = dict(patch)
+    try:
+        did_norm = normalize_patch_did_aliases(p_copy)
+    except ValueError:
+        did_norm = str(patch.get("did_hex") or patch.get("group") or patch.get("did") or patch.get("group_id") or patch.get("storage_did") or "").strip()
     did_key = did_norm.upper()
     fn_name = str(patch.get("function_name") or patch.get("name") or "").strip()
     if fn_name == ".":
@@ -786,9 +1125,9 @@ def _compute_patch_byte_bits(
     end: int | None = None
     try:
         if patch.get("start") is not None and str(patch.get("start")).strip() != "":
-            start = parse_strict_int(patch["start"], field_name="start", min_value=0)
+            start = parse_strict_int(patch["start"], field_name="start", min_value=0, max_value=INT32_MAX)
         if patch.get("end") is not None and str(patch.get("end")).strip() != "":
-            end = parse_strict_int(patch["end"], field_name="end", min_value=0)
+            end = parse_strict_int(patch["end"], field_name="end", min_value=0, max_value=INT32_MAX)
     except (TypeError, ValueError):
         start = end = None
     if start is not None and end is None:
@@ -800,7 +1139,9 @@ def _compute_patch_byte_bits(
         start is not None and end == start and bool(mask_bin) and len(mask_bin) == 16
     )
     unit_bytes = 2 if is_word else 1
-    is_coding23 = str(patch.get("coding_schema") or "").strip().lower() == "coding23"
+    raw_schema = str(patch.get("coding_schema") or default_coding_schema or "").strip().lower()
+    schema_confirmed = raw_schema in ("coding1", "coding23")
+    is_coding23 = raw_schema == "coding23"
     ncd_data_type = str(patch.get("ncd_data_type") or "").strip().lower()
 
     val_hex = _normalize_hex_bytes(str(patch.get("value_hex") or "").strip())
@@ -813,8 +1154,14 @@ def _compute_patch_byte_bits(
 
     byte_bits: dict[int, tuple[int, int | None]] = {}
     if did_key and start is not None and end is not None and end >= start:
+        # P1-06: validate span width BEFORE any bit shift or range loop
+        span_bytes = validate_patch_span_limits(
+            start,
+            end,
+            unit_bytes=unit_bytes,
+            max_span_bytes=_cafd_norm.MAX_PATCH_SPAN_BYTES,
+        )
         span_units = end - start + 1
-        span_bytes = span_units * unit_bytes
         span_bits = span_bytes * 8
         unit_bits = unit_bytes * 8
         unit_max_mask = (1 << unit_bits) - 1
@@ -824,7 +1171,7 @@ def _compute_patch_byte_bits(
         if span_units == 1:
             m = mask_int if (mask_int is not None and mask_int > 0) else unit_max_mask
             val_bits_unit: int | None = None
-            if val_hex:
+            if val_hex and schema_confirmed:
                 try:
                     iv = int(val_hex, 16)
                     if is_coding23:
@@ -834,9 +1181,18 @@ def _compute_patch_byte_bits(
                             val_bits_unit = iv & m
                     else:
                         shift = (m & -m).bit_length() - 1
-                        val_bits_unit = (iv << shift) & m
+                        # P1-02: never silently truncate overflowing Coding-1 value to 0
+                        if ((iv << shift) & ~m) == 0:
+                            val_bits_unit = (iv << shift) & m
                 except ValueError:
                     val_bits_unit = None
+            elif val_hex and not schema_confirmed:
+                # Without confirmed schema, only compute bits when mask is full-unit (shift=0, identical in Coding 1 & 2/3)
+                if m == unit_max_mask:
+                    try:
+                        val_bits_unit = int(val_hex, 16) & m
+                    except ValueError:
+                        val_bits_unit = None
             for i in range(unit_bytes):
                 sh_b = (unit_bytes - 1 - i) * 8
                 mb = (m >> sh_b) & 0xFF
@@ -856,14 +1212,15 @@ def _compute_patch_byte_bits(
                     byte_bits[base_byte + i] = (0xFF, vb)
             elif explicit_multi:
                 val_bits_span: int | None = None
-                if val_hex:
+                if val_hex and schema_confirmed:
                     try:
                         iv = int(val_hex, 16)
                         if is_coding23:
                             val_bits_span = iv & mask_int
                         else:
                             shift = (mask_int & -mask_int).bit_length() - 1
-                            val_bits_span = (iv << shift) & mask_int
+                            if ((iv << shift) & ~mask_int) == 0:
+                                val_bits_span = (iv << shift) & mask_int
                     except ValueError:
                         val_bits_span = None
                 for i in range(span_bytes):
@@ -879,9 +1236,12 @@ def _compute_patch_byte_bits(
                 has_exact_hex = bool(val_hex) and len(val_hex) == span_bytes * 2
                 for u_i in range(span_units):
                     u_val_bits: int | None = None
-                    if has_exact_hex:
+                    if has_exact_hex and schema_confirmed:
                         uv = int(val_hex[u_i * step_chars : (u_i + 1) * step_chars], 16)
-                        u_val_bits = (uv & mask_int) if is_coding23 else ((uv << shift) & mask_int)
+                        if is_coding23:
+                            u_val_bits = uv & mask_int
+                        elif ((uv << shift) & ~mask_int) == 0:
+                            u_val_bits = (uv << shift) & mask_int
                     for b_sub in range(unit_bytes):
                         sh_b = (unit_bytes - 1 - b_sub) * 8
                         mb = (mask_int >> sh_b) & 0xFF
@@ -901,6 +1261,7 @@ def _compute_patch_byte_bits(
         "function_index": fn_idx,
         "value_hex": val_hex,
         "option_name": opt_name,
+        "schema_confirmed": schema_confirmed,
         "byte_bits": byte_bits,
     }
 
@@ -919,12 +1280,26 @@ def detect_and_merge_patch_conflicts(
       with both entries and sources clearly identified.
     """
     default_ml = str(caf_struct.get("memory_layout") or "").strip() if isinstance(caf_struct, dict) else ""
+    default_schema = str(caf_struct.get("coding_schema") or "").strip().lower() if isinstance(caf_struct, dict) else ""
+    if not default_schema and isinstance(caf_struct, dict) and isinstance(caf_struct.get("datagroups"), list):
+        # Infer coding23 only if datagroups explicitly advertise CODING23_GROUP, otherwise leave unconfirmed unless function-matched
+        if any(isinstance(dg, dict) and str(dg.get("datagroup_class") or "").strip().upper() == "CODING23_GROUP" for dg in caf_struct["datagroups"]):
+            default_schema = "coding23"
     eff_sources = list(sources) if (sources and len(sources) == len(patches)) else [f"patch[{i}]" for i in range(len(patches))]
 
-    footprints = [
-        _compute_patch_byte_bits(p, default_memory_layout=default_ml) if isinstance(p, dict) else {}
-        for p in patches
-    ]
+    footprints: list[dict[str, Any]] = []
+    total_bit_ops = 0
+    for p in patches:
+        if isinstance(p, dict):
+            fp = _compute_patch_byte_bits(p, default_memory_layout=default_ml, default_coding_schema=default_schema)
+            total_bit_ops += max(1, len(fp.get("byte_bits") or {})) * 8
+            if total_bit_ops > _cafd_norm.MAX_PATCHSET_BIT_OPS:
+                raise ValueError(
+                    f"Cumulative patch-set bit-operation cost ({total_bit_ops}) exceeds limit ({_cafd_norm.MAX_PATCHSET_BIT_OPS})."
+                )
+            footprints.append(fp)
+        else:
+            footprints.append({})
 
     def _entry_summary(idx: int) -> dict[str, Any]:
         fp = footprints[idx]
@@ -973,10 +1348,20 @@ def detect_and_merge_patch_conflicts(
                     cur_bb.keys() == prev_bb.keys()
                     and all(cur_bb[b][0] == prev_bb[b][0] for b in cur_bb)
                 )
+                both_schema_confirmed = bool(cur_fp.get("schema_confirmed")) and bool(prev_fp.get("schema_confirmed"))
                 if same_exact_shape:
-                    both_hex_equal = all(
-                        cur_bb[b][1] is not None and prev_bb[b][1] is not None and cur_bb[b][1] == prev_bb[b][1]
-                        for b in cur_bb
+                    both_hex_equal = (
+                        both_schema_confirmed
+                        and all(
+                            cur_bb[b][1] is not None and prev_bb[b][1] is not None and cur_bb[b][1] == prev_bb[b][1]
+                            for b in cur_bb
+                        )
+                    )
+                    exact_raw_hex_equal = (
+                        bool(cur_fp["value_hex"])
+                        and bool(prev_fp["value_hex"])
+                        and cur_fp["value_hex"].upper() == prev_fp["value_hex"].upper()
+                        and cur_fp.get("mask_int") == prev_fp.get("mask_int")
                     )
                     both_opt_equal = (
                         not cur_fp["value_hex"]
@@ -984,7 +1369,7 @@ def detect_and_merge_patch_conflicts(
                         and bool(cur_fp["option_name"])
                         and cur_fp["option_name"].lower() == prev_fp["option_name"].lower()
                     )
-                    if both_hex_equal or both_opt_equal:
+                    if both_hex_equal or exact_raw_hex_equal or both_opt_equal:
                         is_redundant_dup = True
                         break
 
@@ -997,8 +1382,8 @@ def detect_and_merge_patch_conflicts(
                         bad_overlaps.append({
                             "byte_offset": b_off,
                             "overlap_mask": f"0x{ov_mask:02X}",
-                            "bits_a": f"0x{prev_v & ov_mask:02X}" if prev_v is not None else "unresolved_symbolic",
-                            "bits_b": f"0x{cur_v & ov_mask:02X}" if cur_v is not None else "unresolved_symbolic",
+                            "bits_a": f"0x{prev_v & ov_mask:02X}" if prev_v is not None else "unresolved_or_unconfirmed_schema",
+                            "bits_b": f"0x{cur_v & ov_mask:02X}" if cur_v is not None else "unresolved_or_unconfirmed_schema",
                         })
                     elif (prev_v & ov_mask) != (cur_v & ov_mask):
                         bad_overlaps.append({
@@ -1018,8 +1403,8 @@ def detect_and_merge_patch_conflicts(
                         "entry_b": _entry_summary(cur_idx),
                         "overlapping_bytes": bad_overlaps,
                     })
-                else:
-                    # All overlapping bits agree; if cur is a complete subset of prev's masked bits, merge cleanly
+                elif both_schema_confirmed:
+                    # All overlapping bits agree under confirmed schema; if cur is a complete subset of prev's masked bits, merge cleanly
                     cur_is_subset = all(
                         b in prev_bb
                         and (prev_bb[b][0] & m_c) == m_c
@@ -1032,17 +1417,19 @@ def detect_and_merge_patch_conflicts(
                         break
             else:
                 # Fallback when concrete coordinates are unavailable (pure symbolic patches)
+                # P1-04: missing group is NEVER proof of identity with another group
                 same_target = False
                 fn_a = (prev_fp.get("function_name") or "").lower()
                 fn_b = (cur_fp.get("function_name") or "").lower()
                 did_a = prev_fp.get("did_key") or ""
                 did_b = cur_fp.get("did_key") or ""
-                did_compat = (did_a == did_b) or (not did_a) or (not did_b)
-                if fn_a and fn_b and fn_a == fn_b and did_compat:
+                if did_a and did_b and did_a != did_b:
+                    continue
+                both_have_same_did = bool(did_a) and (did_a == did_b)
+                if fn_a and fn_b and fn_a == fn_b and both_have_same_did:
                     same_target = True
                 elif (
-                    did_a
-                    and did_a == did_b
+                    both_have_same_did
                     and prev_fp.get("function_index") is not None
                     and cur_fp.get("function_index") is not None
                     and str(prev_fp["function_index"]) == str(cur_fp["function_index"])
@@ -1072,7 +1459,7 @@ def detect_and_merge_patch_conflicts(
 
 
 def _patch_coord_key(p: dict[str, Any]) -> tuple[Any, ...]:
-    raw_did = str(p.get("did_hex") or p.get("group") or p.get("did") or "").strip()
+    raw_did = str(p.get("did_hex") or p.get("group") or p.get("did") or p.get("group_id") or p.get("storage_did") or "").strip()
     did_norm = (normalize_did_hex(raw_did) or raw_did).upper()
     if p.get("start") is not None and str(p.get("start")).strip() != "":
         st = int(p["start"])
@@ -1081,6 +1468,95 @@ def _patch_coord_key(p: dict[str, Any]) -> tuple[Any, ...]:
         return (did_norm, st, en, mb)
     fn_n = str(p.get("function_name") or p.get("name") or "").strip().lower()
     return (did_norm, f"fn:{fn_n}")
+
+
+def verify_undo_restores_block(
+    primary_patches: list[dict[str, Any]],
+    undo_patches: list[dict[str, Any]],
+    *,
+    caf_struct: dict[str, Any] | None = None,
+) -> tuple[bool, list[str], list[dict[str, Any]]]:
+    """Validates UNDO patch sets for bit conflicts AND verifies full block byte restoration on an in-memory copy (P1-09)."""
+    default_ml = str(caf_struct.get("memory_layout") or "").strip() if isinstance(caf_struct, dict) else ""
+    # Ensure schema is confirmed (defaulting to coding1 if not explicitly coding23) for in-memory bit simulation
+    def _with_schema(p: dict[str, Any]) -> dict[str, Any]:
+        d = dict(p)
+        if not d.get("coding_schema"):
+            d["coding_schema"] = "coding1"
+        return d
+
+    undo_checked = [_with_schema(p) for p in undo_patches if isinstance(p, dict)]
+    primary_checked = [_with_schema(p) for p in primary_patches if isinstance(p, dict)]
+
+    # 1. Detect any internal bit conflicts inside undo_patches (e.g. overlapping Coding-1 before_hex corruption)
+    _, undo_conflicts = detect_and_merge_patch_conflicts(
+        undo_checked,
+        sources=[f"undo[{i}]" for i in range(len(undo_checked))],
+        caf_struct=caf_struct,
+    )
+    if undo_conflicts:
+        return (
+            False,
+            [f"UNDO patch set has {len(undo_conflicts)} conflicting bit assignment(s) (would restore an intermediate state)."],
+            undo_conflicts,
+        )
+
+    # 2. Simulate primary -> UNDO on an in-memory copy of each affected DID block with sentinel background bytes
+    prim_fps = [_compute_patch_byte_bits(p, default_memory_layout=default_ml) for p in primary_checked]
+    undo_fps = [_compute_patch_byte_bits(p, default_memory_layout=default_ml) for p in undo_checked]
+
+    # Group concrete byte offsets by DID
+    dids: set[str] = set()
+    for fp in prim_fps + undo_fps:
+        if fp.get("did_key") and fp.get("byte_bits"):
+            dids.add(fp["did_key"])
+
+    errors: list[str] = []
+    for did_key in sorted(dids):
+        offsets: set[int] = set()
+        for fp in prim_fps + undo_fps:
+            if fp.get("did_key") == did_key:
+                offsets.update((fp.get("byte_bits") or {}).keys())
+        if not offsets:
+            continue
+        for sentinel in (0x00, 0xFF, 0xA5):
+            baseline = {off: sentinel for off in offsets}
+            # Initialize baseline masked bits from undo_patches
+            for fp in undo_fps:
+                if fp.get("did_key") != did_key:
+                    continue
+                for off, (m_b, v_b) in (fp.get("byte_bits") or {}).items():
+                    if v_b is None:
+                        errors.append(
+                            f"UNDO patch for {did_key} byte {off} has unresolved/overflowing value_hex '{fp.get('value_hex')}'."
+                        )
+                        return False, errors, []
+                    baseline[off] = (baseline[off] & (~m_b & 0xFF)) | (v_b & m_b)
+            # Apply primary patches in order
+            work = dict(baseline)
+            for fp in prim_fps:
+                if fp.get("did_key") != did_key:
+                    continue
+                for off, (m_b, v_b) in (fp.get("byte_bits") or {}).items():
+                    if v_b is None:
+                        continue
+                    work[off] = (work[off] & (~m_b & 0xFF)) | (v_b & m_b)
+            # Apply undo patches in order
+            for fp in undo_fps:
+                if fp.get("did_key") != did_key:
+                    continue
+                for off, (m_b, v_b) in (fp.get("byte_bits") or {}).items():
+                    assert v_b is not None
+                    work[off] = (work[off] & (~m_b & 0xFF)) | (v_b & m_b)
+            # Verify full byte restoration
+            for off in sorted(offsets):
+                if work[off] != baseline[off]:
+                    errors.append(
+                        f"UNDO round-trip failed for {did_key} byte {off}: baseline=0x{baseline[off]:02X}, "
+                        f"after_undo=0x{work[off]:02X} (sentinel=0x{sentinel:02X})."
+                    )
+                    return False, errors, []
+    return True, [], []
 
 
 def verify_undo_patches_complete(
@@ -1312,10 +1788,13 @@ def save_cheatsheet_entries_atomic(
 __all__ = [
     "detect_and_merge_patch_conflicts",
     "merge_cheatsheet_entries",
+    "normalize_patch_did_aliases",
     "patches_from_diff_ncd",
     "resolve_patches_against_caf_struct",
     "save_cheatsheet_entries_atomic",
     "validate_and_enrich_patches_with_caf",
+    "validate_and_normalize_patch_inputs",
     "verify_cheatsheet_cafd_match",
     "verify_undo_patches_complete",
+    "verify_undo_restores_block",
 ]

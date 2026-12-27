@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -193,6 +193,159 @@ def atomic_write_xml(
         validate_fn=(lambda p: ET.parse(p)) if verify_parse else None,
         max_bytes=max_bytes,
     )
+
+
+def atomic_write_file_set(
+    items: Sequence[tuple[Path, str | bytes]],
+    *,
+    marker_path: Path | None = None,
+    marker_payload: str | None = None,
+    encoding: str = "utf-8",
+    strict_fsync: bool = False,
+) -> list[Path]:
+    """Stages all files in `items` into sibling temp files in their target directories, verifies every staged
+    file before publishing any target via `os.replace`, and optionally publishes a completion marker last (P2-06).
+
+    On any error while staging any element, all temp files are removed and no existing target files are modified.
+    """
+    if not items:
+        return []
+    staged: list[tuple[Path, Path, int]] = []
+    try:
+        for target_path, content in items:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = target_path.with_suffix(
+                f"{target_path.suffix}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}"
+            )
+            raw_bytes = content if isinstance(content, (bytes, bytearray)) else str(content).encode(encoding)
+            tmp_path.write_bytes(raw_bytes)
+            st_size = tmp_path.stat().st_size
+            if st_size != len(raw_bytes):
+                raise OSError(
+                    f"Staged file '{tmp_path.name}' size mismatch ({st_size} != {len(raw_bytes)} bytes)."
+                )
+            if strict_fsync:
+                with tmp_path.open("rb+") as f_sync:
+                    f_sync.flush()
+                    os.fsync(f_sync.fileno())
+            else:
+                try:
+                    with tmp_path.open("rb+") as f_sync:
+                        os.fsync(f_sync.fileno())
+                except OSError:
+                    pass
+            staged.append((tmp_path, target_path, len(raw_bytes)))
+
+        published: list[Path] = []
+        for tmp_path, target_path, _ in staged:
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, target_path)
+                    break
+                except PermissionError:
+                    if attempt >= 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+            published.append(target_path)
+
+        if marker_path is not None:
+            payload = marker_payload if marker_payload is not None else "ok\n"
+            atomic_write_text(marker_path, payload, encoding=encoding, strict_fsync=strict_fsync)
+        return published
+    finally:
+        for tmp_path, _target_path, _ in staged:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+
+def is_windows_junction_or_link(p: Path) -> bool:
+    """Cross-version (Python 3.11+) junction/symlink detector shared across doctor and tools (P2-05)."""
+    if p.is_symlink():
+        return True
+    is_j = getattr(p, "is_junction", None)
+    if callable(is_j):
+        try:
+            return bool(is_j())
+        except OSError:
+            pass
+    try:
+        st = os.lstat(p)
+        attrs = getattr(st, "st_file_attributes", 0)
+        if not (attrs & 0x400):
+            return False
+        tag = getattr(st, "st_reparse_tag", 0)
+        if tag:
+            return tag in (0xA0000003, 0xA000000C)  # IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK
+        return True
+    except OSError:
+        return False
+
+
+def verify_data_swi_link(data_swi_path: Path, expected_psdz_home: Path) -> dict[str, Any]:
+    """Low-level verifier for ISTA `data_swi` link distinguishing missing, plain directory, broken link,
+    link to wrong target, and valid junction/symlink pointing to configured PSdZData home (P2-05)."""
+    info: dict[str, Any] = {
+        "path": str(data_swi_path),
+        "expected_target": str(expected_psdz_home),
+        "exists": False,
+        "is_link": False,
+        "is_dir": False,
+        "resolved_target": "",
+        "target_matches": False,
+        "linked": False,
+        "status": "missing",
+        "reason": "",
+    }
+    try:
+        is_link = is_windows_junction_or_link(data_swi_path)
+        info["is_link"] = is_link
+        exists = data_swi_path.exists()
+        info["exists"] = exists
+        if not exists:
+            if is_link:
+                info["status"] = "broken_link"
+                info["reason"] = f"data_swi link '{data_swi_path}' is broken/dangling."
+            else:
+                info["status"] = "missing"
+                info["reason"] = f"data_swi path '{data_swi_path}' does not exist."
+            return info
+
+        is_dir = data_swi_path.is_dir()
+        info["is_dir"] = is_dir
+        if not is_dir:
+            info["status"] = "not_a_directory"
+            info["reason"] = f"data_swi path '{data_swi_path}' exists but is not a directory."
+            return info
+
+        if not is_link:
+            info["status"] = "plain_directory"
+            info["reason"] = (
+                f"data_swi path '{data_swi_path}' is a plain directory, not a junction or symlink to '{expected_psdz_home}'."
+            )
+            return info
+
+        actual_resolved = os.path.normcase(str(data_swi_path.resolve()))
+        expected_resolved = os.path.normcase(str(expected_psdz_home.resolve()))
+        info["resolved_target"] = actual_resolved
+        matches = actual_resolved == expected_resolved
+        info["target_matches"] = matches
+        if not matches:
+            info["status"] = "wrong_target"
+            info["reason"] = (
+                f"data_swi link '{data_swi_path}' points to '{actual_resolved}', expected '{expected_resolved}'."
+            )
+            return info
+
+        info["linked"] = True
+        info["status"] = "valid_link"
+        return info
+    except OSError as exc:
+        info["status"] = "error"
+        info["reason"] = f"Failed inspecting data_swi path '{data_swi_path}': {type(exc).__name__}: {exc}"
+        return info
 
 
 _WIN_RESERVED_DEVICE_RE = re.compile(

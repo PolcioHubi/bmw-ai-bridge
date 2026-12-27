@@ -61,11 +61,21 @@ namespace BmwIstaBridge
             string cleanJob = (job ?? "").Trim();
             if (!WorkerSafetyGuard.IsValidSgbdIdentifier(cleanSgbd))
             {
-                return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Invalid sgbd name: {sgbd}" };
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["execution_outcome"] = "NOT_SENT",
+                    ["error"] = $"Invalid sgbd name: {sgbd}"
+                };
             }
             if (string.IsNullOrWhiteSpace(cleanJob))
             {
-                return new Dictionary<string, object> { ["ok"] = false, ["error"] = "job is required" };
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["execution_outcome"] = "NOT_SENT",
+                    ["error"] = "job is required"
+                };
             }
 
             bool hasActive = _initialized && _handle != 0 && !string.IsNullOrEmpty(_activeInterface);
@@ -97,7 +107,11 @@ namespace BmwIstaBridge
                     ? ""
                     : (wantPort > 0 ? $"{wantHost}:{wantPort}" : wantHost);
                 var initRes = Init(wantIface, initHostArg);
-                if (!(bool)initRes["ok"]) return initRes;
+                if (!(bool)initRes["ok"])
+                {
+                    initRes["execution_outcome"] = "NOT_SENT";
+                    return initRes;
+                }
             }
 
             string cleanArgs = args ?? "";
@@ -106,6 +120,7 @@ namespace BmwIstaBridge
                 return new Dictionary<string, object>
                 {
                     ["ok"] = false,
+                    ["execution_outcome"] = "NOT_SENT",
                     ["error_code"] = "ERR_INVALID_INPUT",
                     ["error_text"] = "EDIABAS job args must not contain NUL (\\0) characters.",
                     ["error"] = "EDIABAS job args must not contain NUL (\\0) characters."
@@ -117,6 +132,7 @@ namespace BmwIstaBridge
                 return new Dictionary<string, object>
                 {
                     ["ok"] = false,
+                    ["execution_outcome"] = "NOT_SENT",
                     ["error_code"] = "ERR_INVALID_INPUT",
                     ["error_text"] = lenErr,
                     ["error"] = lenErr
@@ -131,6 +147,7 @@ namespace BmwIstaBridge
                 return new Dictionary<string, object>
                 {
                     ["ok"] = false,
+                    ["execution_outcome"] = "NOT_SENT",
                     ["error_code"] = "ERR_NOT_INITIALIZED",
                     ["error_text"] = "EDIABAS session is not initialized.",
                     ["error"] = "EDIABAS session is not initialized."
@@ -222,6 +239,7 @@ namespace BmwIstaBridge
                     if ((timedOut && isMutatingJob) || handleDetachedBusy)
                     {
                         errResp["execution_state"] = "UNKNOWN";
+                        errResp["execution_outcome"] = "UNKNOWN";
                         errResp["unresolved"] = true;
                         errResp["operation"] = opLabel;
                         errResp["ediabas_error_code"] = errCode;
@@ -236,17 +254,27 @@ namespace BmwIstaBridge
                     else if (timedOut)
                     {
                         // apiBreak() cancelled this strictly read-only job cleanly (postState != APIBUSY)
+                        errResp["execution_outcome"] = "CANCELLED";
                         errResp["process_left_running"] = false;
+                    }
+                    else
+                    {
+                        errResp["execution_outcome"] = "CONFIRMED_REJECTED";
                     }
                     return errResp;
                 }
 
                 ushort sets = 0;
                 bool hasSets = _apiResultSets(_handle, out sets) != 0;
+                bool resultSetsReadFailed = !hasSets;
                 var resultSets = new List<Dictionary<string, object>>();
                 int unreadSetsCount = 0;
                 int unreadFieldsCount = 0;
                 bool binaryTruncated = false;
+                bool jobStatusFieldReadError = false;
+                int auxiliaryFieldErrorsCount = 0;
+                var auxiliaryErrorFields = new List<string>();
+                int unnamedUnreadFieldsInStatuslessSets = 0;
 
                 if (hasSets)
                 {
@@ -255,6 +283,7 @@ namespace BmwIstaBridge
                         ushort count = 0;
                         bool gotCount = _apiResultNumber(_handle, out count, (ushort)s) != 0;
                         var row = new Dictionary<string, object>();
+                        int setUnnamedUnreadFields = 0;
                         if (!gotCount)
                         {
                             unreadSetsCount++;
@@ -267,6 +296,7 @@ namespace BmwIstaBridge
                                 if (_apiResultName(_handle, nameBuf, (ushort)idx, (ushort)s) == 0)
                                 {
                                     unreadFieldsCount++;
+                                    setUnnamedUnreadFields++;
                                     continue;
                                 }
                                 nameBuf[nameBuf.Length - 1] = 0;
@@ -274,6 +304,7 @@ namespace BmwIstaBridge
                                 if (string.IsNullOrEmpty(rName))
                                 {
                                     unreadFieldsCount++;
+                                    setUnnamedUnreadFields++;
                                     continue;
                                 }
                                 int fmt = -1;
@@ -368,9 +399,39 @@ namespace BmwIstaBridge
                                     if (_apiResultText(_handle, txtBuf, nameBuf, (ushort)s, "") != 0)
                                         row[rName] = DecodeCp1252Z(txtBuf);
                                     else
+                                    {
                                         unreadFieldsCount++;
+                                        if (rName.Equals("JOB_STATUS", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            jobStatusFieldReadError = true;
+                                        }
+                                        else
+                                        {
+                                            auxiliaryFieldErrorsCount++;
+                                            if (auxiliaryErrorFields.Count < 32)
+                                                auxiliaryErrorFields.Add(rName);
+                                        }
+                                    }
                                 }
                             }
+                        }
+                        if (setUnnamedUnreadFields > 0)
+                        {
+                            bool rowHasStatus = false;
+                            foreach (var kv in row)
+                            {
+                                if (kv.Key.Equals("JOB_STATUS", StringComparison.OrdinalIgnoreCase)
+                                    && kv.Value != null
+                                    && !string.IsNullOrWhiteSpace(kv.Value.ToString()))
+                                {
+                                    rowHasStatus = true;
+                                    break;
+                                }
+                            }
+                            if (rowHasStatus)
+                                auxiliaryFieldErrorsCount += setUnnamedUnreadFields;
+                            else
+                                unnamedUnreadFieldsInStatuslessSets += setUnnamedUnreadFields;
                         }
                         // Preserve Set 0 slot even when empty (when ECU sets >= 1 exist) so Set 1 is NEVER shifted into index 0!
                         if (row.Count > 0 || (s == 0 && sets > 0))
@@ -417,54 +478,104 @@ namespace BmwIstaBridge
                 }
 
                 // Read-only functional broadcast probes (e.g. f01 IDENT_FUNKTIONAL) succeed if at least one ECU returned OKAY
-                // (non-fitted optional ECUs may return negative responses; partial_ecu_errors=true is always reported).
-                // ANY mutating job (including functional broadcasts!) and ANY direct single-ECU job MUST fail if ANY set
-                // returned a non-OKAY JOB_STATUS, OR if a mutating functional broadcast had any non-empty ECU set without JOB_STATUS!
-                // Missing JOB_STATUS is ALWAYS a failure except for EDIABAS built-in metadata job INFO.
+                // (non-fitted optional ECUs may return negative responses; broadcast_optional_ecu_errors is reported separately).
+                // For mutating jobs, distinguish 4 outcomes:
+                //   (1) NOT_SENT (handled above),
+                //   (2) CONFIRMED_REJECTED (JOB_STATUS definitively read with non-OKAY error status),
+                //   (3) CONFIRMED_OK (JOB_STATUS definitively read as OKAY across all expected sets),
+                //   (4) UNKNOWN (result/status lost after dispatch: !hasSets, unreadSetsCount > 0, jobStatusFieldReadError,
+                //       jobStatuses.Count == 0, broadcastMutatingMissingStatus, or unnamed unread field in statusless broadcast set).
+                // Auxiliary field errors when JOB_STATUS itself is definitively confirmed are reported separately.
                 bool isBroadcast = WorkerSafetyGuard.IsFunctionalBroadcastSgbd(cleanSgbd);
                 bool isBuiltInInfoJob = cleanJob.Equals("INFO", StringComparison.OrdinalIgnoreCase);
-                bool hasPartialReadLoss = unreadSetsCount > 0 || unreadFieldsCount > 0;
+                bool hasDataLoss = resultSetsReadFailed || unreadSetsCount > 0 || unreadFieldsCount > 0 || binaryTruncated;
                 bool broadcastMutatingMissingStatus = isBroadcast && isMutatingJob && ecuSetsWithoutJobStatus > 0;
-                bool mutatingReadLoss = isMutatingJob && hasPartialReadLoss;
-                bool ecuOk = jobStatuses.Count == 0
-                    ? (isBuiltInInfoJob && !isMutatingJob && resultSets.Count > 0)
-                    : ((isBroadcast && !isMutatingJob)
-                        ? anyOkay
-                        : (anyOkay && !anyErrorStatus && !broadcastMutatingMissingStatus && !mutatingReadLoss));
-                string jobStatus = ecuOk
-                    ? (anyErrorStatus ? $"OKAY (partial; also {firstErrorStatus})" : (anyOkay ? "OKAY" : ""))
-                    : (!string.IsNullOrEmpty(firstErrorStatus)
-                        ? firstErrorStatus
-                        : (mutatingReadLoss
+                bool mutatingResultUnknown = isMutatingJob && (
+                    resultSetsReadFailed
+                    || unreadSetsCount > 0
+                    || jobStatusFieldReadError
+                    || jobStatuses.Count == 0
+                    || broadcastMutatingMissingStatus
+                    || (isBroadcast && unnamedUnreadFieldsInStatuslessSets > 0));
+                bool ecuOk = mutatingResultUnknown
+                    ? false
+                    : (jobStatuses.Count == 0
+                        ? (isBuiltInInfoJob && !isMutatingJob && resultSets.Count > 0)
+                        : ((isBroadcast && !isMutatingJob)
+                            ? anyOkay
+                            : (anyOkay && !anyErrorStatus && !broadcastMutatingMissingStatus)));
+                string executionOutcome = mutatingResultUnknown
+                    ? "UNKNOWN"
+                    : (ecuOk
+                        ? "CONFIRMED_OK"
+                        : (anyErrorStatus ? "CONFIRMED_REJECTED" : "INCOMPLETE"));
+                string jobStatus = mutatingResultUnknown
+                    ? (resultSetsReadFailed
+                        ? "RESULT_SETS_READ_FAILED"
+                        : (unreadSetsCount > 0
                             ? $"PARTIAL_READ_LOSS (unread_sets={unreadSetsCount}, unread_fields={unreadFieldsCount})"
-                            : (broadcastMutatingMissingStatus
-                                ? $"MISSING_JOB_STATUS ({ecuSetsWithoutJobStatus} ECU set(s) without JOB_STATUS)"
-                                : (jobStatuses.Count == 0 ? "MISSING_JOB_STATUS" : "ERROR"))));
+                            : (jobStatusFieldReadError
+                                ? "JOB_STATUS_READ_ERROR"
+                                : (broadcastMutatingMissingStatus
+                                    ? $"MISSING_JOB_STATUS ({ecuSetsWithoutJobStatus} ECU set(s) without JOB_STATUS)"
+                                    : "MISSING_JOB_STATUS"))))
+                    : (ecuOk
+                        ? (anyErrorStatus ? $"OKAY (partial; also {firstErrorStatus})" : (anyOkay ? "OKAY" : ""))
+                        : (!string.IsNullOrEmpty(firstErrorStatus)
+                            ? firstErrorStatus
+                            : (jobStatuses.Count == 0 ? "MISSING_JOB_STATUS" : "ERROR")));
 
+                bool readIncomplete = hasDataLoss || (isBroadcast && ecuSetsWithoutJobStatus > 0);
                 var response = new Dictionary<string, object>
                 {
                     ["ok"] = ecuOk,
-                    ["api_ok"] = true,
+                    ["api_ok"] = !resultSetsReadFailed,
                     ["sgbd"] = sgbd,
                     ["job"] = job,
                     ["job_status"] = jobStatus,
                     ["job_statuses"] = jobStatuses,
                     ["ecu_ok"] = ecuOk,
-                    ["partial_ecu_errors"] = (anyOkay && anyErrorStatus) || (isBroadcast && ecuSetsWithoutJobStatus > 0) || hasPartialReadLoss,
+                    ["execution_outcome"] = executionOutcome,
+                    ["is_broadcast"] = isBroadcast,
+                    ["broadcast_optional_ecu_errors"] = isBroadcast && anyOkay && anyErrorStatus,
+                    ["data_loss"] = hasDataLoss,
+                    ["read_incomplete"] = readIncomplete,
+                    ["partial_ecu_errors"] = (anyOkay && anyErrorStatus) || (isBroadcast && ecuSetsWithoutJobStatus > 0) || hasDataLoss,
                     ["missing_ecu_job_status_sets"] = ecuSetsWithoutJobStatus,
+                    ["unread_sets_count"] = unreadSetsCount,
+                    ["unread_fields_count"] = unreadFieldsCount,
                     ["sets_count"] = resultSets.Count,
                     ["elapsed_ms"] = sw.ElapsedMilliseconds,
                     ["sets"] = resultSets
                 };
-                if (unreadSetsCount > 0)
-                    response["unread_sets_count"] = unreadSetsCount;
-                if (unreadFieldsCount > 0)
-                    response["unread_fields_count"] = unreadFieldsCount;
+                if (resultSetsReadFailed)
+                    response["result_sets_read_failed"] = true;
                 if (binaryTruncated)
                     response["binary_truncated"] = true;
+                if (auxiliaryFieldErrorsCount > 0)
+                {
+                    response["auxiliary_field_errors"] = true;
+                    response["auxiliary_unread_fields_count"] = auxiliaryFieldErrorsCount;
+                    if (auxiliaryErrorFields.Count > 0)
+                        response["auxiliary_error_fields"] = auxiliaryErrorFields;
+                }
                 if (completedAfterTimeout)
                     response["completed_after_timeout"] = true;
-                if (!ecuOk)
+                if (mutatingResultUnknown)
+                {
+                    string unkErr = $"Post-dispatch result loss on mutating EDIABAS job '{cleanSgbd}.{cleanJob}' ({jobStatus}); execution outcome is UNKNOWN.";
+                    response["unresolved"] = true;
+                    response["execution_state"] = "UNKNOWN";
+                    response["error_code"] = "ERR_EDIABAS_RESULT_UNKNOWN";
+                    response["error_code_str"] = "ERR_EDIABAS_RESULT_UNKNOWN";
+                    response["operation"] = opLabel;
+                    response["pid"] = Process.GetCurrentProcess().Id;
+                    response["process_name"] = "BmwIstaBridge.exe";
+                    response["process_left_running"] = false;
+                    response["error_text"] = unkErr;
+                    response["error"] = unkErr;
+                }
+                else if (!ecuOk)
                 {
                     string ecuErr = $"ECU JOB_STATUS error: {jobStatus}";
                     response["error_text"] = ecuErr;

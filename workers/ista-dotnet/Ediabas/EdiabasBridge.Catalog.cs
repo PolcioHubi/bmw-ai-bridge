@@ -823,30 +823,31 @@ namespace BmwIstaBridge
                 norm = norm.Substring(2);
             if (string.IsNullOrWhiteSpace(norm))
                 return new Dictionary<string, object> { ["ok"] = false, ["error"] = "fault_hex is required" };
-            if (!Regex.IsMatch(norm, "^[0-9A-F]{2,8}$"))
-                return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Invalid hex DTC code: '{faultHex}' (expected 2-8 hex chars)" };
+            if (!Regex.IsMatch(norm, "^[0-9A-F]{1,8}$"))
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Invalid hex DTC code: '{faultHex}' (expected 1-8 hex chars)" };
 
-            // Build candidate needles so 4-digit E-series codes ("2AAF" / "002AAF"), 6-digit BN2020 codes,
-            // and 8-digit zero-padded inputs ("008041B6") all match cleanly.
-            var needles = new List<string> { "0x" + norm };
-            if (norm.Length == 8 && norm.StartsWith("00", StringComparison.Ordinal))
+            string stripped = norm.TrimStart('0');
+            if (string.IsNullOrEmpty(stripped) || stripped.Length > 6)
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Invalid hex DTC code: '{faultHex}' (must be a non-zero 1-6 significant hex digit BMW DTC)" };
+
+            // Build candidate needles aligned with Python parse_fault_hex_query:
+            // supports 1-digit, 4-digit, 5-digit leading-zero (e.g. 02AAF), 6-digit, and 8-digit zero-padded inputs,
+            // preserving original width as exact needle first.
+            var needles = new List<string>();
+            void AddNeedle(string hexVal)
             {
-                string hex6 = norm.Substring(2);
-                needles.Add("0x" + hex6);
-                if (hex6.StartsWith("00", StringComparison.Ordinal))
-                    needles.Add("0x" + hex6.Substring(2));
+                string n = "0x" + hexVal;
+                if (!needles.Contains(n, StringComparer.OrdinalIgnoreCase))
+                    needles.Add(n);
             }
-            else if (norm.Length == 6)
-            {
-                needles.Add("0x00" + norm);
-                if (norm.StartsWith("00", StringComparison.Ordinal))
-                    needles.Add("0x" + norm.Substring(2));
-            }
-            else if (norm.Length == 4)
-            {
-                needles.Add("0x00" + norm);
-                needles.Add("0x0000" + norm);
-            }
+            string exactNeedle = "0x" + norm;
+            AddNeedle(norm);
+            AddNeedle(stripped);
+            if (stripped.Length <= 4)
+                AddNeedle(stripped.PadLeft(4, '0'));
+            if (stripped.Length <= 6)
+                AddNeedle(stripped.PadLeft(6, '0'));
+            AddNeedle(stripped.PadLeft(8, '0'));
 
             int cap = Math.Max(1, Math.Min(limit, 200));
             var targets = new List<string>();
@@ -873,75 +874,109 @@ namespace BmwIstaBridge
             }
 
             var hits = new List<Dictionary<string, object>>();
-            int searchedCount = 0;
+            int attemptedFiles = 0;
+            int succeededFiles = 0;
+            int failedFiles = 0;
+            var readErrors = new List<string>();
+            bool truncated = false;
 
-            foreach (var prgPath in targets)
+            void TryScanPrg(string prgPath, bool allowCache)
             {
-                if (hits.Count >= cap) break;
-                searchedSet.Add(prgPath);
+                attemptedFiles++;
                 try
                 {
-                    ScanPrgForDtc(prgPath, needles, norm, cap, hits, allowCache: true);
-                    searchedCount++;
+                    bool hitCapInFile;
+                    ScanPrgForDtc(prgPath, needles, exactNeedle, norm, cap, hits, allowCache, out hitCapInFile);
+                    if (hitCapInFile) truncated = true;
+                    succeededFiles++;
                 }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    failedFiles++;
+                    if (readErrors.Count < 50)
+                        readErrors.Add($"{Path.GetFileName(prgPath)}: {ex.Message}");
+                }
+            }
+
+            for (int ti = 0; ti < targets.Count; ti++)
+            {
+                if (hits.Count >= cap)
+                {
+                    truncated = true;
+                    break;
+                }
+                string prgPath = targets[ti];
+                searchedSet.Add(prgPath);
+                TryScanPrg(prgPath, allowCache: true);
             }
 
             bool didSearchAll = false;
-            if (hits.Count < cap && searchAll && Directory.Exists(_ecuDir))
+            if (searchAll && Directory.Exists(_ecuDir))
             {
-                bool stoppedEarly = false;
+                bool stoppedEarly = hits.Count >= cap;
+                if (stoppedEarly) truncated = true;
+
                 // If a single PRG hint yielded fewer than cap hits, check universal CoreDtcSgbds first before scanning all 1,400+ PRGs (#122)
-                if (usedPrgHint)
+                if (!stoppedEarly && usedPrgHint)
                 {
                     foreach (var name in CoreDtcSgbds)
                     {
-                        if (hits.Count >= cap) { stoppedEarly = true; break; }
                         var p = Path.Combine(_ecuDir, name + ".prg");
                         if (!File.Exists(p) || !searchedSet.Add(p)) continue;
-                        try
-                        {
-                            ScanPrgForDtc(p, needles, norm, cap, hits, allowCache: true);
-                            searchedCount++;
-                        }
-                        catch (IOException) { }
-                        catch (UnauthorizedAccessException) { }
+                        if (hits.Count >= cap) { stoppedEarly = true; truncated = true; break; }
+                        TryScanPrg(p, allowCache: true);
                     }
                 }
-                if (!stoppedEarly && hits.Count < cap)
+                if (!stoppedEarly)
                 {
-                    foreach (var prgPath in Directory.EnumerateFiles(_ecuDir, "*.prg", SearchOption.TopDirectoryOnly))
+                    try
                     {
-                        if (hits.Count >= cap) { stoppedEarly = true; break; }
-                        if (searchedSet.Contains(prgPath)) continue;
-                        try
+                        foreach (var prgPath in Directory.EnumerateFiles(_ecuDir, "*.prg", SearchOption.TopDirectoryOnly))
                         {
-                            ScanPrgForDtc(prgPath, needles, norm, cap, hits, allowCache: false);
-                            searchedCount++;
+                            if (searchedSet.Contains(prgPath)) continue;
+                            if (hits.Count >= cap) { stoppedEarly = true; truncated = true; break; }
+                            searchedSet.Add(prgPath);
+                            TryScanPrg(prgPath, allowCache: false);
                         }
-                        catch (IOException) { }
-                        catch (UnauthorizedAccessException) { }
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        failedFiles++;
+                        if (readErrors.Count < 50)
+                            readErrors.Add($"{_ecuDir}: {ex.Message}");
                     }
                 }
-                else
-                {
-                    stoppedEarly = true;
-                }
-                didSearchAll = !stoppedEarly && searchedCount > 0;
+                didSearchAll = !stoppedEarly && !truncated && failedFiles == 0 && succeededFiles > 0;
             }
 
-            if (searchedCount == 0)
+            // Rank exact matches first while preserving discovery order within each tier (P1-46)
+            if (hits.Count > 1)
+            {
+                hits = hits
+                    .OrderByDescending(h => h.ContainsKey("exact_match") && h["exact_match"] is bool em && em)
+                    .Take(cap)
+                    .ToList();
+            }
+
+            if (succeededFiles == 0)
             {
                 string reason = !Directory.Exists(_ecuDir)
                     ? $"EDIABAS ECU directory not found: '{_ecuDir}'."
-                    : $"No readable .prg files found to search in '{_ecuDir}'.";
+                    : (failedFiles > 0
+                        ? $"All {failedFiles} attempted .prg file(s) failed to read in '{_ecuDir}'."
+                        : $"No readable .prg files found to search in '{_ecuDir}'.");
                 return new Dictionary<string, object>
                 {
                     ["ok"] = false,
                     ["error"] = reason,
                     ["fault_hex"] = norm,
                     ["searched_sgbds"] = 0,
+                    ["attempted_files"] = attemptedFiles,
+                    ["succeeded_files"] = 0,
+                    ["failed_files"] = failedFiles,
+                    ["read_errors"] = readErrors,
+                    ["truncated"] = false,
+                    ["partial"] = failedFiles > 0,
                     ["searched_all"] = false,
                     ["count"] = 0,
                     ["hits"] = hits
@@ -952,7 +987,13 @@ namespace BmwIstaBridge
             {
                 ["ok"] = true,
                 ["fault_hex"] = norm,
-                ["searched_sgbds"] = searchedCount,
+                ["searched_sgbds"] = succeededFiles,
+                ["attempted_files"] = attemptedFiles,
+                ["succeeded_files"] = succeededFiles,
+                ["failed_files"] = failedFiles,
+                ["read_errors"] = readErrors,
+                ["truncated"] = truncated,
+                ["partial"] = failedFiles > 0 || truncated,
                 ["searched_all"] = didSearchAll,
                 ["count"] = hits.Count,
                 ["hits"] = hits
@@ -962,24 +1003,28 @@ namespace BmwIstaBridge
         private void ScanPrgForDtc(
             string prgPath,
             List<string> needles,
+            string exactNeedle,
             string normHex,
             int limit,
             List<Dictionary<string, object>> hits,
-            bool allowCache)
+            bool allowCache,
+            out bool hitCapInFile)
         {
+            hitCapInFile = false;
             var entry = GetDecodedPrg(prgPath, allowCache);
             string text = entry.DecodedText;
             byte[] decoded = entry.DecodedBytes;
             var seenPositions = new HashSet<int>();
             foreach (var needle in needles)
             {
+                bool isExact = string.Equals(needle, exactNeedle, StringComparison.OrdinalIgnoreCase);
                 int idx = 0;
-                while (idx < text.Length && hits.Count < limit)
+                while (idx < text.Length)
                 {
                     int pos = text.IndexOf(needle, idx, StringComparison.OrdinalIgnoreCase);
                     if (pos < 0) break;
                     int endHex = pos + needle.Length;
-                    // Require standalone NUL/control-delimited DTC table field (reject prose mentions like "code 0x8041B6 in text")
+                    // Require standalone NUL/control-delimited DTC table field (reject prose mentions like "code 0x8041B6 in text" and partial prefix/suffix inside longer codes)
                     bool startBoundaryOk = pos == 0 || decoded[pos - 1] < 0x20;
                     bool endBoundaryOk = endHex >= decoded.Length || decoded[endHex] < 0x20;
                     if (startBoundaryOk && endBoundaryOk && seenPositions.Add(pos))
@@ -987,10 +1032,17 @@ namespace BmwIstaBridge
                         var fields = ExtractNearbyStrings(decoded, pos, 260);
                         if (fields.Count >= 2 && string.Equals(fields[0], needle, StringComparison.OrdinalIgnoreCase))
                         {
+                            if (hits.Count >= limit)
+                            {
+                                hitCapInFile = true;
+                                return;
+                            }
                             hits.Add(new Dictionary<string, object>
                             {
                                 ["sgbd"] = Path.GetFileNameWithoutExtension(prgPath),
                                 ["fault_hex"] = normHex,
+                                ["matched_hex"] = needle,
+                                ["exact_match"] = isExact,
                                 ["fields"] = fields
                             });
                         }
@@ -1000,7 +1052,7 @@ namespace BmwIstaBridge
             }
         }
 
-        private static readonly Regex DtcCodeTokenRx = new Regex(@"^0x[0-9A-Fa-f]{4,8}\b", RegexOptions.Compiled);
+        private static readonly Regex DtcCodeTokenRx = new Regex(@"^0x[0-9A-Fa-f]{1,8}\b", RegexOptions.Compiled);
 
         private static List<string> ExtractNearbyStrings(byte[] decoded, int startPos, int maxWindow)
         {

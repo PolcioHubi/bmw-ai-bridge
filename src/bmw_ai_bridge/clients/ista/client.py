@@ -479,6 +479,7 @@ class IstaDotNetClient(BusGuardMixin):
         plan_hash: str = "",
         use_dcan_worker: bool | None = None,
         expected_config_sha256: str = "",
+        assert_fresh: Callable[[], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         def _parse_bool_compat(raw_v: Any, default: bool = True) -> bool:
             """Matches C# Program.cs GetBool so string 'false'/'0' never bypasses Python live guards (ISTA-3)."""
@@ -518,6 +519,7 @@ class IstaDotNetClient(BusGuardMixin):
                 use_dcan_worker=use_dcan_worker,
                 expected_config_sha256=expected_config_sha256,
                 is_live_cmd=is_live_cmd,
+                assert_fresh=assert_fresh,
             )
             if is_live_cmd and isinstance(res, dict) and self._is_unresolved_result(res):
                 if self._on_unresolved_hook is not None:
@@ -537,6 +539,7 @@ class IstaDotNetClient(BusGuardMixin):
         use_dcan_worker: bool | None = None,
         expected_config_sha256: str = "",
         is_live_cmd: bool | None = None,
+        assert_fresh: Callable[[], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if is_live_cmd is None:
@@ -581,6 +584,11 @@ class IstaDotNetClient(BusGuardMixin):
                     proc, q = self._ensure_started(dcan=dcan)
                     # Start command timeout budget AFTER cold worker startup succeeds
                     total_deadline = time.monotonic() + eff_timeout_s
+                # P0-03: Re-check original telemetry freshness AFTER worker startup/restart and BEFORE sending!
+                if assert_fresh is not None:
+                    stale_pre_send = assert_fresh()
+                    if stale_pre_send is not None:
+                        return dict(stale_pre_send)
                 log_path = self._dcan_stderr_log_path if dcan else self._stderr_log_path
                 auth_tok = self._dcan_worker_auth_token if dcan else self._worker_auth_token
                 assert proc.stdin is not None
@@ -1094,6 +1102,8 @@ class IstaDotNetClient(BusGuardMixin):
                     "ok": False,
                     "released": released_any,
                     "not_running": False,
+                    "execution_state": "FAILED",
+                    "error_code": "ERR_SESSION_CLOSE_FAILED",
                     "error": "; ".join(close_errors),
                 }
             return {
@@ -1105,7 +1115,8 @@ class IstaDotNetClient(BusGuardMixin):
     def release_ediabas_session(self) -> bool:
         """Warm-release active EDIABAS handle (__apiEnd) without killing BmwIstaBridge.exe,
         immediately freeing single-client BMW HSFZ TCP 6801 sockets & K+DCAN COM ports between UI and MCP calls."""
-        return bool(self.ediabas_end().get("released") is True)
+        res = self.ediabas_end()
+        return bool(res.get("ok") is True and res.get("released") is True)
 
     def release_enet_session(self) -> bool:
         """Gracefully close active ENET/ICOM and D-CAN EDIABAS workers so single-client gateways (e.g. F48 BDC 0x10 TCP 6801)

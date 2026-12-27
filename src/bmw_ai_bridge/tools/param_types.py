@@ -11,8 +11,8 @@ from ..config import MAX_STATIONARY_SPEED_KMH
 _STATIONARY_KMH_LABEL = f"{MAX_STATIONARY_SPEED_KMH:g}"
 
 # Vehicle identity & transport
-VinParam = Annotated[str, Field(description="17-char BMW/MINI/RR VIN (or empty to use active connected vehicle).")]
-VinReqParam = Annotated[str, Field(description="17-char BMW/MINI/RR VIN.")]
+VinParam = Annotated[str, Field(description="17-char ISO 3779 BMW/MINI/RR VIN (A-H/J-N/P/R-Z/0-9, ECE/RoW & US supported; empty = active connected vehicle).")]
+VinReqParam = Annotated[str, Field(description="17-char ISO 3779 BMW/MINI/RR VIN (A-H/J-N/P/R-Z/0-9, ECE/RoW & US supported).")]
 InterfaceParam = Annotated[str, Field(description="Transport interface: 'ENET', 'ICOM', or 'DCAN'/'STD:OBD'.")]
 EnetIpParam = Annotated[str, Field(description="Vehicle ENET/ICOM IPv4 address (empty = auto-discover/active).")]
 ComPortParam = Annotated[str, Field(description="FTDI K+DCAN serial port (e.g. 'COM4'; empty = auto-detect).")]

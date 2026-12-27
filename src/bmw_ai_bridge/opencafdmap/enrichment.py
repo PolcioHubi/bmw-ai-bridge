@@ -90,6 +90,10 @@ def enrich_caf_payload(store: OpenCafdMapStore, caf_id: str, res: dict[str, Any]
                         source_counts[fhit.source] = source_counts.get(fhit.source, 0) + 1
                     if fhit.comment and not fn.get("comment"):
                         fn["comment"] = fhit.comment
+                if is_trimmed_name(fn.get("name")):
+                    fn_cands = tbl.get_cs_xml_candidates(addr, st_i, en_i, mk, caf_version=caf_ver)
+                    if fn_cands:
+                        fn["name_candidates"] = fn_cands
 
                 # Enrich decode_blocks live_option
                 live_hex = fn.get("live_hex")
@@ -112,6 +116,10 @@ def enrich_caf_payload(store: OpenCafdMapStore, caf_id: str, res: dict[str, Any]
                         opt["name_source"] = vhit.source
                         opt["name_verified"] = vhit.verified
                         mapped_opts += 1
+                    else:
+                        opt_cands = tbl.get_cs_xml_value_candidates(addr, pair[0], pair[1], mk, str(vh), caf_version=caf_ver)
+                        if opt_cands:
+                            opt["name_candidates"] = opt_cands
                 srules = opt.get("series_rules")
                 if srules:
                     sa_titles = store.annotate_rule_sa_titles(srules)

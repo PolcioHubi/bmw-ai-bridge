@@ -1147,27 +1147,30 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 return err_response(sec26_err[0], sec26_err[1])
             inferred_targets = _infer_batch_target_ecus(cmd_lower, extras, _protected_dme_addrs(cfg))
 
-            adv_artifacts = _collect_existing_artifact_paths(
-                extras,
-                inspect_all_text=(cmd_lower in no_conn_lower),
-                base_dir=esys_run_cwd,
-                extra_base_dirs=(cfg.paths.esys_home,),
-                cmd_lower=cmd_lower,
-            )
-            if fa_xml_path and Path(fa_xml_path).exists():
-                adv_artifacts["fa_xml"] = fa_xml_path
-            if svt_xml_path and Path(svt_xml_path).exists():
-                adv_artifacts["svt_xml"] = svt_xml_path
+            try:
+                adv_artifacts = _collect_existing_artifact_paths(
+                    extras,
+                    inspect_all_text=(cmd_lower in no_conn_lower),
+                    base_dir=esys_run_cwd,
+                    extra_base_dirs=(cfg.paths.esys_home,),
+                    cmd_lower=cmd_lower,
+                )
+                if fa_xml_path and Path(fa_xml_path).exists():
+                    adv_artifacts["fa_xml"] = fa_xml_path
+                if svt_xml_path and Path(svt_xml_path).exists():
+                    adv_artifacts["svt_xml"] = svt_xml_path
 
-            _adv_dry, _adv_live = _build_guarded_esys_batch_callbacks(
-                cmd=cmd,
-                extras=extras,
-                no_conn_lower=no_conn_lower,
-                should_attach_conn=should_attach_conn,
-                use_server=use_server,
-                log_prefix="esys_adv",
-                secure_diagnostics=False,
-            )
+                _adv_dry, _adv_live = _build_guarded_esys_batch_callbacks(
+                    cmd=cmd,
+                    extras=extras,
+                    no_conn_lower=no_conn_lower,
+                    should_attach_conn=should_attach_conn,
+                    use_server=use_server,
+                    log_prefix="esys_adv",
+                    secure_diagnostics=False,
+                )
+            except (OSError, ValueError) as exc:
+                return err_response("ERR_SAFETY_BLOCKED", str(exc), extra={"blocked_by_safety": True})
 
             spec = GuardedPlanSpec(
                 audit_event="esys_ecu_advanced",

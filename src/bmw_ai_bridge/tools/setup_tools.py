@@ -19,6 +19,7 @@ from ..bmw_dictionaries import (
 from ..clients.ista_client import _DCAN_INTERFACES
 from ..diagnostics import is_ecu_not_fitted_response as _is_ecu_not_fitted_response
 from ..doctor import (
+    merge_ista_kb_health,
     run_doctor,
     run_setup,
 )
@@ -39,7 +40,10 @@ from ..server_helpers import (
     _normalize_ecu_vin,
     _select_discovered_enet_vehicle,
 )
-from ..server_helpers.vin_telemetry import _extract_voltage_candidates
+from ..server_helpers.vin_telemetry import (
+    _extract_voltage_candidates,
+    assess_ediabas_telemetry_completeness,
+)
 from .context import (
     ServerContext,
     _UnresolvedExecutionAbort,
@@ -74,15 +78,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
         report = run_doctor(cfg)
         bus = arbiter.status(check_external=True)
         kb_h = ista_kb.health()
-        kb_ok = bool(kb_h.get("ok"))
-        if not kb_ok:
-            report["healthy"] = False
-            report["ready_full"] = False
-            report["error_count"] = int(report.get("error_count") or 0) + 1
-            checks_list = report.get("checks")
-            if isinstance(checks_list, list):
-                checks_list.append({"name": "ista_kb_health", "ok": False, "severity": "error", "detail": kb_h})
-        report["ok"] = bool(report.get("healthy"))
+        merge_ista_kb_health(report, kb_h)
         if compact:
             checks_map = {str(c.get("name")): bool(c.get("ok")) for c in report.get("checks") or []}
             failing = [c for c in (report.get("checks") or []) if not c.get("ok") and c.get("severity") in ("error", "warning")]
@@ -99,7 +95,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 "bus_locked": bool(bus.get("locked")),
                 "unresolved_operation": bus.get("unresolved_operation"),
                 "external_bmw_processes": bus.get("external_bmw_processes") or [],
-                "ista_kb_ok": bool(kb_h.get("ok")),
+                "ista_kb_ok": isinstance(kb_h, dict) and (kb_h.get("ok") is True),
                 "opencafdmap": {
                     "available": bool(ocm_det.get("available")),
                     "bmw_untrimmed_cafds": ocm_det.get("bmw_untrimmed_cafds", 0),
@@ -110,7 +106,6 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 },
             })
         report["bus_arbiter"] = bus
-        report["ista_kb"] = kb_h
         return _json(report)
 
     @mcp.tool(annotations=WRITE_LOCAL_ANN)
@@ -127,7 +122,13 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
             interface_mode=interface_mode,
             link_data_swi=link_data_swi,
         )
-        safety.write_audit("bridge_setup", res)
+        try:
+            safety.write_audit("bridge_setup", res)
+        except Exception as audit_err:
+            res = dict(res)
+            res["audit_write_ok"] = False
+            res["audit_write_error"] = f"{type(audit_err).__name__}: {audit_err}"
+            res["post_publish_error"] = {"stage": "audit_log", "error": f"{type(audit_err).__name__}: {audit_err}"}
         return _json(res)
 
     @mcp.tool(annotations=RO_LIVE_ANN)
@@ -249,6 +250,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 return r
 
             try:
+                telemetry_read_loss: dict[str, str] = {}
                 func_probe: dict[str, Any] = {"ok": False}
                 detected_arch = inferred_hint_arch or plat_hint.get("architecture") or "BN2020_F_G_I"
                 detected_func_prg = ""
@@ -258,7 +260,12 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                         continue
                     seen_fc.add(fprg)
                     pr = _vc_job(f"ident_{fprg}", {"sgbd": fprg, "job": "IDENT_FUNKTIONAL", "interface": interface, "remote_host": eff_ip})
-                    if pr.get("ok"):
+                    pr_assess = assess_ediabas_telemetry_completeness(pr, allow_broadcast_partial=True)
+                    if pr_assess.has_data_loss:
+                        telemetry_read_loss["functional_ident"] = f"{fprg}.IDENT_FUNKTIONAL: {pr_assess.reason}"
+                        continue
+                    if pr_assess.trusted:
+                        telemetry_read_loss.pop("functional_ident", None)
                         func_probe = pr
                         detected_arch = arch_name
                         detected_func_prg = fprg
@@ -365,10 +372,15 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 voltage_conflict: list[float] | None = None
                 for v_sgbd, v_job, v_args in volt_attempts:
                     vp = _vc_job(f"volt_{v_sgbd}", {"sgbd": v_sgbd, "job": v_job, "args": v_args, "interface": interface, "remote_host": eff_ip})
-                    if not vp.get("ok"):
+                    vp_assess = assess_ediabas_telemetry_completeness(vp)
+                    if vp_assess.has_data_loss:
+                        telemetry_read_loss["voltage"] = f"{v_sgbd}.{v_job}: {vp_assess.reason}"
+                        continue
+                    if not vp_assess.trusted:
                         continue
                     v_volts, v_cands = _extract_voltage_candidates(vp)
                     if v_volts is not None:
+                        telemetry_read_loss.pop("voltage", None)
                         if v_volts > 0.0:
                             volt_probe = vp
                             voltage_v = v_volts
@@ -404,9 +416,14 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                         ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
                     ):
                         rp = _vc_job(f"rpm_{r_job}", {"sgbd": motor_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
-                        if rp.get("ok"):
+                        rp_assess = assess_ediabas_telemetry_completeness(rp)
+                        if rp_assess.has_data_loss:
+                            telemetry_read_loss["rpm"] = f"{motor_grp}.{r_job}: {rp_assess.reason}"
+                            continue
+                        if rp_assess.trusted:
                             rv = _extract_engine_rpm(rp)
                             if rv is not None:
+                                telemetry_read_loss.pop("rpm", None)
                                 rpm_probe = rp
                                 rpm = rv
                                 rpm_measured_mono = time.monotonic()
@@ -428,9 +445,14 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                             ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
                         ):
                             rp2 = _vc_job(f"rpm2_{r_job}", {"sgbd": motor2_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
-                            if rp2.get("ok"):
+                            rp2_assess = assess_ediabas_telemetry_completeness(rp2)
+                            if rp2_assess.has_data_loss:
+                                telemetry_read_loss["rpm_bank2"] = f"{motor2_grp}.{r_job}: {rp2_assess.reason}"
+                                continue
+                            if rp2_assess.trusted:
                                 rv2 = _extract_engine_rpm(rp2)
                                 if rv2 is not None:
+                                    telemetry_read_loss.pop("rpm_bank2", None)
                                     rpm2_probe = rp2
                                     rpm2 = rv2
                                     break
@@ -480,15 +502,33 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 spd_probe: dict[str, Any] = {"ok": False}
                 for sj, sa in spd_jobs:
                     spd_probe = _vc_job(f"speed_{dsc_grp}", {"sgbd": dsc_grp, "job": sj, "args": sa, "interface": interface, "remote_host": eff_ip})
-                    if spd_probe.get("ok"):
+                    spd_assess = assess_ediabas_telemetry_completeness(spd_probe)
+                    if spd_assess.has_data_loss:
+                        telemetry_read_loss["speed"] = f"{dsc_grp}.{sj}: {spd_assess.reason}"
+                        # Preserve any positive motion reading (> 0 km/h) as a blocking reason, NEVER trust 0 km/h!
+                        sv = extract_max_numeric_value(spd_probe, ("GESCHWINDIGKEIT", "SPEED", "V_RAD", "RAD_GESCHW"))
+                        if sv is not None and sv > 0.0:
+                            vehicle_speed_kmh = float(sv)
+                            speed_measured_mono = time.monotonic()
+                            break
+                        continue
+                    if spd_assess.trusted:
                         sv = extract_max_numeric_value(spd_probe, ("GESCHWINDIGKEIT", "SPEED", "V_RAD", "RAD_GESCHW"))
                         if sv is not None:
+                            telemetry_read_loss.pop("speed", None)
                             # Keep exact unrounded km/h after unit conversion so non-zero motion never rounds down to 0.0
                             vehicle_speed_kmh = float(sv)
                             speed_measured_mono = time.monotonic()
                             break
-                def _extract_gear_from_probe(gp: dict[str, Any]) -> tuple[str, list[str]]:
-                    if not isinstance(gp, dict) or not gp.get("ok"):
+                def _extract_gear_from_probe(
+                    gp: dict[str, Any],
+                    *,
+                    allow_partial_blocking: bool = False,
+                ) -> tuple[str, list[str]]:
+                    if not isinstance(gp, dict):
+                        return "", []
+                    gp_assess = assess_ediabas_telemetry_completeness(gp)
+                    if not gp_assess.trusted and not (allow_partial_blocking and gp_assess.has_data_loss):
                         return "", []
                     _gear_hints = ("WAEHLHEBEL", "STELLUNG", "GANG", "GEAR", "WH_POSITION", "GETRIEBEPOSITION")
                     _textual_gear_tokens = {
@@ -539,11 +579,17 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                     else:
                                         non_text_labels.add(nl)
                     if len(text_labels) == 1:
-                        return next(iter(text_labels)), []
+                        lbl = next(iter(text_labels))
+                        if not gp_assess.trusted and lbl in {"P", "N"}:
+                            return "", []
+                        return lbl, []
                     if len(text_labels) > 1:
                         return "", sorted(text_labels)
                     if len(non_text_labels) == 1:
-                        return next(iter(non_text_labels)), []
+                        lbl = next(iter(non_text_labels))
+                        if not gp_assess.trusted and lbl in {"P", "N"}:
+                            return "", []
+                        return lbl, []
                     if len(non_text_labels) > 1:
                         return "", sorted(non_text_labels)
                     return "", []
@@ -563,11 +609,28 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     first_ok_gear_probe: dict[str, Any] | None = None
                     for gj, ga in gear_jobs:
                         cand_gp = _vc_job(f"gear_{egs_grp}", {"sgbd": egs_grp, "job": gj, "args": ga, "interface": interface, "remote_host": eff_ip})
-                        if cand_gp.get("ok"):
+                        gp_assess = assess_ediabas_telemetry_completeness(cand_gp)
+                        if gp_assess.has_data_loss:
+                            telemetry_read_loss["gear"] = f"{egs_grp}.{gj}: {gp_assess.reason}"
+                            if first_ok_gear_probe is None:
+                                first_ok_gear_probe = cand_gp
+                            g_lbl, g_conf = _extract_gear_from_probe(cand_gp, allow_partial_blocking=True)
+                            if g_lbl or g_conf:
+                                gear_probe = cand_gp
+                                gear_position = g_lbl
+                                gear_conflict = g_conf
+                                gear_measured_mono = time.monotonic()
+                                if g_conf:
+                                    gear_conflict_source = f"{egs_grp}.{gj}"
+                                    gear_conflict_ts_utc = datetime.now(timezone.utc).isoformat()
+                                break
+                            continue
+                        if gp_assess.trusted:
                             if first_ok_gear_probe is None:
                                 first_ok_gear_probe = cand_gp
                             g_lbl, g_conf = _extract_gear_from_probe(cand_gp)
                             if g_lbl or g_conf:
+                                telemetry_read_loss.pop("gear", None)
                                 gear_probe = cand_gp
                                 gear_position = g_lbl
                                 gear_conflict = g_conf
@@ -681,11 +744,18 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
             inferred_series = series_hint.strip().upper() or (chassis_tokens[0].upper() if chassis_tokens else "")
             plat = resolve_bmw_platform(inferred_series) if inferred_series else {"series": "", "mainseries": "", "architecture": detected_arch}
 
-            gear_conflict_ctx: str | None = (
-                f"{'+'.join(gear_conflict)} (source={gear_conflict_source or egs_grp}, ts_utc={gear_conflict_ts_utc})"
-                if gear_conflict
-                else None
-            )
+            standstill_loss_markers: list[str] = []
+            if "speed" in telemetry_read_loss and vehicle_speed_kmh is None:
+                standstill_loss_markers.append(f"TELEMETRY_READ_LOSS:speed({telemetry_read_loss['speed']})")
+            if "gear" in telemetry_read_loss and not gear_position and not gear_conflict:
+                standstill_loss_markers.append(f"TELEMETRY_READ_LOSS:gear({telemetry_read_loss['gear']})")
+            conflict_parts: list[str] = []
+            if gear_conflict:
+                conflict_parts.append(
+                    f"{'+'.join(gear_conflict)} (source={gear_conflict_source or egs_grp}, ts_utc={gear_conflict_ts_utc})"
+                )
+            conflict_parts.extend(standstill_loss_markers)
+            gear_conflict_ctx: str | None = "; ".join(conflict_parts) if conflict_parts else None
             comm_ok = bool(func_probe.get("ok") or gw_ident.get("ok") or motor_ident.get("ok"))
             if comm_ok:
                 record_kwargs: dict[str, Any] = {
@@ -743,6 +813,8 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 "gear_position": gear_position,
                 "gear_conflict": gear_conflict or None,
                 "gear_conflict_detail": gear_conflict_ctx,
+                "telemetry_read_loss": telemetry_read_loss or None,
+                "telemetry_complete": not bool(telemetry_read_loss),
                 "has_egs": connect_has_egs,
                 "external_bmw_processes": ext_procs,
                 "usb_dcan": ista_net.dcan_info() if interface.strip().upper() in _DCAN_INTERFACES else None,

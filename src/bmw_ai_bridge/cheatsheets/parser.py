@@ -6,7 +6,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from ..cafd_norm import parse_bitmask, parse_strict_int
+from .. import cafd_norm as _cafd_norm
+from ..cafd_norm import (
+    INT32_MAX,
+    extract_canonical_patch_mask,
+    parse_bitmask,
+    parse_strict_int,
+    validate_patch_span_limits,
+)
 from ..file_io import xml_local_tag as _local_tag
 from ..mcp_helpers import safe_filename_slug
 from .models import (
@@ -85,6 +92,7 @@ def _iter_cheatsheet_code_nodes(
 
             patches: list[CheatsheetPatch] = []
             skipped_fn_count = 0
+            total_bit_ops = 0
             for child in list(code_el):
                 ctag = _local_tag(child.tag)
                 if ctag == "group":
@@ -101,13 +109,23 @@ def _iter_cheatsheet_code_nodes(
                             continue
                         p = _parse_function_el(fn_el, default_did_hex=did_hex, reject_missing_did=group_did_invalid)
                         if p is not None:
-                            patches.append(p)
+                            p_ops = _estimate_patch_bit_ops(p)
+                            if total_bit_ops + p_ops > _cafd_norm.MAX_PATCHSET_BIT_OPS:
+                                skipped_fn_count += 1
+                            else:
+                                total_bit_ops += p_ops
+                                patches.append(p)
                         else:
                             skipped_fn_count += 1
                 elif ctag == "function":
                     p = _parse_function_el(child, default_did_hex="")
                     if p is not None:
-                        patches.append(p)
+                        p_ops = _estimate_patch_bit_ops(p)
+                        if total_bit_ops + p_ops > _cafd_norm.MAX_PATCHSET_BIT_OPS:
+                            skipped_fn_count += 1
+                        else:
+                            total_bit_ops += p_ops
+                            patches.append(p)
                     else:
                         skipped_fn_count += 1
                 else:
@@ -211,9 +229,17 @@ def parse_cheatsheet_xml(xml_path: Path) -> tuple[list[CheatsheetEntry], list[st
     return entries, warnings
 
 
+def _estimate_patch_bit_ops(p: CheatsheetPatch) -> int:
+    if p.start is None:
+        return 8
+    en = p.end if p.end is not None else p.start
+    unit_b = 2 if _is_word_memory_layout(p.memory_layout) else 1
+    return max(1, (en - p.start + 1) * unit_b) * 8
+
+
 def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str, reject_missing_did: bool = False) -> CheatsheetPatch | None:
     f_attrs = {k.lower(): v for k, v in fn_el.attrib.items()}
-    raw_did_attr = (f_attrs.get("did", "") or f_attrs.get("group", "")).strip()
+    raw_did_attr = (f_attrs.get("did", "") or f_attrs.get("group", "") or f_attrs.get("group_id", "")).strip()
     if raw_did_attr:
         did_hex = normalize_did_hex(raw_did_attr)
         if not did_hex:
@@ -232,8 +258,8 @@ def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str, reject_missin
         return None  # Reject malformed end instead of silently replacing with start (#310)
     if start is not None and end is None:
         end = start
-    if start is not None and (start < 0 or (end is not None and end < start)):
-        return None  # Reject inverted/negative byte range (#310)
+    if start is not None and (start < 0 or start > INT32_MAX or (end is not None and (end < start or end > INT32_MAX))):
+        return None  # Reject inverted/negative/out-of-int32 byte range (#310, P1-05)
     if start is None and end is not None:
         return None
     raw_mask_s = (f_attrs.get("mask") or "").strip()
@@ -255,7 +281,17 @@ def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str, reject_missin
     is_word_fn = _is_word_memory_layout(mem_layout_attr) or (
         not mem_layout_attr and unit_span is not None and bool(mask_bin) and len(mask_bin) == 16 and unit_span == 1
     )
-    byte_len = (unit_span * 2) if (unit_span is not None and is_word_fn) else unit_span
+    byte_len: int | None = None
+    if start is not None and end is not None:
+        try:
+            byte_len = validate_patch_span_limits(
+                start,
+                end,
+                unit_bytes=2 if is_word_fn else 1,
+                max_span_bytes=_cafd_norm.MAX_PATCH_SPAN_BYTES,
+            )
+        except ValueError:
+            return None  # Reject huge span BEFORE any bit shift (P1-06)
     # Reject bitmasks wider than the declared byte/word span (#632)
     if byte_len is not None and mask_int is not None and mask_int >= (1 << (byte_len * 8)):
         return None
@@ -293,30 +329,39 @@ def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str, reject_missin
 def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, bool, dict[str, str], str]]:
     """Validates and normalizes patch dicts into `(group_id, is_c23_non_hex, fn_attrs, text_value)` tuples for XML serialization."""
     norm_patches: list[tuple[str, bool, dict[str, str], str]] = []
+    total_bit_ops = 0
     for idx, raw_p in enumerate(patches):
         if not isinstance(raw_p, dict):
             raise ValueError(f"Patch #{idx} must be a JSON object.")
-        did_raw = str(raw_p.get("did_hex") or raw_p.get("group") or raw_p.get("did") or "").strip()
+        # P1-04: normalize all DID/group aliases and reject conflicting simultaneous aliases
+        alias_vals: list[tuple[str, str, bool]] = []
+        is_c23_patch = str(raw_p.get("coding_schema") or "").strip().lower() == "coding23"
+        for ak in ("did_hex", "group", "did", "group_id", "storage_did"):
+            av = raw_p.get(ak)
+            if av is None or (isinstance(av, str) and not av.strip()):
+                continue
+            av_s = str(av).strip()
+            av_hex = normalize_did_hex(av)
+            if is_c23_patch and _is_coding23_group_id(av_s) and not av_s.lower().startswith("0x"):
+                alias_vals.append((ak, av_s, True))
+            elif av_hex:
+                alias_vals.append((ak, av_hex.removeprefix("0x").upper(), False))
+            elif _is_coding23_group_id(av_s):
+                alias_vals.append((ak, av_s, True))
+            else:
+                raise ValueError(f"Patch #{idx}: invalid {ak} '{av_s}' (expected hex DID e.g. '3020'/'0x3020').")
+        if not alias_vals:
+            raise ValueError(f"Patch #{idx} requires a valid hex did_hex/group (e.g. '3020' or '0x3020').")
+        first_ak, group_id, is_c23_non_hex = alias_vals[0]
+        for cur_ak, cur_gid, _ in alias_vals[1:]:
+            if cur_gid.upper() != group_id.upper():
+                raise ValueError(
+                    f"Patch #{idx}: conflicting group/DID aliases {first_ak}='{group_id}' vs {cur_ak}='{cur_gid}'."
+                )
+        did_raw = group_id
         start_val = raw_p.get("start")
         end_val = raw_p.get("end")
         has_start = start_val is not None and str(start_val).strip() != ""
-        is_c23_patch = str(raw_p.get("coding_schema") or "").strip().lower() == "coding23"
-        did_norm = normalize_did_hex(did_raw)
-        is_c23_non_hex = False
-        if (
-            is_c23_patch
-            and _is_coding23_group_id(did_raw)
-            and not did_raw.lower().startswith("0x")
-        ):
-            group_id = did_raw
-            is_c23_non_hex = True
-        elif did_norm:
-            group_id = did_norm.removeprefix("0x").upper()
-        elif _is_coding23_group_id(did_raw):
-            group_id = did_raw
-            is_c23_non_hex = True
-        else:
-            raise ValueError(f"Patch #{idx} requires a valid hex did_hex/group (e.g. '3020' or '0x3020').")
 
         start_int: int | None = None
         end_int: int | None = None
@@ -325,9 +370,9 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
                 raise ValueError(
                     f"Patch #{idx}: non-hex group id '{did_raw}' is only valid for Coding 2/3 symbolic patches (without byte start/end offsets)."
                 )
-            start_int = parse_strict_int(start_val, field_name="start", context=f"Patch #{idx}", min_value=0)
+            start_int = parse_strict_int(start_val, field_name="start", context=f"Patch #{idx}", min_value=0, max_value=INT32_MAX)
             if end_val is not None and str(end_val).strip() != "":
-                end_int = parse_strict_int(end_val, field_name="end", context=f"Patch #{idx}", min_value=0)
+                end_int = parse_strict_int(end_val, field_name="end", context=f"Patch #{idx}", min_value=0, max_value=INT32_MAX)
             else:
                 end_int = start_int
             if end_int < start_int:
@@ -341,28 +386,15 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
         if start_int is None and not fn_name:
             raise ValueError(f"Patch #{idx} requires at least `start` (byte offset) or `function_name`.")
 
-        mask_val_obj: Any = None
-        mask_src_key = ""
-        for mk_k in ("mask", "mask_bin", "mask_hex"):
-            if mk_k in raw_p and raw_p[mk_k] is not None and str(raw_p[mk_k]).strip() != "":
-                mask_val_obj = raw_p[mk_k]
-                mask_src_key = mk_k
-                break
-        mask_raw = str(mask_val_obj).strip() if mask_val_obj is not None else ""
-        if mask_src_key == "mask_hex" and mask_raw and not mask_raw.lower().startswith("0x"):
-            mask_raw = f"0x{mask_raw}"
-        mask_bin = ""
-        mask_int: int | None = None
         raw_ml_str = str(raw_p.get("memory_layout") or "").strip()
         is_word_patch = _is_word_memory_layout(raw_ml_str)
-        if mask_val_obj is not None:
-            if isinstance(mask_val_obj, bool):
-                raise ValueError(f"Patch #{idx}: mask cannot be a bool.")
-            mask_bin, mask_int = parse_bitmask(mask_raw)
-            if mask_int is None or mask_int <= 0 or not mask_bin:
-                raise ValueError(
-                    f"Patch #{idx}: invalid or zero bitmask '{mask_raw}' (expected non-zero mask e.g. '00000001b', '11111111b', or '0x01')."
-                )
+        # P1-01: strict unambiguous per-field mask parsing with conflict rejection
+        mask_bin, mask_int = extract_canonical_patch_mask(
+            raw_p,
+            context=f"Patch #{idx}",
+            max_bits=_cafd_norm.MAX_PATCH_SPAN_BYTES * 8,
+        )
+        if mask_int is not None:
             if (
                 not is_word_patch
                 and not raw_ml_str
@@ -372,10 +404,30 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
                 and len(mask_bin) == 16
             ):
                 is_word_patch = True
-            unit_bytes_s = 2 if is_word_patch else 1
-            if start_int is not None and end_int is not None and mask_int >= (1 << ((end_int - start_int + 1) * unit_bytes_s * 8)):
+        unit_bytes_s = 2 if is_word_patch else 1
+        # P1-06: validate span width & cumulative patch-set bit-operation cost BEFORE any bit shift
+        if start_int is not None and end_int is not None:
+            span_bytes_chk = validate_patch_span_limits(
+                start_int,
+                end_int,
+                unit_bytes=unit_bytes_s,
+                max_span_bytes=_cafd_norm.MAX_PATCH_SPAN_BYTES,
+                context=f"Patch #{idx}",
+            )
+            total_bit_ops += span_bytes_chk * 8
+            if total_bit_ops > _cafd_norm.MAX_PATCHSET_BIT_OPS:
                 raise ValueError(
-                    f"Patch #{idx}: bitmask '{mask_raw}' exceeds span {start_int}..{end_int} ({(end_int - start_int + 1) * unit_bytes_s} byte(s))."
+                    f"Patch #{idx}: cumulative patch-set bit-operation cost ({total_bit_ops}) exceeds limit ({_cafd_norm.MAX_PATCHSET_BIT_OPS})."
+                )
+            if mask_int is not None and mask_int >= (1 << (span_bytes_chk * 8)):
+                raise ValueError(
+                    f"Patch #{idx}: bitmask '{mask_bin}b' exceeds span {start_int}..{end_int} ({span_bytes_chk} byte(s))."
+                )
+        else:
+            total_bit_ops += 8
+            if total_bit_ops > _cafd_norm.MAX_PATCHSET_BIT_OPS:
+                raise ValueError(
+                    f"Patch #{idx}: cumulative patch-set bit-operation cost ({total_bit_ops}) exceeds limit ({_cafd_norm.MAX_PATCHSET_BIT_OPS})."
                 )
 
         val_hex_raw = str(raw_p.get("value_hex") or "").strip()

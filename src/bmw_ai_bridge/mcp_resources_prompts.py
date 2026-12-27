@@ -6,8 +6,8 @@ from .arbiter import VehicleBusArbiter
 from .cheatsheets import CheatsheetCatalog
 from .clients.esys_client import ESYS_BATCH_CATALOG, ESYS_EXIT_CODES
 from .clients.ista_kb import IstaKnowledgeBase
-from .config import BridgeConfig
-from .doctor import run_doctor
+from .config import BridgeConfig, telemetry_freshness_limits
+from .doctor import merge_ista_kb_health, run_doctor
 from .mcp_helpers import json_dumps
 from .presets import (
     ALL_SERVICE_PROCEDURES,
@@ -46,11 +46,7 @@ def register_resources_and_prompts(
     def res_health() -> str:
         report = run_doctor(cfg)
         kb_health = ista_kb.health()
-        report["ista_kb"] = kb_health
-        if isinstance(kb_health, dict) and not kb_health.get("ok", True):
-            report["healthy"] = False
-            report["ready_full"] = False
-        report["ok"] = bool(report.get("healthy"))
+        merge_ista_kb_health(report, kb_health)
         return json_dumps(report)
 
     @mcp.resource(
@@ -76,6 +72,7 @@ def register_resources_and_prompts(
             if dme_on
             else []
         )
+        limits = telemetry_freshness_limits(s)
         return json_dumps({
             "min_voltage_coding_v": s.min_voltage_coding_v,
             "min_voltage_flash_v": s.min_voltage_flash_v,
@@ -86,10 +83,16 @@ def register_resources_and_prompts(
             "require_golden_backup": s.require_golden_backup,
             "backup_max_age_hours": s.backup_max_age_hours,
             "default_dry_run": s.default_dry_run,
+            "default_dry_run_enforced_for_vehicle_writes": True,
             "require_measured_telemetry_for_live_writes": s.require_measured_telemetry_for_live_writes,
-            "telemetry_max_age_seconds": s.telemetry_max_age_seconds,
+            "telemetry_max_age_seconds": limits["configured_max_age_seconds"],
+            "effective_telemetry_max_age_seconds": limits["default_max_age_seconds"],
+            "effective_flash_telemetry_max_age_seconds": limits["flash_max_age_seconds"],
+            "effective_security_lifecycle_telemetry_max_age_seconds": limits["security_lifecycle_max_age_seconds"],
+            "plan_hash_required_for_all_vehicle_writes": True,
             "plan_hash_required_for_all_writes": True,
             "plan_hash_required_for_flash": True,
+            "local_writes_policy": "Local-only export/report/config/OpenCAFDMap tools write to local disk without dry_run or confirm_plan_hash and are annotated with readOnlyHint=false.",
         })
 
     @mcp.resource(
@@ -166,9 +169,8 @@ def register_resources_and_prompts(
     def res_vin_backups(vin: str) -> str:
         vin_clean = (vin or "").strip().upper()
         if not is_valid_vin(vin_clean):
-            return json_dumps({"ok": False, "error": f"Invalid VIN '{vin}' (expected 17 alphanumeric characters)"})
-        backups = safety.list_backups(vin_clean)
-        return json_dumps({"ok": True, "vin": vin_clean, "count": len(backups), "backups": backups})
+            return json_dumps({"ok": False, "status": "invalid_vin", "error_code": "ERR_INVALID_INPUT", "error": f"Invalid VIN '{vin}' (expected 17 alphanumeric characters)"})
+        return json_dumps(safety.list_backups_with_status(vin_clean))
 
     @mcp.resource(
         "bmw://esys/batch-catalog",
@@ -211,6 +213,8 @@ def register_resources_and_prompts(
         description="Zero-risk universal BMW FDL coding workflow: Golden Backup (+ live NCDs) -> Cheat Sheets / OpenCAFDMap untrimmed search -> preview_only -> diff_ncd -> dry-run -> confirm_plan_hash -> code.",
     )
     def prompt_safe_fdl_coding(vin: str, ecu_diag_hex: str, goal: str) -> str:
+        limits = telemetry_freshness_limits(cfg.safety)
+        coding_ttl = limits["default_max_age_seconds"]
         return (
             f"Safely FDL-code ECU {ecu_diag_hex} on VIN {vin} for goal: {goal}\n"
             "1. Verify `0x12` (DME/DDE) and `0x13` (V8/V12 DME2) are NOT targeted unless the user explicitly requested DME override.\n"
@@ -219,7 +223,7 @@ def register_resources_and_prompts(
             "4. Search ready community XML cheat sheets via `esys_fdl_patch_ncd(search_cheatsheets=..., caf_id=...)` OR inspect the ECU's CAFD via `esys_cafd_inspect_search(caf_id=..., query=...)` (OpenCAFDMap automatically untrims PSdZData 4.62.12 CAFDs & resolves symbolic `function_name`/`option_name`; warn the user if any matched name has `name_verified=False`).\n"
             "5. Preview exact BEFORE->AFTER changes with `esys_fdl_patch_ncd(..., preview_only=True)`, then write the patched `.ncd` (`preview_only=False`) and verify with `esys_diff_compare(mode='ncd_vs_ncd')`.\n"
             "6. Run `esys_coding_execute(coding_type='ncd', dry_run=True, confirm_vehicle_stationary_pn_brake=True)` (after confirming vehicle is stationary in P/N with parking brake engaged) to inspect the `cdDeploy`-only `TAL_FILTER`, verify E-Sys NCD filename compliance, and capture `plan_hash`.\n"
-            "7. Present the exact before/after FDL diff and ask for user confirmation. Refresh `vehicle_connect` right before live execution (live telemetry TTL is 15s), then call `esys_coding_execute(..., dry_run=False, confirm_plan_hash=..., confirm_vehicle_stationary_pn_brake=True)`.\n"
+            f"7. Present the exact before/after FDL diff and ask for user confirmation. Refresh `vehicle_connect` right before live execution (effective live telemetry TTL is {coding_ttl:g}s), then call `esys_coding_execute(..., dry_run=False, confirm_plan_hash=..., confirm_vehicle_stationary_pn_brake=True)`.\n"
             "8. After coding, scan/clear transient coding faults with `ediabas_clear_faults` (dry_run=True -> confirm_plan_hash -> dry_run=False)."
         )
 
@@ -228,12 +232,14 @@ def register_resources_and_prompts(
         description="Safe universal BMW VO/FA retrofit workflow (e.g. US->EU conversion or SA code addition) protecting DME 0x12 & 0x13.",
     )
     def prompt_retrofit_vo_coding(vin: str, add_salapa: str, target_ecus: str) -> str:
+        limits = telemetry_freshness_limits(cfg.safety)
+        sec_ttl = limits["security_lifecycle_max_age_seconds"]
         return (
             f"Perform safe VO/FA retrofit on VIN {vin}: add SALAPA [{add_salapa}], target ECUs [{target_ecus}].\n"
             "1. Create verified Golden Backup with `vehicle_snapshot_backup(vin=..., include_ncds=True)`.\n"
             "2. Edit FA offline with `esys_fa_edit` (PSdZ validates FA + decodes English/German SALAPA changes).\n"
             "3. Preview EVERY resulting FDL change on each target ECU with `esys_coding_plan_diff` BEFORE touching the car!\n"
-            "4. Write FA to VCM Master + Backup via `esys_fa_edit(write_to_vcm=True, write_backup_too=True, confirm_vehicle_stationary_pn_brake=True)` (security_lifecycle risk: requires stabilized PSU >= 13.2 V and fresh `vehicle_connect` <= 10 s; dry-run -> confirm_plan_hash -> execute).\n"
+            f"4. Write FA to VCM Master + Backup via `esys_fa_edit(write_to_vcm=True, write_backup_too=True, confirm_vehicle_stationary_pn_brake=True)` (security_lifecycle risk: requires stabilized PSU >= 13.2 V and fresh `vehicle_connect` <= {sec_ttl:g} s; dry-run -> confirm_plan_hash -> execute).\n"
             "5. VO-code each target ECU individually via `esys_coding_execute(coding_type='fa', confirm_vehicle_stationary_pn_brake=True)` (dry-run -> confirm_plan_hash -> live) — NEVER code `0x12`/`0x13` DME unless explicitly authorized.\n"
             "6. Clear transient faults and re-scan with `ista_vehicle_test`."
         )

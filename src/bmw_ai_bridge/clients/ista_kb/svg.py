@@ -396,6 +396,12 @@ def inspect_svg_xml(
             atomic_write_text(out_p, hl_svg, encoding="utf-8")
             highlighted_svg_path = str(out_p)
 
+    final_svg_path = exported_svg_path or highlighted_svg_path
+    export_scope = (
+        "highlighted_svg"
+        if highlighted_svg_path
+        else ("raw_svg" if exported_svg_path else "none")
+    )
     out_svg: dict[str, Any] = {
         "ok": True,
         "doc_id": doc_id,
@@ -412,6 +418,8 @@ def inspect_svg_xml(
         "links": links,
         "matched_highlights": matched_highlights,
         "highlighted_svg_path": highlighted_svg_path,
-        "exported_svg_path": exported_svg_path or highlighted_svg_path,
+        "exported_svg_path": final_svg_path,
+        "local_files_written": [final_svg_path] if final_svg_path else [],
+        "export_scope": export_scope,
     }
     return out_svg

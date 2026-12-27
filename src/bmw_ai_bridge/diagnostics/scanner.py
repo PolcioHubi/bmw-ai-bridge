@@ -435,12 +435,41 @@ class EdiabasScanner:
                     )
                     continue
                 if ecu_id_key is not None and ecu_id_key in failed_ecu_identities:
+                    prev_entry = ecus[failed_ecu_identities[ecu_id_key]]
+                    prev_entry.extra.setdefault("dtc_observations", []).append(
+                        {
+                            "group": sgbd,
+                            "sgbd": real_prg or sgbd,
+                            "status": "failed",
+                            "ok": False,
+                            "partial_loss": False,
+                            "partial_reasons": [],
+                            "error": str(fs_res.get("error_text") or fs_res.get("error") or "FS_LESEN failed"),
+                            "fault_codes": [],
+                            "fault_count": 0,
+                        }
+                    )
                     skipped_alias_count += 1
                     continue
                 dtc_reads_failed += 1
                 dtc_failed_ecus.append(real_prg or sgbd)
                 if ecu_id_key is not None:
                     failed_ecu_identities[ecu_id_key] = len(ecus)
+                fail_err_msg = str(fs_res.get("error_text") or fs_res.get("error") or "FS_LESEN failed")
+                fail_extra = dict(hook_extra)
+                fail_extra["dtc_observations"] = [
+                    {
+                        "group": sgbd,
+                        "sgbd": real_prg or sgbd,
+                        "status": "failed",
+                        "ok": False,
+                        "partial_loss": False,
+                        "partial_reasons": [],
+                        "error": fail_err_msg,
+                        "fault_codes": [],
+                        "fault_count": 0,
+                    }
+                ]
                 ecus.append(
                     EcuScanEntry(
                         group=sgbd,
@@ -449,46 +478,14 @@ class EdiabasScanner:
                         ident=ident_res,
                         fs_lesen=fs_res,
                         dtc_read_ok=False,
-                        dtc_read_error=str(fs_res.get("error_text") or fs_res.get("error") or "FS_LESEN failed"),
-                        extra=hook_extra,
+                        dtc_read_error=fail_err_msg,
+                        extra=fail_extra,
                     )
                 )
                 continue
 
-            if not run_ident:
-                responding += 1
-            elif ecu_id_key is not None:
-                if fs_partial_loss and ecu_id_key in failed_ecu_identities:
-                    # Earlier alias already recorded failure/partial loss for this ECU; do not duplicate (#500)
-                    skipped_alias_count += 1
-                    continue
-                if not fs_partial_loss and ecu_id_key in failed_ecu_identities:
-                    # Fallback alias succeeded cleanly after earlier alias failed or had partial loss (#484, #500): supersede the failed/partial entry
-                    prev_idx = failed_ecu_identities.pop(ecu_id_key)
-                    prev_entry = ecus.pop(prev_idx)
-                    prev_name = prev_entry.sgbd
-                    if prev_entry.faults:
-                        prev_fault_ids = {id(f) for f in prev_entry.faults}
-                        faults_summary = [f for f in faults_summary if id(f) not in prev_fault_ids]
-                    for fk, fidx in list(failed_ecu_identities.items()):
-                        if fidx > prev_idx:
-                            failed_ecu_identities[fk] = fidx - 1
-                    dtc_reads_failed = max(0, dtc_reads_failed - 1)
-                    if prev_name in dtc_failed_ecus:
-                        dtc_failed_ecus.remove(prev_name)
-                    skipped_alias_count += 1
-                if not fs_partial_loss:
-                    seen_ecu_identities.add(ecu_id_key)
-                else:
-                    failed_ecu_identities[ecu_id_key] = len(ecus)
-            if fs_partial_loss:
-                dtc_reads_failed += 1
-                dtc_failed_ecus.append(real_prg or sgbd)
-                extra_warnings.append(
-                    f"Partial EDIABAS result loss during FS_LESEN on {real_prg or sgbd} ({', '.join(fs_partial_reasons)})."
-                )
-            else:
-                dtc_reads_ok += 1
+            # P1-42: Parse available DTC rows BEFORE merging alias attempts so partial reads on a
+            # secondary alias never lose decoded fault codes.
             dtc_hint = real_prg if real_prg else ("" if sgbd.lower().startswith(("g_", "d_")) else sgbd)
             ecu_faults: list[dict[str, Any]] = []
             ff_budget_warned = False
@@ -521,7 +518,6 @@ class EdiabasScanner:
                         "status": row_u.get("F_VORHANDEN_TEXT", row_u.get("F_VORHANDEN_NR", "")),
                     }
                     ecu_faults.append(unparsed_entry)
-                    faults_summary.append(unparsed_entry)
                     extra_warnings.append(
                         f"Unrecognized stored fault row on {real_prg or sgbd} (raw_code={unparsed_entry['raw_code']!r}); preserved as unparsed_dtc."
                     )
@@ -672,21 +668,25 @@ class EdiabasScanner:
                     ocm_store = self._get_ocm_store()
                     if ocm_store is not None and getattr(ocm_store, "available", False):
                         try:
-                            ecu_addr_hex = ecu_addr_raw if re.fullmatch(r"0x[0-9a-f]{1,2}", ecu_addr_raw) else ""
-                            ocm_hit = ocm_store.lookup_dtc(code_hex, ecu_addr=ecu_addr_hex, limit=2)
-                            if (
-                                ecu_addr_hex
-                                and isinstance(ocm_hit, dict)
-                                and ocm_hit.get("ok")
-                                and not ocm_hit.get("hits")
-                            ):
-                                ocm_hit = ocm_store.lookup_dtc(code_hex, limit=2)
-                            if isinstance(ocm_hit, dict) and ocm_hit.get("ok"):
-                                hits = list(ocm_hit.get("hits") or [])[:2]
-                                if hits:
-                                    entry["opencafdmap_dtc_hits"] = hits
-                                    if not str(entry.get("description") or "").strip():
-                                        first_hit = hits[0] if isinstance(hits[0], dict) else {}
+                            from bmw_ai_bridge.opencafdmap.dtc_index import normalize_ecu_addr
+
+                            norm_ecu_addr = normalize_ecu_addr(ecu_addr_raw) if ecu_addr_raw else ""
+                            ecu_addr_hex = f"0x{norm_ecu_addr}" if norm_ecu_addr else ""
+                            has_direct_desc = bool(
+                                str(entry.get("ecu_text") or "").strip()
+                                or str(entry.get("description") or "").strip()
+                            )
+                            if norm_ecu_addr:
+                                ocm_hit = ocm_store.lookup_dtc(code_hex, ecu_addr=ecu_addr_hex, limit=2)
+                                raw_hits = list(ocm_hit.get("hits") or []) if isinstance(ocm_hit, dict) and ocm_hit.get("ok") else []
+                                exact_hits = [
+                                    h for h in raw_hits
+                                    if isinstance(h, dict) and normalize_ecu_addr(str(h.get("ecu_addr") or "")) == norm_ecu_addr
+                                ]
+                                if exact_hits:
+                                    entry["opencafdmap_dtc_hits"] = exact_hits[:2]
+                                    if not has_direct_desc:
+                                        first_hit = exact_hits[0]
                                         primary_desc = str(
                                             first_hit.get("primary_en")
                                             or first_hit.get("primary_de")
@@ -694,24 +694,142 @@ class EdiabasScanner:
                                         ).strip()
                                         if primary_desc:
                                             entry["description"] = primary_desc
+                                            entry["description_source"] = "opencafdmap_dtc"
+                                else:
+                                    # P1-43: Cross-ECU global matches are suggestions only; never assign to description.
+                                    global_hit = ocm_store.lookup_dtc(code_hex, limit=5)
+                                    g_hits = list(global_hit.get("hits") or []) if isinstance(global_hit, dict) and global_hit.get("ok") else []
+                                    if g_hits:
+                                        entry["description_suggestions"] = [
+                                            {
+                                                "ecu_addr": h.get("ecu_addr"),
+                                                "module_en": h.get("module_en", ""),
+                                                "module_de": h.get("module_de", ""),
+                                                "primary_en": h.get("primary_en", ""),
+                                                "primary_de": h.get("primary_de", ""),
+                                                "source": "opencafdmap_dtc",
+                                                "ecu_match": False,
+                                            }
+                                            for h in g_hits[:5]
+                                            if isinstance(h, dict)
+                                        ]
+                            else:
+                                # P1-43: Unknown ECU address — mark uncertainty and store global hits only as suggestions.
+                                global_hit = ocm_store.lookup_dtc(code_hex, limit=5)
+                                g_hits = list(global_hit.get("hits") or []) if isinstance(global_hit, dict) and global_hit.get("ok") else []
+                                if g_hits:
+                                    entry["description_suggestions"] = [
+                                        {
+                                            "ecu_addr": h.get("ecu_addr"),
+                                            "module_en": h.get("module_en", ""),
+                                            "module_de": h.get("module_de", ""),
+                                            "primary_en": h.get("primary_en", ""),
+                                            "primary_de": h.get("primary_de", ""),
+                                            "source": "opencafdmap_dtc",
+                                            "ecu_match": None,
+                                        }
+                                        for h in g_hits[:5]
+                                        if isinstance(h, dict)
+                                    ]
+                                if not has_direct_desc:
+                                    entry["description_uncertain"] = True
+                                    entry["description_uncertainty_reason"] = "unknown_ecu_address"
                         except Exception:  # noqa: BLE001
                             pass
                 ecu_faults.append(entry)
-                faults_summary.append(entry)
 
-            ecus.append(
-                EcuScanEntry(
-                    group=sgbd,
-                    sgbd=real_prg or sgbd,
-                    responding=True,
-                    ident=ident_res,
-                    fs_lesen=fs_res,
-                    dtc_read_ok=not fs_partial_loss,
-                    dtc_read_error="partial_worker_read_loss" if fs_partial_loss else "",
-                    faults=ecu_faults,
-                    extra=hook_extra,
+            obs_record: dict[str, Any] = {
+                "group": sgbd,
+                "sgbd": real_prg or sgbd,
+                "status": "partial" if fs_partial_loss else "complete",
+                "ok": True,
+                "partial_loss": bool(fs_partial_loss),
+                "partial_reasons": list(fs_partial_reasons),
+                "error": "partial_worker_read_loss" if fs_partial_loss else "",
+                "fault_codes": [str(f.get("fault_hex") or "") for f in ecu_faults if f.get("fault_hex")],
+                "fault_count": len(ecu_faults),
+            }
+
+            if run_ident and ecu_id_key is not None and ecu_id_key in failed_ecu_identities:
+                prev_idx = failed_ecu_identities[ecu_id_key]
+                prev_entry = ecus[prev_idx]
+                prev_obs = list(prev_entry.extra.get("dtc_observations") or [])
+                prev_obs.append(obs_record)
+                skipped_alias_count += 1
+                if fs_partial_loss:
+                    # Merge newly decoded faults into the existing ECU entry without duplicating physical ECU or faults.
+                    existing_keys = {
+                        (str(f.get("fault_hex") or "").upper(), str(f.get("raw_code") or ""), bool(f.get("unparsed_dtc")))
+                        for f in prev_entry.faults
+                    }
+                    for ef in ecu_faults:
+                        fk = (str(ef.get("fault_hex") or "").upper(), str(ef.get("raw_code") or ""), bool(ef.get("unparsed_dtc")))
+                        if fk not in existing_keys:
+                            existing_keys.add(fk)
+                            prev_entry.faults.append(ef)
+                            faults_summary.append(ef)
+                    prev_entry.fs_lesen = fs_res
+                    prev_entry.dtc_read_ok = False
+                    prev_entry.dtc_read_error = "partial_worker_read_loss"
+                    prev_entry.extra["dtc_observations"] = prev_obs
+                    extra_warnings.append(
+                        f"Partial EDIABAS result loss during FS_LESEN on {real_prg or sgbd} ({', '.join(fs_partial_reasons)})."
+                    )
+                else:
+                    # Complete read resolves current state while preserving observation history without duplicating faults.
+                    failed_ecu_identities.pop(ecu_id_key, None)
+                    seen_ecu_identities.add(ecu_id_key)
+                    prev_name = prev_entry.sgbd
+                    if prev_entry.faults:
+                        prev_fault_ids = {id(f) for f in prev_entry.faults}
+                        faults_summary = [f for f in faults_summary if id(f) not in prev_fault_ids]
+                    prev_entry.group = sgbd
+                    prev_entry.sgbd = real_prg or sgbd
+                    prev_entry.ident = ident_res
+                    prev_entry.fs_lesen = fs_res
+                    prev_entry.dtc_read_ok = True
+                    prev_entry.dtc_read_error = ""
+                    prev_entry.faults = ecu_faults
+                    prev_entry.extra.update(hook_extra)
+                    prev_entry.extra["dtc_observations"] = prev_obs
+                    prev_entry.extra["resolved_by_alias"] = sgbd
+                    faults_summary.extend(ecu_faults)
+                    dtc_reads_failed = max(0, dtc_reads_failed - 1)
+                    if prev_name in dtc_failed_ecus:
+                        dtc_failed_ecus.remove(prev_name)
+                    dtc_reads_ok += 1
+            else:
+                if not run_ident:
+                    responding += 1
+                elif ecu_id_key is not None:
+                    if not fs_partial_loss:
+                        seen_ecu_identities.add(ecu_id_key)
+                    else:
+                        failed_ecu_identities[ecu_id_key] = len(ecus)
+                if fs_partial_loss:
+                    dtc_reads_failed += 1
+                    dtc_failed_ecus.append(real_prg or sgbd)
+                    extra_warnings.append(
+                        f"Partial EDIABAS result loss during FS_LESEN on {real_prg or sgbd} ({', '.join(fs_partial_reasons)})."
+                    )
+                else:
+                    dtc_reads_ok += 1
+                faults_summary.extend(ecu_faults)
+                entry_extra = dict(hook_extra)
+                entry_extra["dtc_observations"] = [obs_record]
+                ecus.append(
+                    EcuScanEntry(
+                        group=sgbd,
+                        sgbd=real_prg or sgbd,
+                        responding=True,
+                        ident=ident_res,
+                        fs_lesen=fs_res,
+                        dtc_read_ok=not fs_partial_loss,
+                        dtc_read_error="partial_worker_read_loss" if fs_partial_loss else "",
+                        faults=ecu_faults,
+                        extra=entry_extra,
+                    )
                 )
-            )
 
         # On pure BEVs (no ICE engine, e.g. i3/i4/iX/iX1/CE 04), g_motor/g_mrmot cleanly returns IFH-0009 while HV ECUs respond.
         has_ev_drive = any(

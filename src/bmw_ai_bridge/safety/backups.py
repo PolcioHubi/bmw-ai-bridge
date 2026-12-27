@@ -524,7 +524,13 @@ class BackupVerifier:
         if not is_valid_vin(vin_clean):
             return []
         vin_dir = self.cfg.paths.backups_dir / vin_clean
-        if not vin_dir.exists():
+        try:
+            exists = vin_dir.exists()
+        except OSError:
+            if raise_on_dir_error:
+                raise
+            return []
+        if not exists:
             return []
         raw_dirs: list[Path] = []
         try:
@@ -599,6 +605,107 @@ class BackupVerifier:
         verified_pairs = do_list(vin_clean, raise_on_dir_error=raise_on_dir_error)
         return [info for _c, info in verified_pairs]
 
+    def list_backups_with_status(
+        self,
+        vin: str,
+        *,
+        list_pairs_fn: Callable[..., list[tuple[Path, dict[str, Any]]]] | None = None,
+    ) -> dict[str, Any]:
+        """Lists backups for a VIN while distinguishing missing directory, empty directory, and PermissionError/OSError (P2-04)."""
+        vin_clean = (vin or "").strip().upper()
+        if not is_valid_vin(vin_clean):
+            return {
+                "ok": False,
+                "status": "invalid_vin",
+                "vin": vin_clean,
+                "error_code": "ERR_INVALID_INPUT",
+                "error": f"Invalid VIN '{vin}' (expected 17 alphanumeric characters)",
+                "count": 0,
+                "backups": [],
+                "complete": False,
+            }
+        vin_dir = self.cfg.paths.backups_dir / vin_clean
+        try:
+            dir_exists = vin_dir.exists()
+        except PermissionError as exc:
+            return {
+                "ok": False,
+                "status": "permission_denied",
+                "vin": vin_clean,
+                "backup_root_exists": None,
+                "error_code": "ERR_BACKUP_DIR_UNREADABLE",
+                "error": f"Permission denied accessing backup directory for VIN {vin_clean}: {exc}",
+                "count": 0,
+                "backups": [],
+                "complete": False,
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "status": "dir_unreadable",
+                "vin": vin_clean,
+                "backup_root_exists": None,
+                "error_code": "ERR_BACKUP_DIR_UNREADABLE",
+                "error": f"Cannot access backup directory for VIN {vin_clean}: {exc}",
+                "count": 0,
+                "backups": [],
+                "complete": False,
+            }
+        if not dir_exists:
+            return {
+                "ok": True,
+                "status": "missing_dir",
+                "vin": vin_clean,
+                "backup_root_exists": False,
+                "count": 0,
+                "backups": [],
+                "complete": True,
+            }
+        do_list = list_pairs_fn if list_pairs_fn is not None else self._list_verified_backup_pairs
+        try:
+            verified_pairs = do_list(vin_clean, raise_on_dir_error=True)
+        except PermissionError as exc:
+            return {
+                "ok": False,
+                "status": "permission_denied",
+                "vin": vin_clean,
+                "backup_root_exists": True,
+                "error_code": "ERR_BACKUP_DIR_UNREADABLE",
+                "error": f"Permission denied reading backup directory for VIN {vin_clean}: {exc}",
+                "count": 0,
+                "backups": [],
+                "complete": False,
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "status": "dir_unreadable",
+                "vin": vin_clean,
+                "backup_root_exists": True,
+                "error_code": "ERR_BACKUP_DIR_UNREADABLE",
+                "error": f"Cannot read backup directory for VIN {vin_clean}: {exc}",
+                "count": 0,
+                "backups": [],
+                "complete": False,
+            }
+        items = [info for _c, info in verified_pairs]
+        unreadable_items = [
+            info.get("name") or info.get("path")
+            for info in items
+            if any(str(w).startswith("Backup directory unreadable:") for w in (info.get("backup_warnings") or []))
+        ]
+        status = "empty_dir" if not items else ("partial_read" if unreadable_items else "ok")
+        return {
+            "ok": True,
+            "status": status,
+            "vin": vin_clean,
+            "backup_root_exists": True,
+            "count": len(items),
+            "backups": items,
+            "complete": len(unreadable_items) == 0,
+            **({"unreadable_backups": unreadable_items} if unreadable_items else {}),
+        }
+
     def find_latest_backup(
         self,
         vin: str,
@@ -609,11 +716,12 @@ class BackupVerifier:
         require_any_ncd: bool = False,
         required_ncd_ecus: set[str] | None = None,
         required_ncd_cafds: set[str] | None = None,
+        raise_on_dir_error: bool = False,
         list_pairs_fn: Callable[..., list[tuple[Path, dict[str, Any]]]] | None = None,
     ) -> Path | None:
         vin_clean = (vin or "").strip().upper()
         do_list = list_pairs_fn if list_pairs_fn is not None else self._list_verified_backup_pairs
-        verified_pairs = do_list(vin_clean)
+        verified_pairs = do_list(vin_clean, raise_on_dir_error=raise_on_dir_error)
         if not verified_pairs:
             return None
         req_ecus = {normalize_ecu_hex(a) for a in (required_ncd_ecus or set()) if normalize_ecu_hex(a)}

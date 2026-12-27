@@ -1202,6 +1202,16 @@ def test_coding_happy_path_esys2510_contract(tmp_path: Path, monkeypatch: pytest
 
         def _fake_batch(args: list[str], **kw: Any) -> dict[str, Any]:
             rec = {"args": list(args), "dry_run": kw.get("dry_run"), "mutating": kw.get("mutating")}
+            if not kw.get("dry_run") and len(args) >= 2 and args[0] == "-talcalculation":
+                tc_txt = Path(args[1]).read_text(encoding="ascii")
+                for line in tc_txt.splitlines():
+                    if line.startswith("GENERATED_TAL = "):
+                        gen_p = Path(line.split("=", 1)[1].strip())
+                        gen_p.parent.mkdir(parents=True, exist_ok=True)
+                        gen_p.write_text(
+                            f'<tal vin="{ece_vin}"><talLine diagAddress="40"><cdDeploy/></talLine></tal>',
+                            encoding="utf-8",
+                        )
             if not kw.get("dry_run") and len(args) >= 2 and args[0] == "-talexecution":
                 cfg_txt = Path(args[1]).read_text(encoding="ascii")
                 rec["exec_cfg_text"] = cfg_txt

@@ -17,6 +17,48 @@ MIN_VOLTAGE_FLASH_V: float = 13.2
 ELEVATED_VOLTAGE_WARN_V: float = 15.2
 MAX_SAFE_VOLTAGE_V: float = 15.8
 MAX_STATIONARY_SPEED_KMH: float = 0.0
+DEFAULT_TELEMETRY_MAX_AGE_SECONDS: float = 15.0
+MAX_TELEMETRY_AGE_CAP_SECONDS: float = 30.0
+HIGH_RISK_TELEMETRY_AGE_CAP_SECONDS: float = 10.0
+
+
+def effective_telemetry_max_age_seconds(
+    cfg_or_safety: Any,
+    risk: str = "coding",
+) -> float:
+    """Single source of truth for effective live telemetry TTL across SafetyGate, Orchestrator, resources, and prompts (P2-02).
+
+    Default cap is 30.0s (configured default 15.0s); `flash` and `security_lifecycle` are hard-capped at 10.0s.
+    """
+    safety_obj = getattr(cfg_or_safety, "safety", cfg_or_safety)
+    raw_max_age = getattr(safety_obj, "telemetry_max_age_seconds", None)
+    try:
+        cfg_age = float(raw_max_age) if raw_max_age is not None else DEFAULT_TELEMETRY_MAX_AGE_SECONDS
+    except (TypeError, ValueError):
+        cfg_age = DEFAULT_TELEMETRY_MAX_AGE_SECONDS
+    risk_l = str(risk or "coding").strip().lower()
+    hard_cap = (
+        HIGH_RISK_TELEMETRY_AGE_CAP_SECONDS
+        if risk_l in ("flash", "security_lifecycle")
+        else MAX_TELEMETRY_AGE_CAP_SECONDS
+    )
+    return max(0.5, min(cfg_age, hard_cap))
+
+
+def telemetry_freshness_limits(cfg_or_safety: Any) -> dict[str, float]:
+    """Returns configured and effective per-risk telemetry freshness limits derived from one shared helper (P2-02)."""
+    safety_obj = getattr(cfg_or_safety, "safety", cfg_or_safety)
+    raw_max_age = getattr(safety_obj, "telemetry_max_age_seconds", None)
+    try:
+        cfg_age = float(raw_max_age) if raw_max_age is not None else DEFAULT_TELEMETRY_MAX_AGE_SECONDS
+    except (TypeError, ValueError):
+        cfg_age = DEFAULT_TELEMETRY_MAX_AGE_SECONDS
+    return {
+        "configured_max_age_seconds": cfg_age,
+        "default_max_age_seconds": effective_telemetry_max_age_seconds(safety_obj, "coding"),
+        "flash_max_age_seconds": effective_telemetry_max_age_seconds(safety_obj, "flash"),
+        "security_lifecycle_max_age_seconds": effective_telemetry_max_age_seconds(safety_obj, "security_lifecycle"),
+    }
 
 
 @dataclass
@@ -219,6 +261,11 @@ class SafetyConfig:
             bval = getattr(self, bname)
             if not isinstance(bval, bool):
                 raise ValueError(f"safety.{bname} must be a boolean (true/false), got {bval!r}")
+        if not self.default_dry_run:
+            raise ValueError(
+                "safety.default_dry_run=false is not supported: all vehicle-mutating MCP tools enforce "
+                "dry_run=True by default and require explicit one-shot confirm_plan_hash for live writes (P2-02)."
+            )
         if not isinstance(self.bus_mutex_name, str):
             raise ValueError("safety.bus_mutex_name must be a non-empty string (cannot disable cross-process bus mutex)")
         if any(ord(c) < 32 or ord(c) == 127 for c in self.bus_mutex_name):

@@ -14,6 +14,7 @@ from ..bmw_dictionaries import (
     edit_svt_xml,
 )
 from ..clients.esys_client import normalize_gateway_url
+from ..file_io import atomic_write_file_set
 from ..mcp_helpers import (
     MUTATING_VEHICLE_ANN,
     err_response,
@@ -77,6 +78,132 @@ def _validate_opt_paths(paths: list[tuple[str, str]], *, extra_roots: tuple[Path
                     _assert_no_symlink_or_junction(root / p, label)
         except OSError as exc:
             return str(exc)
+    return None
+
+
+def _is_full_psdz_project_name(project: str) -> bool:
+    """Distinguishes a full versioned PSdZ project (e.g. `S15A_21_03_520`) from a series shorthand (`S15A`) (P1-33)."""
+    p = (project or "").strip()
+    return bool(re.search(r"_\d{2}_\d{2}_\d{3}", p))
+
+
+def _extract_project_series(project: str) -> str:
+    p = (project or "").strip().upper()
+    if not p:
+        return ""
+    return p.split("_", 1)[0]
+
+
+def _extract_istep_series(istep: str) -> str:
+    s = (istep or "").strip().upper()
+    if not s or "-" not in s:
+        return ""
+    return s.split("-", 1)[0]
+
+
+def _validate_explicit_project_vs_istep(
+    *,
+    project: str,
+    vehicle_info: str,
+    istep_shipment: str,
+    istep_target: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Validates explicit `project` / `vehicle_info` against explicit I-Steps before calling Java (P1-33)."""
+    proj = (project or "").strip()
+    vinfo = (vehicle_info or "").strip()
+    if not proj:
+        return False, None
+
+    proj_is_full = _is_full_psdz_project_name(proj)
+    proj_series = _extract_project_series(proj)
+    for lbl, raw_istep in (("istep_target", istep_target), ("istep_shipment", istep_shipment)):
+        ist_series = _extract_istep_series(raw_istep)
+        if ist_series and proj_series and ist_series != proj_series:
+            return proj_is_full, {
+                "ok": False,
+                "error_code": "ERR_PROJECT_ISTEP_CONFLICT",
+                "error": (
+                    f"Explicit project '{proj}' (series '{proj_series}') conflicts with {lbl}='{raw_istep.strip()}' "
+                    f"(series '{ist_series}'). Resolve the project/I-Step conflict before generating TAL."
+                ),
+                "requested_project": proj,
+                "requested_vehicle_info": vinfo or None,
+                "istep_shipment": istep_shipment or None,
+                "istep_target": istep_target or None,
+            }
+    return proj_is_full, None
+
+
+def _verify_returned_project_selection(
+    res: Any,
+    *,
+    requested_project: str,
+    requested_vehicle_info: str,
+    project_is_full: bool,
+    istep_shipment: str,
+    istep_target: str,
+) -> dict[str, Any] | None:
+    """Verifies Java did not silently override an explicit `project`/`vehicle_info` via auto-inferred I-Step (P1-33)."""
+    if not isinstance(res, dict) or not res.get("ok"):
+        return None
+    proj = (requested_project or "").strip()
+    vinfo = (requested_vehicle_info or "").strip()
+    if not proj and not vinfo:
+        return None
+
+    selected_proj = str(res.get("project") or res.get("target_project") or "").strip()
+    selected_vinfo = str(res.get("vehicle_info") or "").strip()
+
+    if proj and selected_proj:
+        if project_is_full:
+            if selected_proj.lower() != proj.lower() and not selected_proj.lower().startswith(proj.lower() + "_"):
+                return {
+                    "ok": False,
+                    "error_code": "ERR_PROJECT_ISTEP_CONFLICT",
+                    "error": (
+                        f"PSdZ selected project '{selected_proj}' instead of explicit requested project '{proj}' "
+                        "(refusing silent I-Step override)."
+                    ),
+                    "requested_project": proj,
+                    "selected_project": selected_proj,
+                    "requested_vehicle_info": vinfo or None,
+                    "selected_vehicle_info": selected_vinfo or None,
+                    "istep_shipment": istep_shipment or None,
+                    "istep_target": istep_target or None,
+                }
+        else:
+            req_series = _extract_project_series(proj)
+            sel_series = _extract_project_series(selected_proj)
+            if req_series and sel_series and sel_series.lower() != req_series.lower():
+                return {
+                    "ok": False,
+                    "error_code": "ERR_PROJECT_ISTEP_CONFLICT",
+                    "error": (
+                        f"PSdZ selected project '{selected_proj}' (series '{sel_series}') which conflicts with "
+                        f"requested project/series '{proj}'."
+                    ),
+                    "requested_project": proj,
+                    "selected_project": selected_proj,
+                    "requested_vehicle_info": vinfo or None,
+                    "selected_vehicle_info": selected_vinfo or None,
+                    "istep_shipment": istep_shipment or None,
+                    "istep_target": istep_target or None,
+                }
+
+    if vinfo and selected_vinfo and selected_vinfo.lower() != vinfo.lower():
+        return {
+            "ok": False,
+            "error_code": "ERR_PROJECT_ISTEP_CONFLICT",
+            "error": (
+                f"PSdZ selected vehicle_info '{selected_vinfo}' instead of explicit requested vehicle_info '{vinfo}'."
+            ),
+            "requested_project": proj or None,
+            "selected_project": selected_proj or None,
+            "requested_vehicle_info": vinfo,
+            "selected_vehicle_info": selected_vinfo,
+            "istep_shipment": istep_shipment or None,
+            "istep_target": istep_target or None,
+        }
     return None
 
 
@@ -497,17 +624,30 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
             )
 
+        explicit_vcm_proj = bool(project.strip())
+        if explicit_vcm_proj:
+            _, vcm_proj_err = _validate_explicit_project_vs_istep(
+                project=project,
+                vehicle_info=vehicle_info,
+                istep_shipment=istep_shipment,
+                istep_target=istep_current,
+            )
+            if vcm_proj_err is not None:
+                return _json(vcm_proj_err)
         live_vcm_params = _build_psdz_live_params(
             interface=interface,
             enet_ip=eff_ip,
             project=eff_proj,
             vehicle_info=eff_vinfo,
             vin=eff_vin,
-            istep_hint=istep_shipment or istep_current,
+            istep_hint="" if explicit_vcm_proj else (istep_shipment or istep_current),
             read_ecu_svt=read_ecu_svt,
             include_swt=include_swt,
             include_xml=include_xml,
         )
+        if explicit_vcm_proj:
+            live_vcm_params["explicit_project"] = True
+            live_vcm_params["project_is_full"] = _is_full_psdz_project_name(project)
         if vt in ("VPC", "VCP"):
             live_vcm_params["include_vpc"] = True
 
@@ -1030,6 +1170,15 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                             kis_tmp_svt.unlink(missing_ok=True)
                         return err_response("ERR_INVALID_XML", f"KIS Exclusion SVT preprocessing failed: {exc}")
 
+        proj_is_full, proj_conflict_err = _validate_explicit_project_vs_istep(
+            project=target_selector,
+            vehicle_info=vehicle_info,
+            istep_shipment=istep_shipment,
+            istep_target=istep_target,
+        )
+        if proj_conflict_err is not None:
+            return _json(proj_conflict_err)
+
         params: dict[str, Any] = {
             "fa_file": fa_xml_path,
             "svt_ist_file": eff_svt_ist_for_kis,
@@ -1041,9 +1190,11 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         if istep_target:
             params["istep_target"] = istep_target
         if target_selector:
-            params["project"] = target_selector
+            params["project"] = target_selector.strip()
+            params["explicit_project"] = True
+            params["project_is_full"] = proj_is_full
         if vehicle_info:
-            params["vehicle_info"] = vehicle_info
+            params["vehicle_info"] = vehicle_info.strip()
         if vin:
             params["vin"] = vin
         if eff_exclude_ecus:
@@ -1069,13 +1220,28 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         finally:
             if kis_tmp_svt is not None and kis_tmp_svt.exists():
                 kis_tmp_svt.unlink(missing_ok=True)
+        sel_conflict = _verify_returned_project_selection(
+            res,
+            requested_project=target_selector,
+            requested_vehicle_info=vehicle_info,
+            project_is_full=proj_is_full,
+            istep_shipment=istep_shipment,
+            istep_target=istep_target,
+        )
+        if sel_conflict is not None:
+            return _json(sel_conflict)
         tag = unique_tag()
         saved: dict[str, str] = {}
+        export_items: list[tuple[Path, str]] = []
+        export_keys: list[tuple[str, Path]] = []
         for xml_key, fname in (("svt_soll_xml", f"SVT_soll_{tag}.xml"), ("tal_xml", f"TAL_{tag}.xml")):
             if res.get(xml_key):
                 out_p = cfg.paths.exports_dir / fname
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                out_p.write_text(str(res[xml_key]), encoding="utf-8")
+                export_items.append((out_p, str(res[xml_key])))
+                export_keys.append((xml_key, out_p))
+        if export_items:
+            atomic_write_file_set(export_items, encoding="utf-8")
+            for xml_key, out_p in export_keys:
                 saved[xml_key + "_path"] = str(out_p)
                 if not include_xml:
                     res.pop(xml_key, None)

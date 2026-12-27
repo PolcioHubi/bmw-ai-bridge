@@ -29,6 +29,24 @@ def _make_s0_ncd_bytes(cafd8_hex: str, main: int, sub: int, patch: int, payload:
     return s0_line + payload
 
 
+def _fake_run_batch_with_tal(args: list[str], **kw: Any) -> dict[str, Any]:
+    if args and args[0] == "-talcalculation" and len(args) >= 2 and not kw.get("dry_run"):
+        cfg_path = Path(args[1])
+        if cfg_path.is_file():
+            for line in cfg_path.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    if k.strip() == "GENERATED_TAL":
+                        tal_out = Path(v.strip().replace("\\\\", "\\").replace("\\:", ":"))
+                        tal_out.parent.mkdir(parents=True, exist_ok=True)
+                        tal_out.write_text(
+                            '<tal><talLine diagAddress="40"><cdDeploy/></talLine></tal>',
+                            encoding="utf-8",
+                        )
+                        break
+    return {"ok": True, "exit_code": 0, "args": list(args)}
+
+
 def _prepare_coding_env(
     cfg: BridgeConfig,
     tmp_path: Path,
@@ -101,11 +119,7 @@ def _prepare_coding_env(
 
     # Mock E-Sys batch execution & external bus state cleanly
     monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
-    monkeypatch.setattr(
-        orch.esys_cli,
-        "run_batch",
-        lambda args, **_kw: {"ok": True, "exit_code": 0, "args": list(args)},
-    )
+    monkeypatch.setattr(orch.esys_cli, "run_batch", _fake_run_batch_with_tal)
     return fn, fa, svt, ncd, orch
 
 
@@ -502,7 +516,7 @@ class TestEsysCodingReadbackVerification:
             nonlocal tal_exec_count
             if not kw.get("dry_run") and args and args[0] == "-talexecution":
                 tal_exec_count += 1
-            return {"ok": True, "exit_code": 0, "args": list(args)}
+            return _fake_run_batch_with_tal(args, **kw)
 
         monkeypatch.setattr(orch.esys_cli, "run_batch", _count_batch)
 
@@ -541,7 +555,7 @@ class TestEsysCodingReadbackVerification:
             nonlocal tal_exec_count
             if not kw.get("dry_run") and args and args[0] == "-talexecution":
                 tal_exec_count += 1
-            return {"ok": True, "exit_code": 0, "args": list(args)}
+            return _fake_run_batch_with_tal(args, **kw)
 
         monkeypatch.setattr(orch.esys_cli, "run_batch", _count_batch)
 
@@ -850,7 +864,7 @@ class TestEsysCodingReadbackVerification:
             nonlocal tal_exec_called
             if not kw.get("dry_run") and args and args[0] == "-talexecution":
                 tal_exec_called = True
-            return {"ok": True, "exit_code": 0, "args": list(args)}
+            return _fake_run_batch_with_tal(args, **kw)
 
         monkeypatch.setattr(orch.esys_cli, "run_batch", _track_batch)
 
@@ -883,7 +897,7 @@ class TestEsysCodingReadbackVerification:
             nonlocal post_write_phase
             if not kw.get("dry_run") and args and args[0] == "-talexecution":
                 post_write_phase = True
-            return {"ok": True, "exit_code": 0, "args": list(args)}
+            return _fake_run_batch_with_tal(args, **kw)
 
         def _fail_mkdir_after_write(self: Path, *a: Any, **kw: Any) -> None:
             if post_write_phase and self.name.startswith("readback_"):

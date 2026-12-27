@@ -70,6 +70,48 @@ namespace BmwIstaBridge
             }
         }
 
+        private static bool TryBuildDtcAblVariants(string cleanQuery, out List<string> variants, out string exactNorm)
+        {
+            variants = null;
+            exactNorm = "";
+            if (string.IsNullOrWhiteSpace(cleanQuery)) return false;
+
+            string raw = cleanQuery.Trim().ToUpperInvariant();
+            bool hadPrefix = raw.StartsWith("0X", StringComparison.Ordinal);
+            string norm = hadPrefix ? raw.Substring(2) : raw;
+            if (!Regex.IsMatch(norm, "^[0-9A-F]{1,8}$"))
+                return false;
+
+            // Distinguish hex DTC codes from pure-alpha ECU/system names like "BDC", "DDE", "CAF", "ACC"
+            bool hasDigit = norm.Any(char.IsDigit);
+            if (!hadPrefix && !hasDigit && norm.Length != 1)
+                return false;
+
+            string stripped = norm.TrimStart('0');
+            if (string.IsNullOrEmpty(stripped) || stripped.Length > 6)
+                return false;
+
+            exactNorm = norm;
+            var ordered = new List<string>();
+            void AddUnique(string v)
+            {
+                if (!string.IsNullOrEmpty(v) && !ordered.Contains(v, StringComparer.OrdinalIgnoreCase))
+                    ordered.Add(v);
+            }
+
+            AddUnique(norm);
+            AddUnique(stripped);
+            if (stripped.Length <= 4)
+                AddUnique(stripped.PadLeft(4, '0'));
+            if (stripped.Length <= 6)
+                AddUnique(stripped.PadLeft(6, '0'));
+            if (norm.Length == 8)
+                AddUnique(stripped.PadLeft(8, '0'));
+
+            variants = ordered;
+            return ordered.Count > 0;
+        }
+
         public Dictionary<string, object> SearchAblModules(string query = "", int limit = 50)
         {
             if (!Directory.Exists(_testModuleDir))
@@ -79,21 +121,53 @@ namespace BmwIstaBridge
             var all = GetCachedAblModules();
             int cap = Math.Max(1, Math.Min(limit, 200));
 
-            var allMatched = all
-                .Where(n => string.IsNullOrWhiteSpace(cleanQuery) ||
-                            n.IndexOf(cleanQuery, StringComparison.OrdinalIgnoreCase) >= 0)
-                .ToList();
+            List<string> allMatched;
+            List<string> matchedVariants = null;
+            if (string.IsNullOrWhiteSpace(cleanQuery))
+            {
+                allMatched = all;
+            }
+            else if (TryBuildDtcAblVariants(cleanQuery, out var variants, out string exactNorm))
+            {
+                matchedVariants = variants;
+                string exactPat = $@"(?<![A-Za-z0-9])(?:0x)?{Regex.Escape(exactNorm)}(?![A-Za-z0-9])";
+                string anyPat = $@"(?<![A-Za-z0-9])(?:0x)?(?:{string.Join("|", variants.Select(Regex.Escape))})(?![A-Za-z0-9])";
+                var exactRx = new Regex(exactPat, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                var anyRx = new Regex(anyPat, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+                var exactHits = new List<string>();
+                var variantHits = new List<string>();
+                foreach (var n in all)
+                {
+                    if (!anyRx.IsMatch(n)) continue;
+                    if (exactRx.IsMatch(n)) exactHits.Add(n);
+                    else variantHits.Add(n);
+                }
+                exactHits.AddRange(variantHits);
+                allMatched = exactHits;
+            }
+            else
+            {
+                allMatched = all
+                    .Where(n => n.IndexOf(cleanQuery, StringComparison.OrdinalIgnoreCase) >= 0)
+                    .ToList();
+            }
+
             var matches = allMatched.Take(cap).ToList();
 
-            return new Dictionary<string, object>
+            var res = new Dictionary<string, object>
             {
                 ["ok"] = true,
                 ["total_testmodules"] = all.Count,
                 ["matched_count"] = allMatched.Count,
+                ["total_matched"] = allMatched.Count,
                 ["truncated"] = allMatched.Count > matches.Count,
                 ["query"] = cleanQuery,
                 ["matches"] = matches
             };
+            if (matchedVariants != null)
+                res["matched_variants"] = matchedVariants;
+            return res;
         }
 
         private HashSet<string> GetKnownSgbdNames()

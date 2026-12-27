@@ -20,6 +20,7 @@ from ..mcp_helpers import wrap_tool_errors as _base_wrap_tool_errors
 from ..opencafdmap import OpenCafdMapStore
 from ..orchestrator import (
     ExecutionOrchestrator,
+    GuardedPlanSpec,
     LiveExecutionGrant,
     ResolvedExecutionContext,
 )
@@ -35,6 +36,10 @@ from ..server_helpers import (
     _resolve_transport_target,
     _rewrite_snapshotted_properties_files,
     _validate_properties_target_binding,
+)
+from ..server_helpers.esys_properties import (
+    _collect_properties_dependency_map,
+    _iter_input_token_indices,
 )
 from ..ui_events import McpUiEventBus
 
@@ -98,14 +103,98 @@ def _validate_explicit_vin_against_fa(vin: str, fa_xml_path: str) -> tuple[str, 
     return vin_clean, None, None, False
 
 
+def _annotate_ncd_vin_binding_status(
+    res: dict[str, Any],
+    *,
+    requested_vin: str = "",
+    fa_had_vin: bool = False,
+) -> None:
+    """Surfaces explicit draft_only / vin_bound / approved_for_vehicle_write flags on generate_ncd responses (P1-11)."""
+    if not isinstance(res, dict) or not res.get("ok"):
+        return
+    req_vin_clean = (requested_vin or "").strip().upper()
+    raw_ncds = res.get("ncds")
+    ncds: list[Any] = raw_ncds if isinstance(raw_ncds, list) else []
+
+    def _is_zero_cps(val: Any) -> bool:
+        s = str(val or "").strip().upper()
+        if not s:
+            return False
+        if set(s) <= {"0"} and len(s) >= 8:
+            return True
+        return False
+
+    worker_draft = bool(res.get("draft_only")) or any(
+        isinstance(item, dict) and bool(item.get("draft_only")) for item in ncds
+    )
+    worker_unbound = (res.get("vin_bound") is False) or any(
+        isinstance(item, dict) and item.get("vin_bound") is False for item in ncds
+    )
+    cps_zero = bool(res.get("cps_zero")) or _is_zero_cps(res.get("cps")) or any(
+        isinstance(item, dict) and (bool(item.get("cps_zero")) or _is_zero_cps(item.get("cps")))
+        for item in ncds
+    )
+    coding_schema = str(res.get("coding_schema") or res.get("coding_mode") or "").strip().lower()
+    is_c23 = coding_schema in ("coding23", "advanced", "advanced_fdl") or any(
+        isinstance(item, dict)
+        and (
+            bool(item.get("advanced_coding_hex"))
+            or int(item.get("advanced_coding_bytes") or 0) > 0
+            or str(item.get("coding_schema") or "").strip().lower() == "coding23"
+        )
+        for item in ncds
+    )
+    warn_blob = " ".join(
+        str(w) for w in (res.get("warnings") or []) if w is not None
+    ) + " " + str(res.get("cps_warning") or "") + " " + str(res.get("warning") or "")
+    warn_lower = warn_blob.lower()
+    warn_implies_unbound = any(
+        tok in warn_lower
+        for tok in ("zero cps", "00000000000000000", "cps not updated", "not bound to vin", "draft_only")
+    )
+    explicit_vin_unconfirmed = (
+        bool(req_vin_clean)
+        and not fa_had_vin
+        and (
+            res.get("cps_updated") is False
+            or worker_unbound
+            or cps_zero
+            or (is_c23 and res.get("vin_bound") is not True)
+        )
+    )
+
+    if worker_draft or worker_unbound or (cps_zero and (is_c23 or bool(req_vin_clean))) or warn_implies_unbound or explicit_vin_unconfirmed:
+        res["draft_only"] = True
+        res["vin_bound"] = False
+        res["approved_for_vehicle_write"] = False
+        if not res.get("draft_reason"):
+            res["draft_reason"] = (
+                "Generated NCD is NOT confirmed bound to vehicle VIN/CPS (draft_only=True); "
+                "not approved for live vehicle write."
+            )
+    else:
+        res.setdefault("draft_only", False)
+        if res.get("vin_bound") is None and (fa_had_vin or req_vin_clean):
+            res["vin_bound"] = True
+        res.setdefault("approved_for_vehicle_write", not bool(res["draft_only"]))
+
+
 def _annotate_diff_equality_metadata(
     res: dict[str, Any],
     *,
     did_filter: str = "",
     raw_block_count_hint: int | None = None,
 ) -> None:
-    """Preserves & surfaces byte-level vs semantic equality flags and DID filter scope on diff responses (D09)."""
-    if not isinstance(res, dict) or not res.get("ok"):
+    """Preserves & surfaces byte-level vs semantic equality flags and DID filter scope on diff responses (D09 / P1-27)."""
+    if not isinstance(res, dict):
+        return
+    if not res.get("ok"):
+        if res.get("filter_matched") is False:
+            clean_filter = (did_filter or "").strip()
+            if clean_filter and not res.get("did_filter"):
+                res["did_filter"] = clean_filter
+            res["semantic_equal"] = None
+            res["semantic_equal_reason"] = "did_filter_unmatched"
         return
     clean_filter = (did_filter or "").strip()
     if clean_filter and not res.get("did_filter"):
@@ -122,7 +211,7 @@ def _annotate_diff_equality_metadata(
         res["raw_bytes_equal"] = False
 
     fn_diff_cnt: int | None = None
-    for k_cnt in ("changed_function_count", "diff_count", "total_diffs"):
+    for k_cnt in ("functional_diffs_count", "changed_function_count", "diff_count"):
         v_cnt = res.get(k_cnt)
         if isinstance(v_cnt, int) and not isinstance(v_cnt, bool) and v_cnt >= 0:
             fn_diff_cnt = v_cnt
@@ -130,17 +219,48 @@ def _annotate_diff_equality_metadata(
     if fn_diff_cnt is None and isinstance(res.get("diffs"), list):
         fn_diff_cnt = len(res["diffs"])
 
-    if "semantic_equal" not in res and fn_diff_cnt is not None and res.get("filter_matched") is not False:
+    compared_fns: int | None = None
+    for k_cmp in ("compared_functions", "total_functions"):
+        v_cmp = res.get(k_cmp)
+        if isinstance(v_cmp, int) and not isinstance(v_cmp, bool):
+            compared_fns = v_cmp
+            break
+    coding_mode = str(res.get("coding_mode") or "").strip().lower()
+    raw_bytes_fallback = bool(res.get("raw_bytes_fallback")) or (
+        coding_mode == "advanced" and (compared_fns is None or compared_fns <= 0)
+    )
+    comp_evidence = res.get("comparison_evidence")
+
+    # P1-27: semantic_equal is computed ONLY when real decoded functions were compared with comparison_evidence=True.
+    if res.get("filter_matched") is False:
+        res["semantic_equal"] = None
+        res["semantic_equal_reason"] = "did_filter_unmatched"
+    elif comp_evidence is not True:
+        res["semantic_equal"] = None
+        res["semantic_equal_reason"] = "no_comparison_evidence"
+    elif raw_bytes_fallback:
+        res["semantic_equal"] = None
+        res["semantic_equal_reason"] = "raw_bytes_only_no_function_decoder"
+    elif compared_fns is None or compared_fns <= 0:
+        res["semantic_equal"] = None
+        res["semantic_equal_reason"] = "no_compared_functions"
+    elif fn_diff_cnt is not None:
         res["semantic_equal"] = (fn_diff_cnt == 0)
+        res.pop("semantic_equal_reason", None)
+    else:
+        res["semantic_equal"] = None
+        res["semantic_equal_reason"] = "missing_function_diff_count"
 
     if "matches_target" not in res:
         if res.get("filter_matched") is False:
+            res["matches_target"] = False
+        elif comp_evidence is False:
             res["matches_target"] = False
         elif isinstance(raw_blk_cnt, int) and raw_blk_cnt > 0:
             res["matches_target"] = False
         elif res.get("raw_bytes_equal") is False and not clean_filter:
             res["matches_target"] = False
-        elif res.get("raw_bytes_equal") is True and fn_diff_cnt == 0:
+        elif res.get("raw_bytes_equal") is True and fn_diff_cnt == 0 and comp_evidence is True:
             res["matches_target"] = True
 
 
@@ -494,6 +614,62 @@ class ServerContext:
             ispi_proto_root,
         )
 
+    def _check_telemetry_freshness_hook(
+        self,
+        *,
+        ctx: ResolvedExecutionContext,
+        grant: LiveExecutionGrant,
+        preflight: Any = None,
+        freshness_check: Any = None,
+        op: str = "",
+    ) -> dict[str, Any] | None:
+        """Invokes the pre-dispatch telemetry freshness check hook right before live client execution (P0-03)."""
+        if callable(freshness_check):
+            res = freshness_check()
+            if isinstance(res, dict):
+                return res
+            return None
+
+        for attr in ("assert_telemetry_fresh", "check_telemetry_freshness", "check_freshness", "freshness_check"):
+            grant_hook = getattr(grant, attr, None)
+            if callable(grant_hook):
+                res = grant_hook()
+                if isinstance(res, dict):
+                    return res
+                return None
+
+        orch_grant_hook = getattr(self.orch, "assert_telemetry_fresh_for_grant", None)
+        if callable(orch_grant_hook):
+            res = orch_grant_hook(grant, ctx, op=op)
+            if isinstance(res, dict):
+                return res
+            return None
+
+        orch_hook = getattr(self.orch, "assert_telemetry_fresh_before_mutation", None)
+        if callable(orch_hook):
+            existing_spec = getattr(grant, "spec", None)
+            if isinstance(existing_spec, GuardedPlanSpec):
+                recheck_spec = existing_spec
+            else:
+                confirm_pn = getattr(grant, "confirm_vehicle_stationary_pn_brake", None)
+                if confirm_pn is None and preflight is not None:
+                    confirm_pn = getattr(preflight, "confirm_vehicle_stationary_pn_brake", None)
+                recheck_spec = GuardedPlanSpec(
+                    audit_event=f"pre_dispatch_freshness_{op or 'esys_batch'}",
+                    op=op or "esys_batch",
+                    risk=grant.risk,
+                    bus_owner="esys",
+                    bus_operation=f"esys_{op or 'batch'}",
+                    confirm_vehicle_stationary_pn_brake=bool(confirm_pn) if confirm_pn is not None else False,
+                    vin=ctx.vin,
+                    interface=ctx.interface,
+                    enet_ip=ctx.enet_ip,
+                )
+            res = orch_hook(recheck_spec, ctx)
+            if isinstance(res, dict):
+                return res
+        return None
+
     def _build_guarded_esys_batch_callbacks(
         self,
         *,
@@ -504,6 +680,8 @@ class ServerContext:
         use_server: bool,
         log_prefix: str,
         secure_diagnostics: bool = False,
+        freshness_check: Any = None,
+        expected_dependencies: dict[str, list[str]] | None = None,
     ) -> tuple[Any, Any]:
         """Single Source of Truth for TOCTOU snapshot-rewriting, .properties target binding, and dry/live E-Sys batch runners."""
         esys_cwd = self.cfg.paths.esys_home / "lib" / "environment"
@@ -511,15 +689,43 @@ class ServerContext:
         prop_target_cmds = {"-anflash", "-executefv", "-certexecution"}
         esys_cli = self.esys_cli
         esys_home = self.cfg.paths.esys_home
+        input_token_indices = _iter_input_token_indices(extras, cmd_lower=cmd_l)
+
+        # P0-05: Collect required .properties input dependencies explicitly at plan creation time (fail-closed on I/O errors)
+        plan_dep_map: dict[str, list[str]] = (
+            dict(expected_dependencies)
+            if expected_dependencies is not None
+            else _collect_properties_dependency_map(
+                extras,
+                inspect_all_text=(cmd_l in no_conn_lower),
+                base_dir=esys_cwd,
+                extra_base_dirs=(esys_home,),
+                cmd_lower=cmd_l,
+            )
+        )
 
         def _map_arg(a: str, pm: dict[str, str]) -> str:
             s = str(a or "").strip()
             if s in pm:
                 return pm[s]
             cand = _resolve_existing_path_candidates(s, esys_cwd, esys_home)
-            if cand is not None and str(cand) in pm:
-                return pm[str(cand)]
+            if cand is not None:
+                if str(cand) in pm:
+                    return pm[str(cand)]
+                try:
+                    cand_res = str(cand.resolve())
+                    if cand_res in pm:
+                        return pm[cand_res]
+                except OSError:
+                    pass
             return a
+
+        def _map_input_args(args_in: list[str], pm: dict[str, str]) -> list[str]:
+            # P0-05: Never rewrite output arguments (-out/-file/-dir/-trace/-log/-setLogPath) into temporary snapshot dirs
+            return [
+                _map_arg(a, pm) if idx in input_token_indices else a
+                for idx, a in enumerate(args_in)
+            ]
 
         def _build_args(
             ctx: ResolvedExecutionContext,
@@ -528,7 +734,7 @@ class ServerContext:
             path_map: dict[str, str] | None = None,
         ) -> tuple[list[str], str]:
             pm = path_map or {}
-            b_args = [cmd] + [_map_arg(a, pm) for a in extras]
+            b_args = [cmd] + _map_input_args(extras, pm)
             c_str = ""
             if should_attach_conn and not use_server:
                 c_cfg = esys_cli.write_connection_config(
@@ -572,13 +778,25 @@ class ServerContext:
             return r
 
         def _live_cb(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
-            snap_extras = [_map_arg(a, grant.verified_path_map) for a in extras]
-            _rewrite_snapshotted_properties_files(
-                snap_extras,
-                grant.verified_path_map,
-                inspect_all_text=(cmd_l in no_conn_lower),
-                base_dirs=(esys_cwd, esys_home),
-            )
+            snap_extras = _map_input_args(extras, grant.verified_path_map)
+            try:
+                _rewrite_snapshotted_properties_files(
+                    snap_extras,
+                    grant.verified_path_map,
+                    inspect_all_text=(cmd_l in no_conn_lower),
+                    base_dirs=(esys_cwd, esys_home),
+                    cmd_lower=cmd_l,
+                    expected_dependencies=plan_dep_map,
+                )
+            except (OSError, ValueError, RuntimeError) as rw_exc:
+                return {
+                    "ok": False,
+                    "error_code": "ERR_SAFETY_BLOCKED",
+                    "blocked_by_safety": True,
+                    "error": (
+                        f"Failed to rewrite or verify snapshotted .properties files before E-Sys execution: {rw_exc}"
+                    ),
+                }
             if cmd_l in no_conn_lower:
                 prop_err = _validate_properties_target_binding(
                     snap_extras,
@@ -595,6 +813,18 @@ class ServerContext:
                 b_args, c_str = _build_args(ctx, explicit_target=True, path_map=grant.verified_path_map)
             except ValueError as ve:
                 return {"ok": False, "error_code": "ERR_INVALID_INPUT", "error": str(ve)}
+
+            # P0-03: Re-check telemetry freshness right before invoking E-Sys client after prep/staging completes
+            stale_err = self._check_telemetry_freshness_hook(
+                ctx=ctx,
+                grant=grant,
+                preflight=_pf,
+                freshness_check=freshness_check,
+                op=cmd_l,
+            )
+            if stale_err is not None:
+                return stale_err
+
             r = esys_cli.run_batch(b_args, use_server=use_server, dry_run=False, log_prefix=log_prefix)
             if c_str:
                 r["connection_config"] = c_str

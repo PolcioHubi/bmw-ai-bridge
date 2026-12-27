@@ -35,6 +35,32 @@ namespace BmwIstaBridge
             public long Length;
         }
 
+        internal enum StatusScope
+        {
+            Run = 0,
+            Module = 1,
+            Step = 2,
+            Ecu = 3
+        }
+
+        internal enum ConsoleLogScanState
+        {
+            Clean = 0,
+            ErrorDetected = 1,
+            Incomplete = 2
+        }
+
+        internal struct ConsoleLogScanResult
+        {
+            public ConsoleLogScanState State;
+            public string Error;
+            public string Tail;
+
+            public string StatusString =>
+                State == ConsoleLogScanState.Clean ? "clean"
+                : (State == ConsoleLogScanState.ErrorDetected ? "error_detected" : "incomplete");
+        }
+
         private sealed class ReportAccumulator
         {
             public readonly List<Dictionary<string, object>> Ecus = new List<Dictionary<string, object>>();
@@ -48,7 +74,11 @@ namespace BmwIstaBridge
             public bool HasErrors;
             public bool HasCancelled;
             public bool HasIncomplete;
-            public bool HasPositiveCompletion;
+            public bool HasRunPositiveCompletion;
+            public bool HasModulePositiveCompletion;
+            public bool HasStepPositiveCompletion;
+            public bool HasEcuPositiveCompletion;
+            public bool HasPositiveCompletion => HasRunPositiveCompletion;
             public bool EcusTruncated;
             public bool DtcsTruncated;
             public bool TestPlanTruncated;
@@ -107,12 +137,32 @@ namespace BmwIstaBridge
                     || s == "finished" || s == "done" || s == "completed_with_faults";
             }
 
-            public void RecordStatusString(string raw)
+            public void RecordStatusString(string raw, StatusScope scope = StatusScope.Run)
             {
+                // Error/cancelled/incomplete signals propagate from ALL nesting levels (run, module, step, ECU).
                 if (IsFailureStatus(raw)) HasErrors = true;
                 else if (IsCancelledStatus(raw)) HasCancelled = true;
                 else if (IsIncompleteStatus(raw)) HasIncomplete = true;
-                else if (IsSuccessStatus(raw)) HasPositiveCompletion = true;
+                else if (IsSuccessStatus(raw)) RecordPositiveScope(scope);
+            }
+
+            private void RecordPositiveScope(StatusScope scope)
+            {
+                switch (scope)
+                {
+                    case StatusScope.Run:
+                        HasRunPositiveCompletion = true;
+                        break;
+                    case StatusScope.Module:
+                        HasModulePositiveCompletion = true;
+                        break;
+                    case StatusScope.Step:
+                        HasStepPositiveCompletion = true;
+                        break;
+                    case StatusScope.Ecu:
+                        HasEcuPositiveCompletion = true;
+                        break;
+                }
             }
 
             public static bool IsFalseFlag(object val)
@@ -141,10 +191,10 @@ namespace BmwIstaBridge
                 return false;
             }
 
-            public void RecordSuccessFlag(object val)
+            public void RecordSuccessFlag(object val, StatusScope scope = StatusScope.Run)
             {
                 if (IsFalseFlag(val)) HasErrors = true;
-                else if (IsTrueFlag(val)) HasPositiveCompletion = true;
+                else if (IsTrueFlag(val)) RecordPositiveScope(scope);
             }
         }
 
@@ -454,7 +504,7 @@ namespace BmwIstaBridge
 
             bool isPartial = skippedSourceFiles > 0;
             bool displayListTruncated = acc.EcusTruncated || acc.DtcsTruncated || acc.TestPlanTruncated || acc.MeasurePlanTruncated;
-            bool positiveCompletion = acc.HasPositiveCompletion && !acc.HasErrors && !acc.HasCancelled && !acc.HasIncomplete && parseErrors.Count == 0 && !isPartial;
+            bool positiveCompletion = acc.HasRunPositiveCompletion && !acc.HasErrors && !acc.HasCancelled && !acc.HasIncomplete && parseErrors.Count == 0 && !isPartial;
 
             string status;
             if (!Directory.Exists(targetDir) && scannedFiles.Count == 0)
@@ -478,9 +528,10 @@ namespace BmwIstaBridge
             else
                 status = "ok";
 
-            // Any parse error, missing default directory, or uninspected source file (C12) must surface ok=false and execution_confirmed=false
+            // Any parse error, missing default directory, uninspected source file (C12), or missing run-level final completion (P1-21)
+            // must keep execution_confirmed=false so a single step/module/ECU status cannot confirm the entire ISTA run.
             bool parseOk = parseErrors.Count == 0 && status != "parse_error" && status != "not_found" && !isPartial;
-            bool executionConfirmed = parseOk && !isPartial && (status == "ok" || status == "completed_with_faults") && (!requirePositiveCompletion || positiveCompletion);
+            bool executionConfirmed = parseOk && !isPartial && (status == "ok" || status == "completed_with_faults") && positiveCompletion;
             bool anyTruncated = filesTruncated || displayListTruncated || acc.DepthTruncated || isPartial;
             var outDict = new Dictionary<string, object>
             {
@@ -492,6 +543,10 @@ namespace BmwIstaBridge
                 ["skipped_source_files"] = skippedSourceFiles,
                 ["display_list_truncated"] = displayListTruncated,
                 ["positive_completion"] = positiveCompletion,
+                ["run_positive_completion"] = positiveCompletion,
+                ["module_positive_completion"] = acc.HasModulePositiveCompletion,
+                ["step_positive_completion"] = acc.HasStepPositiveCompletion,
+                ["ecu_positive_completion"] = acc.HasEcuPositiveCompletion,
                 ["execution_confirmed"] = executionConfirmed,
                 ["file_count"] = scannedFiles.Count,
                 ["parsed_report_count"] = parsedReportCount,
@@ -643,8 +698,11 @@ namespace BmwIstaBridge
                     string title = GetXmlField(el, "TITLE", "DESCRIPTION", "TEXT");
                     string prio = GetXmlField(el, "PRIORITY", "RANK");
                     string stepStatus = GetXmlField(el, "STATUS", "STATE", "RESULT");
+                    StatusScope itemScope = (lower == "testmodule" || lower == "abl" || lower == "diagnosisobject")
+                        ? StatusScope.Module
+                        : StatusScope.Step;
                     if (!string.IsNullOrEmpty(stepStatus))
-                        acc.RecordStatusString(stepStatus);
+                        acc.RecordStatusString(stepStatus, itemScope);
                     if (!string.IsNullOrEmpty(id) || !string.IsNullOrEmpty(title))
                     {
                         var tpItem = new Dictionary<string, object>
@@ -666,7 +724,7 @@ namespace BmwIstaBridge
                     string title = GetXmlField(el, "TITLE", "DESCRIPTION", "TYPE", "TEXT");
                     string state = GetXmlField(el, "STATUS", "STATE");
                     if (!string.IsNullOrEmpty(state))
-                        acc.RecordStatusString(state);
+                        acc.RecordStatusString(state, StatusScope.Step);
                     if (!string.IsNullOrEmpty(id) || !string.IsNullOrEmpty(title))
                     {
                         acc.AddMeasurePlanItem($"{id}|{title}|{state}", new Dictionary<string, object>
@@ -682,24 +740,25 @@ namespace BmwIstaBridge
                 {
                     if (IsInsideDtcXmlElement(el))
                         continue;
+                    StatusScope elScope = ClassifyXmlStatusScope(el);
                     // Check BOTH element text AND attributes like <Status code="failed"/> (#610, C11)
                     foreach (var a in el.Attributes())
                     {
                         string an = a.Name.LocalName.ToLowerInvariant();
                         if (an == "code" || an == "value" || an == "status" || an == "result" || an == "state")
-                            acc.RecordStatusString(a.Value);
+                            acc.RecordStatusString(a.Value, elScope);
                         else if (an == "success" || an == "ok")
-                            acc.RecordSuccessFlag(a.Value);
+                            acc.RecordSuccessFlag(a.Value, elScope);
                     }
                     if (!el.HasElements)
                     {
                         if (lower == "status" || lower == "result" || lower == "state")
                         {
-                            acc.RecordStatusString(el.Value);
+                            acc.RecordStatusString(el.Value, elScope);
                         }
                         else if (lower == "success" || lower == "ok")
                         {
-                            acc.RecordSuccessFlag(el.Value);
+                            acc.RecordSuccessFlag(el.Value, elScope);
                         }
                     }
                 }
@@ -760,6 +819,24 @@ namespace BmwIstaBridge
                     return true;
             }
             return false;
+        }
+
+        private static StatusScope ClassifyXmlStatusScope(XElement el)
+        {
+            for (var anc = el.Parent; anc != null; anc = anc.Parent)
+            {
+                if (anc.Parent == null) break; // root element stays Run scope
+                string ancL = anc.Name.LocalName.ToLowerInvariant();
+                if (ancL == "ecu" || ancL == "controlunit" || ancL == "busecu" || ancL == "ecuvariant" || ancL == "ecus")
+                    return StatusScope.Ecu;
+                if (ancL == "testmodule" || ancL == "module" || ancL == "abl" || ancL == "diagnosisobject" || ancL == "modules")
+                    return StatusScope.Module;
+                if (ancL == "testplanitem" || ancL == "testplan" || ancL == "teststep" || ancL == "step" || ancL == "steps"
+                    || ancL == "measureplanitem" || ancL == "measureplan" || ancL == "measure"
+                    || ancL == "actionplanitem" || ancL == "programmingaction" || ancL == "action" || ancL == "actions")
+                    return StatusScope.Step;
+            }
+            return StatusScope.Run;
         }
 
         private static string GetXmlField(XElement el, params string[] names)
@@ -859,7 +936,8 @@ namespace BmwIstaBridge
             string parentEcu = "",
             string parentEcuAddr = "",
             string sourceFileName = "",
-            string sourcePath = "")
+            string sourcePath = "",
+            StatusScope scope = StatusScope.Run)
         {
             if (node == null) return;
             if (depth > 12)
@@ -872,7 +950,7 @@ namespace BmwIstaBridge
             {
                 foreach (var item in arr)
                 {
-                    WalkJsonReportNode(item, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath);
+                    WalkJsonReportNode(item, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath, scope);
                 }
                 return;
             }
@@ -938,11 +1016,11 @@ namespace BmwIstaBridge
                 }
                 else if ((k == "ok" || k == "success") && kv.Value != null)
                 {
-                    acc.RecordSuccessFlag(kv.Value);
+                    acc.RecordSuccessFlag(kv.Value, scope);
                 }
                 else if ((k == "status" || k == "result" || k == "state") && kv.Value is string stStr)
                 {
-                    acc.RecordStatusString(stStr);
+                    acc.RecordStatusString(stStr, scope);
                 }
                 else if (k == "ecus" && TryAsJsonSequence(kv.Value, out var ecuSeq))
                 {
@@ -978,7 +1056,7 @@ namespace BmwIstaBridge
                                 if (!string.IsNullOrEmpty(ecuAddr)) break;
                             }
                             // Propagate BOTH parent ECU name/SGBD AND address into nested dtcs/faults (#39, #616)
-                            WalkJsonReportNode(d, ser, acc, depth + 1, ecuIdent, ecuAddr, sourceFileName, sourcePath);
+                            WalkJsonReportNode(d, ser, acc, depth + 1, ecuIdent, ecuAddr, sourceFileName, sourcePath, StatusScope.Ecu);
                         }
                     }
                 }
@@ -1024,7 +1102,7 @@ namespace BmwIstaBridge
                                 }
                                 if (!string.IsNullOrEmpty(ecuIdent)) break;
                             }
-                            WalkJsonReportNode(ed, ser, acc, depth + 1, string.IsNullOrEmpty(ecuIdent) ? resolvedAddr : ecuIdent, resolvedAddr, sourceFileName, sourcePath);
+                            WalkJsonReportNode(ed, ser, acc, depth + 1, string.IsNullOrEmpty(ecuIdent) ? resolvedAddr : ecuIdent, resolvedAddr, sourceFileName, sourcePath, StatusScope.Ecu);
                         }
                     }
                 }
@@ -1102,7 +1180,7 @@ namespace BmwIstaBridge
                         if (item is Dictionary<string, object> d)
                         {
                             acc.AddTestPlanItem(ser.Serialize(d), d);
-                            WalkJsonReportNode(d, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath);
+                            WalkJsonReportNode(d, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath, StatusScope.Step);
                         }
                         else if (item is string ts && !string.IsNullOrWhiteSpace(ts))
                         {
@@ -1118,7 +1196,7 @@ namespace BmwIstaBridge
                         if (item is Dictionary<string, object> d)
                         {
                             acc.AddMeasurePlanItem(ser.Serialize(d), d);
-                            WalkJsonReportNode(d, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath);
+                            WalkJsonReportNode(d, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath, StatusScope.Step);
                         }
                         else if (item is string ms && !string.IsNullOrWhiteSpace(ms))
                         {
@@ -1132,7 +1210,18 @@ namespace BmwIstaBridge
                     // Do not recurse into generic metadata/comment containers for status/error extraction (#727)
                     if (k == "notes" || k == "metadata" || k == "meta" || k == "info" || k == "comment" || k == "comments")
                         continue;
-                    WalkJsonReportNode(kv.Value, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath);
+                    StatusScope childScope = scope;
+                    if (scope == StatusScope.Run)
+                    {
+                        if (k == "ecu" || k == "controlunit" || k == "control_unit")
+                            childScope = StatusScope.Ecu;
+                        else if (k == "module" || k == "modules" || k == "testmodule" || k == "test_module" || k == "test_modules" || k == "abl" || k == "abls")
+                            childScope = StatusScope.Module;
+                        else if (k == "step" || k == "steps" || k == "teststep" || k == "test_step" || k == "test_steps"
+                            || k == "action" || k == "actions" || k == "substeps" || k == "items")
+                            childScope = StatusScope.Step;
+                    }
+                    WalkJsonReportNode(kv.Value, ser, acc, depth + 1, parentEcu, parentEcuAddr, sourceFileName, sourcePath, childScope);
                 }
             }
         }
@@ -1172,6 +1261,21 @@ namespace BmwIstaBridge
             RegexOptions.IgnoreCase | RegexOptions.Compiled,
             TimeSpan.FromMilliseconds(250));
 
+        private static readonly Regex EcuScopeSegmentRegex = new Regex(
+            @"^(?:ECU|ControlUnit|BusEcu|EcuVariant)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(250));
+
+        private static readonly Regex ModuleScopeSegmentRegex = new Regex(
+            @"^(?:TestModule|Module|ABL)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(250));
+
+        private static readonly Regex StepScopeSegmentRegex = new Regex(
+            @"^(?:Step|TestStep|TestPlan(?:Item)?|MeasurePlan(?:Item)?|Action)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            TimeSpan.FromMilliseconds(250));
+
         private static void ProcessReportSegment(
             string seg,
             string fileName,
@@ -1204,24 +1308,33 @@ namespace BmwIstaBridge
 
             if (!isDtcEntrySegment)
             {
+                StatusScope segScope = StatusScope.Run;
+                try
+                {
+                    if (EcuScopeSegmentRegex.IsMatch(trimmed)) segScope = StatusScope.Ecu;
+                    else if (ModuleScopeSegmentRegex.IsMatch(trimmed)) segScope = StatusScope.Module;
+                    else if (StepScopeSegmentRegex.IsMatch(trimmed)) segScope = StatusScope.Step;
+                }
+                catch (RegexMatchTimeoutException) { }
+
                 try
                 {
                     foreach (Match sm in StructuredStatusKeyValueRegex.Matches(trimmed))
                     {
-                        acc.RecordStatusString(sm.Groups["val"].Value);
+                        acc.RecordStatusString(sm.Groups["val"].Value, segScope);
                     }
                     foreach (Match bm in StructuredBoolStatusRegex.Matches(trimmed))
                     {
-                        acc.RecordSuccessFlag(bm.Groups["val"].Value);
+                        acc.RecordSuccessFlag(bm.Groups["val"].Value, segScope);
                     }
                     if (isHtml)
                     {
                         Match hm = HtmlTableStatusRowRegex.Match(trimmed);
                         if (hm.Success)
-                            acc.RecordStatusString(hm.Groups["val"].Value);
+                            acc.RecordStatusString(hm.Groups["val"].Value, segScope);
                         Match hbm = HtmlTableBoolRowRegex.Match(trimmed);
                         if (hbm.Success)
-                            acc.RecordSuccessFlag(hbm.Groups["val"].Value);
+                            acc.RecordSuccessFlag(hbm.Groups["val"].Value, segScope);
                     }
                 }
                 catch (RegexMatchTimeoutException) { }
@@ -1273,9 +1386,30 @@ namespace BmwIstaBridge
                    text.IndexOf("Unhandled Exception", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        private static bool FileContainsConsoleError(string path)
+        private static ConsoleLogScanResult ScanConsoleLogFile(string path, int tailLines = 50, int maxTailBytes = 128 * 1024)
         {
-            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return new ConsoleLogScanResult
+                {
+                    State = ConsoleLogScanState.Incomplete,
+                    Error = "Required console log path is empty.",
+                    Tail = ""
+                };
+            }
+            if (!File.Exists(path))
+            {
+                return new ConsoleLogScanResult
+                {
+                    State = ConsoleLogScanState.Incomplete,
+                    Error = $"Required console log file not found: {path}",
+                    Tail = ""
+                };
+            }
+
+            var ring = new Queue<string>(Math.Max(1, tailLines) + 1);
+            int ringBytes = 0;
+            bool errorDetected = false;
             try
             {
                 using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
@@ -1284,13 +1418,33 @@ namespace BmwIstaBridge
                     string line;
                     while ((line = sr.ReadLine()) != null)
                     {
-                        if (LineIndicatesConsoleError(line, false) || LineIndicatesConsoleError(line, true))
-                            return true;
+                        if (!errorDetected && (LineIndicatesConsoleError(line, false) || LineIndicatesConsoleError(line, true)))
+                            errorDetected = true;
+                        ring.Enqueue(line);
+                        ringBytes += (line.Length * 2) + 2;
+                        while (ring.Count > tailLines || (ring.Count > 1 && ringBytes > maxTailBytes))
+                        {
+                            string dropped = ring.Dequeue();
+                            ringBytes -= (dropped.Length * 2) + 2;
+                        }
                     }
                 }
+                return new ConsoleLogScanResult
+                {
+                    State = errorDetected ? ConsoleLogScanState.ErrorDetected : ConsoleLogScanState.Clean,
+                    Error = null,
+                    Tail = string.Join("\n", ring)
+                };
             }
-            catch { }
-            return false;
+            catch (Exception ex)
+            {
+                return new ConsoleLogScanResult
+                {
+                    State = errorDetected ? ConsoleLogScanState.ErrorDetected : ConsoleLogScanState.Incomplete,
+                    Error = $"Failed to scan console log '{path}': {ex.GetType().Name}: {ex.Message}",
+                    Tail = string.Join("\n", ring)
+                };
+            }
         }
 
         private static bool LooksLikeDiagnosticReportLine(string line)

@@ -116,6 +116,11 @@ def normalize_ecu_hex(addr: Any) -> str:
     return f"{val:02x}"
 
 
+def normalize_tal_diag_address(addr: Any) -> str:
+    """Canonical lowercase 2-digit hex diagnostic address for TAL/SVT comparison (P1-17)."""
+    return normalize_ecu_hex(addr)
+
+
 def extract_fa_xml_vins(root_xml: ET.Element | Path | str) -> list[str]:
     """Extracts ALL distinct non-empty uppercase VINs (`vinLong` / `vin` attribute or tag) from an FA XML tree or file."""
     if isinstance(root_xml, (str, Path)):
@@ -445,17 +450,23 @@ class PreflightResult:
     blockers: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     plan_hash: str = ""
+    plan_registered: bool = False
+    diagnostic_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "passed": self.passed,
             "risk": self.risk,
             "vin": self.vin,
+            "plan_registered": self.plan_registered,
             "plan_hash": self.plan_hash,
             "blockers": self.blockers,
             "warnings": self.warnings,
             "checks": self.checks,
         }
+        if self.diagnostic_digest:
+            out["diagnostic_digest"] = self.diagnostic_digest
+        return out
 
 
 _STANDSTILL_CRITICAL_SGBD_PREFIXES = (

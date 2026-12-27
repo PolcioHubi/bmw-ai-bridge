@@ -27,68 +27,20 @@ import java.util.Set;
 final class PsdzNcdDiffService {
     private PsdzNcdDiffService() {}
 
-    /**
-     * Strict hex-only mask parser for {@code xsd:hexBinary} fields (Coding 2/3 {@code <mask>}) and explicit {@code mask_hex}.
-     * Never interprets trailing {@code b/B} as binary (so {@code "0b" -> 0x0B}, {@code "1b" -> 0x1B}).
-     */
     static BigInteger parseMaskHexStrict(String maskStr) {
-        if (maskStr == null || maskStr.isBlank()) {
-            return null;
-        }
-        String t = maskStr.trim().replaceAll("\\s+", "");
-        String hx;
-        if (t.startsWith("0x") || t.startsWith("0X")) {
-            hx = t.substring(2);
-        } else if (t.endsWith("h") || t.endsWith("H")) {
-            hx = t.substring(0, t.length() - 1);
-        } else {
-            hx = t;
-        }
-        if (hx.isEmpty() || !hx.matches("^[0-9A-Fa-f]+$")) {
-            throw new IllegalArgumentException("Malformed hex bitmask: '" + maskStr + "'");
-        }
-        BigInteger val = new BigInteger(hx, 16);
-        if (val.signum() <= 0) {
-            throw new IllegalArgumentException("Zero or negative bitmask is invalid: '" + maskStr + "'");
-        }
-        return val;
+        return PsdzPathXmlUtils.parseMaskHexStrict(maskStr);
     }
 
-    /**
-     * Strict mask parser matching PSdZ {@code CafParser.parseMask} &amp; {@code Fwl2BAImpl}:
-     * supports {@code 0x...} hex, trailing {@code h/H} hex, lowercase binary ({@code [01]+b}),
-     * and plain hex (never uppercase {@code B}, never decimal, so {@code "80"}, {@code "0B"}, {@code "1B"} parse as hex).
-     */
+    static BigInteger parseMaskBinStrict(String maskStr) {
+        return PsdzPathXmlUtils.parseMaskBinStrict(maskStr);
+    }
+
+    static BigInteger parsePatchMaskStringStrict(String maskStr) {
+        return PsdzPathXmlUtils.parsePatchMaskStringStrict(maskStr);
+    }
+
     static BigInteger parseMaskBigIntStrict(String maskStr) {
-        if (maskStr == null || maskStr.isBlank()) {
-            return null;
-        }
-        String t = maskStr.trim().replaceAll("\\s+", "");
-        BigInteger val;
-        if (t.startsWith("0x") || t.startsWith("0X")) {
-            String hx = t.substring(2);
-            if (hx.isEmpty() || !hx.matches("^[0-9A-Fa-f]+$")) {
-                throw new IllegalArgumentException("Malformed hex bitmask: '" + maskStr + "'");
-            }
-            val = new BigInteger(hx, 16);
-        } else if (t.endsWith("h") || t.endsWith("H")) {
-            String hx = t.substring(0, t.length() - 1);
-            if (hx.isEmpty() || !hx.matches("^[0-9A-Fa-f]+$")) {
-                throw new IllegalArgumentException("Malformed hex bitmask: '" + maskStr + "'");
-            }
-            val = new BigInteger(hx, 16);
-        } else if (t.matches("^[01]{2,}b$")) {
-            String bits = t.substring(0, t.length() - 1);
-            val = new BigInteger(bits, 2);
-        } else if (t.matches("^[0-9A-Fa-f]+$")) {
-            val = new BigInteger(t, 16);
-        } else {
-            throw new IllegalArgumentException("Unparseable bitmask: '" + maskStr + "'");
-        }
-        if (val.signum() <= 0) {
-            throw new IllegalArgumentException("Zero or negative bitmask is invalid: '" + maskStr + "'");
-        }
-        return val;
+        return PsdzPathXmlUtils.parseMaskBigIntStrict(maskStr);
     }
 
     private static BigInteger parseMaskBigInt(String maskBin, int fallbackMask, int spanBytes) {
@@ -348,30 +300,12 @@ final class PsdzNcdDiffService {
         throw new IllegalArgumentException("Invalid mask value: " + el);
     }
 
+    static BigInteger parsePatchMaskField(JsonElement el, String fieldName) {
+        return PsdzPathXmlUtils.parsePatchMaskField(el, fieldName);
+    }
+
     static BigInteger extractPatchMaskSpec(JsonObject po) {
-        if (po == null) return null;
-        JsonElement maskEl = po.get("mask");
-        if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
-            && maskEl.getAsString().trim().isEmpty()) {
-            maskEl = null;
-        }
-        boolean maskFromHexField = false;
-        if (maskEl == null || maskEl.isJsonNull()) {
-            maskEl = po.get("mask_bin");
-            if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
-                && maskEl.getAsString().trim().isEmpty()) {
-                maskEl = null;
-            }
-        }
-        if (maskEl == null || maskEl.isJsonNull()) {
-            maskEl = po.get("mask_hex");
-            if (maskEl != null && maskEl.isJsonPrimitive() && maskEl.getAsJsonPrimitive().isString()
-                && maskEl.getAsString().trim().isEmpty()) {
-                maskEl = null;
-            }
-            maskFromHexField = (maskEl != null && !maskEl.isJsonNull());
-        }
-        return parseMaskSpecBigInt(maskEl, maskFromHexField);
+        return PsdzPathXmlUtils.extractPatchMaskSpec(po);
     }
 
     /**
@@ -719,23 +653,39 @@ final class PsdzNcdDiffService {
             }
         }
 
+        String logicalBeforeHex = extractLogicalFdlValueHex(matchedFn, oldHex, isWordLayout, fnIsCoding23);
+        String logicalAfterHex = extractLogicalFdlValueHex(matchedFn, afterHex, isWordLayout, fnIsCoding23);
+        String effBeforeHex = logicalBeforeHex != null ? logicalBeforeHex : oldHex;
+        String effAfterHex = logicalAfterHex != null ? logicalAfterHex : afterHex;
+        String fnDtAttr = matchedFn.getAttribute("ncdDataType");
+        String effNcdDataType = (fnDtAttr != null && !fnDtAttr.isBlank())
+            ? fnDtAttr.trim()
+            : (fnIsCoding23 ? "UNKNOWN" : (isWordLayout ? "WORD" : "BYTE"));
+
         Map<String, Object> rec = new LinkedHashMap<>();
         rec.put("did_hex", groupKey);
         rec.put("datagroup", groupName);
         rec.put("function_name", matchedFn.getAttribute("name"));
         rec.put("function_index", fnIndex);
         rec.put("coding_schema", fnIsCoding23 ? "coding23" : "coding1");
+        rec.put("ncd_data_type", effNcdDataType);
         if (recStart != null) rec.put("start", recStart);
         if (recEnd != null) rec.put("end", recEnd);
         if (recMaskHex != null) rec.put("mask_hex", recMaskHex);
         if (recMaskBin != null) rec.put("mask_bin", recMaskBin);
-        rec.put("before_hex", oldHex);
+        rec.put("before_hex", effBeforeHex);
         rec.put("before_option", oldOpt);
-        rec.put("after_hex", afterHex);
+        rec.put("after_hex", effAfterHex);
         rec.put("after_option", resolvedOptName);
-        rec.put("old_value_hex", oldHex);
+        if (oldHex != null && effBeforeHex != null && !oldHex.equalsIgnoreCase(effBeforeHex)) {
+            rec.put("before_raw_hex", oldHex);
+        }
+        if (afterHex != null && effAfterHex != null && !afterHex.equalsIgnoreCase(effAfterHex)) {
+            rec.put("after_raw_hex", afterHex);
+        }
+        rec.put("old_value_hex", effBeforeHex);
         rec.put("old_option", oldOpt);
-        rec.put("new_value_hex", afterHex);
+        rec.put("new_value_hex", effAfterHex);
         rec.put("new_option", resolvedOptName);
         return rec;
     }
@@ -779,6 +729,8 @@ final class PsdzNcdDiffService {
             Map<String, Object> fdlDiff = tryDiffAdvancedCodingViaFdl(ncdA, ncdB, sgbmId, didFilter);
             if (fdlDiff != null) {
                 fdlDiff.put("coding_generation", diffGen);
+                attachDiffNcdIntegrity(fdlDiff, ncdA, ncdB);
+                ensureDiffNcdMetadataFields(fdlDiff);
                 return fdlDiff;
             }
             byte[] advA = ncdA.getUserDataAdvancedCoding() != null ? ncdA.getUserDataAdvancedCoding() : new byte[0];
@@ -795,6 +747,8 @@ final class PsdzNcdDiffService {
                     if (byteDiffs.size() < 64) {
                         Map<String, Object> d = new LinkedHashMap<>();
                         d.put("offset", i);
+                        d.put("coding_schema", diffGen != null ? diffGen : "advanced");
+                        d.put("ncd_data_type", "BYTE");
                         d.put("value_a_hex", ba != null ? String.format("%02X", ba) : null);
                         d.put("value_b_hex", bb != null ? String.format("%02X", bb) : null);
                         byteDiffs.add(d);
@@ -811,10 +765,21 @@ final class PsdzNcdDiffService {
             out.put("len_a", advA.length);
             out.put("len_b", advB.length);
             out.put("compared_blocks", hasData ? 1 : 0);
+            out.put("compared_config_blocks", hasData ? 1 : 0);
+            out.put("compared_metadata_blocks", 0);
             out.put("diff_count", diffCount);
+            out.put("functional_diffs_count", 0);
+            out.put("compared_functions", 0);
+            out.put("raw_bytes_fallback", true);
             out.put("raw_block_diff_count", (hasData && !exactMatch) ? 1 : 0);
             out.put("raw_bytes_equal", hasData && exactMatch);
+            out.put("config_equal", !hasDidFilter && hasData && exactMatch);
+            out.put("metadata_only_diffs", false);
+            out.put("has_metadata_diffs", false);
+            out.put("metadata_diff_count", 0);
+            out.put("metadata_diff_blocks", List.of());
             out.put("comparison_evidence", !hasDidFilter && hasData);
+            PsdzPathXmlUtils.annotateSemanticEqual(out, !hasDidFilter && hasData, 0, true, hasDidFilter, diffCount);
             if (hasDidFilter) {
                 out.put("did_filter", didFilter);
                 out.put("filter_matched", false);
@@ -823,6 +788,7 @@ final class PsdzNcdDiffService {
             } else {
                 out.put("matches_target", hasData && exactMatch);
             }
+            attachDiffNcdIntegrity(out, ncdA, ncdB);
             out.put("diffs", byteDiffs);
             return out;
         }
@@ -837,6 +803,8 @@ final class PsdzNcdDiffService {
             Map<String, Object> fdlDiff = tryDiffAdvancedCodingViaFdl(ncdA, ncdB, sgbmId, didFilter);
             if (fdlDiff != null) {
                 fdlDiff.put("coding_generation", diffCafGen);
+                attachDiffNcdIntegrity(fdlDiff, ncdA, ncdB);
+                ensureDiffNcdMetadataFields(fdlDiff);
                 return fdlDiff;
             }
             throw new UnsupportedOperationException("Coding 2/3 CAF (" + diffCafGen + ") byte-block diff failed FDL fallback");
@@ -846,12 +814,65 @@ final class PsdzNcdDiffService {
             Map<String, Object> fdlDiff = tryDiffAdvancedCodingViaFdl(ncdA, ncdB, sgbmId, didFilter);
             if (fdlDiff != null) {
                 fdlDiff.put("memory_layout", diffMemLayout);
+                attachDiffNcdIntegrity(fdlDiff, ncdA, ncdB);
+                ensureDiffNcdMetadataFields(fdlDiff);
                 return fdlDiff;
             }
             throw new UnsupportedOperationException("Byte-block diff for word-layout CAF (" + diffMemLayout + ") failed FDL fallback");
         }
         List<Map<String, Object>> cafGroups = (List<Map<String, Object>>) parsedCaf.get("datagroups");
-        return diffCoding1BlockMaps(sgbmId, blocksA, blocksB, cafGroups, didFilter);
+        int signAddr = PsdzCafdInspector.extractCafSignBlockAddress(cafDoc);
+        int tlidAddr = PsdzCafdInspector.extractCafTlidBlockAddress(cafDoc);
+        String signDidHex = signAddr != 0 ? String.format("0x%04X", signAddr) : null;
+        String tlidDidHex = tlidAddr != 0 ? String.format("0x%04X", tlidAddr) : null;
+        Map<String, Object> diffOut = diffCoding1BlockMaps(sgbmId, blocksA, blocksB, cafGroups, didFilter, signDidHex, tlidDidHex);
+        attachDiffNcdIntegrity(diffOut, ncdA, ncdB);
+        return diffOut;
+    }
+
+    private static void attachDiffNcdIntegrity(Map<String, Object> out, NCD ncdA, NCD ncdB) {
+        if (out == null) return;
+        Map<String, Object> integrity = new LinkedHashMap<>();
+        integrity.put("ncd_a_valid_flag", ncdA != null && ncdA.isValid());
+        integrity.put("ncd_b_valid_flag", ncdB != null && ncdB.isValid());
+        integrity.put("ncd_a_obd_crc32", ncdA != null ? ncdA.getOBDCRC32() : null);
+        integrity.put("ncd_b_obd_crc32", ncdB != null ? ncdB.getOBDCRC32() : null);
+        integrity.put("signature_verified", false);
+        integrity.put("integrity_status", "unverified");
+        out.put("integrity_status", "unverified");
+        out.put("integrity", integrity);
+    }
+
+    private static void ensureDiffNcdMetadataFields(Map<String, Object> out) {
+        if (out == null) return;
+        if (!out.containsKey("functional_diffs_count")) {
+            Object dc = out.get("diff_count");
+            out.put("functional_diffs_count", dc instanceof Number ? ((Number) dc).intValue() : 0);
+        }
+        if (!out.containsKey("config_equal")) {
+            out.put("config_equal", Boolean.TRUE.equals(out.get("matches_target")));
+        }
+        if (!out.containsKey("metadata_only_diffs")) {
+            out.put("metadata_only_diffs", false);
+        }
+        if (!out.containsKey("has_metadata_diffs")) {
+            out.put("has_metadata_diffs", false);
+        }
+        if (!out.containsKey("metadata_diff_count")) {
+            out.put("metadata_diff_count", 0);
+        }
+        if (!out.containsKey("metadata_diff_blocks")) {
+            out.put("metadata_diff_blocks", List.of());
+        }
+    }
+
+    static Map<String, Object> diffCoding1BlockMaps(
+            SGBMID sgbmId,
+            Map<String, byte[]> blocksA,
+            Map<String, byte[]> blocksB,
+            List<Map<String, Object>> cafGroups,
+            String didFilter) {
+        return diffCoding1BlockMaps(sgbmId, blocksA, blocksB, cafGroups, didFilter, null, null);
     }
 
     @SuppressWarnings("unchecked")
@@ -860,30 +881,49 @@ final class PsdzNcdDiffService {
             Map<String, byte[]> blocksA,
             Map<String, byte[]> blocksB,
             List<Map<String, Object>> cafGroups,
-            String didFilter) {
+            String didFilter,
+            String signDidHex,
+            String tlidDidHex) {
         Map<String, byte[]> mapA = blocksA != null ? blocksA : Map.of();
         Map<String, byte[]> mapB = blocksB != null ? blocksB : Map.of();
         List<Map<String, Object>> groups = cafGroups != null ? cafGroups : List.of();
         List<Map<String, Object>> diffs = new ArrayList<>();
         List<Map<String, Object>> rawBlockDiffs = new ArrayList<>();
+        List<Map<String, Object>> metadataDiffBlocks = new ArrayList<>();
+        List<Map<String, Object>> functionalRawBlockDiffs = new ArrayList<>();
         Set<String> comparedDids = new LinkedHashSet<>();
         int comparedBlockCount = 0;
+        int comparedConfigBlockCount = 0;
+        int comparedMetadataBlockCount = 0;
         int comparedFunctionCount = 0;
         int rawBlocksDifferent = 0;
+        int configRawBlocksDifferent = 0;
+        int functionalDiffsCount = 0;
         for (Map<String, Object> g : groups) {
             String didHex = (String) g.get("did_hex");
             String dgName = (String) g.get("name");
+            String dgClass = (String) g.get("datagroup_class");
+            String metaKind = PsdzPathXmlUtils.classifyMetadataBlockKind(didHex, dgClass, dgName, signDidHex, tlidDidHex);
+            boolean isMetadata = (metaKind != null);
             byte[] rawA = mapA.get(didHex);
             byte[] rawB = mapB.get(didHex);
             comparedDids.add(didHex);
             if (rawA == null && rawB == null) continue;
             comparedBlockCount++;
+            if (isMetadata) {
+                comparedMetadataBlockCount++;
+            } else {
+                comparedConfigBlockCount++;
+            }
             List<Map<String, Object>> fns = (List<Map<String, Object>>) g.get("functions");
             if (fns != null) {
                 comparedFunctionCount += fns.size();
             }
             if (Arrays.equals(rawA, rawB)) continue;
             rawBlocksDifferent++;
+            if (!isMetadata) {
+                configRawBlocksDifferent++;
+            }
 
             int beforeCount = diffs.size();
             boolean lengthChanged = (rawA == null ? 0 : rawA.length) != (rawB == null ? 0 : rawB.length);
@@ -938,9 +978,17 @@ final class PsdzNcdDiffService {
                         Map<String, Object> d = new LinkedHashMap<>();
                         d.put("did_hex", didHex);
                         d.put("datagroup", dgName);
-                        d.put("datagroup_class", g.get("datagroup_class"));
+                        d.put("datagroup_class", dgClass);
+                        d.put("metadata_block", isMetadata);
+                        if (isMetadata) {
+                            d.put("metadata_kind", metaKind);
+                        } else {
+                            functionalDiffsCount++;
+                        }
                         d.put("function_name", fn.get("name"));
                         d.put("function_index", fn.get("index"));
+                        d.put("coding_schema", fn.get("coding_schema") != null ? fn.get("coding_schema") : "coding1");
+                        d.put("ncd_data_type", fn.get("ncd_data_type") != null ? fn.get("ncd_data_type") : "BYTE");
                         d.put("start", start);
                         d.put("end", end);
                         d.put("mask_hex", fn.get("mask_hex"));
@@ -961,11 +1009,15 @@ final class PsdzNcdDiffService {
                 }
             }
             // Always emit rawBlockDiffs when block length changed, unmapped bytes differ, OR no semantic function explained the diff (#90)
-            if (diffs.size() == beforeCount || lengthChanged || hasUnmappedByteDiff) {
+            if (isMetadata || diffs.size() == beforeCount || lengthChanged || hasUnmappedByteDiff) {
                 Map<String, Object> rbd = new LinkedHashMap<>();
                 rbd.put("did_hex", didHex);
                 rbd.put("datagroup", dgName);
-                rbd.put("datagroup_class", g.get("datagroup_class"));
+                rbd.put("datagroup_class", dgClass);
+                rbd.put("metadata_block", isMetadata);
+                if (isMetadata) {
+                    rbd.put("metadata_kind", metaKind);
+                }
                 rbd.put("length_changed", lengthChanged);
                 if (hasUnmappedByteDiff) {
                     rbd.put("unmapped_bytes_changed", true);
@@ -975,6 +1027,11 @@ final class PsdzNcdDiffService {
                 rbd.put("hex_a", PsdzPathXmlUtils.bytesToHex(rawA));
                 rbd.put("hex_b", PsdzPathXmlUtils.bytesToHex(rawB));
                 rawBlockDiffs.add(rbd);
+                if (isMetadata) {
+                    metadataDiffBlocks.add(rbd);
+                } else {
+                    functionalRawBlockDiffs.add(rbd);
+                }
             }
         }
         // Also detect raw block differences in DIDs not covered by cafGroups (when no didFilter restricts scope)
@@ -988,33 +1045,67 @@ final class PsdzNcdDiffService {
                 byte[] rawA = mapA.get(didHex);
                 byte[] rawB = mapB.get(didHex);
                 if (rawA == null && rawB == null) continue;
+                String metaKind = PsdzPathXmlUtils.classifyMetadataBlockKind(didHex, null, null, signDidHex, tlidDidHex);
+                boolean isMetadata = (metaKind != null);
                 comparedBlockCount++;
+                if (isMetadata) {
+                    comparedMetadataBlockCount++;
+                } else {
+                    comparedConfigBlockCount++;
+                }
                 if (!Arrays.equals(rawA, rawB)) {
                     rawBlocksDifferent++;
+                    if (!isMetadata) {
+                        configRawBlocksDifferent++;
+                    }
                     Map<String, Object> rbd = new LinkedHashMap<>();
                     rbd.put("did_hex", didHex);
                     rbd.put("unmapped_block", true);
+                    rbd.put("metadata_block", isMetadata);
+                    if (isMetadata) {
+                        rbd.put("metadata_kind", metaKind);
+                    }
                     rbd.put("len_a", rawA != null ? rawA.length : 0);
                     rbd.put("len_b", rawB != null ? rawB.length : 0);
                     rbd.put("hex_a", PsdzPathXmlUtils.bytesToHex(rawA));
                     rbd.put("hex_b", PsdzPathXmlUtils.bytesToHex(rawB));
                     rawBlockDiffs.add(rbd);
+                    if (isMetadata) {
+                        metadataDiffBlocks.add(rbd);
+                    } else {
+                        functionalRawBlockDiffs.add(rbd);
+                    }
                 }
             }
         }
 
         boolean hasComparisonEvidence = comparedBlockCount > 0;
+        boolean hasConfigEvidence = comparedConfigBlockCount > 0;
         boolean rawBytesEqual = hasComparisonEvidence && rawBlocksDifferent == 0;
         boolean filterUnmatched = hasFilter && comparedBlockCount == 0;
+        boolean configEqual = hasConfigEvidence && !filterUnmatched
+            && functionalDiffsCount == 0 && functionalRawBlockDiffs.isEmpty() && configRawBlocksDifferent == 0;
+        boolean metadataOnlyDiffs = configEqual && !metadataDiffBlocks.isEmpty();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("caf", sgbmId != null ? sgbmId.toString() : null);
         out.put("compared_blocks", comparedBlockCount);
+        out.put("compared_config_blocks", comparedConfigBlockCount);
+        out.put("compared_metadata_blocks", comparedMetadataBlockCount);
         out.put("compared_functions", comparedFunctionCount);
         out.put("diff_count", diffs.size());
+        out.put("functional_diffs_count", functionalDiffsCount);
         out.put("raw_block_diff_count", rawBlockDiffs.size());
+        out.put("functional_raw_block_diff_count", functionalRawBlockDiffs.size());
         out.put("raw_bytes_equal", rawBytesEqual);
+        out.put("config_equal", configEqual);
+        out.put("metadata_only_diffs", metadataOnlyDiffs);
+        out.put("has_metadata_diffs", !metadataDiffBlocks.isEmpty());
+        out.put("metadata_diff_count", metadataDiffBlocks.size());
+        out.put("metadata_diff_blocks", metadataDiffBlocks);
+        out.put("integrity_status", "unverified");
         out.put("comparison_evidence", hasComparisonEvidence);
+        PsdzPathXmlUtils.annotateSemanticEqual(out, hasComparisonEvidence, comparedFunctionCount, false, filterUnmatched, functionalDiffsCount);
         // Never report matches_target=true when 0 blocks compared (empty maps or unmatched did_filter) (A08 / #89)
         out.put("matches_target", hasComparisonEvidence && !filterUnmatched && diffs.isEmpty() && rawBlockDiffs.isEmpty() && rawBytesEqual);
         if (hasFilter) {
@@ -1256,17 +1347,28 @@ final class PsdzNcdDiffService {
             }
             // PSdZ NcdOperations.writeMaskedValueArrayToNcd (UnitSize.ARRAY) requires exact spanUnits <unitVal>
             // elements and writes them directly without bit-shifting. Perform big-endian RMW against existing
-            // <unitVal> bytes so all spanUnits elements are emitted cleanly and isWordLayout checks even pairs.
-            byte[] curBytes = new byte[spanBytes];
-            if (interpEl != null) {
-                String curHex = PsdzCafdInspector.extractCondOrInterpHex(interpEl, false, unitBytes * 2);
-                if (curHex != null && !curHex.isBlank()) {
-                    byte[] parsedCur = PsdzPathXmlUtils.hexToBytes(curHex);
-                    int copyLen = Math.min(parsedCur.length, spanBytes);
-                    System.arraycopy(parsedCur, parsedCur.length - copyLen, curBytes, spanBytes - copyLen, copyLen);
-                }
+            // <unitVal> bytes; FAIL CLOSED if baseline buffer is missing or has wrong length (no silent zero-padding!).
+            if (interpEl == null) {
+                throw new IllegalArgumentException(
+                    "Cannot merge multi-unit masked FDL value: baseline <interpretation> buffer is missing (expected "
+                    + spanBytes + " bytes)"
+                );
             }
-            BigInteger curBig = new BigInteger(1, curBytes);
+            String curHex = PsdzCafdInspector.extractCondOrInterpHex(interpEl, false, unitBytes * 2);
+            if (curHex == null || curHex.isBlank()) {
+                throw new IllegalArgumentException(
+                    "Cannot merge multi-unit masked FDL value: baseline <interpretation> hex is empty (expected "
+                    + spanBytes + " bytes)"
+                );
+            }
+            byte[] parsedCur = PsdzPathXmlUtils.hexToBytes(curHex);
+            if (parsedCur.length != spanBytes) {
+                throw new IllegalArgumentException(
+                    "Cannot merge multi-unit masked FDL value: baseline buffer length is " + parsedCur.length
+                    + " bytes, expected exact " + spanBytes + " bytes (hex=" + curHex + ")"
+                );
+            }
+            BigInteger curBig = new BigInteger(1, parsedCur);
             BigInteger merged = curBig.andNot(explicitMaskBig).or(vBig.shiftLeft(shift).and(explicitMaskBig));
             byte[] rawMerged = merged.toByteArray();
             byte[] outBytes = new byte[spanBytes];
@@ -1329,6 +1431,57 @@ final class PsdzNcdDiffService {
         }
     }
 
+    /**
+     * Extracts the right-shifted logical hex value for an explicit multi-unit bitmask in Coding 1 FDL,
+     * separating logical field value (e.g. {@code "BC"} for mask {@code 0x0FF0} on buffer {@code 0xABCD})
+     * from the full raw buffer. Returns {@code rawHex} unchanged for non-explicit-multi fields.
+     */
+    static String extractLogicalFdlValueHex(Element fnEl, String rawHex, boolean isWordLayout, boolean isCoding23) {
+        if (rawHex == null || rawHex.isBlank() || fnEl == null || isCoding23) {
+            return rawHex;
+        }
+        Element si = PsdzPathXmlUtils.firstChildElement(fnEl, "storageInfo");
+        if (si == null) return rawHex;
+        int start = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "start"), -1);
+        int end = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "end"), start);
+        String maskStr = PsdzPathXmlUtils.childText(si, "mask");
+        if (start < 0 || end <= start || maskStr == null || maskStr.isBlank()) {
+            return rawHex;
+        }
+        int unitBytes = isWordLayout ? 2 : 1;
+        int spanBytes = (end - start + 1) * unitBytes;
+        BigInteger maskBig;
+        try {
+            maskBig = parseMaskBigIntStrict(maskStr);
+        } catch (IllegalArgumentException ignored) {
+            return rawHex;
+        }
+        if (maskBig == null || !isExplicitMultiByteMask(maskStr, maskBig.intValue(), unitBytes)) {
+            return rawHex;
+        }
+        if (maskBig.bitLength() > spanBytes * 8) {
+            return null;
+        }
+        byte[] rawBytes;
+        try {
+            rawBytes = PsdzPathXmlUtils.hexToBytes(rawHex);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+        if (rawBytes.length != spanBytes) {
+            return null;
+        }
+        int shift = maskBig.getLowestSetBit();
+        BigInteger valBig = new BigInteger(1, rawBytes).and(maskBig).shiftRight(shift);
+        int shiftedBits = maskBig.shiftRight(shift).bitLength();
+        int hexLen = Math.max(2, ((shiftedBits + 7) / 8) * 2);
+        String hex = valBig.toString(16).toUpperCase(Locale.ROOT);
+        if (hex.length() < hexLen) {
+            hex = "0".repeat(hexLen - hex.length()) + hex;
+        }
+        return hex;
+    }
+
     static Map<String, Object> tryDiffAdvancedCodingViaFdl(NCD ncdA, NCD ncdB, SGBMID sgbmId, String didFilter) {
         try {
             FDL fdlA = PsdzSessionManager.logic.generateFDL(ncdA, sgbmId);
@@ -1338,10 +1491,11 @@ final class PsdzNcdDiffService {
             String xmlB = fdlB.getAsXML();
             if (xmlA == null || xmlB == null || xmlA.isBlank() || xmlB.isBlank()) return null;
 
-            Map<String, String> mapA = extractFdlFunctionValues(xmlA);
-            Map<String, String> mapB = extractFdlFunctionValues(xmlB);
+            Map<String, String[]> metaByKey = new LinkedHashMap<>();
+            Map<String, String> mapA = extractFdlFunctionValues(xmlA, metaByKey);
+            Map<String, String> mapB = extractFdlFunctionValues(xmlB, metaByKey);
             if (mapA.isEmpty() && mapB.isEmpty()) return null;
-            return buildFdlDiffResult(sgbmId, mapA, mapB, ncdA, ncdB, didFilter);
+            return buildFdlDiffResult(sgbmId, mapA, mapB, ncdA, ncdB, didFilter, metaByKey);
         } catch (Throwable ignored) {
             return null;
         }
@@ -1354,6 +1508,17 @@ final class PsdzNcdDiffService {
             NCD ncdA,
             NCD ncdB,
             String didFilter) {
+        return buildFdlDiffResult(sgbmId, mapA, mapB, ncdA, ncdB, didFilter, null);
+    }
+
+    static Map<String, Object> buildFdlDiffResult(
+            SGBMID sgbmId,
+            Map<String, String> mapA,
+            Map<String, String> mapB,
+            NCD ncdA,
+            NCD ncdB,
+            String didFilter,
+            Map<String, String[]> metaByKey) {
         Map<String, String> mA = mapA != null ? mapA : Map.of();
         Map<String, String> mB = mapB != null ? mapB : Map.of();
         String normDidFilter = (didFilter != null && !didFilter.isBlank()) ? PsdzPathXmlUtils.normalizeDidHex(didFilter) : null;
@@ -1404,6 +1569,10 @@ final class PsdzNcdDiffService {
             if (!Objects.equals(va, vb)) {
                 Map<String, Object> d = new LinkedHashMap<>();
                 d.put("function", k);
+                String[] meta = metaByKey != null ? metaByKey.get(k) : null;
+                boolean isAdvAny = PsdzCafdInspector.isAdvancedCodingNcd(ncdA) || PsdzCafdInspector.isAdvancedCodingNcd(ncdB);
+                d.put("coding_schema", (meta != null && meta[0] != null) ? meta[0] : (isAdvAny ? "advanced" : "coding1"));
+                d.put("ncd_data_type", (meta != null && meta[1] != null) ? meta[1] : "UNKNOWN");
                 d.put("value_a", va);
                 d.put("value_b", vb);
                 diffs.add(d);
@@ -1449,6 +1618,7 @@ final class PsdzNcdDiffService {
         out.put("raw_block_diff_count", rawBlockDiffCount);
         out.put("raw_bytes_equal", rawBytesEqual);
         out.put("comparison_evidence", hasComparisonEvidence);
+        PsdzPathXmlUtils.annotateSemanticEqual(out, hasComparisonEvidence, comparedFunctions, false, filterUnmatched, diffs.size());
         if (hasFilter) {
             out.put("did_filter", didFilter);
             out.put("filter_matched", !filterUnmatched);
@@ -1459,9 +1629,10 @@ final class PsdzNcdDiffService {
         return out;
     }
 
-    private static Map<String, String> extractFdlFunctionValues(String fdlXml) throws Exception {
+    private static Map<String, String> extractFdlFunctionValues(String fdlXml, Map<String, String[]> metaOut) throws Exception {
         Map<String, String> values = new LinkedHashMap<>();
         Document doc = PsdzPathXmlUtils.parseXmlSafely(PsdzPathXmlUtils.stripBom(fdlXml));
+        String docCodingGen = PsdzCafdInspector.detectCafCodingGeneration(doc);
         boolean isWordLayout = false;
         NodeList nodes = doc.getElementsByTagName("*");
         for (int i = 0; i < nodes.getLength(); i++) {
@@ -1538,6 +1709,17 @@ final class PsdzNcdDiffService {
                     val = tc != null ? tc.trim().replaceAll("\\s+", " ") : "";
                 }
                 values.put(uniqueKey, val);
+                if (metaOut != null && !metaOut.containsKey(uniqueKey)) {
+                    boolean inDg = parent instanceof Element
+                        && "datagroup".equalsIgnoreCase(PsdzPathXmlUtils.localName((Element) parent));
+                    String fnSchema = inDg ? "coding1"
+                        : (("coding2".equals(docCodingGen) || "coding3".equals(docCodingGen)) ? docCodingGen : "advanced");
+                    String fnDt = el.getAttribute("ncdDataType");
+                    String effDt = (fnDt != null && !fnDt.isBlank())
+                        ? fnDt.trim()
+                        : (inDg ? (isWordLayout ? "WORD" : "BYTE") : "UNKNOWN");
+                    metaOut.put(uniqueKey, new String[]{fnSchema, effDt});
+                }
             }
         }
         return values;

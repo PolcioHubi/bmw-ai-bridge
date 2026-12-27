@@ -5,20 +5,37 @@ from __future__ import annotations
 import re
 import shutil
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ..clients.esys_client import (
+    ESYS_NCD_FILENAME_RE,
     extract_cafd_id_from_name,
     format_esys_ncd_filename,
     is_valid_esys_ncd_filename,
     parse_cafd_sgbmid,
 )
-from ..safety import normalize_ecu_hex
+from ..safety import normalize_ecu_hex, sha256_file
 from .coding_validation import (
     NcdEcuBinding,
     parse_svt_all_ecus,
     parse_svt_ecu_cafds,
 )
+
+
+@dataclass(frozen=True)
+class VerifiedNcdHandoff:
+    """Verified staging -> read-back identity handoff for a single written NCD (P1-14)."""
+
+    ecu_hex: str  # Canonical lowercase 2-hex
+    cafd_id: str  # 8-hex lowercase
+    full_sgbmid: str  # e.g. "cafd_000017be.caf.085_010_115"
+    btld8: str  # 8-hex lowercase or ""
+    source_path: str  # Persistent user-supplied source path
+    staged_path: str  # Actual file path passed to E-Sys NCD_LIST
+    sha256: str  # SHA-256 of the verified file bytes
+    btld_status: str = "matched"
 
 
 def _strip_utf8_bom_bytes(raw: bytes) -> bytes:
@@ -188,11 +205,37 @@ def _stage_ncd_files_for_esys(
                 warnings,
                 f"Refusing symlink NCD file '{p.name}': {raw_np}",
             )
+        binding = ncd_bindings.get(raw_np) if ncd_bindings is not None else None
         if is_valid_esys_ncd_filename(p.name):
+            # P1-13: Even canonical-named NCDs must validate non-zero BTLD against the full SVT BTLD set!
+            m_can = ESYS_NCD_FILENAME_RE.match(p.name)
+            can_btld = m_can.group(1).lower() if (m_can and m_can.group(1) != "00000000") else ""
+            if can_btld:
+                if binding is not None:
+                    check_ecus = [binding.ecu_hex]
+                elif eff_allowed is not None:
+                    check_ecus = list(eff_allowed)
+                else:
+                    check_ecus = sorted(ecu_btlds.keys())
+                btld_sets = {e: ecu_btlds.get(e, set()) for e in check_ecus if e in ecu_btlds}
+                if btld_sets:
+                    has_exact = any(can_btld in bs for bs in btld_sets.values())
+                    has_missing = any(not bs for bs in btld_sets.values())
+                    if not has_exact and not has_missing:
+                        desc = ", ".join(
+                            f"0x{e.upper()}(BTLDs={sorted(b.upper() for b in bs)})"
+                            for e, bs in sorted(btld_sets.items())
+                        )
+                        return (
+                            effective,
+                            staged,
+                            warnings,
+                            f"ERR_NCD_BTLD_MISMATCH: Canonical NCD file '{p.name}' specifies BTLD {can_btld.upper()}, "
+                            f"which does NOT match any BTLD in SVT for candidate ECU(s): {desc}.",
+                        )
             effective.append(raw_np)
             continue
 
-        binding = ncd_bindings.get(raw_np) if ncd_bindings is not None else None
         m_ecu = re.match(r"^(?:0x|ecu[_-])([0-9a-fA-F]{1,2})[_-]", p.name, re.IGNORECASE)
         explicit_ecu = normalize_ecu_hex(m_ecu.group(1)) if m_ecu else ""
         if explicit_ecu and eff_allowed is not None and explicit_ecu not in eff_allowed:
@@ -328,9 +371,86 @@ def _stage_ncd_files_for_esys(
         dst = dst_dir / canon_name
         shutil.copyfile(p, dst, follow_symlinks=False)
         effective.append(str(dst))
-        staged.append({"original": raw_np, "staged": str(dst), "canonical_name": canon_name})
+        bound_ecu = binding.ecu_hex if binding is not None else (explicit_ecu or single_ecu_norm)
+        full_sgbmid_str = f"cafd_{cafd8}.caf.{ma:03d}_{su:03d}_{pa:03d}"
+        staged.append(
+            {
+                "original": raw_np,
+                "staged": str(dst),
+                "canonical_name": canon_name,
+                "ecu_hex": bound_ecu,
+                "cafd_id": cafd8,
+                "cafd_sgbmid": full_sgbmid_str,
+                "btld8": eff_btld,
+            }
+        )
 
     return effective, staged, warnings, None
+
+
+def build_verified_ncd_handoff(
+    *,
+    raw_ncds: Sequence[str],
+    effective_ncds: Sequence[str],
+    ecu_norm: str,
+    ncd_bindings: Mapping[str, NcdEcuBinding],
+    source_ncd_paths: Sequence[str] | None = None,
+    artifact_hashes: Mapping[str, Any] | None = None,
+    verified_path_map: Mapping[str, str] | None = None,
+) -> tuple[list[VerifiedNcdHandoff], str | None]:
+    """Constructs verified staging -> read-back identity handoff entries, refusing unresolved versions pre-write (P1-14)."""
+    snap_to_src = {str(snap): str(src) for src, snap in (verified_path_map or {}).items()}
+    art_ncds_raw = (artifact_hashes or {}).get("ncds") if artifact_hashes else None
+    art_ncds: list[dict[str, Any]] = (
+        [e for e in art_ncds_raw if isinstance(e, dict)] if isinstance(art_ncds_raw, list) else []
+    )
+    src_list = list(source_ncd_paths or [])
+
+    handoffs: list[VerifiedNcdHandoff] = []
+    for idx, raw_np in enumerate(raw_ncds):
+        eff_np = str(effective_ncds[idx]) if idx < len(effective_ncds) else str(raw_np)
+        binding = ncd_bindings.get(raw_np)
+        if binding is None:
+            return [], f"Missing verified ECU binding for NCD file '{Path(raw_np).name}'."
+        sgbmid_tup = binding.cafd_sgbmid or parse_cafd_sgbmid(Path(eff_np).name)
+        if sgbmid_tup is None:
+            return (
+                [],
+                f"Cannot establish full versioned CAFD SGBMID for NCD '{Path(raw_np).name}' on ECU "
+                f"0x{binding.ecu_hex.upper()} before write; refusing unverified coding write.",
+            )
+        if ecu_norm and binding.ecu_hex != ecu_norm:
+            return (
+                [],
+                f"Verified NCD binding ECU 0x{binding.ecu_hex.upper()} disagrees with target ECU 0x{ecu_norm.upper()}.",
+            )
+        art_entry = art_ncds[idx] if idx < len(art_ncds) else {}
+        src_path = (
+            snap_to_src.get(str(raw_np))
+            or (str(art_entry.get("path") or "") if art_entry else "")
+            or (str(src_list[idx]) if idx < len(src_list) else "")
+            or str(raw_np)
+        )
+        file_sha = str(art_entry.get("sha256") or "") if art_entry else ""
+        if not file_sha:
+            try:
+                file_sha = sha256_file(Path(eff_np))
+            except OSError:
+                file_sha = ""
+        full_sgbmid = f"cafd_{sgbmid_tup[0].lower()}.caf.{sgbmid_tup[1]:03d}_{sgbmid_tup[2]:03d}_{sgbmid_tup[3]:03d}"
+        handoffs.append(
+            VerifiedNcdHandoff(
+                ecu_hex=binding.ecu_hex,
+                cafd_id=sgbmid_tup[0].lower(),
+                full_sgbmid=full_sgbmid,
+                btld8=binding.btld8,
+                source_path=src_path,
+                staged_path=eff_np,
+                sha256=file_sha,
+                btld_status=binding.btld_status,
+            )
+        )
+    return handoffs, None
 
 
 def _validate_ncd_files_for_ecu(
@@ -347,6 +467,7 @@ def _validate_ncd_files_for_ecu(
 
     svt_cafds: set[str] = set()
     svt_sgbmids: set[tuple[str, int, int, int]] = set()
+    svt_btlds: set[str] = set()
     ecu_found_any = False
     parsed_any_svt = False
     for sp in svt_paths:
@@ -364,6 +485,7 @@ def _validate_ncd_files_for_ecu(
             ecu_found_any = True
             svt_cafds.update(parsed.cafd_ids)
             svt_sgbmids.update(parsed.cafd_sgbmids)
+            svt_btlds.update(parsed.btlds)
 
     if require_svt_cafds:
         if not parsed_any_svt:
@@ -393,6 +515,16 @@ def _validate_ncd_files_for_ecu(
             if file_ecu and file_ecu != target_ecu:
                 return (
                     f"NCD file '{p.name}' indicates ECU 0x{file_ecu.upper()}, which does NOT match target ecu_diag_hex=0x{target_ecu.upper()}."
+                )
+
+        # 1b. P1-13: Check non-zero canonical BTLD against full SVT BTLD set for target ECU
+        m_canon = ESYS_NCD_FILENAME_RE.match(p.name)
+        if m_canon:
+            canon_btld = m_canon.group(1).lower()
+            if canon_btld != "00000000" and svt_btlds and canon_btld not in svt_btlds:
+                return (
+                    f"NCD file '{p.name}' specifies BTLD {canon_btld.upper()}, which does NOT match any BTLD "
+                    f"for ECU 0x{target_ecu.upper()} in SVT ({sorted(b.upper() for b in svt_btlds)})."
                 )
 
         # 2. Extract full (cafd8, main, sub, patch) from BOTH filename and internal binary S0 / XML / ASCII header (RT-2)

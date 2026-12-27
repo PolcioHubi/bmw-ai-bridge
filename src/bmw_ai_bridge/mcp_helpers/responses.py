@@ -254,19 +254,34 @@ def _unit_scale_to_kmh(row: dict[str, Any], key: str) -> float:
     return 1.0
 
 
-def extract_max_numeric_value(job_res: dict[str, Any], key_hints: tuple[str, ...]) -> float | None:
+def extract_max_numeric_value(
+    job_res: dict[str, Any],
+    key_hints: tuple[str, ...],
+    *,
+    allow_partial: bool = False,
+) -> float | None:
     """Safely extracts the MAXIMUM absolute numeric reading across ALL matching fields/sets.
 
     Critical for multi-wheel speed telemetry (e.g. DSC GESCHWINDIGKEIT_RAD returning VL/VR/HL/HR):
     a single faulty or zero wheel sensor reading (in either *_WERT or non-*_WERT format) MUST NEVER
     mask motion reported by any other wheel or field.
+
+    When `allow_partial=False` (default), enforces EDIABAS read-completeness: on partial/corrupted reads,
+    a `0.0` speed reading is NEVER trusted as standstill (returns None), while any positive motion
+    reading (`> 0.0`) is preserved as a blocking reason.
     """
-    if not job_res.get("ok"):
+    if not isinstance(job_res, dict):
         return None
+    from ..server_helpers.vin_telemetry import assess_ediabas_telemetry_completeness
+
+    assessment = assess_ediabas_telemetry_completeness(job_res)
     hints_u = tuple(h.upper() for h in key_hints)
     is_speed_hint = any(
         tok in h for h in hints_u for tok in ("GESCHWINDIGKEIT", "SPEED", "V_RAD", "RAD_GESCHW")
     )
+    if not assessment.trusted and not allow_partial:
+        if not (assessment.has_data_loss and is_speed_hint):
+            return None
     all_vals: list[float] = []
     for row in job_res.get("sets") or []:
         if not isinstance(row, dict):
@@ -283,7 +298,10 @@ def extract_max_numeric_value(job_res: dict[str, Any], key_hints: tuple[str, ...
             scale = _unit_scale_to_kmh(row, str(k)) if is_speed_hint else 1.0
             all_vals.append(abs(num) * scale)
     if all_vals:
-        return max(all_vals)
+        max_val = max(all_vals)
+        if not assessment.trusted and not allow_partial:
+            return max_val if max_val > 0.0 else None
+        return max_val
     return None
 
 
@@ -333,18 +351,41 @@ def json_bounded(
             spill_path_str = str(spill_path)
         except OSError as exc:
             export_err = f"{type(exc).__name__}: {exc}"
+    existing_files: list[str] = []
+    if isinstance(data, dict):
+        raw_lfw = data.get("local_files_written")
+        if isinstance(raw_lfw, list):
+            for fp in raw_lfw:
+                fps = str(fp or "").strip()
+                if fps and fps not in existing_files:
+                    existing_files.append(fps)
+    local_files_written = list(existing_files)
+    if spill_path_str and spill_path_str not in local_files_written:
+        local_files_written.append(spill_path_str)
+    spilled_now = bool(spill_path_str and spill_path_str != (existing_export_path or ""))
+    export_scope = (
+        "overflow_response_json"
+        if spilled_now
+        else (
+            str(data.get("export_scope"))
+            if isinstance(data, dict) and data.get("export_scope")
+            else ("existing_export" if spill_path_str else "none")
+        )
+    )
     summary: dict[str, Any] = {
         "ok": data.get("ok", True) if isinstance(data, dict) else True,
         "truncated": True,
         "full_output_bytes": len(txt.encode("utf-8")),
         "full_output_path": spill_path_str,
+        "local_files_written": local_files_written,
+        "export_scope": export_scope,
         "note": (
             f"Response exceeded {max_bytes} bytes; full JSON saved to disk."
             if spill_path_str
             else (
                 f"Response exceeded {max_bytes} bytes; full export failed ({export_err}), returning bounded summary."
                 if export_err
-                else f"Response exceeded {max_bytes} bytes; save_export disabled, returning bounded summary."
+                else f"Response exceeded {max_bytes} bytes; overflow file export disabled, returning bounded summary."
             )
         ),
     }

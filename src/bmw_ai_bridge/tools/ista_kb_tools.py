@@ -8,11 +8,13 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from ..clients.ista_kb import parse_fault_hex_query
+from ..clients.ista_kb.parsers import build_dtc_lookup_variants
+from ..file_io import atomic_write_file_set, verify_data_swi_link
 from ..mcp_helpers import (
     RO_OFFLINE_ANN,
     WRITE_LOCAL_ANN,
     err_response,
+    json_bounded,
     json_dumps as _json,
     unique_tag,
 )
@@ -42,6 +44,314 @@ def _is_ocm_dtc_available(ocm_store: Any) -> bool:
     )
 
 
+def _lookup_prg_dtc_with_variants(
+    ista_net: Any,
+    original_hex: str,
+    variants: list[str],
+    *,
+    sgbd_hint: str = "",
+    search_all: bool = False,
+    limit: int = 15,
+) -> dict[str, Any]:
+    """Query ediabas_lookup_dtc across agreed DTC hex variants while prioritizing exact hits (P1-45, P1-46)."""
+    cap = max(1, min(int(limit), 200))
+    query_order = [v for v in dict.fromkeys([original_hex] + list(variants)) if v]
+    merged_hits: list[dict[str, Any]] = []
+    seen_records: set[tuple[str, tuple[str, ...]]] = set()
+    any_ok = False
+    last_error = ""
+    any_partial = False
+    total_read_errors = 0
+    searched_all_vals: list[bool] = []
+    any_truncated = False
+    warnings: list[str] = []
+
+    def _call_one(code_q: str) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "fault_hex": code_q,
+            "variants": query_order,
+            "limit": cap,
+        }
+        if sgbd_hint:
+            payload["sgbd_hint"] = sgbd_hint
+        if search_all:
+            payload["search_all"] = True
+        try:
+            r = ista_net.call("ediabas_lookup_dtc", payload)
+            return r if isinstance(r, dict) else {"ok": False, "error": "Invalid worker response", "hits": []}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": []}
+
+    for idx_q, code_q in enumerate(query_order):
+        r = _call_one(code_q)
+        if r.get("ok"):
+            any_ok = True
+            if r.get("partial") is True:
+                any_partial = True
+            re_cnt = int(r.get("read_errors") or r.get("failed_sgbds") or 0)
+            if re_cnt > 0:
+                total_read_errors = max(total_read_errors, re_cnt)
+                any_partial = True
+            if "searched_all" in r:
+                searched_all_vals.append(bool(r.get("searched_all")))
+            if r.get("truncated") is True:
+                any_truncated = True
+            for w in r.get("warnings") or []:
+                ws = str(w)
+                if ws and ws not in warnings:
+                    warnings.append(ws)
+            for h in r.get("hits") or []:
+                if not isinstance(h, dict):
+                    continue
+                fields_raw = h.get("fields") or []
+                fields_t = tuple(str(x) for x in fields_raw) if isinstance(fields_raw, list) else (str(fields_raw),)
+                rec_key = (str(h.get("sgbd") or "").upper(), fields_t)
+                if rec_key in seen_records:
+                    continue
+                seen_records.add(rec_key)
+                merged_hits.append(dict(h))
+            # If worker already searched all variants in one call, no need to loop further.
+            if r.get("variants_searched") is True:
+                break
+            # If we already have exact hits and reached cap, stop.
+            if idx_q == 0 and len(merged_hits) >= cap:
+                break
+        else:
+            err_s = str(r.get("error") or r.get("error_text") or "")
+            if err_s:
+                last_error = err_s
+            # Only continue to fallback canonical variants if worker rejected this width (e.g. 1-digit or 5-digit)
+            # or returned a width validation error; abort on hard I/O / missing ECU dir errors.
+            if not any(tok in err_s.lower() for tok in ("invalid hex", "expected", "2-8", "length")):
+                if not any_ok:
+                    break
+
+    exact_needle = f"0X{original_hex.upper()}"
+
+    def _is_exact_hit(hit: dict[str, Any]) -> bool:
+        fields_raw = hit.get("fields")
+        if isinstance(fields_raw, list) and fields_raw:
+            return str(fields_raw[0]).strip().upper() == exact_needle
+        return str(hit.get("matched_code") or hit.get("fault_hex") or "").strip().upper().removeprefix("0X") == original_hex.upper()
+
+    merged_hits.sort(key=lambda h: (0 if _is_exact_hit(h) else 1))
+    if len(merged_hits) > cap:
+        any_truncated = True
+        merged_hits = merged_hits[:cap]
+
+    searched_all_eff: bool | None = None
+    if searched_all_vals:
+        searched_all_eff = all(searched_all_vals)
+    if search_all and searched_all_eff is False:
+        any_partial = True
+        msg = "PRG fault search requested search_all=True, but worker reported searched_all=False (incomplete scan)."
+        if msg not in warnings:
+            warnings.append(msg)
+    if total_read_errors > 0:
+        msg = f"PRG fault lookup encountered {total_read_errors} unreadable .prg file(s); results may be incomplete."
+        if msg not in warnings:
+            warnings.append(msg)
+
+    if not any_ok:
+        return {
+            "ok": False,
+            "error": last_error or "EDIABAS PRG DTC lookup failed",
+            "fault_hex": original_hex,
+            "hits": [],
+            "count": 0,
+            "partial": True,
+            "searched_all": False,
+            "read_errors": total_read_errors,
+            "warnings": warnings,
+        }
+    return {
+        "ok": True,
+        "fault_hex": original_hex,
+        "hits": merged_hits,
+        "count": len(merged_hits),
+        "partial": any_partial,
+        "truncated": any_truncated,
+        "searched_all": searched_all_eff,
+        "read_errors": total_read_errors,
+        "warnings": warnings,
+    }
+
+
+def _search_abl_modules_for_dtc(
+    ista_net: Any,
+    original_hex: str,
+    variants: list[str],
+    *,
+    eff_model: str,
+    assess_model_fn: Any,
+    max_results: int = 5,
+) -> dict[str, Any]:
+    """Query abl_catalog across agreed DTC variants, enforce token boundaries before capping, and propagate truncation (P1-30)."""
+    query_variants = [v for v in dict.fromkeys([original_hex] + list(variants)) if v]
+    tok_alts = "|".join(re.escape(t) for t in query_variants)
+    code_boundary_re = re.compile(rf"(?<![A-Za-z0-9])(?:{tok_alts})(?![A-Za-z0-9])", re.IGNORECASE)
+
+    any_ok = False
+    any_truncated = False
+    last_error = ""
+    raw_candidates: list[str] = []
+    seen_abls: set[str] = set()
+    warnings: list[str] = []
+
+    for idx_q, q_code in enumerate(query_variants):
+        req_payload: dict[str, Any] = {
+            "query": q_code,
+            "variants": query_variants,
+            "token_boundary": True,
+            "limit": 200,
+        }
+        if eff_model:
+            req_payload["model_filter"] = eff_model
+        try:
+            r = ista_net.call("abl_catalog", req_payload)
+        except Exception as exc:  # noqa: BLE001
+            r = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "matches": []}
+        if isinstance(r, dict) and r.get("ok"):
+            any_ok = True
+            if r.get("truncated") is True:
+                any_truncated = True
+            for m in r.get("matches") or []:
+                ms = str(m)
+                if ms and ms not in seen_abls:
+                    seen_abls.add(ms)
+                    raw_candidates.append(ms)
+            if r.get("variants_searched") is True:
+                break
+        elif isinstance(r, dict):
+            err_s = str(r.get("error") or r.get("error_text") or "")
+            if err_s:
+                last_error = err_s
+            if idx_q == 0 and not any_ok:
+                break
+
+    filtered_abls: list[str] = []
+    for abl_s in raw_candidates:
+        if not code_boundary_re.search(abl_s):
+            continue
+        if eff_model and assess_model_fn(abl_s, "", eff_model) == "mismatch":
+            continue
+        filtered_abls.append(abl_s)
+
+    exact_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(original_hex)}(?![A-Za-z0-9])", re.IGNORECASE)
+    filtered_abls.sort(key=lambda s: (0 if exact_re.search(s) else 1))
+    filtered_truncated = len(filtered_abls) > max_results
+    if any_truncated:
+        warnings.append(
+            f"ABL catalog search for DTC {original_hex} was truncated by worker limit; matching ABL list may be incomplete."
+        )
+
+    return {
+        "ok": any_ok,
+        "error": "" if any_ok else (last_error or "ABL catalog search failed"),
+        "matches": filtered_abls[:max_results],
+        "total_filtered_matches": len(filtered_abls),
+        "truncated": any_truncated,
+        "results_capped": filtered_truncated,
+        "partial": (not any_ok) or any_truncated,
+        "warnings": warnings,
+    }
+
+
+def _collect_source_completeness(
+    *,
+    kb_res: dict[str, Any],
+    prg_res: dict[str, Any],
+    ocm_res: dict[str, Any],
+    dtc_avail: bool,
+    abl_res: dict[str, Any] | None = None,
+) -> tuple[dict[str, bool], dict[str, dict[str, Any]], bool, bool, list[str], bool]:
+    """Build unified per-source status, partial flag, warnings, and model_filter_relaxed (P1-45)."""
+    warnings: list[str] = []
+
+    def _add_warn(msg: str) -> None:
+        m = str(msg or "").strip()
+        if m and m not in warnings:
+            warnings.append(m)
+
+    kb_ok = bool(kb_res.get("ok"))
+    kb_partial = (
+        (not kb_ok)
+        or bool(kb_res.get("partial"))
+        or bool(kb_res.get("partial_errors"))
+        or bool(kb_res.get("source_errors"))
+    )
+    kb_relaxed = bool(kb_res.get("model_filter_relaxed"))
+    for w in kb_res.get("warnings") or []:
+        _add_warn(str(w))
+    for pe in kb_res.get("partial_errors") or []:
+        _add_warn(f"ISTA KB partial error: {pe}")
+    if kb_relaxed:
+        _add_warn(
+            f"ISTA KB relaxed model_filter '{kb_res.get('model_filter') or ''}' to find fault documentation."
+        )
+
+    prg_ok = bool(prg_res.get("ok"))
+    prg_partial = (not prg_ok) or bool(prg_res.get("partial")) or int(prg_res.get("read_errors") or 0) > 0
+    for w in prg_res.get("warnings") or []:
+        _add_warn(str(w))
+
+    ocm_ok = bool(ocm_res.get("ok")) if dtc_avail else False
+    ocm_partial = (not ocm_ok) if dtc_avail else False
+    if dtc_avail and bool(ocm_res.get("partial")):
+        ocm_partial = True
+
+    sources_ok: dict[str, bool] = {
+        "ista_kb": kb_ok,
+        "ediabas_prg": prg_ok,
+        "opencafdmap_dtc": ocm_ok,
+    }
+    source_status: dict[str, dict[str, Any]] = {
+        "ista_kb": {
+            "ok": kb_ok,
+            "partial": kb_partial,
+            "model_filter_relaxed": kb_relaxed,
+            "effective_model_filter": kb_res.get("effective_model_filter", kb_res.get("model_filter", "")),
+            "error": "" if kb_ok else str(kb_res.get("error") or ""),
+        },
+        "ediabas_prg": {
+            "ok": prg_ok,
+            "partial": prg_partial,
+            "searched_all": prg_res.get("searched_all"),
+            "read_errors": int(prg_res.get("read_errors") or 0),
+            "truncated": bool(prg_res.get("truncated")),
+            "error": "" if prg_ok else str(prg_res.get("error") or prg_res.get("error_text") or ""),
+        },
+    }
+    if dtc_avail:
+        source_status["opencafdmap_dtc"] = {
+            "ok": ocm_ok,
+            "partial": ocm_partial,
+            "truncated": bool(ocm_res.get("truncated")),
+            "error": "" if ocm_ok else str(ocm_res.get("error") or ""),
+        }
+    active_ok = [kb_ok, prg_ok] + ([ocm_ok] if dtc_avail else [])
+    active_partial = [kb_partial, prg_partial] + ([ocm_partial] if dtc_avail else [])
+
+    if abl_res is not None:
+        abl_ok = bool(abl_res.get("ok"))
+        abl_partial = (not abl_ok) or bool(abl_res.get("partial")) or bool(abl_res.get("truncated"))
+        for w in abl_res.get("warnings") or []:
+            _add_warn(str(w))
+        sources_ok["abl_catalog"] = abl_ok
+        source_status["abl_catalog"] = {
+            "ok": abl_ok,
+            "partial": abl_partial,
+            "truncated": bool(abl_res.get("truncated")),
+            "error": "" if abl_ok else str(abl_res.get("error") or ""),
+        }
+        active_ok.append(abl_ok)
+        active_partial.append(abl_partial)
+
+    any_ok = any(active_ok)
+    is_partial = (not all(active_ok)) or any(active_partial)
+    return sources_ok, source_status, any_ok, is_partial, warnings, kb_relaxed
+
+
 def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     cfg = ctx.cfg
     arbiter = ctx.arbiter
@@ -51,6 +361,16 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     ocm_store = ctx.ocm_store
     wrap_tool_errors = ctx.wrap_tool_errors
     _bounded = ctx._bounded
+
+    def _ro_bounded(data: Any, prefix: str = "mcp_output", max_bytes: int = 80_000) -> str:
+        """Bounded JSON serializer for strictly read-only tools: never spills overflow files to disk (P2-01)."""
+        return json_bounded(
+            data,
+            exports_dir=cfg.paths.exports_dir,
+            max_bytes=max_bytes,
+            spill_prefix=prefix,
+            write_overflow_file=False,
+        )
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
@@ -67,9 +387,9 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         limit: LimitParam = 20,
     ) -> str:
         """BM25-ranked FTS5 search across ISTA+ 4.39+ ENGB + OTHER SQLiteDBs (REP, SSP, PIB, EBO, CON, AZD, TD, FUB, FEB, SPE, SIT, SBS, TOOL, HINT, INTRO)."""
-        return _bounded(ista_kb.search_documents(query, info_type=info_type, model_filter=model_filter, limit=limit), prefix="ista_search")
+        return _ro_bounded(ista_kb.search_documents(query, info_type=info_type, model_filter=model_filter, limit=limit), prefix="ista_search")
 
-    @mcp.tool(annotations=RO_OFFLINE_ANN)
+    @mcp.tool(annotations=WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def ista_get_document(
         doc_id: Annotated[str, Field(description="ISTA+ document ID from search results.")],
@@ -81,20 +401,24 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         source_db: Annotated[str, Field(description="Optional ISTA SQLite DB hint (e.g. 'ENGB', 'OTHER').")] = "",
     ) -> str:
         """Fetch full readable text, metadata, parsed PIB pinout table (if applicable), and optionally export raw XML/SVG plus embedded technical illustrations/stream media (`export_media=True`) from ISTA+."""
-        return _bounded(
-            ista_kb.get_document(
-                doc_id,
-                export_raw=export_raw,
-                export_streams=export_streams,
-                export_media=export_media,
-                max_media=max_media,
-                max_chars=max_chars,
-                source_db=source_db,
-            ),
-            prefix="ista_doc",
+        doc_res = ista_kb.get_document(
+            doc_id,
+            export_raw=export_raw,
+            export_streams=export_streams,
+            export_media=export_media,
+            max_media=max_media,
+            max_chars=max_chars,
+            source_db=source_db,
+        )
+        allow_spill = bool(export_raw or export_streams or export_media)
+        return json_bounded(
+            doc_res,
+            exports_dir=cfg.paths.exports_dir,
+            spill_prefix="ista_doc",
+            write_overflow_file=allow_spill,
         )
 
-    @mcp.tool(annotations=RO_OFFLINE_ANN)
+    @mcp.tool(annotations=WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def ista_wiring_diagram(
         query: Annotated[str, Field(description="Search query for wiring diagrams, pinouts, or plug images.")] = "",
@@ -104,12 +428,18 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
     ) -> str:
         """Search BMW wiring diagrams (SSP in ENGB+OTHER), connector pinouts (PIB), and plug images (CON), or export a graphic/SVG/PDF stream asset by ID."""
         if export_stream_id is not None:
-            return _json(ista_kb.export_stream_asset(export_stream_id))
+            exp_res = ista_kb.export_stream_asset(export_stream_id)
+            if isinstance(exp_res, dict):
+                written_p = str(exp_res.get("path") or "")
+                exp_res = dict(exp_res)
+                exp_res.setdefault("local_files_written", [written_p] if written_p else [])
+                exp_res.setdefault("export_scope", "stream_asset" if written_p else "none")
+            return _json(exp_res)
         if not query.strip():
             return err_response("ERR_INVALID_INPUT", "Provide `query` to search wiring diagrams or `export_stream_id` to export a stream asset.")
-        return _bounded(ista_kb.search_wiring_and_pinouts(query, model_filter=model_filter, limit=limit), prefix="ista_wiring")
+        return _ro_bounded(ista_kb.search_wiring_and_pinouts(query, model_filter=model_filter, limit=limit), prefix="ista_wiring")
 
-    @mcp.tool(annotations=RO_OFFLINE_ANN)
+    @mcp.tool(annotations=WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def ista_component_lookup(
         component_id: Annotated[str, Field(description="Component, connector, fuse, or splice ID (e.g. 'A258', 'X258*1B', 'F54').")] = "",
@@ -126,14 +456,16 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         if m == "inspect_svg":
             if not doc_id:
                 return err_response("ERR_INVALID_INPUT", "doc_id is required for mode='inspect_svg'")
-            return _bounded(
+            return json_bounded(
                 ista_kb.inspect_svg_diagram(doc_id, highlight_ids=highlight_ids, export_highlighted=export_highlighted),
-                prefix="svg_inspect",
+                exports_dir=cfg.paths.exports_dir,
+                spill_prefix="svg_inspect",
+                write_overflow_file=bool(export_highlighted),
             )
         if m == "lookup":
             if not component_id:
                 return err_response("ERR_INVALID_INPUT", "component_id is required for mode='lookup' (e.g. 'A258', 'X258*1B', 'F54')")
-            return _bounded(
+            return _ro_bounded(
                 ista_kb.lookup_component(
                     component_id,
                     model_filter=model_filter,
@@ -155,9 +487,9 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         """Workshop specifications extractor: `mode='torques'` parses BMW tightening torques (AZD + `tigh:` Nm / angle / replace-bolt specs); `mode='fluids'` extracts operating fluids, Longlife oil approvals, fill capacities & technical data (`SBS`/`SI-ENCLOSURE`/`TD`)."""
         m = mode.strip().lower()
         if m in ("torques", "azd"):
-            return _bounded(ista_kb.search_torques(query, model_filter=model_filter, limit=limit), prefix="ista_torques")
+            return _ro_bounded(ista_kb.search_torques(query, model_filter=model_filter, limit=limit), prefix="ista_torques")
         if m in ("fluids", "specs", "sbs", "td"):
-            return _bounded(ista_kb.search_fluids_and_specs(query, model_filter=model_filter, limit=limit), prefix="ista_fluids")
+            return _ro_bounded(ista_kb.search_fluids_and_specs(query, model_filter=model_filter, limit=limit), prefix="ista_fluids")
         return err_response("ERR_INVALID_INPUT", f"Unknown mode '{mode}'. Use 'torques' or 'fluids'.")
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
@@ -170,41 +502,52 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         limit: LimitParam = 15,
     ) -> str:
         """Look up a BMW hex DTC (e.g. 8041B6, 140010) in ISTA+ XML KB (`<FKB>` prioritized, hex + decimal), factory `.prg` SGBD fault tables (optional full PRG scan), AND OpenCAFDMap offline DTC index."""
-        fault_err, _, _, _ = parse_fault_hex_query(fault_hex)
+        fault_err, orig_hex, dec_str, hex_variants = build_dtc_lookup_variants(fault_hex)
         if fault_err is not None:
             return err_response("ERR_INVALID_INPUT", str(fault_err.get("error") or "Invalid fault_hex."))
         try:
-            kb_res = ista_kb.lookup_fault_in_kb(fault_hex, model_filter=model_filter, limit=limit)
+            kb_res = ista_kb.lookup_fault_in_kb(orig_hex, model_filter=model_filter, limit=limit)
         except Exception as exc:  # noqa: BLE001
             kb_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "results": [], "count": 0}
-        try:
-            prg_res = ista_net.call("ediabas_lookup_dtc", {"fault_hex": fault_hex, "sgbd_hint": sgbd_hint, "search_all": search_all_prgs, "limit": limit})
-        except Exception as exc:  # noqa: BLE001
-            prg_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": [], "count": 0}
+        prg_res = _lookup_prg_dtc_with_variants(
+            ista_net,
+            orig_hex,
+            hex_variants,
+            sgbd_hint=sgbd_hint,
+            search_all=search_all_prgs,
+            limit=limit,
+        )
         dtc_avail = _is_ocm_dtc_available(ocm_store)
         ocm_res: dict[str, Any] = {"ok": False, "hits": [], "count": 0}
         if dtc_avail and ocm_store is not None:
             try:
-                ocm_res = ocm_store.lookup_dtc(fault_hex, limit=limit)
+                ocm_res = ocm_store.lookup_dtc(orig_hex, limit=limit)
             except Exception as exc:  # noqa: BLE001
                 ocm_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": [], "count": 0}
-        kb_ok = bool(kb_res.get("ok"))
-        prg_ok = bool(prg_res.get("ok"))
-        ocm_ok = bool(ocm_res.get("ok")) if dtc_avail else False
-        sources_ok = {"ista_kb": kb_ok, "ediabas_prg": prg_ok, "opencafdmap_dtc": ocm_ok}
-        active_source_ok = [kb_ok, prg_ok] + ([ocm_ok] if dtc_avail else [])
-        ok = any(active_source_ok)
+        sources_ok, source_status, ok, is_partial, warnings, kb_relaxed = _collect_source_completeness(
+            kb_res=kb_res,
+            prg_res=prg_res,
+            ocm_res=ocm_res,
+            dtc_avail=dtc_avail,
+        )
         fault_dec = kb_res.get("fault_decimal")
         if fault_dec is None:
             fault_dec = ocm_res.get("fault_decimal")
+        if fault_dec is None and dec_str:
+            fault_dec = dec_str
         out_fl: dict[str, Any] = {
             "ok": ok,
-            "partial": ok and not all(active_source_ok),
+            "partial": ok and is_partial,
             "sources_ok": sources_ok,
-            "fault_hex": kb_res.get("fault_hex") or ocm_res.get("fault_hex") or fault_hex,
+            "source_status": source_status,
+            "model_filter_relaxed": kb_relaxed,
+            "warnings": warnings,
+            "fault_hex": orig_hex,
             "fault_decimal": fault_dec,
             "prg_factory_hits": prg_res.get("hits", []),
             "prg_hit_count": prg_res.get("count", 0),
+            "prg_searched_all": prg_res.get("searched_all"),
+            "prg_read_errors": int(prg_res.get("read_errors") or 0),
             "ista_kb_hits": kb_res.get("results", []),
             "ista_kb_count": kb_res.get("count", 0),
             "opencafdmap_dtc_hits": ocm_res.get("hits", []),
@@ -216,7 +559,7 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
             out_fl["prg_error"] = prg_res.get("error") or prg_res.get("error_text")
         if dtc_avail and not ocm_res.get("ok") and ocm_res.get("error"):
             out_fl["opencafdmap_dtc_error"] = ocm_res.get("error")
-        return _bounded(out_fl, prefix="fault_lookup")
+        return _ro_bounded(out_fl, prefix="fault_lookup")
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
@@ -228,82 +571,73 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         eff_model = (model_filter or str(_fresh_vehicle_ctx(arbiter).get("series") or "")).strip()
         if not fault_codes_hex:
             return err_response("ERR_INVALID_INPUT", "fault_codes_hex must be a non-empty list of hex DTC codes.")
-        validated_codes: list[tuple[str, str]] = []
+        validated_codes: list[tuple[str, str, list[str]]] = []
         seen_norm_codes: set[str] = set()
         for raw_c in fault_codes_hex:
-            clean_c = str(raw_c or "").strip().upper().removeprefix("0X")
-            stripped_c = clean_c.lstrip("0")
-            if not clean_c or not re.fullmatch(r"[0-9A-F]{2,8}", clean_c) or not stripped_c or len(stripped_c) > 6:
+            f_err, orig_hex, dec_c, hex_variants = build_dtc_lookup_variants(str(raw_c or ""))
+            if f_err is not None:
                 return err_response(
                     "ERR_INVALID_INPUT",
-                    f"Invalid hex DTC code in fault_codes_hex: {raw_c!r}. Expected non-zero 2-8 hex characters (16-bit or 24-bit BMW DTC, e.g. '8041B6', '2AAF').",
+                    f"Invalid hex DTC code in fault_codes_hex: {raw_c!r}. {f_err.get('error') or 'Expected non-zero 1-8 hex characters.'}",
                 )
-            # Preserve explicit zero-padded width (e.g. '004530') while deduplicating identical normalized strings (#534, #739)
-            canonical_c = clean_c if len(clean_c) in (4, 6) else (stripped_c.zfill(4) if len(stripped_c) <= 4 else stripped_c.zfill(6))
-            if canonical_c in seen_norm_codes:
+            # Deduplicate identical original-width inputs while preserving explicit zero-padded width (P1-46)
+            if orig_hex in seen_norm_codes:
                 continue
-            seen_norm_codes.add(canonical_c)
-            validated_codes.append((canonical_c, clean_c))
+            seen_norm_codes.add(orig_hex)
+            validated_codes.append((orig_hex, dec_c, hex_variants))
         from ..clients.ista_kb import _assess_model_validity as _assess_abl_model
 
         dtc_avail = _is_ocm_dtc_available(ocm_store)
         plan = []
         any_source_ok = False
-        any_source_failed = False
-        for canonical_code, clean_code in validated_codes:
+        any_source_partial = False
+        any_relaxed = False
+        plan_warnings: list[str] = []
+        for orig_hex, dec_c, hex_variants in validated_codes:
             try:
-                docs = ista_kb.lookup_fault_in_kb(clean_code, model_filter=eff_model, limit=5)
+                docs = ista_kb.lookup_fault_in_kb(orig_hex, model_filter=eff_model, limit=5)
             except Exception as exc:  # noqa: BLE001
                 docs = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "results": []}
-            try:
-                prg = ista_net.call("ediabas_lookup_dtc", {"fault_hex": clean_code, "limit": 5})
-            except Exception as exc:  # noqa: BLE001
-                prg = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": []}
-            try:
-                abls = ista_net.call("abl_catalog", {"query": canonical_code, "limit": 50})
-            except Exception as exc:  # noqa: BLE001
-                abls = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "matches": []}
+            prg = _lookup_prg_dtc_with_variants(ista_net, orig_hex, hex_variants, limit=5)
+            abls = _search_abl_modules_for_dtc(
+                ista_net,
+                orig_hex,
+                hex_variants,
+                eff_model=eff_model,
+                assess_model_fn=_assess_abl_model,
+                max_results=5,
+            )
             ocm_dtc: dict[str, Any] = {"ok": False, "hits": []}
             if dtc_avail and ocm_store is not None:
                 try:
-                    ocm_dtc = ocm_store.lookup_dtc(clean_code, limit=5)
+                    ocm_dtc = ocm_store.lookup_dtc(orig_hex, limit=5)
                 except Exception as exc:  # noqa: BLE001
                     ocm_dtc = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "hits": []}
-            # Filter ABL matches by exact alphanumeric token boundary matching canonical_code, clean_code, and stripped form (#531, #532, #739, #740)
-            raw_abls = list(abls.get("matches") or []) if abls.get("ok") else []
-            stripped_c = canonical_code.lstrip("0")
-            tok_set = list(dict.fromkeys([t for t in (canonical_code, clean_code, stripped_c) if t]))
-            tok_alts = "|".join(re.escape(t) for t in tok_set)
-            code_boundary_re = re.compile(rf"(?<![A-Za-z0-9])(?:{tok_alts})(?![A-Za-z0-9])", re.IGNORECASE)
-            filtered_abls: list[str] = []
-            for abl_m in raw_abls:
-                abl_s = str(abl_m)
-                if not code_boundary_re.search(abl_s):
-                    continue
-                if eff_model and _assess_abl_model(abl_s, "", eff_model) == "mismatch":
-                    continue
-                filtered_abls.append(abl_s)
-                if len(filtered_abls) >= 5:
-                    break
-            ocm_ok = bool(ocm_dtc.get("ok")) if dtc_avail else False
-            src_status = {
-                "ista_kb": bool(docs.get("ok")),
-                "ediabas_prg": bool(prg.get("ok")),
-                "abl_catalog": bool(abls.get("ok")),
-                "opencafdmap_dtc": ocm_ok,
-            }
-            active_src_ok = [
-                src_status["ista_kb"],
-                src_status["ediabas_prg"],
-                src_status["abl_catalog"],
-            ] + ([ocm_ok] if dtc_avail else [])
-            if any(active_src_ok):
+
+            src_ok_map, src_status_map, code_any_ok, code_partial, code_warnings, code_relaxed = (
+                _collect_source_completeness(
+                    kb_res=docs,
+                    prg_res=prg,
+                    ocm_res=ocm_dtc,
+                    dtc_avail=dtc_avail,
+                    abl_res=abls,
+                )
+            )
+            if code_any_ok:
                 any_source_ok = True
-            if not all(active_src_ok):
-                any_source_failed = True
+            if code_partial:
+                any_source_partial = True
+            if code_relaxed:
+                any_relaxed = True
+            for cw in code_warnings:
+                if cw not in plan_warnings:
+                    plan_warnings.append(cw)
+
             fault_dec_tp = docs.get("fault_decimal")
             if fault_dec_tp is None:
                 fault_dec_tp = ocm_dtc.get("fault_decimal")
+            if fault_dec_tp is None and dec_c:
+                fault_dec_tp = dec_c
             err_sources: list[tuple[str, dict[str, Any]]] = [
                 ("ista_kb", docs),
                 ("ediabas_prg", prg),
@@ -312,9 +646,13 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
             if dtc_avail:
                 err_sources.append(("opencafdmap_dtc", ocm_dtc))
             plan.append({
-                "fault_hex": canonical_code,
+                "fault_hex": orig_hex,
                 "fault_decimal": fault_dec_tp,
-                "sources_ok": src_status,
+                "partial": code_partial,
+                "model_filter_relaxed": code_relaxed,
+                "warnings": code_warnings,
+                "sources_ok": src_ok_map,
+                "source_status": src_status_map,
                 "source_errors": {
                     k: str(r.get("error") or r.get("error_text") or "failed")
                     for k, r in err_sources
@@ -323,19 +661,22 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
                 "prg_factory_hits": prg.get("hits", []),
                 "ista_docs": docs.get("results", []),
                 "opencafdmap_dtc_hits": ocm_dtc.get("hits", []),
-                "matching_abls": filtered_abls,
+                "matching_abls": abls.get("matches", []),
+                "abl_truncated": bool(abls.get("truncated")),
             })
         if not any_source_ok:
             return err_response(
                 "ERR_TEST_PLAN_SOURCES_FAILED",
                 "All test plan sources (ISTA KB, EDIABAS PRG DTC lookup, ABL catalog, OpenCAFDMap DTC index) failed.",
-                extra={"model_filter": eff_model, "test_plan": plan},
+                extra={"model_filter": eff_model, "warnings": plan_warnings, "test_plan": plan},
             )
-        return _bounded(
+        return _ro_bounded(
             {
                 "ok": True,
-                "partial": any_source_failed,
+                "partial": any_source_partial,
                 "model_filter": eff_model,
+                "model_filter_relaxed": any_relaxed,
+                "warnings": plan_warnings,
                 "test_plan": plan,
             },
             prefix="test_plan",
@@ -379,7 +720,7 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         abls["f48_service_procedures_total"] = len(f48_procs_all)
         abls["f48_service_procedures_truncated"] = len(f48_procs_all) > len(f48_procs)
         abls["f48_service_procedures"] = f48_procs
-        return _bounded(abls, prefix="service_list")
+        return _ro_bounded(abls, prefix="service_list")
 
     @mcp.tool(annotations=WRITE_LOCAL_ANN)
     @wrap_tool_errors
@@ -422,11 +763,16 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         res = esys_java.call("calculate_svt_tal", params, timeout_s=180.0)
         tag = unique_tag()
         saved: dict[str, str] = {}
+        export_items: list[tuple[Path, str]] = []
+        export_keys: list[tuple[str, Path]] = []
         for xml_key, fname in (("svt_soll_xml", f"ISTA_SVT_soll_{tag}.xml"), ("tal_xml", f"ISTA_TAL_{tag}.xml")):
             if res.get(xml_key):
                 out_p = cfg.paths.exports_dir / fname
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                out_p.write_text(str(res[xml_key]), encoding="utf-8")
+                export_items.append((out_p, str(res[xml_key])))
+                export_keys.append((xml_key, out_p))
+        if export_items:
+            atomic_write_file_set(export_items, encoding="utf-8")
+            for xml_key, out_p in export_keys:
                 saved[xml_key + "_path"] = str(out_p)
                 if not include_xml:
                     res.pop(xml_key, None)
@@ -434,8 +780,12 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
             res.pop("svt_ist_xml", None)
         if saved:
             res["saved_files"] = saved
+        res["local_files_written"] = list(saved.values())
+        res["export_scope"] = "measures_plan_svt_tal_xml" if saved else "none"
+        swi_info = verify_data_swi_link(cfg.paths.ista_data_swi, cfg.paths.psdz_home)
         res["ista_data_swi"] = str(cfg.paths.ista_data_swi)
-        res["ista_data_swi_linked"] = cfg.paths.ista_data_swi.exists()
+        res["ista_data_swi_linked"] = bool(swi_info.get("linked"))
+        res["ista_data_swi_status"] = swi_info
         if res.get("has_dme_0x12") or res.get("has_dme2_0x13"):
             res["dme_warning"] = "ALERT: Engine ECU 0x12 (DME/DDE) and/or 0x13 (V8/V12 DME2) is in this measures plan! Keep allow_dme_flash=False during execution to preserve OBD unlock / tune."
         if res.get("tal_error") or (res.get("ok") and not saved.get("tal_xml_path") and not res.get("tal_xml")):

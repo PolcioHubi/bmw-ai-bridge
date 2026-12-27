@@ -21,6 +21,7 @@ def test_wave21_findings_39_to_59_regressions(cfg, tmp_path, monkeypatch):
     import threading
     from datetime import datetime, timezone
     import bmw_ai_bridge.arbiter as _arb_mod
+    import bmw_ai_bridge.arbiter.bus_arbiter as _bus_arb_mod
     from bmw_ai_bridge.arbiter import VehicleBusArbiter
     from bmw_ai_bridge.mcp_helpers import extract_max_numeric_value
     from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
@@ -118,6 +119,7 @@ def test_wave21_findings_39_to_59_regressions(cfg, tmp_path, monkeypatch):
         tools = create_server(orchestrator=orch)._tool_manager._tools
         monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
         monkeypatch.setattr(_arb_mod, "_has_live_process_by_name", lambda _img: False)
+        monkeypatch.setattr(_bus_arb_mod, "_has_live_process_by_name", lambda _img: False)
         monkeypatch.setattr(_arb_mod, "_is_pid_alive", lambda *_a, **_kw: False)
 
         # #40: execute_readonly fails closed & latches bus when UNKNOWN is nested >10 levels deep
@@ -229,6 +231,7 @@ def test_wave21_findings_39_to_59_regressions(cfg, tmp_path, monkeypatch):
         monkeypatch.undo()
         monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
         monkeypatch.setattr(_arb_mod, "_has_live_process_by_name", lambda _img: False)
+        monkeypatch.setattr(_bus_arb_mod, "_has_live_process_by_name", lambda _img: False)
         monkeypatch.setattr(_arb_mod, "_is_pid_alive", lambda *_a, **_kw: False)
 
         # #52: esys_tal_execute uses immutable verified snapshot — post-verify TOCTOU tamper NEVER reaches E-Sys!

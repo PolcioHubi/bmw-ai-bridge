@@ -657,6 +657,26 @@ F48_CODING_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
+
+def verify_preset_cafd_match(preset_key: str, preset_info: dict[str, Any], caf_id: str) -> str | None:
+    """Enforces that a coding preset's canonical 8-hex `cafd_prefix` matches target `caf_id` (P1-07)."""
+    from .cafd_norm import extract_cafd_id
+
+    target_prefix = extract_cafd_id(caf_id)
+    if not target_prefix:
+        return (
+            f"Cannot verify CAFD family for preset '{preset_key}': target caf_id '{caf_id}' "
+            "does not contain a valid 8-character hex CAFD ID."
+        )
+    expected_prefix = extract_cafd_id(str(preset_info.get("cafd_prefix") or ""))
+    if expected_prefix and target_prefix.upper() != expected_prefix.upper():
+        return (
+            f"Preset '{preset_key}' targets CAFD family {expected_prefix} ({preset_info.get('ecu', 'unknown ECU')}), "
+            f"which does NOT match requested caf_id '{caf_id}' (family {target_prefix}). "
+            "Refusing to apply preset to a different CAFD family."
+        )
+    return None
+
 # =============================================================================
 # Universal Multi-Series BMW EDIABAS Service Procedures & Telemetry Presets
 # Uses official EDIABAS .grp group files so EDIABAS auto-selects the real ECU .prg

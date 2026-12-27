@@ -438,10 +438,45 @@ final class PsdzLiveVehicleService {
         }
     }
 
+    private static final Object LIVE_CHANNEL_LOCK = new Object();
+    private static volatile boolean liveChannelActive = false;
+    private static volatile String activeReusableSessionId = null;
+    private static volatile Connection activeReusableConn = null;
+    private static volatile String activeReusableGatewayUri = null;
+    private static volatile String activeReusableIface = null;
+
+    static void registerReusableSession(String sessionId, Connection conn, String gatewayUri, String iface) {
+        synchronized (LIVE_CHANNEL_LOCK) {
+            activeReusableSessionId = sessionId;
+            activeReusableConn = conn;
+            activeReusableGatewayUri = gatewayUri;
+            activeReusableIface = iface;
+            liveChannelActive = (conn != null);
+        }
+    }
+
+    static void clearReusableSession(String sessionId) {
+        synchronized (LIVE_CHANNEL_LOCK) {
+            if (sessionId == null || sessionId.equals(activeReusableSessionId)) {
+                activeReusableSessionId = null;
+                activeReusableConn = null;
+                activeReusableGatewayUri = null;
+                activeReusableIface = null;
+                liveChannelActive = false;
+            }
+        }
+    }
+
+    static boolean isSingleChannelActive() {
+        return liveChannelActive || activeReusableConn != null;
+    }
+
     static Map<String, Object> handleLiveReadNcds(JsonObject req) throws Exception {
         String outDirPath = PsdzPathXmlUtils.reqString(req, "out_dir");
-        String svtFile = PsdzPathXmlUtils.optString(req, "svt_file");
-        Set<String> ecuFilter = PsdzPathXmlUtils.normalizeHexFilterSet(PsdzPathXmlUtils.optStringList(req, "ecu_addrs"));
+        boolean useServer = PsdzPathXmlUtils.optBool(req, "use_server", false);
+        boolean allowSecondConnection = PsdzPathXmlUtils.optBool(req, "allow_second_connection", false);
+        boolean singleChannelOnly = PsdzPathXmlUtils.optBool(req, "single_channel_only", false);
+        String requestedSessionId = PsdzPathXmlUtils.optString(req, "session_id");
 
         outDirPath = PsdzPathXmlUtils.validateSafePath(outDirPath, true);
         File outDir = new File(outDirPath);
@@ -453,89 +488,81 @@ final class PsdzLiveVehicleService {
             throw new IllegalArgumentException("Could not create out_dir: " + outDirPath);
         }
 
-        PsdzSessionManager.LiveConnContext ctx = PsdzSessionManager.openPsdzConnection(req);
-        Connection conn = ctx.conn;
-        try {
-            com.bmw.psdz.api.ECU ecuSvc = ServiceLocator.locate(com.bmw.psdz.api.ECU.class);
-            VCM vcm = ServiceLocator.locate(VCM.class);
+        // P1-16: Never silently open a competing second PSdZ connection when Batch Server (use_server)
+        // or another single-channel session is already active.
+        if (useServer && !allowSecondConnection) {
+            Map<String, Object> conflict = new LinkedHashMap<>();
+            conflict.put("ok", false);
+            conflict.put("read_only", true);
+            conflict.put("single_channel_conflict", true);
+            conflict.put("single_channel_active", true);
+            conflict.put("use_server_active", true);
+            conflict.put("session_reused", false);
+            conflict.put("connection_opened", false);
+            conflict.put("out_dir", outDir.getAbsolutePath());
+            conflict.put(
+                "error",
+                "Refusing to open a competing second PSdZ connection while E-Sys Batch Server session (use_server=true) is active. Read back NCDs within the existing session or disable use_server."
+            );
+            return conflict;
+        }
 
-            // Verify connected vehicle VIN matches requested VIN symmetrically before saving any live NCDs!
-            String requestedVin = PsdzPathXmlUtils.optString(req, "vin");
-            String liveVin = PsdzSessionManager.verifyLiveVinMatches(conn, requestedVin, true);
-
-            SVT svt = (svtFile != null && !svtFile.isBlank())
-                ? PsdzSvtTalKisService.loadSvtFromFile(svtFile)
-                : PsdzSessionManager.fetchLiveSvtWithFallback(conn, ecuSvc, vcm, null);
-            if (svt == null) {
-                throw new IllegalStateException("Could not obtain SVT from vehicle or svt_file");
-            }
-
-            List<Map<String, Object>> savedNcds = new ArrayList<>();
-            List<Map<String, Object>> errors = new ArrayList<>();
-
-            for (ECU ecu : PsdzSvtTalKisService.getSvtEcuList(svt)) {
-                ECUIdentifier ecuId = ecu.getPrimaryKey();
-                if (ecuId == null || ecuId.getDiagAddress() == null) continue;
-                String daHex = PsdzPathXmlUtils.normalizeEcuHex(ecuId.getDiagAddress().getOffsetAsHex());
-                if (!ecuFilter.isEmpty() && !ecuFilter.contains(daHex)) continue;
-                String baseVariant = ecuId.getBaseVariant() != null ? ecuId.getBaseVariant() : "UNKNOWN";
-                String safeBv = baseVariant.replaceAll("[^A-Za-z0-9_.-]", "_");
-
-                for (SGBMID s : PsdzSvtTalKisService.getEcuSgbms(svt, ecu)) {
-                    if (s == null || s.getProcessClass() != ProcessClass.PC_CAFD) continue;
-                    try {
-                        NCD ncd = ecuSvc.requestNCD(conn, ecuId, s);
-                        if (ncd == null) {
-                            Map<String, Object> err = new LinkedHashMap<>();
-                            err.put("diag_addr", daHex);
-                            err.put("base_variant", baseVariant);
-                            err.put("cafd", s.toString());
-                            err.put("error", "ecuSvc.requestNCD returned null");
-                            errors.add(err);
-                            continue;
-                        }
-                        String fileName = String.format("ECU_%02X_%s_%s.ncd",
-                            ecuId.getDiagAddress().getOffsetAsInt(), safeBv, s.toFileName("caf"));
-                        File outFile = new File(outDir, fileName);
-                        PsdzCafdInspector.writeNcdToFile(ncd, outFile.getAbsolutePath());
-
-                        Map<String, Object> saved = new LinkedHashMap<>();
-                        saved.put("diag_addr", daHex);
-                        saved.put("base_variant", baseVariant);
-                        saved.put("cafd", s.toString());
-                        saved.put("path", outFile.getAbsolutePath());
-                        saved.put("size_bytes", outFile.length());
-                        savedNcds.add(saved);
-                    } catch (Throwable t) {
-                        Map<String, Object> err = new LinkedHashMap<>();
-                        err.put("diag_addr", daHex);
-                        err.put("base_variant", baseVariant);
-                        err.put("cafd", s.toString());
-                        err.put("error", t.getClass().getSimpleName() + ": " + t.getMessage());
-                        errors.add(err);
-                    }
+        Connection reusedConn = null;
+        String reusedUri = null;
+        String reusedIface = null;
+        boolean acquiredNewSlot = false;
+        synchronized (LIVE_CHANNEL_LOCK) {
+            if (requestedSessionId != null && !requestedSessionId.isBlank()) {
+                if (activeReusableConn != null && requestedSessionId.equals(activeReusableSessionId)) {
+                    reusedConn = activeReusableConn;
+                    reusedUri = activeReusableGatewayUri;
+                    reusedIface = activeReusableIface;
+                } else if (!allowSecondConnection) {
+                    Map<String, Object> conflict = new LinkedHashMap<>();
+                    conflict.put("ok", false);
+                    conflict.put("read_only", true);
+                    conflict.put("single_channel_conflict", true);
+                    conflict.put("single_channel_active", liveChannelActive || activeReusableConn != null);
+                    conflict.put("session_reused", false);
+                    conflict.put("connection_opened", false);
+                    conflict.put("out_dir", outDir.getAbsolutePath());
+                    conflict.put(
+                        "error",
+                        "Requested session_id '" + requestedSessionId + "' is not active in PSdZ worker; refusing to open a competing second PSdZ connection."
+                    );
+                    return conflict;
                 }
             }
-
-            Map<String, Object> out = new LinkedHashMap<>();
-            // ok=true ONLY when at least one NCD was actually saved AND zero errors occurred (partial_ok tracks partial success)
-            boolean allOk = !savedNcds.isEmpty() && errors.isEmpty();
-            out.put("ok", allOk);
-            out.put("partial_ok", !savedNcds.isEmpty() && !errors.isEmpty());
-            if (!allOk) {
-                out.put("error", savedNcds.isEmpty()
-                    ? (errors.isEmpty() ? "No matching CAFD/NCD entries found for requested ECU filter" : "Failed to read any NCD from vehicle")
-                    : ("Partial NCD read: " + savedNcds.size() + " succeeded, " + errors.size() + " failed"));
+            if (reusedConn == null) {
+                if ((liveChannelActive || activeReusableConn != null) && (singleChannelOnly || !allowSecondConnection)) {
+                    Map<String, Object> conflict = new LinkedHashMap<>();
+                    conflict.put("ok", false);
+                    conflict.put("read_only", true);
+                    conflict.put("single_channel_conflict", true);
+                    conflict.put("single_channel_active", true);
+                    conflict.put("session_reused", false);
+                    conflict.put("connection_opened", false);
+                    conflict.put("out_dir", outDir.getAbsolutePath());
+                    conflict.put(
+                        "error",
+                        "A single-channel PSdZ connection is already active; refusing to open a competing second connection."
+                    );
+                    return conflict;
+                }
+                liveChannelActive = true;
+                acquiredNewSlot = true;
             }
-            out.put("read_only", true);
-            out.put("vin", liveVin);
-            out.put("gateway_uri", ctx.gatewayUri);
-            out.put("interface", ctx.iface);
-            out.put("out_dir", outDir.getAbsolutePath());
-            out.put("count", savedNcds.size());
-            out.put("saved_ncds", savedNcds);
-            out.put("errors", errors);
-            return out;
+        }
+
+        if (reusedConn != null) {
+            return readNcdsOnConnection(reusedConn, reusedUri, reusedIface, req, outDir, true);
+        }
+
+        Connection conn = null;
+        try {
+            PsdzSessionManager.LiveConnContext ctx = PsdzSessionManager.openPsdzConnection(req);
+            conn = ctx.conn;
+            return readNcdsOnConnection(conn, ctx.gatewayUri, ctx.iface, req, outDir, false);
         } finally {
             if (conn != null) {
                 try {
@@ -543,7 +570,106 @@ final class PsdzLiveVehicleService {
                 } catch (Throwable ignored) {
                 }
             }
+            if (acquiredNewSlot) {
+                synchronized (LIVE_CHANNEL_LOCK) {
+                    liveChannelActive = (activeReusableConn != null);
+                }
+            }
         }
+    }
+
+    static Map<String, Object> readNcdsOnConnection(
+            Connection conn,
+            String gatewayUri,
+            String iface,
+            JsonObject req,
+            File outDir,
+            boolean sessionReused) throws Exception {
+        String svtFile = PsdzPathXmlUtils.optString(req, "svt_file");
+        Set<String> ecuFilter = PsdzPathXmlUtils.normalizeHexFilterSet(PsdzPathXmlUtils.optStringList(req, "ecu_addrs"));
+        com.bmw.psdz.api.ECU ecuSvc = ServiceLocator.locate(com.bmw.psdz.api.ECU.class);
+        VCM vcm = ServiceLocator.locate(VCM.class);
+
+        // Verify connected vehicle VIN matches requested VIN symmetrically before saving any live NCDs!
+        String requestedVin = PsdzPathXmlUtils.optString(req, "vin");
+        String liveVin = PsdzSessionManager.verifyLiveVinMatches(conn, requestedVin, true);
+
+        SVT svt = (svtFile != null && !svtFile.isBlank())
+            ? PsdzSvtTalKisService.loadSvtFromFile(svtFile)
+            : PsdzSessionManager.fetchLiveSvtWithFallback(conn, ecuSvc, vcm, null);
+        if (svt == null) {
+            throw new IllegalStateException("Could not obtain SVT from vehicle or svt_file");
+        }
+
+        List<Map<String, Object>> savedNcds = new ArrayList<>();
+        List<Map<String, Object>> errors = new ArrayList<>();
+
+        for (ECU ecu : PsdzSvtTalKisService.getSvtEcuList(svt)) {
+            ECUIdentifier ecuId = ecu.getPrimaryKey();
+            if (ecuId == null || ecuId.getDiagAddress() == null) continue;
+            String daHex = PsdzPathXmlUtils.normalizeEcuHex(ecuId.getDiagAddress().getOffsetAsHex());
+            if (!ecuFilter.isEmpty() && !ecuFilter.contains(daHex)) continue;
+            String baseVariant = ecuId.getBaseVariant() != null ? ecuId.getBaseVariant() : "UNKNOWN";
+            String safeBv = baseVariant.replaceAll("[^A-Za-z0-9_.-]", "_");
+
+            for (SGBMID s : PsdzSvtTalKisService.getEcuSgbms(svt, ecu)) {
+                if (s == null || s.getProcessClass() != ProcessClass.PC_CAFD) continue;
+                try {
+                    NCD ncd = ecuSvc.requestNCD(conn, ecuId, s);
+                    if (ncd == null) {
+                        Map<String, Object> err = new LinkedHashMap<>();
+                        err.put("diag_addr", daHex);
+                        err.put("base_variant", baseVariant);
+                        err.put("cafd", s.toString());
+                        err.put("error", "ecuSvc.requestNCD returned null");
+                        errors.add(err);
+                        continue;
+                    }
+                    String fileName = String.format("ECU_%02X_%s_%s.ncd",
+                        ecuId.getDiagAddress().getOffsetAsInt(), safeBv, s.toFileName("caf"));
+                    File outFile = new File(outDir, fileName);
+                    PsdzCafdInspector.writeNcdToFile(ncd, outFile.getAbsolutePath());
+
+                    Map<String, Object> saved = new LinkedHashMap<>();
+                    saved.put("diag_addr", daHex);
+                    saved.put("base_variant", baseVariant);
+                    saved.put("cafd", s.toString());
+                    saved.put("path", outFile.getAbsolutePath());
+                    saved.put("size_bytes", outFile.length());
+                    savedNcds.add(saved);
+                } catch (Throwable t) {
+                    Map<String, Object> err = new LinkedHashMap<>();
+                    err.put("diag_addr", daHex);
+                    err.put("base_variant", baseVariant);
+                    err.put("cafd", s.toString());
+                    err.put("error", t.getClass().getSimpleName() + ": " + t.getMessage());
+                    errors.add(err);
+                }
+            }
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        // ok=true ONLY when at least one NCD was actually saved AND zero errors occurred (partial_ok tracks partial success)
+        boolean allOk = !savedNcds.isEmpty() && errors.isEmpty();
+        out.put("ok", allOk);
+        out.put("partial_ok", !savedNcds.isEmpty() && !errors.isEmpty());
+        if (!allOk) {
+            out.put("error", savedNcds.isEmpty()
+                ? (errors.isEmpty() ? "No matching CAFD/NCD entries found for requested ECU filter" : "Failed to read any NCD from vehicle")
+                : ("Partial NCD read: " + savedNcds.size() + " succeeded, " + errors.size() + " failed"));
+        }
+        out.put("read_only", true);
+        out.put("session_reused", sessionReused);
+        out.put("connection_opened", !sessionReused);
+        out.put("single_channel_active", sessionReused);
+        out.put("vin", liveVin);
+        out.put("gateway_uri", gatewayUri);
+        out.put("interface", iface);
+        out.put("out_dir", outDir.getAbsolutePath());
+        out.put("count", savedNcds.size());
+        out.put("saved_ncds", savedNcds);
+        out.put("errors", errors);
+        return out;
     }
 
     static Map<String, Object> handleLiveEcuHealth(JsonObject req) throws Exception {

@@ -320,6 +320,7 @@ class OfflineDtcIndex:
             "source": "opencafdmap_dtc",
             "fault_hex": code,
             "fault_decimal": int(code, 16),
+            "ecu_addr_filter": f"0x{addr_filter}" if addr_filter else "",
             "count": len(hits),
             "total_matches": total,
             "truncated": total > cap,

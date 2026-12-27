@@ -25,8 +25,8 @@ def _is_coding23_group_id(raw: str) -> bool:
     return bool(raw and _CODING23_GROUP_ID_RE.fullmatch(raw.strip()))
 
 
-def normalize_did_hex(raw: str) -> str:
-    """Normalizes E-Sys XML group/DID id (e.g. '3020', '0x3020') to canonical '0x3020'."""
+def normalize_did_hex(raw: Any) -> str:
+    """Normalizes E-Sys XML group/DID id (e.g. '3020', '0x3020', 4096 -> '0x1000') to canonical '0x3020'."""
     return normalize_did(raw, with_prefix=True, strict=True)
 
 

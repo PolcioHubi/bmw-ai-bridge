@@ -11,7 +11,7 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[attr-defined, no-redef]
 
-from .config import BridgeConfig, load_config
+from .config import BridgeConfig, load_config, telemetry_freshness_limits
 from .mcp_helpers import (
     extract_first_value as _extract_first_value,
     extract_numeric_value as _extract_numeric_value,
@@ -83,17 +83,29 @@ from .server_helpers import (
 )
 from .tools import ServerContext, register_all_tools
 
-_MCP_INSTRUCTIONS = (
-    "100% Universal BMW Group E-Sys 25.10 + PSdZData 4.62.12 (all 23 Baureihenverbunde) + OpenCAFDMap untrimmer + 23 XML Cheat Sheets (2,970+ codes) + ISTA+ 4.62.11 + EDIABAS 7.7.3 + EdiabasLib USB K+DCAN MCP Bridge "
-    "(40 tools, 10 resources `bmw://...`, 6 guided prompts). "
-    "QUICK WORKFLOW MAP:\n"
-    "- Startup: call `bridge_doctor(compact=True)` (low-token health check), then `vehicle_discover_enet` -> `vehicle_connect`.\n"
-    "- Diagnostics & Pre-Purchase Audit: `vehicle_health_report` or `vehicle_pre_purchase_audit` -> `ista_calculate_test_plan`, `ista_fault_lookup`, `ista_component_lookup`, `ista_wiring_diagram`, `ista_torques_and_specs`.\n"
-    "- FDL Coding & RE Knowledge Base (E/F/I/classic G CAFDs): `vehicle_snapshot_backup(vin=..., include_ncds=True)` -> search ready codes via `esys_fdl_patch_ncd(search_cheatsheets='...', caf_id=...)` OR search untrimmed BMW parameter names via `esys_cafd_inspect_search(caf_id='000017BE', query='...')` (OpenCAFDMap auto-untrims trimmed PSdZData 4.62.12 CAFDs & resolves symbolic function/option names; warn the user whenever `name_verified=False`) -> persist newly reverse-engineered trimmed '.' parameter names via `esys_cafd_inspect_search(mode='save_name', caf_id=..., name_entries=[...])` (upstream OpenCAFDMap `my_names.tsv` format with verified/unverified provenance) AND save PSdZ-validated XML cheat codes (+ `[UNDO]`) via `esys_fdl_patch_ncd(save_cheatsheet=True, also_save_ocm_names=True)` -> preview via `esys_fdl_patch_ncd(preview_only=True)` -> write patched `.ncd` & verify with `esys_diff_compare(mode='ncd_vs_ncd')` -> `esys_coding_execute(coding_type='ncd', dry_run=True)` -> refresh `vehicle_connect` if >10s elapsed -> `esys_coding_execute(..., dry_run=False, confirm_plan_hash=...)`.\n"
-    "- VO/FA Retrofit: `esys_fa_edit` (validates via PSdZ + offline SA/typekey dictionary) -> `esys_coding_plan_diff` -> `esys_fa_edit(write_to_vcm=True)` -> `esys_coding_execute(coding_type='fa')`.\n"
-    "- Service / Adaptations / Clear DTCs: `ista_abl_session(action='service_procedures'|'run_service_procedure'|'inspect_abl'|'execute_abl')`, `ediabas_clear_faults`.\n"
-    "- Safety & Limits: ALL mutating tools default to `dry_run=True`, enforce fresh live EDIABAS telemetry (max age 15s; 10s for flash — re-run `vehicle_connect` right before live writes), require one-shot SHA-256 `confirm_plan_hash`, and protect DME/DDE `0x12` & `0x13` by default. Newest Secure Coding 2.0 (NCD 2.0 / CAFD2) ECUs require online BMW cryptographic signing."
-)
+def _build_mcp_instructions(cfg: BridgeConfig | None = None) -> str:
+    limits = telemetry_freshness_limits(cfg.safety if cfg is not None else None)
+    def_s = limits["default_max_age_seconds"]
+    hi_s = limits["flash_max_age_seconds"]
+    return (
+        "100% Universal BMW Group E-Sys 25.10 + PSdZData 4.62.12 (all 23 Baureihenverbunde) + OpenCAFDMap untrimmer + 23 XML Cheat Sheets (2,970+ codes) + ISTA+ 4.62.11 + EDIABAS 7.7.3 + EdiabasLib USB K+DCAN MCP Bridge "
+        "(40 tools, 10 resources `bmw://...`, 6 guided prompts). "
+        "QUICK WORKFLOW MAP:\n"
+        "- Startup: call `bridge_doctor(compact=True)` (low-token health check), then `vehicle_discover_enet` -> `vehicle_connect`.\n"
+        "- Diagnostics & Pre-Purchase Audit: `vehicle_health_report` or `vehicle_pre_purchase_audit` -> `ista_calculate_test_plan`, `ista_fault_lookup`, `ista_component_lookup`, `ista_wiring_diagram`, `ista_torques_and_specs`.\n"
+        "- FDL Coding & RE Knowledge Base (E/F/I/classic G CAFDs): `vehicle_snapshot_backup(vin=..., include_ncds=True)` -> search ready codes via `esys_fdl_patch_ncd(search_cheatsheets='...', caf_id=...)` OR search untrimmed BMW parameter names via `esys_cafd_inspect_search(caf_id='000017BE', query='...')` (OpenCAFDMap auto-untrims trimmed PSdZData 4.62.12 CAFDs & resolves symbolic function/option names; warn the user whenever `name_verified=False`) -> persist newly reverse-engineered trimmed '.' parameter names via `esys_cafd_inspect_search(mode='save_name', caf_id=..., name_entries=[...])` (upstream OpenCAFDMap `my_names.tsv` format with verified/unverified provenance) AND save PSdZ-validated XML cheat codes (+ `[UNDO]`) via `esys_fdl_patch_ncd(save_cheatsheet=True, also_save_ocm_names=True)` -> preview via `esys_fdl_patch_ncd(preview_only=True)` -> write patched `.ncd` & verify with `esys_diff_compare(mode='ncd_vs_ncd')` -> `esys_coding_execute(coding_type='ncd', dry_run=True)` -> refresh `vehicle_connect` if >"
+        f"{def_s:g}s elapsed -> `esys_coding_execute(..., dry_run=False, confirm_plan_hash=...)`.\n"
+        "- VO/FA Retrofit: `esys_fa_edit` (validates via PSdZ + offline SA/typekey dictionary) -> `esys_coding_plan_diff` -> `esys_fa_edit(write_to_vcm=True)` -> `esys_coding_execute(coding_type='fa')`.\n"
+        "- Service / Adaptations / Clear DTCs: `ista_abl_session(action='service_procedures'|'run_service_procedure'|'inspect_abl'|'execute_abl')`, `ediabas_clear_faults`.\n"
+        "- Safety & Limits (Vehicle vs Local): ALL vehicle-mutating tools default to `dry_run=True`, enforce fresh live EDIABAS telemetry "
+        f"(configured effective max age {def_s:g}s; hard-capped at {hi_s:g}s for `flash` and `security_lifecycle` — re-run `vehicle_connect` right before live writes), "
+        "require one-shot SHA-256 `confirm_plan_hash`, and protect DME/DDE `0x12` & `0x13` by default. "
+        "Local-only file/config tools (exports, reports, OpenCAFDMap `my_names.tsv`, XML cheatsheets, `bridge_setup`) write to local disk without `confirm_plan_hash` and are annotated with `readOnlyHint=false`. "
+        "Newest Secure Coding 2.0 (NCD 2.0 / CAFD2) ECUs require online BMW cryptographic signing."
+    )
+
+
+_MCP_INSTRUCTIONS = _build_mcp_instructions(None)
 
 
 class _BmwMcpServer(MCPServer):
@@ -125,7 +137,7 @@ def create_server(
     orch = orchestrator or ExecutionOrchestrator(cfg)
     ctx = ServerContext(cfg=cfg, orch=orch)
 
-    mcp = _BmwMcpServer("bmw-ai-bridge", instructions=_MCP_INSTRUCTIONS)
+    mcp = _BmwMcpServer("bmw-ai-bridge", instructions=_build_mcp_instructions(ctx.cfg))
     register_resources_and_prompts(
         mcp,
         cfg=ctx.cfg,

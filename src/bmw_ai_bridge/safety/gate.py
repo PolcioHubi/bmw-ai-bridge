@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import json
 import re
 import threading
@@ -12,7 +13,6 @@ from ..config import (
     BridgeConfig,
     ELEVATED_VOLTAGE_WARN_V,
     MAX_SAFE_VOLTAGE_V,
-    MAX_STATIONARY_SPEED_KMH,
     MIN_VOLTAGE_CLEAR_FAULTS_V,
     MIN_VOLTAGE_CODING_V,
     MIN_VOLTAGE_FLASH_V,
@@ -24,12 +24,12 @@ from .backups import (
     _safe_dir_mtime,
 )
 from .plans import ExecutionPlanRecord, PlanLedger
+from .standstill import evaluate_standstill
 from .validators import (
     SAFE_DME_MAINTENANCE_JOBS,
     OperationRisk,
     PreflightResult,
     _is_finite_number,
-    _is_standstill_critical_service,
     extract_cafd_id_and_version,
     format_voltage_v,
     is_dme_sgbd,
@@ -156,6 +156,12 @@ class SafetyGate:
             list_pairs_fn=self._list_verified_backup_pairs,
         )
 
+    def list_backups_with_status(self, vin: str) -> dict[str, Any]:
+        return self._backup_verifier.list_backups_with_status(
+            vin,
+            list_pairs_fn=self._list_verified_backup_pairs,
+        )
+
     def find_latest_backup(
         self,
         vin: str,
@@ -166,6 +172,7 @@ class SafetyGate:
         require_any_ncd: bool = False,
         required_ncd_ecus: set[str] | None = None,
         required_ncd_cafds: set[str] | None = None,
+        raise_on_dir_error: bool = False,
     ) -> Path | None:
         return self._backup_verifier.find_latest_backup(
             vin,
@@ -175,6 +182,7 @@ class SafetyGate:
             require_any_ncd=require_any_ncd,
             required_ncd_ecus=required_ncd_ecus,
             required_ncd_cafds=required_ncd_cafds,
+            raise_on_dir_error=raise_on_dir_error,
             list_pairs_fn=self._list_verified_backup_pairs,
         )
 
@@ -433,86 +441,26 @@ class SafetyGate:
                         )
                     checks.append({"name": "engine_running_window", "ok": in_win, "window": [lo, hi], "actual_rpm": rpm})
 
-            # 2. Vehicle standstill verification (exact 0.0 km/h speed & gear P/N when available + explicit P/N & parking brake confirmation)
-            speed_ok = True
-            speed_verified = vehicle_speed_kmh is not None
-            if vehicle_speed_kmh is None:
-                if telemetry_verified is True and s.require_measured_telemetry_for_live_writes:
-                    speed_ok = False
-                    blockers.append(
-                        "Engine-running live procedure requires a fresh measured vehicle speed == 0 km/h "
-                        "(from DSC via vehicle_connect); live vehicle speed is currently unknown."
-                    )
-                elif s.require_measured_telemetry_for_live_writes:
-                    warnings.append(
-                        "Live vehicle speed is currently unknown; live execution will require a fresh measured 0 km/h reading from DSC."
-                    )
-            else:
-                if not _is_finite_number(vehicle_speed_kmh) or float(vehicle_speed_kmh) != MAX_STATIONARY_SPEED_KMH:
-                    speed_ok = False
-                    blockers.append(
-                        f"Vehicle is moving or speed invalid ({vehicle_speed_kmh} km/h); vehicle MUST be stationary (0 km/h) for engine-running procedure."
-                    )
-            checks.append({"name": "vehicle_speed_zero", "ok": speed_ok, "verified": speed_verified, "actual_speed_kmh": vehicle_speed_kmh})
-
-            gear_clean = (gear_position or "").strip().upper()
-            gear_ok = True
-            gear_verified = bool(gear_clean) and not gear_conflict_clean
-            if gear_conflict_clean:
-                gear_ok = False
-                blockers.append(
-                    f"Conflicting transmission gear readings detected ({gear_conflict_clean}); "
-                    "refusing engine-running procedure until a fresh unambiguous Park/Neutral (P/N) reading is obtained "
-                    "(cannot be overridden by confirm_vehicle_stationary_pn_brake=True)."
-                )
-            elif not gear_clean:
-                if telemetry_verified is True and s.require_measured_telemetry_for_live_writes:
-                    if (
-                        has_egs is False
-                        and speed_ok
-                        and speed_verified
-                        and confirm_vehicle_stationary_pn_brake
-                    ):
-                        warnings.append(
-                            "No EGS transmission ECU detected (manual transmission / Motorrad); proceeding with engine-running "
-                            "procedure based on verified 0 km/h speed and explicit operator P/N + parking brake confirmation."
-                        )
-                    else:
-                        gear_ok = False
-                        blockers.append(
-                            "Engine-running live procedure requires a fresh measured transmission position in Park/Neutral (P/N) "
-                            "(from EGS via vehicle_connect); live gear position is currently unknown."
-                        )
-                elif s.require_measured_telemetry_for_live_writes:
-                    warnings.append(
-                        "Live gear selector position is currently unknown; live execution will require a fresh measured P/N reading from EGS."
-                    )
-            elif gear_clean not in {"P", "N", "PARK", "NEUTRAL"}:
-                gear_ok = False
-                blockers.append(
-                    f"Transmission selector '{gear_position}' is NOT in Park/Neutral (P/N); shift to P/N before engine-running procedure."
-                )
-            gear_check_running: dict[str, Any] = {
-                "name": "gear_park_neutral",
-                "ok": gear_ok,
-                "verified": gear_verified,
-                "actual_gear": gear_clean or None,
-            }
-            if gear_conflict_clean:
-                gear_check_running["gear_conflict"] = gear_conflict_clean
-            checks.append(gear_check_running)
-
-            if not confirm_vehicle_stationary_pn_brake:
-                blockers.append(
-                    "Engine-running service procedure requires explicit standstill confirmation: "
-                    "pass confirm_vehicle_stationary_pn_brake=True ONLY after confirming vehicle speed is 0 km/h, "
-                    "transmission is in P/N, and the parking brake is firmly engaged."
-                )
-            checks.append({
-                "name": "standstill_pn_brake_confirmed",
-                "ok": bool(confirm_vehicle_stationary_pn_brake),
-                "confirmed": bool(confirm_vehicle_stationary_pn_brake),
-            })
+            # 2. Vehicle standstill verification (unified pure standstill evaluator — P0-02)
+            st_running = evaluate_standstill(
+                risk=risk,
+                vehicle_speed_kmh=vehicle_speed_kmh,
+                gear_position=gear_position,
+                gear_conflict=gear_conflict_clean or None,
+                has_egs=has_egs,
+                confirm_vehicle_stationary_pn_brake=confirm_vehicle_stationary_pn_brake,
+                allow_engine_running=True,
+                target_sgbd=target_sgbd,
+                fallback_sgbd=fallback_sgbd,
+                target_job=target_job,
+                target_sgbds=target_sgbds,
+                target_jobs=target_jobs,
+                telemetry_verified=telemetry_verified,
+                require_measured_telemetry=bool(s.require_measured_telemetry_for_live_writes),
+            )
+            checks.extend(st_running.checks)
+            blockers.extend(st_running.blockers)
+            warnings.extend(st_running.warnings)
         if s.require_engine_off and risk in ("coding", "flash", "fsc", "security_lifecycle", "service_actuation") and not eff_allow_running:
             if rpm is None:
                 if is_bev:
@@ -532,131 +480,27 @@ class SafetyGate:
                     )
                 checks.append({"name": "engine_off", "ok": ok_rpm, "actual_rpm": rpm, "drivetrain": drivetrain or "ice"})
 
-        # Universal standstill safety interlock for ALL mutating risks (flash, coding, fsc, security_lifecycle, service_actuation, clear_faults)!
-        # Blocks moving vehicles (speed != 0.0 km/h or invalid), gear conflicts, and non-P/N gears (e.g. D/R/S/M) even when RPM == 0 (PHEV/BEV/coasting).
+        # Universal standstill safety interlock for ALL mutating risks (unified pure standstill evaluator — P0-02).
         if risk != "read" and not eff_allow_running:
-            standstill_critical = (
-                risk in ("service_actuation", "coding")
-                and _is_standstill_critical_service(
-                    target_sgbd,
-                    fallback_sgbd,
-                    target_job,
-                    target_sgbds=target_sgbds,
-                    target_jobs=target_jobs,
-                )
+            st_mut = evaluate_standstill(
+                risk=risk,
+                vehicle_speed_kmh=vehicle_speed_kmh,
+                gear_position=gear_position,
+                gear_conflict=gear_conflict_clean or None,
+                has_egs=has_egs,
+                confirm_vehicle_stationary_pn_brake=confirm_vehicle_stationary_pn_brake,
+                allow_engine_running=False,
+                target_sgbd=target_sgbd,
+                fallback_sgbd=fallback_sgbd,
+                target_job=target_job,
+                target_sgbds=target_sgbds,
+                target_jobs=target_jobs,
+                telemetry_verified=telemetry_verified,
+                require_measured_telemetry=bool(s.require_measured_telemetry_for_live_writes),
             )
-            if vehicle_speed_kmh is not None:
-                if not _is_finite_number(vehicle_speed_kmh) or float(vehicle_speed_kmh) != MAX_STATIONARY_SPEED_KMH:
-                    blockers.append(
-                        f"Vehicle is moving or speed invalid ({vehicle_speed_kmh} km/h); vehicle MUST be stationary (0 km/h) before '{risk}'."
-                    )
-                    checks.append({"name": "vehicle_speed_zero", "ok": False, "actual_speed_kmh": vehicle_speed_kmh})
-                else:
-                    checks.append({"name": "vehicle_speed_zero", "ok": True, "actual_speed_kmh": float(vehicle_speed_kmh)})
-            elif telemetry_verified is True and s.require_measured_telemetry_for_live_writes:
-                if standstill_critical:
-                    blockers.append(
-                        "Chassis/brake/body/airbag/drivetrain service actuation requires a fresh measured vehicle speed == 0 km/h (from DSC via vehicle_connect)."
-                    )
-                    checks.append({"name": "vehicle_speed_zero", "ok": False, "actual_speed_kmh": None})
-                elif confirm_vehicle_stationary_pn_brake:
-                    warnings.append(
-                        f"Live vehicle speed is unknown; proceeding with '{risk}' only because operator explicitly confirmed physical standstill (0 km/h, P/N + brake)."
-                    )
-                    checks.append({"name": "vehicle_speed_zero", "ok": True, "actual_speed_kmh": None, "operator_confirmed_standstill": True})
-                else:
-                    blockers.append(
-                        f"Live vehicle speed (km/h) was not measured via DSC/vehicle_connect; refusing '{risk}' without verified 0 km/h standstill "
-                        "(re-run vehicle_connect to read live wheel speed, or pass confirm_vehicle_stationary_pn_brake=True ONLY if DSC is offline during recovery and vehicle is physically stationary in P/N)."
-                    )
-                    checks.append({"name": "vehicle_speed_zero", "ok": False, "actual_speed_kmh": None})
-            elif risk in ("flash", "coding", "fsc", "security_lifecycle", "clear_faults"):
-                warnings.append(
-                    f"Live vehicle speed is unknown; ensure vehicle is physically stationary (0 km/h, P/N) before '{risk}'."
-                )
-
-            gear_clean_mut = (gear_position or "").strip().upper()
-            if gear_conflict_clean:
-                blockers.append(
-                    f"Conflicting transmission gear readings detected ({gear_conflict_clean}); "
-                    f"refusing '{risk}' until a fresh unambiguous Park/Neutral (P/N) reading is obtained "
-                    "(cannot be overridden by confirm_vehicle_stationary_pn_brake=True)."
-                )
-                checks.append({
-                    "name": "gear_park_neutral",
-                    "ok": False,
-                    "actual_gear": gear_clean_mut or None,
-                    "gear_conflict": gear_conflict_clean,
-                })
-            elif gear_clean_mut:
-                if gear_clean_mut not in {"P", "N", "PARK", "NEUTRAL"}:
-                    blockers.append(
-                        f"Transmission selector '{gear_position}' is NOT in Park/Neutral (P/N); shift to P/N before '{risk}'."
-                    )
-                    checks.append({"name": "gear_park_neutral", "ok": False, "actual_gear": gear_clean_mut})
-                else:
-                    checks.append({"name": "gear_park_neutral", "ok": True, "actual_gear": gear_clean_mut})
-            elif telemetry_verified is True and s.require_measured_telemetry_for_live_writes:
-                speed_zero_verified = (
-                    vehicle_speed_kmh is not None
-                    and _is_finite_number(vehicle_speed_kmh)
-                    and float(vehicle_speed_kmh) == MAX_STATIONARY_SPEED_KMH
-                )
-                if standstill_critical:
-                    if has_egs is False and speed_zero_verified and confirm_vehicle_stationary_pn_brake:
-                        warnings.append(
-                            "No EGS transmission ECU detected (manual transmission / Motorrad); proceeding with standstill-critical "
-                            "service actuation based on verified 0 km/h DSC speed and explicit operator neutral + brake confirmation."
-                        )
-                        checks.append({
-                            "name": "gear_park_neutral",
-                            "ok": True,
-                            "actual_gear": None,
-                            "manual_no_egs_confirmed": True,
-                        })
-                    else:
-                        blockers.append(
-                            "Chassis/brake/body/airbag/drivetrain service actuation requires a fresh measured Park/Neutral (P/N) gear position (from EGS via vehicle_connect)."
-                        )
-                        checks.append({"name": "gear_park_neutral", "ok": False, "actual_gear": None})
-                elif has_egs is False and speed_zero_verified:
-                    warnings.append(
-                        f"No EGS transmission ECU detected (BEV / manual transmission / Motorrad); proceeding with '{risk}' based on verified 0 km/h DSC wheel speed."
-                    )
-                    checks.append({
-                        "name": "gear_park_neutral",
-                        "ok": True,
-                        "actual_gear": None,
-                        "no_egs_speed_zero_verified": True,
-                    })
-                elif confirm_vehicle_stationary_pn_brake:
-                    warnings.append(
-                        f"Live transmission gear (P/N) is unknown; proceeding with '{risk}' only because operator explicitly confirmed physical standstill (0 km/h, P/N + brake)."
-                    )
-                    checks.append({"name": "gear_park_neutral", "ok": True, "actual_gear": None, "operator_confirmed_standstill": True})
-                else:
-                    blockers.append(
-                        f"Live transmission gear (P/N) was not measured via EGS/vehicle_connect; refusing '{risk}' without verified Park/Neutral "
-                        "(re-run vehicle_connect to read live EGS gear, or pass confirm_vehicle_stationary_pn_brake=True ONLY for manual transmission / EGS-offline recovery when physically stationary in P/N with parking brake engaged)."
-                    )
-                    checks.append({"name": "gear_park_neutral", "ok": False, "actual_gear": None})
-            elif risk in ("flash", "coding", "fsc", "security_lifecycle"):
-                warnings.append(
-                    f"Live transmission gear (P/N) is unknown; ensure selector is in Park/Neutral with parking brake engaged before '{risk}'."
-                )
-
-            if standstill_critical:
-                if not confirm_vehicle_stationary_pn_brake:
-                    blockers.append(
-                        "DSC/EPB/brake/body/airbag/drivetrain service actuation or ECU reset requires explicit standstill confirmation: "
-                        "pass confirm_vehicle_stationary_pn_brake=True ONLY after confirming vehicle is stationary (0 km/h), in P/N, and secured."
-                    )
-                checks.append({
-                    "name": "standstill_pn_brake_confirmed",
-                    "ok": bool(confirm_vehicle_stationary_pn_brake),
-                    "confirmed": bool(confirm_vehicle_stationary_pn_brake),
-                    "standstill_critical_target": True,
-                })
+            checks.extend(st_mut.checks)
+            blockers.extend(st_mut.blockers)
+            warnings.extend(st_mut.warnings)
 
         # Universal DME/DDE protection (0x12 DME + 0x13 V8/V12 DME2 + Diesel DDE d40*-d95* + EV/REx + broadcast + dynamically discovered engine PRG)
         dme_prot_enabled = bool(getattr(s, "protect_dme", True))
@@ -871,11 +715,14 @@ class SafetyGate:
                 })
 
         canonical_payload = plan_payload or {"risk": risk, "vin": vin_clean, "target_ecus_hex": target_ecus_hex or []}
-        plan_hash = (
-            self.register_plan(canonical_payload, risk=risk, vin=vin_clean)
-            if (register_plan and not blockers)
-            else ("" if blockers else self.compute_plan_hash(canonical_payload))
-        )
+        if register_plan and not blockers:
+            plan_hash = self.register_plan(canonical_payload, risk=risk, vin=vin_clean)
+            plan_registered = True
+            diagnostic_digest = ""
+        else:
+            plan_hash = ""
+            plan_registered = False
+            diagnostic_digest = "" if blockers else self.compute_plan_hash(canonical_payload)
 
         return PreflightResult(
             passed=len(blockers) == 0,
@@ -885,6 +732,8 @@ class SafetyGate:
             blockers=blockers,
             warnings=warnings,
             plan_hash=plan_hash,
+            plan_registered=plan_registered,
+            diagnostic_digest=diagnostic_digest,
         )
 
     # --- Thread-safe JSONL audit log ---
@@ -988,52 +837,57 @@ class SafetyGate:
                 "complete": False,
             }
 
-        collected: list[tuple[float, int, str, dict[str, Any]]] = []
+        collected: deque[tuple[float, int, str, dict[str, Any]]] = deque(maxlen=cap * 3)
         seq = 0
         for idx, log_path in enumerate(files):
             m_fdate = self._AUDIT_FILE_DATE_RE.match(log_path.name)
             file_date = m_fdate.group(1) if m_fdate else ""
+            file_entries: deque[tuple[float, int, str, dict[str, Any]]] = deque(maxlen=cap * 3)
             try:
-                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                # P2-10: Split strictly on physical LF/CRLF line endings (binary iteration),
+                # never str.splitlines() which corrupts JSON values containing U+2028 / U+2029.
+                with log_path.open("rb") as f_log:
+                    for raw_line in f_log:
+                        ln = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+                        if not ln.strip():
+                            continue
+                        try:
+                            parsed = json.loads(ln)
+                        except json.JSONDecodeError:
+                            skipped_malformed_lines += 1
+                            continue
+                        if not isinstance(parsed, dict):
+                            skipped_malformed_lines += 1
+                            continue
+                        ts_val = -1.0
+                        entry_date = file_date
+                        raw_ts = str(parsed.get("ts") or parsed.get("timestamp_utc") or "").strip()
+                        if raw_ts:
+                            try:
+                                dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                                if dt.tzinfo is None:
+                                    dt = dt.replace(tzinfo=timezone.utc)
+                                else:
+                                    dt = dt.astimezone(timezone.utc)
+                                ts_val = dt.timestamp()
+                                entry_date = dt.strftime("%Y-%m-%d")
+                            except ValueError:
+                                ts_val = -1.0
+                        file_entries.append((ts_val, seq, entry_date, parsed))
+                        seq += 1
             except OSError as exc:
                 skipped_files_count += 1
                 if len(read_errors) < 20:
                     read_errors.append(f"{log_path.name}: {type(exc).__name__}: {exc}")
                 continue
             files_scanned += 1
-            for ln in lines:
-                if not ln.strip():
-                    continue
-                try:
-                    parsed = json.loads(ln)
-                except json.JSONDecodeError:
-                    skipped_malformed_lines += 1
-                    continue
-                if not isinstance(parsed, dict):
-                    skipped_malformed_lines += 1
-                    continue
-                ts_val = -1.0
-                entry_date = file_date
-                raw_ts = str(parsed.get("ts") or parsed.get("timestamp_utc") or "").strip()
-                if raw_ts:
-                    try:
-                        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-                        if dt.tzinfo is None:
-                            dt = dt.replace(tzinfo=timezone.utc)
-                        else:
-                            dt = dt.astimezone(timezone.utc)
-                        ts_val = dt.timestamp()
-                        entry_date = dt.strftime("%Y-%m-%d")
-                    except ValueError:
-                        ts_val = -1.0
-                collected.append((ts_val, seq, entry_date, parsed))
-                seq += 1
+            collected.extend(file_entries)
             # Always scan at least the 2 newest daily files (handles midnight-boundary entries, #341)
             if len(collected) >= cap * 3 and idx >= 1:
                 break
 
-        collected.sort(key=lambda item: (item[0], item[1]))
-        selected = collected[-cap:]
+        collected_sorted = sorted(collected, key=lambda item: (item[0], item[1]))
+        selected = collected_sorted[-cap:]
         entries = [item[3] for item in selected]
         utc_dates_covered = sorted({item[2] for item in selected if item[2]})
         complete = (skipped_files_count == 0) and (skipped_malformed_lines == 0) and (not read_errors)

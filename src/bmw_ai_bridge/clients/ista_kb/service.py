@@ -713,6 +713,22 @@ class IstaKnowledgeBase(IstaDbBase):
                     else:
                         media_budget_exceeded = True
 
+        local_files_written: list[str] = []
+        if exported_path:
+            local_files_written.append(exported_path)
+        for m_item in exported_media:
+            mp = str(m_item.get("path") or "")
+            if mp and mp not in local_files_written:
+                local_files_written.append(mp)
+        if exported_path and exported_media:
+            export_scope = "raw_document+media"
+        elif exported_path:
+            export_scope = "raw_document"
+        elif exported_media:
+            export_scope = "media"
+        else:
+            export_scope = "none"
+
         out: dict[str, Any] = {
             "ok": True,
             "doc_id": str(doc_id_clean),
@@ -725,6 +741,8 @@ class IstaKnowledgeBase(IstaDbBase):
             "aw_number": meta["aw_number"],
             "raw_length": len(xml_text),
             "exported_path": exported_path,
+            "local_files_written": local_files_written,
+            "export_scope": export_scope,
             "stream_refs": stream_refs,
             "graphic_refs": graphic_refs,
             "exported_streams": exported_streams,
@@ -897,6 +915,7 @@ class IstaKnowledgeBase(IstaDbBase):
             "fault_hex": display_hex,
             "fault_decimal": dec_str or None,
             "model_filter": model_filter,
+            "effective_model_filter": "" if agg.any_relaxed else model_filter,
             "count": len(merged[:limit]),
             "results": merged[:limit],
         }

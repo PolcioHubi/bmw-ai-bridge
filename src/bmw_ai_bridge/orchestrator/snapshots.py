@@ -77,8 +77,41 @@ def _assert_no_symlink_or_junction(p: Path, label: str = "artifact path") -> Non
             raise OSError(f"Refusing {label} under symlink/junction/reparse-point ancestor '{anc}': {p}")
 
 
+def _iter_bounded_dir_entries(
+    root: Path,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[list[Path], list[Path]]:
+    """Shared bounded deterministic directory walker used by BOTH preview hashing (`safe_file_sha`) and snapshot
+    copying (`_snapshot_dir_recursive`) so oversized (>256 MiB) directories fail at preview before plan registration (P2-08)."""
+    limit = _MAX_SNAPSHOT_DIR_BYTES if max_bytes is None else int(max_bytes)
+    dir_entries: list[Path] = []
+    file_entries: list[Path] = []
+    total_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise_oserror):
+        dp = Path(dirpath)
+        dirnames.sort(key=str.lower)
+        for dn in dirnames:
+            sub = dp / dn
+            if _is_reparse_point_path(sub):
+                raise OSError(f"Refusing symlink/junction/reparse-point inside artifact directory: {sub}")
+            dir_entries.append(sub)
+        for fn in sorted(filenames, key=str.lower):
+            fp = dp / fn
+            if _is_reparse_point_path(fp):
+                raise OSError(f"Refusing symlink/reparse-point file inside artifact directory: {fp}")
+            total_bytes += fp.stat().st_size
+            if total_bytes > limit:
+                raise OSError(
+                    f"Artifact directory '{root}' exceeds {limit} byte ({limit / (1024 * 1024):.1f} MiB) snapshot limit."
+                )
+            file_entries.append(fp)
+    file_entries.sort(key=lambda c: c.relative_to(root).as_posix().lower())
+    return dir_entries, file_entries
+
+
 def safe_file_sha(path_str: str) -> str:
-    """Computes deterministic SHA-256 of a file OR recursive directory tree (fail-closed: raises OSError on unreadable files or symlinks/junctions)."""
+    """Computes deterministic SHA-256 of a file OR recursive directory tree (fail-closed: raises OSError on unreadable files, symlinks/junctions, or >256 MiB trees)."""
     if not path_str:
         return ""
     p = Path(path_str)
@@ -90,20 +123,7 @@ def safe_file_sha(path_str: str) -> str:
     if p.is_dir():
         h = hashlib.sha256()
         h.update(b"DIR_V1\n")
-        file_entries: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(p, followlinks=False, onerror=_raise_oserror):
-            dp = Path(dirpath)
-            dirnames.sort(key=str.lower)
-            for dn in dirnames:
-                sub = dp / dn
-                if _is_reparse_point_path(sub):
-                    raise OSError(f"Refusing symlink/junction/reparse-point inside artifact directory: {sub}")
-            for fn in sorted(filenames, key=str.lower):
-                fp = dp / fn
-                if _is_reparse_point_path(fp):
-                    raise OSError(f"Refusing symlink/reparse-point file inside artifact directory: {fp}")
-                file_entries.append(fp)
-        file_entries.sort(key=lambda c: c.relative_to(p).as_posix().lower())
+        _dirs, file_entries = _iter_bounded_dir_entries(p)
         for child in file_entries:
             rel = child.relative_to(p).as_posix()
             h.update(rel.encode("utf-8"))
@@ -115,28 +135,25 @@ def safe_file_sha(path_str: str) -> str:
 
 
 def _snapshot_dir_recursive(src: Path, dst_dir: Path) -> None:
-    """Copies an artifact directory tree into an immutable staging slot, rejecting symlinks/reparse points and >256 MiB trees."""
+    """Copies an artifact directory tree into an immutable staging slot, rejecting symlinks/reparse points and >256 MiB trees (re-checked at copy time)."""
     dst_dir.mkdir(parents=True, exist_ok=True)
-    total_bytes = 0
-    for dirpath, dirnames, filenames in os.walk(src, followlinks=False, onerror=_raise_oserror):
-        dp = Path(dirpath)
-        dirnames.sort(key=str.lower)
-        rel_dir = dp.relative_to(src)
-        for dn in dirnames:
-            sub = dp / dn
-            if _is_reparse_point_path(sub):
-                raise OSError(f"Refusing symlink/junction/reparse-point inside artifact directory: {sub}")
-            (dst_dir / rel_dir / dn).mkdir(parents=True, exist_ok=True)
-        for fn in sorted(filenames, key=str.lower):
-            fp = dp / fn
-            if _is_reparse_point_path(fp):
-                raise OSError(f"Refusing symlink/reparse-point file inside artifact directory: {fp}")
-            total_bytes += fp.stat().st_size
-            if total_bytes > _MAX_SNAPSHOT_DIR_BYTES:
-                raise OSError(f"Artifact directory '{src}' exceeds 256 MiB snapshot limit.")
-            target_f = dst_dir / rel_dir / fn
-            target_f.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(fp, target_f, follow_symlinks=False)
+    limit = _MAX_SNAPSHOT_DIR_BYTES
+    dir_entries, file_entries = _iter_bounded_dir_entries(src, max_bytes=limit)
+    for sub in dir_entries:
+        (dst_dir / sub.relative_to(src)).mkdir(parents=True, exist_ok=True)
+    copied_bytes = 0
+    for fp in file_entries:
+        if _is_reparse_point_path(fp):
+            raise OSError(f"Refusing symlink/reparse-point file inside artifact directory: {fp}")
+        rel = fp.relative_to(src)
+        target_f = dst_dir / rel
+        target_f.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(fp, target_f, follow_symlinks=False)
+        copied_bytes += target_f.stat().st_size
+        if copied_bytes > limit:
+            raise OSError(
+                f"Artifact directory '{src}' grew past {limit} byte ({limit / (1024 * 1024):.1f} MiB) snapshot limit during copy."
+            )
 
 
 def snapshot_file_artifacts(

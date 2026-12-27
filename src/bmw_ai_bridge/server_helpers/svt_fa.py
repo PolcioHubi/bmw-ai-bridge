@@ -263,58 +263,33 @@ def _tal_has_id_backup_step(
     include_ecus_hex: list[str] | None = None,
     exclude_ecus_hex: list[str] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Checks whether a PSdZ TAL XML contains at least one scoped executable `idBackup` step."""
+    """Checks whether a PSdZ TAL XML contains at least one scoped executable `idBackup` step (P1-17)."""
     if not tal_xml_path.is_file():
         return False, []
-    inc_set = {normalize_ecu_hex(a) for a in (include_ecus_hex or []) if normalize_ecu_hex(a)}
-    exc_set = {normalize_ecu_hex(a) for a in (exclude_ecus_hex or []) if normalize_ecu_hex(a)}
-    inactive_statuses = frozenset({"notexecutable", "excluded", "mustnotbetreated"})
-    matched_ecus: list[str] = []
-    seen_ecus: set[str] = set()
     try:
         root = ET.parse(tal_xml_path).getroot()
     except Exception:
         return False, []
-    for el in root.iter():
-        if el.tag.split("}")[-1].lower() != "talline":
-            continue
-        raw_da = (el.attrib.get("diagAddress") or "").strip()
-        ecu_norm = ""
-        if raw_da:
-            try:
-                val = int(raw_da, 16)
-                if 0 <= val <= 0xFF:
-                    ecu_norm = f"{val:02X}"
-            except ValueError:
-                ecu_norm = normalize_ecu_hex(raw_da)
-        if inc_set and ecu_norm not in inc_set:
-            continue
-        if ecu_norm and ecu_norm in exc_set:
-            continue
-        line_status = (el.attrib.get("status") or "").strip().lower()
-        if line_status in inactive_statuses:
-            continue
-        has_id_bkp = False
-        for attr_k, attr_v in el.attrib.items():
-            if "category" in attr_k.lower() or "categories" in attr_k.lower():
-                if re.search(r"id[_]?backup", str(attr_v or ""), re.IGNORECASE):
-                    has_id_bkp = True
-                    break
-        if not has_id_bkp:
-            for sub in el.iter():
-                if sub is el:
-                    continue
-                loc = sub.tag.split("}")[-1].lower()
-                if loc in ("idbackup", "id_backup", "idbackupta"):
-                    sub_st = (sub.attrib.get("status") or "").strip().lower()
-                    if sub_st not in inactive_statuses:
-                        has_id_bkp = True
-                        break
-        if has_id_bkp:
-            label = f"0x{ecu_norm}" if ecu_norm else "UNKNOWN"
-            if label not in seen_ecus:
-                seen_ecus.add(label)
-                matched_ecus.append(label)
+
+    from .coding_validation import filter_tal_lines, parse_tal_lines
+
+    all_lines = parse_tal_lines(root)
+    kept = filter_tal_lines(
+        all_lines,
+        include_ecus_hex=include_ecus_hex,
+        exclude_ecus_hex=exclude_ecus_hex,
+        allowed_categories=frozenset({"idBackup"}),
+        active_only=True,
+        require_explicit_categories=True,
+    )
+    matched_ecus: list[str] = []
+    seen_ecus: set[str] = set()
+    for ln, _cats in kept:
+        # Display formatting applied strictly after lowercase hex normalization & filtering.
+        label = f"0x{ln.ecu_hex.upper()}" if ln.ecu_hex else "UNKNOWN"
+        if label not in seen_ecus:
+            seen_ecus.add(label)
+            matched_ecus.append(label)
     return bool(matched_ecus), matched_ecus
 
 

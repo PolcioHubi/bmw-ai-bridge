@@ -856,7 +856,10 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         effective_psdz = reg_psdz
 
     prog_enabled = str(effective_prog or "").strip().lower() == "true"
-    data_swi_ok = cfg.paths.ista_data_swi.is_dir()
+    from .file_io import verify_data_swi_link
+
+    data_swi_info = verify_data_swi_link(cfg.paths.ista_data_swi, cfg.paths.psdz_home)
+    data_swi_ok = bool(data_swi_info.get("is_dir"))
     psdz_data_path_ok = False
     if isinstance(effective_psdz, str) and effective_psdz.strip():
         try:
@@ -892,6 +895,8 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             "PsdzDataPathExists": psdz_data_path_ok,
             "ISPIDATA": ispidata,
             "data_swi_exists": data_swi_ok,
+            "data_swi_linked": bool(data_swi_info.get("linked")),
+            "data_swi_status": data_swi_info.get("status"),
         },
         severity="error" if reg_hard_error else "warning",
     )
@@ -1186,27 +1191,43 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
     }
 
 
+def merge_ista_kb_health(report: dict[str, Any], kb_health: Any) -> dict[str, Any]:
+    """Single shared KB health aggregator used by BOTH `bmw://status/health` resource and `bridge_doctor`
+    BEFORE any compact truncation so `healthy`, `ready_full`, `checks`, and `error_count` match identically (P2-03)."""
+    kb_ok = isinstance(kb_health, dict) and (kb_health.get("ok") is True)
+    report["ista_kb"] = kb_health
+    checks_list = report.get("checks")
+    if not isinstance(checks_list, list):
+        checks_list = []
+        report["checks"] = checks_list
+    if not kb_ok:
+        report["healthy"] = False
+        report["ready_full"] = False
+        existing_idx = next(
+            (i for i, c in enumerate(checks_list) if isinstance(c, dict) and c.get("name") == "ista_kb_health"),
+            None,
+        )
+        kb_check = {"name": "ista_kb_health", "ok": False, "severity": "error", "detail": kb_health}
+        if existing_idx is None:
+            checks_list.append(kb_check)
+        else:
+            checks_list[existing_idx] = kb_check
+    errors = [c for c in checks_list if isinstance(c, dict) and not c.get("ok") and c.get("severity") == "error"]
+    warnings = [c for c in checks_list if isinstance(c, dict) and not c.get("ok") and c.get("severity") == "warning"]
+    report["error_count"] = len(errors)
+    report["warning_count"] = len(warnings)
+    if errors:
+        report["healthy"] = False
+        report["ready_full"] = False
+    report["ok"] = bool(report.get("healthy"))
+    return report
+
+
 def _is_windows_junction_or_link(p: Path) -> bool:
-    """Cross-version (Python 3.11+) junction/symlink detector (#309)."""
-    if p.is_symlink():
-        return True
-    is_j = getattr(p, "is_junction", None)
-    if callable(is_j):
-        try:
-            return bool(is_j())
-        except OSError:
-            pass
-    try:
-        st = os.lstat(p)
-        attrs = getattr(st, "st_file_attributes", 0)
-        if not (attrs & 0x400):
-            return False
-        tag = getattr(st, "st_reparse_tag", 0)
-        if tag:
-            return tag in (0xA0000003, 0xA000000C)  # IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK
-        return True
-    except OSError:
-        return False
+    """Cross-version (Python 3.11+) junction/symlink detector delegating to shared file_io primitive (P2-05)."""
+    from .file_io import is_windows_junction_or_link
+
+    return is_windows_junction_or_link(p)
 
 
 def run_setup(
@@ -1275,46 +1296,29 @@ def run_setup(
                     env=env,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                # Post-write on-disk verification (#247)
-                if not (_is_windows_junction_or_link(cfg.paths.ista_data_swi) and cfg.paths.ista_data_swi.is_dir()):
+                # Post-write on-disk verification (#247, P2-05)
+                from .file_io import verify_data_swi_link
+
+                swi_created = verify_data_swi_link(cfg.paths.ista_data_swi, cfg.paths.psdz_home)
+                if not swi_created.get("linked"):
                     return {
                         "ok": False,
-                        "error": f"PowerShell reported success, but data_swi junction was NOT created on disk at '{cfg.paths.ista_data_swi}'.",
-                        "actions": actions,
-                    }
-                actual_created = os.path.normcase(str(cfg.paths.ista_data_swi.resolve()))
-                expected_created = os.path.normcase(str(cfg.paths.psdz_home.resolve()))
-                if actual_created != expected_created:
-                    return {
-                        "ok": False,
-                        "error": f"Created data_swi junction points to '{actual_created}', expected '{expected_created}'.",
+                        "error": swi_created.get("reason")
+                        or f"PowerShell reported success, but data_swi junction verification failed at '{cfg.paths.ista_data_swi}'.",
                         "actions": actions,
                     }
                 actions.append(f"Created NTFS junction {cfg.paths.ista_data_swi} -> {cfg.paths.psdz_home}")
             except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
                 return {"ok": False, "error": f"Failed creating data_swi junction: {e}", "actions": actions}
         else:
-            if not is_link:
+            from .file_io import verify_data_swi_link
+
+            swi_existing = verify_data_swi_link(cfg.paths.ista_data_swi, cfg.paths.psdz_home)
+            if not swi_existing.get("linked"):
                 return {
                     "ok": False,
-                    "error": f"Existing data_swi path '{cfg.paths.ista_data_swi}' is not a junction or symlink; refusing to assume it points to '{cfg.paths.psdz_home}'.",
-                    "actions": actions,
-                }
-            if not cfg.paths.ista_data_swi.exists():
-                return {
-                    "ok": False,
-                    "error": f"Existing data_swi link '{cfg.paths.ista_data_swi}' is broken/dangling; remove or repair it manually.",
-                    "actions": actions,
-                }
-            try:
-                actual_target = os.path.normcase(str(cfg.paths.ista_data_swi.resolve()))
-                expected_target = os.path.normcase(str(cfg.paths.psdz_home.resolve()))
-            except OSError as e:
-                return {"ok": False, "error": f"Failed resolving existing data_swi target: {e}", "actions": actions}
-            if actual_target != expected_target:
-                return {
-                    "ok": False,
-                    "error": f"Existing data_swi link '{cfg.paths.ista_data_swi}' points to '{actual_target}', expected '{expected_target}'.",
+                    "error": swi_existing.get("reason")
+                    or f"Existing data_swi path '{cfg.paths.ista_data_swi}' is not a valid link to '{cfg.paths.psdz_home}'.",
                     "actions": actions,
                 }
             actions.append(f"Verified existing data_swi link {cfg.paths.ista_data_swi} -> {cfg.paths.psdz_home}")
@@ -1324,28 +1328,125 @@ def run_setup(
             return {**blocked, "actions": actions}
         val = "true" if enable_ista_programming else "false"
         psdz_rel = r"..\..\..\PSdZ\data_swi" if enable_ista_programming else r"..\..\..\PSdZ\data"
+        reg_values = (
+            ("BMW.Rheingold.Programming.Enabled", winreg.REG_SZ, val),
+            ("BMW.Rheingold.Programming.ExpertMode", winreg.REG_SZ, val),
+            ("BMW.Rheingold.ISTAGUI.enableENETprogramming", winreg.REG_SZ, val),
+            ("BMW.Rheingold.Programming.PsdzDataPath", winreg.REG_SZ, psdz_rel),
+        )
         written_subkeys: list[str] = []
+        partial_registry_writes: list[dict[str, Any]] = []
+
+        def _rollback_registry_writes() -> dict[str, Any]:
+            if not partial_registry_writes:
+                return {"attempted": False, "ok": True, "results": [], "remaining_writes": []}
+            rb_results: list[dict[str, Any]] = []
+            for entry in reversed(partial_registry_writes):
+                sk = str(entry["subkey"])
+                vn = str(entry["value_name"])
+                w_val = entry["written_value"]
+                w_type = entry["written_type"]
+                existed = bool(entry["existed_before"])
+                prev_v = entry["previous_value"]
+                prev_t = entry["previous_type"]
+                try:
+                    with winreg.CreateKey(_HKLM, sk) as rk:
+                        try:
+                            cur_v, cur_t = winreg.QueryValueEx(rk, vn)
+                        except FileNotFoundError:
+                            rb_results.append({
+                                "subkey": sk,
+                                "value_name": vn,
+                                "action": "skipped_already_absent",
+                                "ok": True,
+                            })
+                            continue
+                        if (cur_v, cur_t) != (w_val, w_type):
+                            rb_results.append({
+                                "subkey": sk,
+                                "value_name": vn,
+                                "action": "skipped_modified_externally",
+                                "ok": True,
+                                "current_value": cur_v,
+                                "current_type": cur_t,
+                            })
+                            continue
+                        if existed:
+                            winreg.SetValueEx(rk, vn, 0, prev_t, prev_v)
+                            rb_results.append({
+                                "subkey": sk,
+                                "value_name": vn,
+                                "action": "restored_previous",
+                                "ok": True,
+                                "restored_value": prev_v,
+                                "restored_type": prev_t,
+                            })
+                        else:
+                            winreg.DeleteValue(rk, vn)
+                            rb_results.append({
+                                "subkey": sk,
+                                "value_name": vn,
+                                "action": "deleted_created_value",
+                                "ok": True,
+                            })
+                except Exception as rb_err:
+                    rb_results.append({
+                        "subkey": sk,
+                        "value_name": vn,
+                        "action": "rollback_failed",
+                        "ok": False,
+                        "error": f"{type(rb_err).__name__}: {rb_err}",
+                    })
+            remaining = [r for r in rb_results if not r.get("ok")]
+            return {
+                "attempted": True,
+                "ok": len(remaining) == 0,
+                "results": rb_results,
+                "remaining_writes": remaining,
+            }
+
         try:
             for subkey in (r"SOFTWARE\BMWGroup\ISPI\Rheingold", r"SOFTWARE\WOW6432Node\BMWGroup\ISPI\Rheingold"):
                 with winreg.CreateKey(_HKLM, subkey) as k:
-                    winreg.SetValueEx(k, "BMW.Rheingold.Programming.Enabled", 0, winreg.REG_SZ, val)
-                    winreg.SetValueEx(k, "BMW.Rheingold.Programming.ExpertMode", 0, winreg.REG_SZ, val)
-                    winreg.SetValueEx(k, "BMW.Rheingold.ISTAGUI.enableENETprogramming", 0, winreg.REG_SZ, val)
-                    winreg.SetValueEx(k, "BMW.Rheingold.Programming.PsdzDataPath", 0, winreg.REG_SZ, psdz_rel)
+                    for vname, vtype, vdata in reg_values:
+                        existed_before = False
+                        prev_val: Any = None
+                        prev_type: Any = None
+                        try:
+                            prev_val, prev_type = winreg.QueryValueEx(k, vname)
+                            existed_before = True
+                        except FileNotFoundError:
+                            existed_before = False
+                        winreg.SetValueEx(k, vname, 0, vtype, vdata)
+                        partial_registry_writes.append({
+                            "subkey": subkey,
+                            "value_name": vname,
+                            "written_value": vdata,
+                            "written_type": vtype,
+                            "existed_before": existed_before,
+                            "previous_value": prev_val,
+                            "previous_type": prev_type,
+                        })
                 written_subkeys.append(subkey)
                 actions.append(f"Updated HKLM\\{subkey} (programming={val}, PsdzDataPath={psdz_rel})")
         except PermissionError:
+            rollback_info = _rollback_registry_writes()
             return {
                 "ok": False,
                 "error": "Administrator privileges required to modify HKLM BMWGroup\\ISPI\\Rheingold registry keys.",
-                "partial_registry_writes": written_subkeys,
+                "partial_registry_writes": partial_registry_writes,
+                "written_subkeys": written_subkeys,
+                "registry_rollback": rollback_info,
                 "actions": actions,
             }
         except OSError as e:
+            rollback_info = _rollback_registry_writes()
             return {
                 "ok": False,
                 "error": f"Failed writing HKLM BMWGroup\\ISPI\\Rheingold registry keys: {e}",
-                "partial_registry_writes": written_subkeys,
+                "partial_registry_writes": partial_registry_writes,
+                "written_subkeys": written_subkeys,
+                "registry_rollback": rollback_info,
                 "actions": actions,
             }
 

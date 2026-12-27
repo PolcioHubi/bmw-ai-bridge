@@ -23,11 +23,20 @@ _CAFD_VER_FALLBACK_RE = re.compile(
 )
 
 _BIN_MASK_RE = re.compile(r"^[01]+b$")
+_BIN_MASK_CI_RE = re.compile(r"^[01]+[bB]$")
 _EXPLICIT_BIN_MASK_RE = re.compile(r"^0b[01]+$", re.IGNORECASE)
 _BARE_BIN_MASK_RE = re.compile(r"^[01]{4,}$")
+_STRICT_BIN_DIGITS_RE = re.compile(r"^[01]+$")
 _EXPLICIT_HEX_MASK_RE = re.compile(r"^0x[0-9A-Fa-f]+$", re.IGNORECASE)
+_TRAILING_H_HEX_MASK_RE = re.compile(r"^[0-9A-Fa-f]+[hH]$")
 _DECIMAL_MASK_RE = re.compile(r"^[0-9]+$")
 _HEX_LETTERS_MASK_RE = re.compile(r"^[0-9A-Fa-f]+$")
+_CODING23_GROUP_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+
+# P1-05 / P1-06 safety limits (configurable constants; monkeypatchable in tests)
+INT32_MAX: int = 2_147_483_647
+MAX_PATCH_SPAN_BYTES: int = 4096
+MAX_PATCHSET_BIT_OPS: int = 65536
 
 
 def extract_cafd_id(raw: str) -> str:
@@ -79,7 +88,7 @@ def extract_cafd_version_str(raw: str) -> str:
 
 def normalize_did(raw: Any, *, with_prefix: bool = False, strict: bool = True) -> str:
     """Normalizes a CAFD datagroup/DID address (e.g. '3020', '0x3020', 0x3020) to `'3020'` or `'0x3020'`."""
-    if raw is None or isinstance(raw, bool):
+    if raw is None or isinstance(raw, (bool, float)):
         return ""
     if isinstance(raw, int):
         if raw < 0 or raw > 0xFFFFFFFF:
@@ -95,6 +104,43 @@ def normalize_did(raw: Any, *, with_prefix: bool = False, strict: bool = True) -
     val = int(hx, 16)
     formatted = f"{val:04X}" if val <= 0xFFFF else f"{val:X}"
     return f"0x{formatted}" if with_prefix else formatted
+
+
+def normalize_did_aliases(
+    entry: dict[str, Any],
+    *,
+    keys: tuple[str, ...] = ("did_hex", "address", "group", "did", "group_id", "storage_did"),
+    with_prefix: bool = True,
+    allow_coding23: bool = False,
+    context: str = "",
+) -> str:
+    """Preserves raw JSON types until `normalize_did`, reconciles all present DID/group aliases, and rejects conflicts (P1-36)."""
+    prefix = f"{context}: " if context else ""
+    found: list[tuple[str, str]] = []
+    for ak in keys:
+        if ak not in entry:
+            continue
+        raw_v = entry[ak]
+        if raw_v is None or (isinstance(raw_v, str) and not raw_v.strip()):
+            continue
+        if isinstance(raw_v, (bool, float)):
+            raise ValueError(f"{prefix}{ak} must be a hex DID or integer address, not {type(raw_v).__name__}.")
+        norm = normalize_did(raw_v, with_prefix=with_prefix, strict=True)
+        if not norm:
+            if allow_coding23 and isinstance(raw_v, str) and _CODING23_GROUP_ID_RE.fullmatch(raw_v.strip()):
+                norm = raw_v.strip()
+            else:
+                raise ValueError(f"{prefix}invalid {ak} value {raw_v!r}.")
+        found.append((ak, norm))
+    if not found:
+        return ""
+    first_k, first_v = found[0]
+    for cur_k, cur_v in found[1:]:
+        if cur_v.upper() != first_v.upper():
+            raise ValueError(
+                f"{prefix}conflicting DID/group aliases: {first_k}='{first_v}' vs {cur_k}='{cur_v}'."
+            )
+    return first_v
 
 
 def parse_bitmask(raw: Any) -> tuple[str, int | None]:
@@ -235,3 +281,227 @@ def parse_strict_int(
     if max_value is not None and val > max_value:
         raise ValueError(f"{prefix}{field_name} must be <= {max_value} (got {val}).")
     return val
+
+
+def parse_mask_field(
+    raw: Any,
+    *,
+    field_name: str = "mask",
+    context: str = "",
+    max_bits: int | None = None,
+) -> tuple[str, int | None]:
+    """Unambiguous per-field bitmask parser (P1-01):
+    - JSON int -> exact integer value (byte-aligned binary width)
+    - `mask_bin` -> strictly binary (`00000010`, `00000010b`, `0b10` -> 2, NEVER hex)
+    - `mask_hex` -> strictly hex (`30`, `0x30`, `30h` -> 48, preserving leading-zero width)
+    - `mask` -> JSON int, `0x...`/`...h` hex, `0b...`/`[01]+b` binary (rejects ambiguous plain digits like `'30'`)
+    """
+    prefix = f"{context}: " if context else ""
+    eff_max_bits = (MAX_PATCH_SPAN_BYTES * 8) if max_bits is None else int(max_bits)
+    if raw is None:
+        return "", None
+    if isinstance(raw, bool):
+        raise ValueError(f"{prefix}{field_name} cannot be a bool ({raw!r}).")
+    if isinstance(raw, float):
+        raise ValueError(f"{prefix}{field_name} cannot be a float ({raw!r}).")
+    if isinstance(raw, int):
+        if raw <= 0:
+            raise ValueError(f"{prefix}{field_name} must be a positive integer (got {raw}).")
+        if raw.bit_length() > eff_max_bits:
+            raise ValueError(f"{prefix}{field_name} bit width ({raw.bit_length()}) exceeds limit ({eff_max_bits} bits).")
+        width = max(8, ((raw.bit_length() + 7) // 8) * 8)
+        return format(raw, f"0{width}b"), raw
+
+    s = str(raw).strip()
+    if not s:
+        return "", None
+
+    fk = (field_name or "mask").strip().lower()
+    if fk == "mask_bin":
+        if _EXPLICIT_BIN_MASK_RE.fullmatch(s):
+            bits = s[2:]
+        elif _BIN_MASK_CI_RE.fullmatch(s):
+            bits = s[:-1]
+        elif _STRICT_BIN_DIGITS_RE.fullmatch(s):
+            bits = s
+        else:
+            raise ValueError(
+                f"{prefix}mask_bin must be strictly binary (e.g. '00000010', '00000010b', '0b10'; got {raw!r})."
+            )
+        if len(bits) > eff_max_bits:
+            raise ValueError(f"{prefix}mask_bin bit width ({len(bits)}) exceeds limit ({eff_max_bits} bits).")
+        iv = int(bits, 2)
+        if iv <= 0:
+            raise ValueError(f"{prefix}mask_bin cannot be zero (got {raw!r}).")
+        width = max(8, ((max(len(bits), iv.bit_length()) + 7) // 8) * 8)
+        return format(iv, f"0{width}b"), iv
+
+    if fk == "mask_hex":
+        if _EXPLICIT_HEX_MASK_RE.fullmatch(s):
+            clean = s[2:]
+        elif _TRAILING_H_HEX_MASK_RE.fullmatch(s):
+            clean = s[:-1]
+        elif _HEX_LETTERS_MASK_RE.fullmatch(s):
+            clean = s
+        else:
+            raise ValueError(
+                f"{prefix}mask_hex must be hexadecimal (e.g. '0x30', '30', '0FF0'; got {raw!r})."
+            )
+        bit_w = len(clean) * 4
+        if bit_w > eff_max_bits:
+            raise ValueError(f"{prefix}mask_hex bit width ({bit_w}) exceeds limit ({eff_max_bits} bits).")
+        iv = int(clean, 16)
+        if iv <= 0:
+            raise ValueError(f"{prefix}mask_hex cannot be zero (got {raw!r}).")
+        width = max(8, ((max(bit_w, iv.bit_length()) + 7) // 8) * 8)
+        return format(iv, f"0{width}b"), iv
+
+    # Generic `mask` string field: explicit radix syntax required (no ambiguous plain digits like "30")
+    if _EXPLICIT_HEX_MASK_RE.fullmatch(s):
+        clean = s[2:]
+        bit_w = len(clean) * 4
+        if bit_w > eff_max_bits:
+            raise ValueError(f"{prefix}mask bit width ({bit_w}) exceeds limit ({eff_max_bits} bits).")
+        iv = int(clean, 16)
+        if iv <= 0:
+            raise ValueError(f"{prefix}mask cannot be zero (got {raw!r}).")
+        width = max(8, ((max(bit_w, iv.bit_length()) + 7) // 8) * 8)
+        return format(iv, f"0{width}b"), iv
+    if _TRAILING_H_HEX_MASK_RE.fullmatch(s):
+        clean = s[:-1]
+        bit_w = len(clean) * 4
+        if bit_w > eff_max_bits:
+            raise ValueError(f"{prefix}mask bit width ({bit_w}) exceeds limit ({eff_max_bits} bits).")
+        iv = int(clean, 16)
+        if iv <= 0:
+            raise ValueError(f"{prefix}mask cannot be zero (got {raw!r}).")
+        width = max(8, ((max(bit_w, iv.bit_length()) + 7) // 8) * 8)
+        return format(iv, f"0{width}b"), iv
+    if _EXPLICIT_BIN_MASK_RE.fullmatch(s):
+        bits = s[2:]
+        if len(bits) > eff_max_bits:
+            raise ValueError(f"{prefix}mask bit width ({len(bits)}) exceeds limit ({eff_max_bits} bits).")
+        iv = int(bits, 2)
+        if iv <= 0:
+            raise ValueError(f"{prefix}mask cannot be zero (got {raw!r}).")
+        width = max(8, ((max(len(bits), iv.bit_length()) + 7) // 8) * 8)
+        return format(iv, f"0{width}b"), iv
+    if _BIN_MASK_RE.fullmatch(s):
+        bits = s[:-1]
+        if len(bits) > eff_max_bits:
+            raise ValueError(f"{prefix}mask bit width ({len(bits)}) exceeds limit ({eff_max_bits} bits).")
+        iv = int(bits, 2)
+        if iv <= 0:
+            raise ValueError(f"{prefix}mask cannot be zero (got {raw!r}).")
+        width = max(8, ((max(len(bits), iv.bit_length()) + 7) // 8) * 8)
+        return format(iv, f"0{width}b"), iv
+    raise ValueError(
+        f"{prefix}ambiguous or invalid mask '{s}': use JSON int, '0x...' / mask_hex for hex, "
+        "or '0b...' / '...b' / mask_bin for binary."
+    )
+
+
+def extract_canonical_patch_mask(
+    patch: dict[str, Any],
+    *,
+    context: str = "",
+    max_bits: int | None = None,
+) -> tuple[str, int | None]:
+    """Parses ALL present mask fields (`mask`, `mask_bin`, `mask_hex`), rejects conflicts, and returns `(bits, int_val)`."""
+    prefix = f"{context}: " if context else ""
+    parsed: list[tuple[str, str, int]] = []
+    for mk_k in ("mask", "mask_bin", "mask_hex"):
+        if mk_k not in patch:
+            continue
+        raw_v = patch[mk_k]
+        if raw_v is None or (isinstance(raw_v, str) and not raw_v.strip()):
+            continue
+        bits, iv = parse_mask_field(raw_v, field_name=mk_k, context=context, max_bits=max_bits)
+        if iv is None:
+            continue
+        parsed.append((mk_k, bits, iv))
+    if not parsed:
+        return "", None
+    first_k, first_bits, first_iv = parsed[0]
+    best_bits = first_bits
+    for cur_k, cur_bits, cur_iv in parsed[1:]:
+        if cur_iv != first_iv:
+            raise ValueError(
+                f"{prefix}conflicting bitmask fields: {first_k}=0x{first_iv:X} vs {cur_k}=0x{cur_iv:X}."
+            )
+        if len(cur_bits) > len(best_bits):
+            best_bits = cur_bits
+    return best_bits, first_iv
+
+
+def validate_patch_span_limits(
+    start: int,
+    end: int,
+    *,
+    unit_bytes: int = 1,
+    group_length_bytes: int | None = None,
+    max_span_bytes: int | None = None,
+    context: str = "",
+) -> int:
+    """Validates byte/word span width against working cap and optional CAF group length BEFORE any bit shifts (P1-06)."""
+    prefix = f"{context}: " if context else ""
+    if start < 0 or end < start:
+        raise ValueError(f"{prefix}invalid coordinate range start={start}, end={end}.")
+    if unit_bytes not in (1, 2):
+        raise ValueError(f"{prefix}invalid unit_bytes={unit_bytes}.")
+    span_units = end - start + 1
+    span_bytes = span_units * unit_bytes
+    eff_cap = MAX_PATCH_SPAN_BYTES if max_span_bytes is None else int(max_span_bytes)
+    if span_bytes > eff_cap:
+        unit_lbl = "word(s)" if unit_bytes == 2 else "byte(s)"
+        raise ValueError(
+            f"{prefix}coordinate span {start}..{end} ({span_units} {unit_lbl} = {span_bytes} bytes) "
+            f"exceeds maximum allowed span limit ({eff_cap} bytes)."
+        )
+    if group_length_bytes is not None and group_length_bytes > 0:
+        end_byte_excl = (end + 1) * unit_bytes
+        if end_byte_excl > group_length_bytes:
+            raise ValueError(
+                f"{prefix}coordinate span {start}..{end} (end byte {end_byte_excl}) exceeds "
+                f"CAF datagroup length ({group_length_bytes} bytes)."
+            )
+    return span_bytes
+
+
+def extract_logical_value_from_raw_buffer(
+    raw_hex: str,
+    mask_int: int,
+    *,
+    span_bytes: int,
+    is_coding23: bool = False,
+    context: str = "",
+) -> str:
+    """Extracts canonical logical shifted value (Coding 1) or masked value (Coding 2/3) from a full baseline buffer (P1-10).
+
+    Rejects missing or short baseline buffers instead of silently zero-padding.
+    """
+    prefix = f"{context}: " if context else ""
+    cleaned = normalize_hex_bytes(raw_hex)
+    if not cleaned:
+        raise ValueError(f"{prefix}missing baseline buffer hex for masked field (refusing to zero-pad).")
+    actual_bytes = len(cleaned) // 2
+    if actual_bytes < span_bytes:
+        raise ValueError(
+            f"{prefix}baseline buffer ({actual_bytes} byte(s)) is shorter than required span ({span_bytes} byte(s)); "
+            "refusing to zero-pad."
+        )
+    if actual_bytes > span_bytes:
+        raise ValueError(
+            f"{prefix}baseline buffer ({actual_bytes} byte(s)) exceeds required span ({span_bytes} byte(s))."
+        )
+    if mask_int <= 0:
+        raise ValueError(f"{prefix}invalid non-positive bitmask {mask_int}.")
+    raw_val = int(cleaned, 16)
+    if is_coding23:
+        masked = raw_val & mask_int
+        return f"{masked:0{span_bytes * 2}X}"
+    shift = (mask_int & -mask_int).bit_length() - 1
+    logical_val = (raw_val & mask_int) >> shift
+    shifted_mask = mask_int >> shift
+    val_bytes = max(1, (shifted_mask.bit_length() + 7) // 8)
+    return f"{logical_val:0{val_bytes * 2}X}"

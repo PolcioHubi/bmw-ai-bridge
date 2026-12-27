@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import time
-from typing import Annotated, Any
+from typing import Annotated, Any, Callable
 
 from pydantic import Field
 
@@ -11,9 +12,9 @@ from ..arbiter import BusConflictError
 from ..diagnostics import extract_unparsed_fault_fields
 from ..diagnostics.dtc import is_zero_fault_placeholder
 from ..file_io import atomic_write_text, atomic_write_text_durable
+from ..mcp_helpers.responses import SNAPSHOT_WRITE_LOCAL_ANN
 from ..mcp_helpers import (
     MUTATING_VEHICLE_ANN,
-    RO_LIVE_ANN,
     RO_OFFLINE_ANN,
     classify_ediabas_mutating_risk,
     err_response,
@@ -344,7 +345,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
         safety.write_audit("ediabas_run_job", {"sgbd": sgbd, "job": job_u, "mutating": False, "ok": res.get("ok"), "job_status": res.get("job_status")})
         return _bounded(res, prefix=f"ediabas_{sgbd}")
 
-    @mcp.tool(annotations=RO_LIVE_ANN)
+    @mcp.tool(annotations=SNAPSHOT_WRITE_LOCAL_ANN)
     @wrap_tool_errors
     def ediabas_live_telemetry(
         sgbd: SgbdParam = "",
@@ -552,6 +553,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
             "omitted_samples": max(0, len(rows) - len(inline_rows)),
             "truncated": len(rows) > len(inline_rows),
             "export_path": export_path,
+            "local_files_written": [export_path] if export_path else [],
+            "export_scope": "telemetry_samples_json" if export_path else "none",
             **({"export_error": export_error} if export_error else {}),
             "latest_sample": rows[-1] if rows else None,
             "data": inline_rows,
@@ -679,7 +682,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 new_sgbd: str,
                 before_fs_rec: dict[str, Any],
                 before_is_rec: dict[str, Any] | None = None,
-            ) -> tuple[str, str]:
+            ) -> tuple[str, str, bool]:
                 nonlocal last_persisted_snap_path
                 cand_fs = dict(pre_clear_snaps)
                 cand_is = dict(pre_clear_is_snaps)
@@ -692,9 +695,9 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     cand_is[new_sgbd] = before_is_rec
                     changed = True
                 if not cand_fs:
-                    return "", "Pre-clear snapshot payload is empty."
+                    return "", "Pre-clear snapshot payload is empty.", False
                 if not changed and last_persisted_snap_path:
-                    return last_persisted_snap_path, ""
+                    return last_persisted_snap_path, "", bool(before_is_rec is not None and new_sgbd in cand_is)
                 payload: dict[str, Any] = {
                     "vin": ctx.vin,
                     "ts": time.time(),
@@ -706,13 +709,14 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 try:
                     atomic_write_text_durable(pre_clear_snap_path, _json(payload))
                 except OSError as snap_exc:
-                    return "", f"{type(snap_exc).__name__}: {snap_exc}"
+                    return "", f"{type(snap_exc).__name__}: {snap_exc}", False
                 pre_clear_snaps.clear()
                 pre_clear_snaps.update(cand_fs)
                 pre_clear_is_snaps.clear()
                 pre_clear_is_snaps.update(cand_is)
                 last_persisted_snap_path = str(pre_clear_snap_path)
-                return last_persisted_snap_path, ""
+                is_persisted_ok = bool(before_is_rec is not None and new_sgbd in pre_clear_is_snaps)
+                return last_persisted_snap_path, "", is_persisted_ok
 
             def _unknown_abort(
                 resp: Any,
@@ -741,6 +745,57 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 if last_persisted_snap_path:
                     out["pre_clear_snapshot_path"] = last_persisted_snap_path
                 return out
+
+            def _stale_abort(stale_err: dict[str, Any], *, aborted_sgbd: str, aborted_step: str) -> dict[str, Any]:
+                cleared_ok_so_far = sum(1 for item in report if item.get("verified") is True)
+                completed_ecus = [str(item.get("sgbd") or "") for item in report if item.get("verified") is True]
+                return {
+                    **stale_err,
+                    "ok": False,
+                    "partial_ok": cleared_ok_so_far > 0,
+                    "cleared_ok": cleared_ok_so_far,
+                    "total": len(targets),
+                    "completed_steps": completed_ecus,
+                    "aborted_before_sgbd": aborted_sgbd,
+                    "aborted_before_step": aborted_step,
+                    "results": report,
+                    **({"pre_clear_snapshot_path": last_persisted_snap_path} if last_persisted_snap_path else {}),
+                }
+
+            def _call_mutating_ediabas(params: dict[str, Any], check_fresh: Callable[[], dict[str, Any] | None]) -> dict[str, Any]:
+                kw: dict[str, Any] = {
+                    "authorize_write": True,
+                    "allow_dme_write": True,
+                    "plan_hash": grant.plan_hash,
+                }
+                try:
+                    sig = inspect.signature(ista_net.call)
+                    if "assert_fresh" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        kw["assert_fresh"] = check_fresh
+                except (TypeError, ValueError):
+                    pass
+                return ista_net.call("ediabas_job", params, **kw)
+
+            def _is_unresolved_mutating_ediabas(resp: Any) -> bool:
+                if not isinstance(resp, dict):
+                    return False
+                if _detect_unresolved_execution(resp) is not None or resp.get("timed_out"):
+                    return True
+                if (
+                    resp.get("unresolved") is True
+                    or str(resp.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
+                    or resp.get("mutating_read_loss") is True
+                    or resp.get("broadcast_mutating_missing_status") is True
+                    or resp.get("partial_read_loss") is True
+                ):
+                    return True
+                ec = str(resp.get("error_code") or "").strip().upper()
+                js = str(resp.get("job_status") or "").strip().upper()
+                return ec in ("PARTIAL_READ_LOSS", "MISSING_JOB_STATUS", "ERR_PARTIAL_READ_LOSS", "ERR_MISSING_JOB_STATUS") or js in ("PARTIAL_READ_LOSS", "MISSING_JOB_STATUS")
+
+            fresh_checker = orch.make_freshness_checker(spec, ctx)
 
             for sgbd in targets:
                 try:
@@ -804,9 +859,11 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     })
                     continue
 
-                # Independent pre-clear IS_LESEN capture when include_info_memory=True (C03)
+                # Independent pre-clear IS_LESEN capture when include_info_memory=True (C03 / P1-20)
                 before_is: dict[str, Any] | None = None
                 before_is_unsupported = False
+                before_is_complete_ok = False
+                is_skipped_reason = ""
                 if include_info_memory:
                     try:
                         before_is = ista_net.call(
@@ -853,31 +910,29 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         )
                     before_is_unsupported = _is_job_unsupported_response(before_is)
                     before_is_partial_loss = _has_partial_read_loss(before_is)
-                    if (
-                        not before_is_unsupported
-                        and (not isinstance(before_is, dict) or not before_is.get("ok") or before_is_partial_loss)
-                    ):
-                        report.append({
-                            "sgbd": sgbd,
-                            "before": before,
-                            "before_is": before_is,
-                            "clear_fs": None,
-                            "clear_is": None,
-                            "after": None,
-                            "after_is": None,
-                            "fs_verified": False,
-                            "is_verified": False,
-                            "verified": False,
-                            "skipped_reason": (
-                                "Pre-clear IS_LESEN suffered partial worker read loss; refusing to clear without complete prior info memory state."
-                                if before_is_partial_loss
-                                else "Pre-clear IS_LESEN failed; refusing to clear without recording prior info memory state."
-                            ),
-                        })
-                        continue
+                    before_is_complete_ok = (
+                        isinstance(before_is, dict)
+                        and bool(before_is.get("ok"))
+                        and not before_is_partial_loss
+                        and not before_is_unsupported
+                    )
+                    if before_is_unsupported:
+                        is_skipped_reason = (
+                            f"ECU '{sgbd}' does not support IS_LESEN; skipped IS_LOESCHEN to avoid erasing info memory without a persisted backup."
+                        )
+                    elif before_is_partial_loss:
+                        is_skipped_reason = (
+                            f"Pre-clear IS_LESEN on '{sgbd}' suffered partial worker read loss; skipped IS_LOESCHEN without complete prior info memory state."
+                        )
+                    elif not before_is_complete_ok:
+                        is_skipped_reason = (
+                            f"Pre-clear IS_LESEN on '{sgbd}' failed; skipped IS_LOESCHEN without recording prior info memory state."
+                        )
 
-                # Persist pre-clear DTC (and optional IS) snapshot durably BEFORE erasing fault memory (C01)
-                persisted_snap, snap_err = _persist_pre_clear_snapshot(sgbd, before, before_is)
+                # Persist pre-clear DTC (and verified complete IS) snapshot durably BEFORE erasing fault memory (C01 / P1-20)
+                persisted_snap, snap_err, is_snapshot_persisted = _persist_pre_clear_snapshot(
+                    sgbd, before, before_is if before_is_complete_ok else None
+                )
                 if not persisted_snap:
                     report.append({
                         "sgbd": sgbd,
@@ -891,6 +946,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         "is_verified": False if include_info_memory else None,
                         "verified": False,
                         "skipped_reason": f"Pre-clear DTC snapshot write failed ({snap_err or 'empty path'}); aborted before FS_LOESCHEN.",
+                        **({"is_skipped_reason": f"Pre-clear IS_LESEN snapshot failed to persist ({snap_err or 'empty path'}); skipped IS_LOESCHEN."} if include_info_memory else {}),
                     })
                     cleared_ok_so_far = sum(1 for item in report if item.get("verified") is True)
                     return {
@@ -907,14 +963,33 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         "results": report,
                         **({"pre_clear_snapshot_path": last_persisted_snap_path} if last_persisted_snap_path else {}),
                     }
+                if include_info_memory and before_is_complete_ok and not is_snapshot_persisted and not is_skipped_reason:
+                    is_skipped_reason = (
+                        f"Pre-clear IS_LESEN snapshot for '{sgbd}' was not durably persisted; skipped IS_LOESCHEN."
+                    )
+
+                # P0-03: Re-check original telemetry freshness right AFTER reads/snapshot and BEFORE FS_LOESCHEN!
+                stale_before_fs = fresh_checker()
+                if stale_before_fs is not None:
+                    report.append({
+                        "sgbd": sgbd,
+                        "before": before,
+                        **({"before_is": before_is} if include_info_memory else {}),
+                        "clear_fs": None,
+                        "clear_is": None,
+                        "after": None,
+                        **({"after_is": None} if include_info_memory else {}),
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
+                        "verified": False,
+                        "skipped_reason": f"Telemetry expired before FS_LOESCHEN ({stale_before_fs.get('telemetry_failure_reason', 'stale')}).",
+                    })
+                    return _stale_abort(stale_before_fs, aborted_sgbd=sgbd, aborted_step="FS_LOESCHEN")
 
                 try:
-                    clr_fs = ista_net.call(
-                        "ediabas_job",
+                    clr_fs = _call_mutating_ediabas(
                         {"sgbd": sgbd, "job": "FS_LOESCHEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
-                        authorize_write=True,
-                        allow_dme_write=True,  # Clearing DTCs (FS_LOESCHEN) is explicitly permitted on engine SGBD
-                        plan_hash=grant.plan_hash,
+                        fresh_checker,
                     )
                 except (TimeoutError, RuntimeError) as fs_exc:
                     clr_fs = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(fs_exc).__name__}: {fs_exc}"}
@@ -935,8 +1010,23 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         None,
                         f"FS_LOESCHEN on '{sgbd}' failed ({fs_exc}) — aborted remaining targets.",
                     )
+                if isinstance(clr_fs, dict) and clr_fs.get("error_code") == "ERR_TELEMETRY_STALE":
+                    report.append({
+                        "sgbd": sgbd,
+                        "before": before,
+                        **({"before_is": before_is} if include_info_memory else {}),
+                        "clear_fs": None,
+                        "clear_is": None,
+                        "after": None,
+                        **({"after_is": None} if include_info_memory else {}),
+                        "fs_verified": False,
+                        "is_verified": False if include_info_memory else None,
+                        "verified": False,
+                        "skipped_reason": f"Telemetry expired during worker startup before FS_LOESCHEN ({clr_fs.get('telemetry_failure_reason', 'stale')}).",
+                    })
+                    return _stale_abort(clr_fs, aborted_sgbd=sgbd, aborted_step="FS_LOESCHEN")
                 unres_fs = _detect_unresolved_execution(clr_fs)
-                if unres_fs is not None or (isinstance(clr_fs, dict) and clr_fs.get("timed_out")):
+                if _is_unresolved_mutating_ediabas(clr_fs):
                     report.append({
                         "sgbd": sgbd,
                         "before": before,
@@ -978,14 +1068,29 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     continue
 
                 clr_is: dict[str, Any] | None = None
-                if include_info_memory:
+                # P1-20: NEVER invoke IS_LOESCHEN unless IS_LESEN succeeded completely AND was durably persisted!
+                if include_info_memory and before_is_complete_ok and is_snapshot_persisted and not is_skipped_reason:
+                    # P0-03: Re-check original telemetry freshness right before IS_LOESCHEN!
+                    stale_before_is = fresh_checker()
+                    if stale_before_is is not None:
+                        report.append({
+                            "sgbd": sgbd,
+                            "before": before,
+                            "before_is": before_is,
+                            "clear_fs": clr_fs,
+                            "clear_is": None,
+                            "after": None,
+                            "after_is": None,
+                            "fs_verified": False,
+                            "is_verified": False,
+                            "verified": False,
+                            "skipped_reason": f"Telemetry expired before IS_LOESCHEN ({stale_before_is.get('telemetry_failure_reason', 'stale')}).",
+                        })
+                        return _stale_abort(stale_before_is, aborted_sgbd=sgbd, aborted_step="IS_LOESCHEN")
                     try:
-                        clr_is = ista_net.call(
-                            "ediabas_job",
+                        clr_is = _call_mutating_ediabas(
                             {"sgbd": sgbd, "job": "IS_LOESCHEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
-                            authorize_write=True,
-                            allow_dme_write=True,
-                            plan_hash=grant.plan_hash,
+                            fresh_checker,
                         )
                     except (TimeoutError, RuntimeError) as is_exc:
                         clr_is = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(is_exc).__name__}: {is_exc}"}
@@ -1006,8 +1111,23 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                             None,
                             f"IS_LOESCHEN on '{sgbd}' failed ({is_exc}) — aborted remaining targets.",
                         )
+                    if isinstance(clr_is, dict) and clr_is.get("error_code") == "ERR_TELEMETRY_STALE":
+                        report.append({
+                            "sgbd": sgbd,
+                            "before": before,
+                            "before_is": before_is,
+                            "clear_fs": clr_fs,
+                            "clear_is": None,
+                            "after": None,
+                            "after_is": None,
+                            "fs_verified": False,
+                            "is_verified": False,
+                            "verified": False,
+                            "skipped_reason": f"Telemetry expired during worker startup before IS_LOESCHEN ({clr_is.get('telemetry_failure_reason', 'stale')}).",
+                        })
+                        return _stale_abort(clr_is, aborted_sgbd=sgbd, aborted_step="IS_LOESCHEN")
                     unres_is = _detect_unresolved_execution(clr_is) if isinstance(clr_is, dict) else None
-                    if isinstance(clr_is, dict) and (unres_is is not None or clr_is.get("timed_out")):
+                    if _is_unresolved_mutating_ediabas(clr_is):
                         report.append({
                             "sgbd": sgbd,
                             "before": before,
@@ -1090,7 +1210,10 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 is_verified: bool | None = None
                 is_verification_note = ""
                 if include_info_memory:
-                    if not isinstance(clr_is, dict) or not clr_is.get("ok"):
+                    if is_skipped_reason:
+                        is_verified = False
+                        is_verification_note = is_skipped_reason
+                    elif not isinstance(clr_is, dict) or not clr_is.get("ok"):
                         is_verified = False
                         is_verification_note = (
                             f"ECU '{sgbd}' does not support IS_LOESCHEN; info memory could not be cleared or verified."
@@ -1191,6 +1314,11 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     "remaining_dtcs": remaining_dtcs,
                     "remaining_unparsed_fault_count": remaining_unparsed_rows,
                     "remaining_dtc_count": total_remaining_faults,
+                    "fs": {
+                        "verified": fs_verified,
+                        "remaining_dtc_count": total_remaining_faults,
+                        "remaining_dtcs": remaining_dtcs,
+                    },
                     "fs_verified": fs_verified,
                     "is_verified": is_verified,
                     "verified": item_verified,
@@ -1201,6 +1329,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     item_entry["remaining_is_dtcs"] = remaining_is_dtcs
                     item_entry["remaining_is_unparsed_count"] = remaining_is_unparsed
                     item_entry["remaining_is_count"] = total_remaining_is
+                    if is_skipped_reason:
+                        item_entry["is_skipped_reason"] = is_skipped_reason
                     if is_verification_note:
                         item_entry["is_verification_note"] = is_verification_note
                 report.append(item_entry)

@@ -238,6 +238,9 @@ namespace BmwIstaBridge
                 int exitCode = -1;
                 string stdoutTail = "";
                 string stderrTail = "";
+                string logScanStatus = "clean";
+                string logScanError = null;
+                bool logScanIncomplete = false;
 
                 if (isReadOnlyConfig)
                 {
@@ -439,16 +442,14 @@ namespace BmwIstaBridge
                         if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
                     }
 
-                    try
-                    {
-                        stdoutTail = File.Exists(mutLogPath) ? ReadFileTailLines(mutLogPath, 50, LogTailMaxBytes) : "";
-                    }
-                    catch
-                    {
-                        stdoutTail = "";
-                    }
-                    if (FileContainsConsoleError(mutLogPath))
+                    var logScan = ScanConsoleLogFile(mutLogPath, 50, LogTailMaxBytes);
+                    stdoutTail = logScan.Tail ?? "";
+                    logScanStatus = logScan.StatusString;
+                    logScanError = logScan.Error;
+                    if (logScan.State == ConsoleLogScanState.ErrorDetected)
                         sawStreamedConsoleError = true;
+                    else if (logScan.State == ConsoleLogScanState.Incomplete)
+                        logScanIncomplete = true;
                 }
 
                 bool runOk = exitCode == 0;
@@ -458,18 +459,35 @@ namespace BmwIstaBridge
                     (!string.IsNullOrEmpty(stdoutTail) && LineIndicatesConsoleError(stdoutTail, false)) ||
                     (!string.IsNullOrEmpty(stderrTail) && LineIndicatesConsoleError(stderrTail, true));
                 if (hasConsoleError)
+                {
                     runOk = false;
+                    logScanStatus = "error_detected";
+                }
+                else if (logScanIncomplete)
+                {
+                    runOk = false;
+                }
 
                 var result = new Dictionary<string, object>
                 {
                     ["ok"] = runOk,
                     ["exit_code"] = exitCode,
                     ["stdout_tail"] = stdoutTail,
-                    ["stderr_tail"] = stderrTail
+                    ["stderr_tail"] = stderrTail,
+                    ["log_scan_status"] = logScanStatus
                 };
+                if (!string.IsNullOrEmpty(logScanError))
+                {
+                    result["log_scan_error"] = logScanError;
+                }
                 if (hasConsoleError)
                 {
                     result["error"] = "TestAutomation.exe reported an error/exception on stdout/stderr despite exit code " + exitCode + ".";
+                }
+                else if (logScanIncomplete)
+                {
+                    result["execution_confirmed"] = false;
+                    result["error"] = $"Required TestAutomation console log scan was incomplete ({logScanError}); execution cannot be confirmed. Do not auto-retry.";
                 }
 
                 if (!string.IsNullOrWhiteSpace(configuredResultDir))
@@ -481,7 +499,7 @@ namespace BmwIstaBridge
                             configuredResultDir,
                             minModifiedUtc: preRunSnapshotTruncated ? (DateTime?)runStartedUtc : null,
                             preRunSnapshot: preRunSnapshot,
-                            requirePositiveCompletion: isMutating);
+                            requirePositiveCompletion: true);
                         result["parsed_results"] = parsed;
                         string pStatus = parsed.ContainsKey("status") && parsed["status"] != null ? parsed["status"].ToString() : "";
                         bool parsedNotOk = parsed.ContainsKey("ok") && parsed["ok"] is bool pok && !pok;
@@ -496,8 +514,9 @@ namespace BmwIstaBridge
                             result["skipped_source_files"] = skippedSources;
                         }
 
-                        bool missingPositiveProof = isMutating && !positiveCompletion;
+                        bool missingPositiveProof = !positiveCompletion;
                         if (parsedNotOk || parsedPartial || skippedSources > 0 || !execConfirmed || missingPositiveProof ||
+                            logScanIncomplete || hasConsoleError ||
                             pStatus == "error" || pStatus == "parse_error" || pStatus == "empty" ||
                             pStatus == "unparsed_files_only" || pStatus == "cancelled" || pStatus == "incomplete" ||
                             pStatus == "not_found" || pStatus == "partial")
@@ -511,7 +530,7 @@ namespace BmwIstaBridge
                                 else if (pStatus == "empty")
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but generated no fresh post-start report files in result_dir.";
                                 else if (missingPositiveProof && (pStatus == "ok" || pStatus == "completed_with_faults"))
-                                    result["error"] = $"Mutating TestAutomation exited with code {exitCode}, but post-start report lacked positive completion proof.";
+                                    result["error"] = $"TestAutomation exited with code {exitCode}, but post-start report lacked run-level final completion proof (step/ECU status alone is insufficient).";
                                 else
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but parsed report status is '{pStatus}'.";
                             }

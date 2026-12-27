@@ -792,12 +792,19 @@ namespace BmwIstaBridge
         {
             lock (_apiLock)
             {
+                string channelName = !string.IsNullOrEmpty(_activeInterface)
+                    ? _activeInterface
+                    : (Environment.Is64BitProcess ? "x64" : "x86");
                 if (_hasDetachedBusyHandle || TryDetachIfBusyLocked())
                 {
+                    string busyErr = "Cannot call __apiEnd while an APIBUSY handle exists; recycle worker process.";
                     return new Dictionary<string, object>
                     {
                         ["ok"] = false,
                         ["released"] = false,
+                        ["close_state"] = "unresolved",
+                        ["failed_channels"] = new List<string> { channelName },
+                        ["channel_errors"] = new Dictionary<string, object> { [channelName] = busyErr },
                         ["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN",
                         ["execution_state"] = "UNKNOWN",
                         ["unresolved"] = true,
@@ -807,7 +814,7 @@ namespace BmwIstaBridge
                         ["process_left_running"] = true,
                         ["pid"] = Process.GetCurrentProcess().Id,
                         ["process_name"] = "BmwIstaBridge.exe",
-                        ["error"] = "Cannot call __apiEnd while an APIBUSY handle exists; recycle worker process."
+                        ["error"] = busyErr
                     };
                 }
                 bool wasActive = _initialized || _handle != 0;
@@ -824,17 +831,24 @@ namespace BmwIstaBridge
                 _activeExplicitPort = 0;
                 if (!string.IsNullOrEmpty(endErr))
                 {
+                    string errText = $"__apiEnd failed: {endErr}";
                     return new Dictionary<string, object>
                     {
                         ["ok"] = false,
                         ["released"] = false,
-                        ["error"] = $"__apiEnd failed: {endErr}"
+                        ["close_state"] = "partial_error",
+                        ["failed_channels"] = new List<string> { channelName },
+                        ["channel_errors"] = new Dictionary<string, object> { [channelName] = errText },
+                        ["error"] = errText
                     };
                 }
                 return new Dictionary<string, object>
                 {
                     ["ok"] = true,
-                    ["released"] = wasActive
+                    ["released"] = wasActive,
+                    ["close_state"] = wasActive ? "closed" : "not_running",
+                    ["failed_channels"] = new List<string>(),
+                    ["channel_errors"] = new Dictionary<string, object>()
                 };
             }
         }

@@ -537,9 +537,12 @@ class TestC03InfoMemoryVerification:
     ) -> None:
         orch, tools = _setup_live_env(cfg, monkeypatch)
         try:
+            seen_jobs: list[str] = []
+
             def _fake_net(cmd: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
                 if cmd == "ediabas_job":
                     jb = str((params or {}).get("job")).upper()
+                    seen_jobs.append(jb)
                     if jb == "IS_LESEN":
                         return {
                             "ok": False,
@@ -573,10 +576,16 @@ class TestC03InfoMemoryVerification:
                 )
             )
             assert live["ok"] is False and live["cleared_ok"] == 0, live
+            # P1-20: NEVER invoke IS_LOESCHEN when IS_LESEN is unsupported!
+            assert seen_jobs.count("IS_LOESCHEN") == 0, seen_jobs
+            assert seen_jobs == ["FS_LESEN", "IS_LESEN", "FS_LOESCHEN", "FS_LESEN"], seen_jobs
             rec = live["results"][0]
             assert rec["fs_verified"] is True, rec
+            assert rec["fs"]["verified"] is True, rec
+            assert rec["clear_is"] is None, rec
             assert rec["is_verified"] is False, rec
             assert rec["verified"] is False, rec
+            assert rec.get("is_skipped_reason"), rec
             note = str(rec.get("is_verification_note") or "")
             assert "IS_LESEN" in note and "not support" in note.lower(), rec
         finally:

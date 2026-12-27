@@ -506,7 +506,7 @@ class TestJavaWorkerInvariants:
 
     def test_all_java_files_within_1800_line_srp_cap(self) -> None:
         java_files = sorted(ESYS_JAVA_DIR.glob("*.java"))
-        assert len(java_files) == 10, f"Expected 10 Java worker source files, found {len(java_files)}"
+        assert len(java_files) == 11, f"Expected 11 Java worker source files, found {len(java_files)}"
         over_cap = {}
         for jf in java_files:
             line_count = len(jf.read_text(encoding="utf-8").splitlines())

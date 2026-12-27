@@ -362,8 +362,12 @@ class VehicleBusArbiter:
                     if isinstance(self._in_flight_operation, dict) and (
                         not mid or str(self._in_flight_operation.get("marker_id") or "") == mid
                     ):
+                        prev_inf = self._in_flight_operation
                         self._in_flight_operation = None
-                        return self._write_shared_state(critical=False)
+                        if not self._write_shared_state(critical=False):
+                            self._in_flight_operation = prev_inf
+                            return False
+                        return True
                     return True
             except (OSError, TimeoutError) as lk_err:
                 msg = f"Failed to acquire metadata lock to clear in-flight mutation marker: {lk_err}"

@@ -473,6 +473,118 @@ class TestA15PsdzValidationStrictResolution:
         assert res["validation_status"] == "psdz_validated"
         assert res["resolved_caf_id"] == "cafd_000017be.caf.062_010_112"
 
+        # P1-08: Verify saved XML persists the FULL validated CAFD version, accepts A, rejects B
+        xml_path = cfg.paths.cheatsheets_dir / "a15_single.xml"
+        xml_text = xml_path.read_text(encoding="utf-8")
+        assert 'id="000017BE.062_010_112"' in xml_text, xml_text
+        assert res["entry"]["cafd_version"] == "062_010_112"
+
+        # Install a second CAFD version B and verify cheat entry accepts A and rejects B
+        (caf_dir / "cafd_000017be.caf.085_010_028").write_bytes(b"v2")
+        fake_ncd = tmp_path / "base.ncd"
+        fake_ncd.write_bytes(b"\x00" * 16)
+        ok_a = json.loads(
+            patch_fn(
+                caf_id="cafd_000017be.caf.062_010_112",
+                cheat_id=res["cheat_id"],
+                ncd_file_path=str(fake_ncd),
+                preview_only=True,
+            )
+        )
+        assert ok_a["ok"] is True, ok_a
+        rej_b = json.loads(
+            patch_fn(
+                caf_id="cafd_000017be.caf.085_010_028",
+                cheat_id=res["cheat_id"],
+                ncd_file_path=str(fake_ncd),
+                preview_only=True,
+            )
+        )
+        assert rej_b["ok"] is False and rej_b["error_code"] == "ERR_CAFD_MISMATCH", rej_b
+
+        # P1-08: Repeat for UNDO and collision-retry (pre-existing [UNDO] entry)
+        (caf_dir / "cafd_000017be.caf.085_010_028").unlink()
+        mcp_u, _ = _make_server_with_fake_java(
+            cfg,
+            lambda cmd, p: (
+                _make_sample_caf_struct()
+                if cmd == "inspect_caf"
+                else (
+                    {
+                        "ok": True,
+                        "applied_patches": [
+                            {
+                                "did_hex": "0x3000",
+                                "start": 5,
+                                "end": 5,
+                                "mask": "00000011b",
+                                "before_hex": "00",
+                                "after_hex": "01",
+                            }
+                        ],
+                    }
+                    if cmd == "patch_ncd"
+                    else {"ok": True}
+                )
+            ),
+        )
+        patch_u = mcp_u._tool_manager._tools["esys_fdl_patch_ncd"].fn
+        res_u = json.loads(
+            patch_u(
+                save_cheatsheet=True,
+                caf_id="000017BE",
+                cheatsheet_description="Validated With Undo",
+                cheatsheet_file="a15_undo.xml",
+                validate_with_psdz=True,
+                ncd_file_path=str(fake_ncd),
+                generate_undo_cheatsheet=True,
+                patches=[{"did_hex": "0x3000", "start": 5, "end": 5, "mask": "00000011b", "value_hex": "01"}],
+            )
+        )
+        assert res_u["ok"] is True and res_u["undo_generated"] is True, res_u
+        assert res_u["entry"]["cafd_version"] == "062_010_112"
+        assert res_u["undo_entry"]["cafd_version"] == "062_010_112"
+        undo_xml = (cfg.paths.cheatsheets_dir / "a15_undo.xml").read_text(encoding="utf-8")
+        assert 'id="000017BE.062_010_112"' in undo_xml
+
+        # Collision retry: pre-seed [UNDO] entry with same version, save with generate_undo_cheatsheet=None
+        res_col = json.loads(
+            patch_u(
+                save_cheatsheet=True,
+                caf_id="000017BE",
+                cheatsheet_description="Collision Primary",
+                cheatsheet_file="a15_col.xml",
+                validate_with_psdz=True,
+                patches=[{"did_hex": "0x3000", "start": 5, "end": 5, "mask": "00000011b", "value_hex": "01"}],
+            )
+        )
+        assert res_col["ok"] is True
+        # Seed colliding [UNDO] entry for "Retry Primary"
+        _ = json.loads(
+            patch_u(
+                save_cheatsheet=True,
+                caf_id="000017BE",
+                cheatsheet_description="[UNDO] Retry Primary",
+                cheatsheet_file="a15_col.xml",
+                validate_with_psdz=True,
+                patches=[{"did_hex": "0x3000", "start": 5, "end": 5, "mask": "00000011b", "value_hex": "00"}],
+            )
+        )
+        res_retry = json.loads(
+            patch_u(
+                save_cheatsheet=True,
+                caf_id="000017BE",
+                cheatsheet_description="Retry Primary",
+                cheatsheet_file="a15_col.xml",
+                validate_with_psdz=True,
+                ncd_file_path=str(fake_ncd),
+                generate_undo_cheatsheet=None,
+                patches=[{"did_hex": "0x3000", "start": 5, "end": 5, "mask": "00000011b", "value_hex": "01"}],
+            )
+        )
+        assert res_retry["ok"] is True and res_retry["entry"]["cafd_version"] == "062_010_112", res_retry
+        assert 'id="000017BE.062_010_112"' in (cfg.paths.cheatsheets_dir / "a15_col.xml").read_text(encoding="utf-8")
+
     def test_explicit_offline_draft_succeeds_and_marks_unvalidated(
         self, cfg: BridgeConfig, tmp_path: Path
     ) -> None:
@@ -878,6 +990,8 @@ class TestD09PreserveByteAndSemanticEqualityFlags:
                 "coding_mode": "advanced_fdl",
                 "diff_count": 0,
                 "diffs": [],
+                "comparison_evidence": True,
+                "compared_functions": 1,
                 "raw_bytes_equal": False,
                 "matches_target": False,
                 "raw_block_diffs": [{"did_hex": "0x3000", "len_a": 16, "len_b": 16}],
@@ -920,6 +1034,8 @@ class TestD09PreserveByteAndSemanticEqualityFlags:
                 "coding_mode": "advanced_fdl",
                 "changed_function_count": 0,
                 "diffs": [],
+                "comparison_evidence": True,
+                "compared_functions": 1,
                 "raw_bytes_equal": False,
                 "matches_target": False,
                 "raw_block_diff_count": 2,

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Callable
 
 from pydantic import Field
 
@@ -1333,13 +1334,28 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 if ta_bind_err:
                     return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": ta_bind_err}
                 pre_snap = _snapshot_result_dir(Path(snap_res_dir))
+                ta_fresh_chk = orch.make_freshness_checker(spec, ctx)
+                stale_pre_ta = ta_fresh_chk()
+                if stale_pre_ta is not None:
+                    return {**stale_pre_ta, "classified_risk": live_risk, "detected_actions": live_actions, "result_dir": snap_res_dir}
+                ta_call_kw: dict[str, Any] = {
+                    "timeout_s": float(max(60, eff_ta_timeout + 30)),
+                    "authorize_write": True, "allow_mutating_ta": grant.allow_mutating_ta,
+                    "plan_hash": grant.plan_hash, "expected_config_sha256": expected_cfg_sha,
+                }
+                try:
+                    sig_ta = inspect.signature(ista_net.call)
+                    if "assert_fresh" in sig_ta.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_ta.parameters.values()):
+                        ta_call_kw["assert_fresh"] = ta_fresh_chk
+                except (TypeError, ValueError):
+                    pass
                 r = ista_net.call(
                     "ista_test_automation",
                     {"config_json_path": str(snap_ta_cfg), "dry_run": False, "timeout_sec": eff_ta_timeout, "pre_launch_snapshot": _serialize_pre_launch_snapshot(pre_snap)},
-                    timeout_s=float(max(60, eff_ta_timeout + 30)),
-                    authorize_write=True, allow_mutating_ta=grant.allow_mutating_ta,
-                    plan_hash=grant.plan_hash, expected_config_sha256=expected_cfg_sha,
+                    **ta_call_kw,
                 )
+                if isinstance(r, dict) and r.get("error_code") == "ERR_TELEMETRY_STALE":
+                    return {**r, "classified_risk": live_risk, "detected_actions": live_actions, "result_dir": snap_res_dir}
                 r = _enforce_new_ta_report_artifact(r, Path(snap_res_dir), pre_snap)
                 r["classified_risk"] = live_risk
                 r["detected_actions"] = live_actions
@@ -1398,13 +1414,24 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
 
             is_mut = bool(proc.get("mutating")) or is_ediabas_job_mutating(str(proc.get("job") or ""))
 
-            def _run_proc_ediabas(ctx: ResolvedExecutionContext, grant: LiveExecutionGrant | None) -> dict[str, Any]:
+            def _run_proc_ediabas(
+                ctx: ResolvedExecutionContext,
+                grant: LiveExecutionGrant | None,
+                assert_fresh: Callable[[], dict[str, Any] | None] | None = None,
+            ) -> dict[str, Any]:
                 call_kw: dict[str, Any] = {
                     "timeout_s": 90.0,
                     "authorize_write": is_mut,
                     "allow_dme_write": grant.allow_dme_write if grant else bool(allow_dme_flash or is_safe_dme_maint),
                     "plan_hash": grant.plan_hash if grant else "",
                 }
+                if assert_fresh is not None:
+                    try:
+                        sig_p = inspect.signature(ista_net.call)
+                        if "assert_fresh" in sig_p.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_p.parameters.values()):
+                            call_kw["assert_fresh"] = assert_fresh
+                    except (TypeError, ValueError):
+                        pass
                 res = ista_net.call(
                     "ediabas_job",
                     {
@@ -1414,6 +1441,8 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     },
                     **call_kw,
                 )
+                if isinstance(res, dict) and res.get("error_code") == "ERR_TELEMETRY_STALE":
+                    return {"procedure": proc_key, "completed_steps": [], **res}
                 # Never invoke fallback SGBD if the primary call ended in UNKNOWN / process_left_running / timed_out!
                 if _detect_unresolved_execution(res) is not None or res.get("timed_out"):
                     return {"procedure": proc_key, **res}
@@ -1435,6 +1464,17 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     and ((not is_mut) or is_prebus_sgbd_missing)
                 )
                 if can_fallback:
+                    # P0-03: Re-check original telemetry freshness before sending to fallback group!
+                    if assert_fresh is not None:
+                        stale_fb = assert_fresh()
+                        if stale_fb is not None:
+                            return {
+                                "procedure": proc_key,
+                                "primary_attempt": res,
+                                "fallback_skipped_grp": fallback_sgbd,
+                                "completed_steps": [],
+                                **stale_fb,
+                            }
                     fb = ista_net.call(
                         "ediabas_job",
                         {
@@ -1479,7 +1519,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         voltage_v=voltage_v,
                         rpm=rpm,
                         dry_run_fn=lambda _ctx, _pf: {"ok": True, "procedure": proc_key, **proc},
-                        live_fn=lambda ctx, _pf, grant: _run_proc_ediabas(ctx, grant),
+                        live_fn=lambda ctx, _pf, grant: _run_proc_ediabas(ctx, grant, assert_fresh=orch.make_freshness_checker(spec, ctx)),
                     )
                 )
 

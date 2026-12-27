@@ -3,31 +3,31 @@
 from __future__ import annotations
 
 import json
-import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Annotated, Any
 
 from pydantic import Field
 
+from ..cafd_norm import extract_cafd_version_str
 from ..cheatsheets import (
     CheatsheetCatalog,
     merge_cheatsheet_entries,
-    normalize_did_hex as _normalize_cs_did_hex,
-    patches_from_diff_ncd,
-    validate_and_enrich_patches_with_caf,
     verify_cheatsheet_cafd_match,
 )
 from ..cheatsheets.validator import (
     detect_and_merge_patch_conflicts,
     resolve_patches_against_caf_struct,
     save_cheatsheet_entries_atomic,
+    validate_and_normalize_patch_inputs,
     verify_undo_patches_complete,
+    verify_undo_restores_block,
 )
 from ..clients.esys_client import (
     ESYS_BATCH_CATALOG,
     format_esys_ncd_filename,
-    is_valid_esys_ncd_filename,
 )
+from ..file_io import atomic_write_text
 from ..mcp_helpers import (
     RO_OFFLINE_ANN,
     err_response,
@@ -39,23 +39,32 @@ from ..mcp_helpers.responses import (
     MIXED_LOCAL_VEHICLE_RO_ANN,
     WRITE_LOCAL_DESTRUCTIVE_ANN,
 )
-from ..opencafdmap import (
-    _parse_strict_bool as _ocm_parse_strict_bool,
-    is_trimmed_name as _ocm_is_trimmed_name,
-    is_trimmed_option_name as _ocm_is_trimmed_opt,
-    norm_did_addr as _ocm_norm_did,
-    norm_mask_bin as _ocm_norm_mask_bin,
-)
 from ..orchestrator import _assert_no_symlink_or_junction
-from ..presets import F48_CODING_PRESETS
+from ..presets import F48_CODING_PRESETS, verify_preset_cafd_match
+from ..safety import extract_fa_xml_vins, is_valid_vin
 from ..server_helpers import (
     _resolve_esys_target,
     _resolve_live_ctx,
     _resolve_safe_export_path,
 )
+from ..server_helpers.cafd_tool_helpers import (
+    _build_cheatsheet_patches_from_diff,
+    _build_preview_review_rows,
+    _canonicalize_generated_ncd_file,
+    _check_psdz_caf_validation_resolved,
+    _compact_generate_ncd_response,
+    _derive_undo_patches_via_probe,
+    _enrich_diff_with_ocm,
+    _export_cheatsheet_names_to_ocm,
+    _paginate_and_filter_caf_datagroups,
+    _paginate_coding_plan_diff,
+    _validate_cheatsheet_patches_with_psdz,
+    _validate_ocm_save_entries_with_psdz,
+)
 from .context import (
     ServerContext,
     _annotate_diff_equality_metadata,
+    _annotate_ncd_vin_binding_status,
     _validate_explicit_vin_against_fa,
 )
 from .param_types import (
@@ -154,7 +163,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             if not ocm_store.available:
                 return err_response("ERR_NOT_FOUND", f"OpenCAFDMap directory not found at {cfg.paths.opencafdmap_dir}.")
             return _bounded(
-                ocm_store.list_custom_names(caf_id=caf_id, did_hex=did_filter, query=query, limit=limit),
+                ocm_store.list_custom_names(caf_id=caf_id, did_hex=did_filter, query=query, offset=offset, limit=limit),
                 prefix="ocm_custom_names",
             )
         if m == "delete_name":
@@ -189,98 +198,11 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
             eff_caf_target, resolved_short_meta = _resolve_short_caf_id(caf_id)
             validated_entries = [dict(e) if isinstance(e, dict) else e for e in name_entries]
-            psdz_validated = False
-            caf_struct_for_save: dict[str, Any] | None = None
-            if ".caf." in eff_caf_target.lower():
-                unique_dids: list[str] = []
-                for idx_e, raw_e in enumerate(validated_entries):
-                    if not isinstance(raw_e, dict):
-                        return err_response("ERR_INVALID_INPUT", f"name_entries[{idx_e}] must be a dict.")
-                    raw_dn_str = str(raw_e.get("did_hex") or raw_e.get("address") or raw_e.get("group") or raw_e.get("did") or "").strip()
-                    dn = _normalize_cs_did_hex(raw_dn_str) or raw_dn_str
-                    if not dn:
-                        return err_response("ERR_INVALID_INPUT", f"name_entries[{idx_e}]: valid did_hex/address is required.")
-                    if dn not in unique_dids:
-                        unique_dids.append(dn)
-                caf_by_did: dict[str, dict[str, Any]] = {}
-                for dn in unique_dids:
-                    insp = esys_java.call("inspect_caf", {"target": eff_caf_target, "did_filter": dn.removeprefix("0x")}, timeout_s=60.0)
-                    if not insp.get("ok"):
-                        return err_response(
-                            "ERR_CAFD_VALIDATION_FAILED",
-                            f"PSdZ inspect_caf failed for '{eff_caf_target}' DID {dn}: {insp.get('error')}",
-                        )
-                    insp_ml = str(insp.get("memory_layout") or "").strip()
-                    for dg in insp.get("datagroups") or []:
-                        dg_rec = dict(dg)
-                        if insp_ml and not dg_rec.get("memory_layout"):
-                            dg_rec["memory_layout"] = insp_ml
-                        raw_gd = str(dg_rec.get("did_hex") or "").strip()
-                        gd = _normalize_cs_did_hex(raw_gd)
-                        if gd:
-                            caf_by_did[gd.upper()] = dg_rec
-                        elif raw_gd and str(dg_rec.get("datagroup_class") or "").strip().upper() == "CODING23_GROUP":
-                            caf_by_did[raw_gd.upper()] = dg_rec
-                val_errs: list[str] = []
-                for idx_e, ent in enumerate(validated_entries):
-                    raw_dn_str = str(ent.get("did_hex") or ent.get("address") or ent.get("group") or ent.get("did") or "").strip()
-                    dn = _normalize_cs_did_hex(raw_dn_str) or raw_dn_str
-                    dg = caf_by_did.get(dn.upper())
-                    if dg is None:
-                        val_errs.append(f"Entry #{idx_e}: datagroup {dn} does not exist in {eff_caf_target}.")
-                        continue
-                    dg_class = str(dg.get("datagroup_class") or "").strip().upper()
-                    dg_name = str(dg.get("name") or "")
-                    if dg_class == "SYSTEM" or any(tok in dg_name.upper() for tok in ("SIGNATURE", "TL_ID", "CAF_ID")):
-                        val_errs.append(f"Entry #{idx_e}: refusing to annotate protected SYSTEM/signature datagroup {dn} ({dg_name}).")
-                        continue
-                    if not _normalize_cs_did_hex(dn):
-                        val_errs.append(
-                            f"Entry #{idx_e}: OpenCAFDMap TSV custom names only support hex-DID Coding 1 datagroups (got Coding 2/3 non-hex group '{dn}')."
-                        )
-                        continue
-                    if ent.get("start") is not None and str(ent.get("start")).strip() != "":
-                        # Validate function coordinates + optional value_hex width/mask via shared validator
-                        probe_patch: dict[str, Any] = {
-                            "did_hex": dn,
-                            "start": ent.get("start"),
-                            **({"end": ent["end"]} if ent.get("end") is not None and str(ent.get("end")).strip() != "" else {}),
-                            **({"value_hex": ent["value_hex"]} if str(ent.get("value_hex") or "").strip() else {}),
-                        }
-                        # Preserve mask=0 and mask_hex without falsy-dropping invalid zero masks
-                        for _mk_k in ("mask", "mask_bin", "mask_hex"):
-                            if _mk_k in ent and ent[_mk_k] is not None and str(ent[_mk_k]).strip() != "":
-                                probe_patch[_mk_k] = ent[_mk_k]
-                                break
-                        enr, p_errs = validate_and_enrich_patches_with_caf([probe_patch], caf_by_did, require_value=False)
-                        if p_errs:
-                            val_errs.extend(f"Entry #{idx_e}: {pe}" for pe in p_errs)
-                            continue
-                        if enr:
-                            ent["did_hex"] = enr[0]["did_hex"]
-                            if "start" in enr[0]:
-                                ent["start"] = enr[0]["start"]
-                            if "end" in enr[0]:
-                                ent["end"] = enr[0]["end"]
-                            if enr[0].get("mask"):
-                                ent["mask"] = enr[0]["mask"]
-                    # Scope verified names to the inspected CAFD version when caller left versions empty (#320)
-                    try:
-                        ent_is_verified = _ocm_parse_strict_bool(ent.get("verified"), "verified", idx_e)
-                    except ValueError:
-                        ent_is_verified = False
-                    if ent_is_verified and not str(ent.get("versions") or "").strip():
-                        m_cver = re.search(r"\.caf\.(\d+_\d+_\d+)", eff_caf_target, re.IGNORECASE)
-                        if m_cver:
-                            ent["versions"] = m_cver.group(1)
-                if val_errs:
-                    return err_response(
-                        "ERR_CAFD_VALIDATION_FAILED",
-                        "OpenCAFDMap entry validation against PSdZ CAFD failed: " + "; ".join(val_errs),
-                        extra={"validation_errors": val_errs, "caf_id": eff_caf_target},
-                    )
-                psdz_validated = True
-                caf_struct_for_save = {"caf_id": eff_caf_target, "datagroups": list(caf_by_did.values())}
+            psdz_validated, caf_struct_for_save, ocm_val_err = _validate_ocm_save_entries_with_psdz(
+                esys_java, eff_caf_target, validated_entries
+            )
+            if ocm_val_err is not None:
+                return ocm_val_err
             try:
                 save_res = ocm_store.save_custom_names(
                     eff_caf_target,
@@ -291,6 +213,9 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             except ValueError as exc:
                 return err_response("ERR_INVALID_INPUT", str(exc))
             save_res["psdz_validated"] = psdz_validated
+            caf_ver_saved = extract_cafd_version_str(eff_caf_target)
+            if psdz_validated and caf_ver_saved:
+                save_res["psdz_validated_versions"] = [caf_ver_saved]
             if resolved_short_meta:
                 save_res.update(resolved_short_meta)
             if save_res.get("skipped_verified_conflicts") and not save_res.get("saved_count"):
@@ -401,7 +326,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         if m == "generate_ncd":
             if not fa_xml_path or not caf_id:
                 return err_response("ERR_INVALID_INPUT", "fa_xml_path and caf_id are required for mode='generate_ncd'")
-            val_vin, vin_err_code, vin_err_msg, _ = _validate_explicit_vin_against_fa(vin, fa_xml_path)
+            val_vin, vin_err_code, vin_err_msg, fa_had_vin = _validate_explicit_vin_against_fa(vin, fa_xml_path)
             if vin_err_code:
                 return err_response(vin_err_code, vin_err_msg or "VIN validation failed.")
             gen_esys_name = format_esys_ncd_filename(caf_id, btld=btld, tag=unique_tag())
@@ -419,40 +344,10 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             if remove_e_words:
                 p["remove_e_words"] = remove_e_words
             gen_res = esys_java.call("generate_ncd", p)
-            if isinstance(gen_res, dict) and gen_res.get("ok"):
-                cur_gen = Path(str(gen_res.get("out_ncd_file") or out_ncd))
-                if cur_gen.is_file() and not is_valid_esys_ncd_filename(cur_gen.name):
-                    gen_ncds = gen_res.get("ncds")
-                    first_ncd_caf = (
-                        str(gen_ncds[0].get("caf") or "")
-                        if isinstance(gen_ncds, list) and gen_ncds and isinstance(gen_ncds[0], dict)
-                        else ""
-                    )
-                    gen_caf = str(gen_res.get("caf_id") or gen_res.get("caf") or gen_res.get("sgbmid") or first_ncd_caf or caf_id)
-                    canon_gen = format_esys_ncd_filename(gen_caf, btld=btld, tag=unique_tag())
-                    if canon_gen:
-                        new_gen = cur_gen.parent / canon_gen
-                        try:
-                            cur_gen.replace(new_gen)
-                            gen_res["out_ncd_file"] = str(new_gen)
-                        except OSError:
-                            pass
-            if isinstance(gen_res, dict) and gen_res.get("ok") and not include_blocks and isinstance(gen_res.get("ncds"), list):
-                compact_ncds = []
-                for ncd_item in gen_res["ncds"]:
-                    if not isinstance(ncd_item, dict):
-                        continue
-                    blocks = ncd_item.get("coding1_blocks") or []
-                    c_item = {k: v for k, v in ncd_item.items() if k not in ("coding1_blocks", "advanced_coding_hex")}
-                    c_item["block_count"] = len(blocks)
-                    if ncd_item.get("advanced_coding_hex"):
-                        c_item["advanced_coding_bytes"] = len(str(ncd_item["advanced_coding_hex"])) // 2
-                    compact_ncds.append(c_item)
-                gen_res["ncds"] = compact_ncds
-                if compact_ncds:
-                    gen_res.setdefault("block_count", compact_ncds[0].get("block_count"))
-                    gen_res.setdefault("signed", compact_ncds[0].get("signed"))
-                    gen_res.setdefault("valid", compact_ncds[0].get("valid"))
+            _canonicalize_generated_ncd_file(gen_res, out_ncd, caf_id_fallback=caf_id, btld=btld)
+            if not include_blocks:
+                _compact_generate_ncd_response(gen_res)
+            _annotate_ncd_vin_binding_status(gen_res, requested_vin=val_vin, fa_had_vin=fa_had_vin)
             if _short_caf_meta and isinstance(gen_res, dict):
                 gen_res.update(_short_caf_meta)
             return _bounded(gen_res, prefix="generate_ncd")
@@ -467,8 +362,8 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             res = esys_java.call("ncd_to_fdl", p)
             if res.get("fdl_xml") and not include_xml:
                 fdl_p = cfg.paths.exports_dir / f"fdl_{safe_filename_slug(caf_id)}_{unique_tag()}.xml"
-                fdl_p.parent.mkdir(parents=True, exist_ok=True)
-                fdl_p.write_text(str(res.pop("fdl_xml")), encoding="utf-8")
+                atomic_write_text(fdl_p, str(res["fdl_xml"]), encoding="utf-8")
+                res.pop("fdl_xml", None)
                 res["saved_fdl_xml"] = str(fdl_p)
             return _bounded(res, prefix="ncd_to_fdl")
         if m == "verify_ncd":
@@ -499,29 +394,82 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             if svt_xml_path:
                 p["svt_file"] = svt_xml_path
             sign_res = esys_java.call("sign_ncd", p)
-            if isinstance(sign_res, dict) and sign_res.get("ok"):
-                cur_sig = Path(str(sign_res.get("out_ncd_file") or out_ncd))
-                if cur_sig.is_file() and not is_valid_esys_ncd_filename(cur_sig.name):
-                    canon_sig = format_esys_ncd_filename(
-                        str(sign_res.get("caf") or caf_id),
-                        btld=str(sign_res.get("btld") or btld or ""),
-                        tag=unique_tag(),
-                    )
-                    if canon_sig:
-                        new_sig = cur_sig.parent / canon_sig
-                        try:
-                            cur_sig.replace(new_sig)
-                            sign_res["out_ncd_file"] = str(new_sig)
-                        except OSError:
-                            pass
+            _canonicalize_generated_ncd_file(sign_res, out_ncd, caf_id_fallback=caf_id, btld=btld, prefer_res_btld=True)
             return _json(sign_res)
         if m == "parse_fa_stream":
             if not raw_fa_hex:
                 return err_response("ERR_INVALID_INPUT", "raw_fa_hex is required for mode='parse_fa_stream'")
+            vin_hint_clean = (vin or "").strip().upper()
+            if vin_hint_clean and not is_valid_vin(vin_hint_clean):
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    f"Invalid 17-character VIN hint '{vin}': must match ISO 3779 format (17 chars, A-H/J-N/P/R-Z/0-9).",
+                )
             p = {"raw_hex": raw_fa_hex}
-            if vin:
-                p["vin"] = vin
-            return _json(esys_java.call("parse_fa_stream", p))
+            if vin_hint_clean:
+                p["vin"] = vin_hint_clean
+            fa_res = esys_java.call("parse_fa_stream", p)
+            if isinstance(fa_res, dict) and fa_res.get("ok"):
+                # P1-34: separate vin_from_fa vs vin_hint, check final XML header, and report conflicts cleanly
+                raw_xml = str(fa_res.get("fa_xml") or "")
+                xml_vins: list[str] = []
+                if raw_xml.strip():
+                    try:
+                        xml_vins = extract_fa_xml_vins(ET.fromstring(raw_xml))
+                    except (ET.ParseError, ValueError):
+                        xml_vins = []
+                if len(xml_vins) > 1:
+                    return err_response(
+                        "ERR_VIN_MISMATCH",
+                        f"Serialized FA XML header contains conflicting VINs: {xml_vins}.",
+                        extra={"xml_vins": xml_vins},
+                    )
+                vin_in_xml = xml_vins[0] if len(xml_vins) == 1 else ""
+                raw_vin_from_fa = str(fa_res.get("vin_from_fa") or "").strip().upper()
+                worker_vin = str(fa_res.get("vin") or "").strip().upper()
+                if not raw_vin_from_fa:
+                    if not vin_hint_clean:
+                        raw_vin_from_fa = worker_vin if is_valid_vin(worker_vin) else ""
+                    elif worker_vin and is_valid_vin(worker_vin) and worker_vin != vin_hint_clean:
+                        raw_vin_from_fa = worker_vin
+                if raw_vin_from_fa and vin_hint_clean and raw_vin_from_fa != vin_hint_clean:
+                    return err_response(
+                        "ERR_VIN_MISMATCH",
+                        f"FA stream VIN '{raw_vin_from_fa}' conflicts with provided vin hint '{vin_hint_clean}'.",
+                        extra={
+                            "vin_from_fa": raw_vin_from_fa,
+                            "vin_hint": vin_hint_clean,
+                            "vin_in_xml": vin_in_xml or None,
+                        },
+                    )
+                fa_res["vin_from_fa"] = raw_vin_from_fa or None
+                fa_res["vin_hint"] = vin_hint_clean or None
+                fa_res["vin_in_xml"] = vin_in_xml or None
+                if raw_vin_from_fa:
+                    fa_res["vin_source"] = "fa_stream"
+                    fa_res["vin"] = vin_in_xml or raw_vin_from_fa
+                    fa_res["vin_confirmed_in_xml"] = bool(vin_in_xml and vin_in_xml == raw_vin_from_fa)
+                    if raw_xml.strip() and not fa_res["vin_confirmed_in_xml"]:
+                        fa_res.setdefault("warnings", []).append(
+                            f"FA stream VIN '{raw_vin_from_fa}' was not confirmed in serialized fa_xml header."
+                        )
+                elif vin_hint_clean:
+                    if vin_in_xml == vin_hint_clean:
+                        fa_res["vin"] = vin_hint_clean
+                        fa_res["vin_source"] = "vin_hint_xml_header"
+                        fa_res["vin_confirmed_in_xml"] = True
+                    else:
+                        fa_res["vin"] = vin_in_xml or None
+                        fa_res["vin_source"] = "unconfirmed_hint"
+                        fa_res["vin_confirmed_in_xml"] = False
+                        fa_res.setdefault("warnings", []).append(
+                            f"Provided vin_hint '{vin_hint_clean}' was not persisted in serialized fa_xml header."
+                        )
+                else:
+                    fa_res["vin"] = vin_in_xml or None
+                    fa_res["vin_source"] = "fa_xml" if vin_in_xml else "none"
+                    fa_res["vin_confirmed_in_xml"] = bool(vin_in_xml)
+            return _json(fa_res)
         if m == "detect_caf_for_swe":
             swe = swe_id or caf_id
             if not swe:
@@ -568,27 +516,6 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 if val_vin:
                     res["validated_vin"] = val_vin
                 return _json(res)
-            def _canonicalize_fwl_out(r_fwl: dict[str, Any], fallback_path: Path, src_fwl: str) -> None:
-                if not isinstance(r_fwl, dict) or not r_fwl.get("ok"):
-                    return
-                cur_f = Path(str(r_fwl.get("out_ncd_file") or fallback_path))
-                if not cur_f.is_file() or is_valid_esys_ncd_filename(cur_f.name):
-                    return
-                caf_hint = str(r_fwl.get("caf_id") or r_fwl.get("caf") or r_fwl.get("sgbmid") or "")
-                if not caf_hint and isinstance(r_fwl.get("ncds"), list) and r_fwl["ncds"] and isinstance(r_fwl["ncds"][0], dict):
-                    caf_hint = str(r_fwl["ncds"][0].get("caf_id") or r_fwl["ncds"][0].get("caf") or r_fwl["ncds"][0].get("sgbmid") or "")
-                canon_fwl = (
-                    format_esys_ncd_filename(caf_hint, tag=unique_tag())
-                    or format_esys_ncd_filename(Path(src_fwl).name, tag=unique_tag())
-                )
-                if canon_fwl:
-                    new_f = cur_f.parent / canon_fwl
-                    try:
-                        cur_f.replace(new_f)
-                        r_fwl["out_ncd_file"] = str(new_f)
-                    except OSError:
-                        pass
-
             if len(fwl_paths) > 1:
                 batch_items: list[dict[str, Any]] = []
                 all_ok = True
@@ -601,7 +528,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                         "out_ncd_file": str(fwl_out_i),
                     }
                     r_i = esys_java.call("fwl_to_ncd", p_i)
-                    _canonicalize_fwl_out(r_i, fwl_out_i, fp)
+                    _canonicalize_generated_ncd_file(r_i, fwl_out_i, src_filename_hint=fp)
                     if not r_i.get("ok"):
                         all_ok = False
                     batch_items.append(r_i)
@@ -620,7 +547,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 # Implicit FA CPS refresh must not fail ~91% of ECE Coding 2/3 BMWs on Header.setVIN
                 p["require_cps_update"] = False
             fwl_res = esys_java.call("fwl_to_ncd", p)
-            _canonicalize_fwl_out(fwl_res, fwl_out_0, fwl_paths[0])
+            _canonicalize_generated_ncd_file(fwl_res, fwl_out_0, src_filename_hint=fwl_paths[0])
             return _bounded(fwl_res, prefix="fwl_to_ncd")
 
         # mode == 'inspect' or 'decrypt'
@@ -637,8 +564,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
 
         if m == "decrypt" and res.get("xml"):
             out_xml = cfg.paths.exports_dir / f"cafd_{safe_filename_slug(eff_caf_target)}_{unique_tag()}.xml"
-            out_xml.parent.mkdir(parents=True, exist_ok=True)
-            out_xml.write_text(str(res["xml"]), encoding="utf-8")
+            atomic_write_text(out_xml, str(res["xml"]), encoding="utf-8")
             res["saved_xml_path"] = str(out_xml)
             if not include_xml:
                 res["xml_length"] = len(str(res.pop("xml")))
@@ -649,117 +575,16 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             ocm_store.enrich_caf_payload(eff_caf_target, res)
 
         # Paginate & filter `datagroups` to avoid flooding MCP with multi-MB BDC_BODY payloads
-        if res.get("ok") and isinstance(res.get("datagroups"), list):
-            q = query.lower().strip()
-            cap = max(1, min(int(limit), 200))
-            off = max(0, int(offset))
-            if summary_only:
-                all_sum = [
-                    {
-                        "did_hex": dg.get("did_hex"),
-                        "name": dg.get("name"),
-                        **({"name_source": dg["name_source"], "name_verified": dg.get("name_verified")} if dg.get("name_source") else {}),
-                        "function_count": len(dg.get("functions", [])),
-                    }
-                    for dg in res["datagroups"]
-                    if not q or q in f"{dg.get('did_hex', '')} {dg.get('name', '')}".lower()
-                ]
-                total_sum = len(all_sum)
-                paged_sum = all_sum[off : off + cap]
-                res["datagroups"] = paged_sum
-                res["datagroup_count"] = len(paged_sum)
-                res["total_matches"] = total_sum
-                res["offset"] = off
-                res["limit"] = cap
-                res["truncated"] = (off + len(paged_sum)) < total_sum
-                if q:
-                    res["filtered_by"] = query
-                return _bounded(res, prefix="caf_summary")
-
-            opt_cap = max(0, int(max_options_per_fn))
-            filtered_groups = []
-            total_matches = 0
-            returned_fns = 0
-            for dg in res["datagroups"]:
-                dg_header = f"{dg.get('did_hex', '')} {dg.get('name', '')}".lower()
-                dg_did_clean = str(dg.get("did_hex") or "").lower().removeprefix("0x")
-                q_did_clean = q.removeprefix("0x")
-                dg_exact_did = bool(q_did_clean) and (dg_did_clean == q_did_clean)
-                dg_matches_header = bool(q) and (q in dg_header or dg_exact_did)
-                dg_fns = dg.get("functions", [])
-                matched_fns = []
-                for fn in dg_fns:
-                    if not q or dg_matches_header or q in json.dumps(fn, ensure_ascii=False).lower():
-                        if off <= total_matches < off + cap:
-                            fn_copy = dict(fn)
-                            raw_opts = fn.get("options")
-                            if isinstance(raw_opts, list):
-                                if opt_cap > 0 and len(raw_opts) > opt_cap:
-                                    fn_copy["options_total"] = len(raw_opts)
-                                    opts_slice = list(raw_opts[:opt_cap])
-                                    # Ensure query-matched options beyond opt_cap are included in preview (#372)
-                                    if q:
-                                        extra_hits = [
-                                            o for o in raw_opts[opt_cap:]
-                                            if q in json.dumps(o, ensure_ascii=False).lower()
-                                        ]
-                                        if extra_hits:
-                                            keep_head = max(0, opt_cap - len(extra_hits))
-                                            opts_slice = list(raw_opts[:keep_head]) + extra_hits[:opt_cap]
-                                    fn_copy["options_truncated"] = True
-                                else:
-                                    opts_slice = raw_opts
-                                if not include_series_rules:
-                                    compact_opts = []
-                                    for opt in opts_slice:
-                                        if isinstance(opt, dict) and "series_rules" in opt:
-                                            o_c = {k: v for k, v in opt.items() if k != "series_rules"}
-                                            sr = opt.get("series_rules")
-                                            if isinstance(sr, dict) and sr:
-                                                o_c["series_rules_count"] = len(sr)
-                                            compact_opts.append(o_c)
-                                        else:
-                                            compact_opts.append(opt)
-                                    fn_copy["options"] = compact_opts
-                                else:
-                                    fn_copy["options"] = opts_slice
-                            matched_fns.append(fn_copy)
-                            returned_fns += 1
-                        total_matches += 1
-                if matched_fns or (dg_exact_did and not dg_fns):
-                    empty_dg_counted = False
-                    if not matched_fns:
-                        if not (off <= total_matches < off + cap):
-                            total_matches += 1
-                            continue
-                        total_matches += 1
-                        empty_dg_counted = True
-                    fg_item: dict[str, Any] = {
-                        "did_hex": dg.get("did_hex"),
-                        "name": dg.get("name"),
-                        "function_count": len(matched_fns),
-                        "functions": matched_fns,
-                    }
-                    if dg.get("datagroup_class"):
-                        fg_item["datagroup_class"] = dg["datagroup_class"]
-                    if dg.get("layout_hash"):
-                        fg_item["layout_hash"] = dg["layout_hash"]
-                    if dg.get("name_source"):
-                        fg_item["name_source"] = dg["name_source"]
-                        fg_item["name_verified"] = dg.get("name_verified")
-                    filtered_groups.append(fg_item)
-                    if empty_dg_counted:
-                        returned_fns += 1
-            res["datagroups"] = filtered_groups
-            res["datagroup_count"] = len(filtered_groups)
-            res["function_count"] = sum(len(g.get("functions") or []) for g in filtered_groups)
-            res["total_matches"] = total_matches
-            res["offset"] = off
-            res["limit"] = cap
-            res["truncated"] = (off + returned_fns) < total_matches
-            if q:
-                res["filtered_by"] = query
-        return _bounded(res, prefix="caf_inspect")
+        resp_prefix = _paginate_and_filter_caf_datagroups(
+            res,
+            query=query,
+            summary_only=summary_only,
+            offset=offset,
+            limit=limit,
+            max_options_per_fn=max_options_per_fn,
+            include_series_rules=include_series_rules,
+        )
+        return _bounded(res, prefix=resp_prefix)
 
     @mcp.tool(annotations=WRITE_LOCAL_DESTRUCTIVE_ANN)
     @wrap_tool_errors
@@ -825,68 +650,37 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             caf_struct_for_ocm: dict[str, Any] | None = None
 
             # A15: Never silently skip requested PSdZ XML validation when caf_id is unresolved or ambiguous
-            if validate_with_psdz and caf_id and ".caf." not in eff_psdz_caf.lower():
-                unres_reason = str(save_caf_meta.get("unresolved_reason") or "unresolved_caf_id")
-                avail_vers = list(save_caf_meta.get("available_versions") or [])
-                if unres_reason == "ambiguous_multiple_versions":
-                    msg = (
-                        f"Requested PSdZ validation for short CAFD ID '{caf_id}' is ambiguous: "
-                        f"{len(avail_vers)} installed versions found in PSdZData. Pass an exact versioned caf_id "
-                        "(e.g. from the target ECU's SVT) or validate_with_psdz=False to save an offline draft."
-                    )
-                else:
-                    msg = (
-                        f"Requested PSdZ validation could not resolve CAFD ID '{caf_id}' to an installed versioned .caf. file "
-                        "(unknown or unversioned CAFD ID). Pass an exact versioned caf_id or validate_with_psdz=False to save an offline draft."
-                    )
-                return err_response(
-                    "ERR_CAFD_VALIDATION_UNRESOLVED",
-                    msg,
-                    extra={
-                        "caf_id": caf_id,
-                        "reason": unres_reason,
-                        "available_versions": avail_vers,
-                        "available_versions_count": len(avail_vers),
-                    },
-                )
+            if validate_with_psdz:
+                unres_err = _check_psdz_caf_validation_resolved(caf_id, eff_psdz_caf, save_caf_meta)
+                if unres_err is not None:
+                    return unres_err
 
             # Mode A: Auto-reverse-engineer cheat code directly from real PSdZ NCD-vs-NCD or NCD-vs-FA diff!
             if not eff_save_patches and (source_before_ncd_path or (ncd_file_path and fa_xml_path)):
-                if not eff_psdz_caf:
-                    return err_response("ERR_INVALID_INPUT", "caf_id (full CAFD name or 8-hex ID, e.g. 'cafd_000017be.caf.085_010_028') is required to build a cheatsheet from NCD diff.")
-                if not ncd_file_path:
-                    return err_response("ERR_INVALID_INPUT", "ncd_file_path (the target/modified .ncd) is required to build a cheatsheet from NCD diff.")
-                diff_req: dict[str, Any] = {"caf": eff_psdz_caf}
-                if did_filter:
-                    diff_req["did_filter"] = did_filter
-                if source_before_ncd_path:
-                    diff_req["ncd_file_a"] = source_before_ncd_path
-                    diff_req["ncd_file_b"] = ncd_file_path
-                    direction = "b_is_target"
-                else:
-                    diff_req["ncd_file_a"] = ncd_file_path
-                    diff_req["fa_file_b"] = fa_xml_path
-                    direction = "a_is_target"
-                diff_res = esys_java.call("diff_ncd", diff_req, timeout_s=120.0)
-                if ocm_store.available and diff_res.get("ok") and diff_res.get("diffs"):
-                    try:
-                        insp_cs = esys_java.call("inspect_caf", {"target": eff_psdz_caf, **({"did_filter": did_filter} if did_filter else {})}, timeout_s=60.0)
-                        if insp_cs.get("ok"):
-                            caf_struct_for_ocm = insp_cs
-                        ocm_store.enrich_diff_result(eff_psdz_caf, diff_res, caf_structure=insp_cs if insp_cs.get("ok") else None)
-                    except Exception:
-                        ocm_store.enrich_diff_result(eff_psdz_caf, diff_res)
-                try:
-                    eff_save_patches, undo_patches, diff_skipped = patches_from_diff_ncd(diff_res, direction=direction)
-                except ValueError as exc:
-                    return err_response("ERR_INVALID_INPUT", str(exc))
-                if not eff_save_patches:
-                    return err_response(
-                        "ERR_NO_DIFF",
-                        "No writable FDL differences found between baseline and target NCD; nothing to save as a cheat code.",
-                        extra={"skipped": diff_skipped},
+                eff_save_patches, undo_patches, diff_skipped, caf_struct_for_ocm, diff_err = (
+                    _build_cheatsheet_patches_from_diff(
+                        esys_java,
+                        ocm_store,
+                        eff_psdz_caf=eff_psdz_caf,
+                        source_before_ncd_path=source_before_ncd_path,
+                        ncd_file_path=ncd_file_path,
+                        fa_xml_path=fa_xml_path,
+                        did_filter=did_filter,
                     )
+                )
+                if diff_err is not None:
+                    return diff_err
                 created_from_diff = True
+
+            # P1-01/P1-04/P1-05/P1-06: strict MCP-boundary validation & normalization BEFORE OpenCAFDMap / PSdZ
+            if eff_save_patches:
+                eff_save_patches, save_in_errs = validate_and_normalize_patch_inputs(eff_save_patches)
+                if save_in_errs:
+                    return err_response(
+                        "ERR_INVALID_INPUT",
+                        "; ".join(save_in_errs),
+                        extra={"validation_errors": save_in_errs},
+                    )
 
             # Preserve explicit option_names before symbolic OpenCAFDMap resolution (for optional OCM export)
             orig_opt_names: list[str] = [
@@ -899,7 +693,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 needs_sym_save = any(
                     isinstance(rp, dict)
                     and (
-                        (bool(rp.get("function_name")) and (rp.get("start") is None or not (rp.get("did_hex") or rp.get("group") or rp.get("did"))))
+                        (bool(rp.get("function_name")) and (rp.get("start") is None or not (rp.get("did_hex") or rp.get("group") or rp.get("did") or rp.get("group_id") or rp.get("storage_did"))))
                         or (bool(rp.get("option_name")) and not str(rp.get("value_hex") or "").strip())
                     )
                     for rp in eff_save_patches
@@ -925,44 +719,17 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             # Mode B: Validate & auto-enrich patches against real PSdZ CAFD + OpenCAFDMap untrimmed names
             psdz_validated = False
             if validate_with_psdz and eff_save_patches and ".caf." in eff_psdz_caf.lower():
-                unique_dids: list[str] = []
-                for rp in eff_save_patches:
-                    if isinstance(rp, dict):
-                        raw_dn_s = str(rp.get("did_hex") or rp.get("group") or rp.get("did") or "").strip()
-                        dn = _normalize_cs_did_hex(raw_dn_s) or raw_dn_s
-                        if dn and dn not in unique_dids:
-                            unique_dids.append(dn)
-                caf_by_did: dict[str, dict[str, Any]] = {}
-                for dn in unique_dids:
-                    insp = esys_java.call("inspect_caf", {"target": eff_psdz_caf, "did_filter": dn.removeprefix("0x")}, timeout_s=60.0)
-                    if not insp.get("ok"):
-                        return err_response(
-                            "ERR_CAFD_VALIDATION_FAILED",
-                            f"PSdZ inspect_caf failed for '{eff_psdz_caf}' DID {dn}: {insp.get('error')}",
-                        )
-                    if ocm_store.available:
-                        ocm_store.enrich_caf_payload(eff_psdz_caf, insp)
-                    insp_ml = str(insp.get("memory_layout") or "").strip()
-                    for dg in insp.get("datagroups") or []:
-                        dg_rec = dict(dg)
-                        if insp_ml and not dg_rec.get("memory_layout"):
-                            dg_rec["memory_layout"] = insp_ml
-                        raw_gd = str(dg_rec.get("did_hex") or "").strip()
-                        gd = _normalize_cs_did_hex(raw_gd)
-                        if gd:
-                            caf_by_did[gd.upper()] = dg_rec
-                        elif raw_gd and str(dg_rec.get("datagroup_class") or "").strip().upper() == "CODING23_GROUP":
-                            caf_by_did[raw_gd.upper()] = dg_rec
-                if caf_by_did:
-                    caf_struct_for_ocm = {"caf_id": eff_psdz_caf, "datagroups": list(caf_by_did.values())}
-                enriched_patches, val_errs = validate_and_enrich_patches_with_caf(eff_save_patches, caf_by_did)
-                if val_errs:
-                    return err_response(
-                        "ERR_CAFD_VALIDATION_FAILED",
-                        "Cheatsheet validation against PSdZ CAFD failed: " + "; ".join(val_errs),
-                        extra={"validation_errors": val_errs},
-                    )
-                eff_save_patches = enriched_patches
+                eff_save_patches, psdz_caf_struct, psdz_val_err = _validate_cheatsheet_patches_with_psdz(
+                    esys_java,
+                    ocm_store,
+                    eff_psdz_caf=eff_psdz_caf,
+                    eff_save_patches=eff_save_patches,
+                    allow_trimmed_option_label=bool(also_save_ocm_names),
+                )
+                if psdz_caf_struct is not None:
+                    caf_struct_for_ocm = psdz_caf_struct
+                if psdz_val_err is not None:
+                    return psdz_val_err
                 psdz_validated = True
 
             # Optional: derive [UNDO] before-values for manual patches if a baseline NCD or FA was provided
@@ -980,95 +747,23 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                         f"Requested generate_undo_cheatsheet=True requires a resolved versioned CAFD ID to derive initial before_hex values (got '{caf_id}').",
                     )
             if want_undo and not undo_patches and (ncd_file_path or fa_xml_path) and ".caf." in eff_psdz_caf.lower():
-                fn_name_by_coord: dict[tuple[str, int, int, str], str] = {}
-                for sp in eff_save_patches:
-                    if isinstance(sp, dict) and sp.get("start") is not None and sp.get("did_hex"):
-                        s_fn = str(sp.get("function_name") or "").strip()
-                        if s_fn and not _ocm_is_trimmed_name(s_fn):
-                            s_did = _ocm_norm_did(sp["did_hex"])
-                            s_st = int(sp["start"])
-                            raw_s_en = sp.get("end")
-                            s_en = int(raw_s_en) if raw_s_en is not None else s_st
-                            s_mk = _ocm_norm_mask_bin(sp.get("mask"), sp.get("mask_bin"))
-                            fn_name_by_coord[(s_did, s_st, s_en, s_mk)] = s_fn
-                tmp_probe_ncd = cfg.paths.exports_dir / f"_probe_undo_{unique_tag()}.ncd"
-                tmp_probe_ncd.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    probe_req: dict[str, Any] = {
-                        "caf": eff_psdz_caf,
-                        "patches": [dict(p, allow_trimmed_coord_fallback=True) for p in eff_save_patches],
-                        "out_ncd_file": str(tmp_probe_ncd),
-                        "require_signed": False,
-                    }
-                    if ncd_file_path:
-                        probe_req["ncd_file"] = ncd_file_path
-                    if fa_xml_path:
-                        probe_req["fa_file"] = fa_xml_path
-                    probe_res = esys_java.call("patch_ncd", probe_req, timeout_s=120.0)
-                    if not probe_res.get("ok") and (
-                        probe_res.get("fallback_command") == "patch_fdl"
-                        or any(
-                            kw in str(probe_res.get("error") or "")
-                            for kw in ("Coding 2/3", "ML_WORD", "Word-layout CAF", "use patch_fdl", "advanced-coding")
-                        )
-                    ):
-                        probe_res = esys_java.call("patch_fdl", probe_req, timeout_s=120.0)
-                    if not probe_res.get("ok"):
-                        if generate_undo_cheatsheet is True:
-                            return err_response(
-                                "ERR_UNDO_GENERATION_FAILED",
-                                f"Requested generate_undo_cheatsheet=True failed while deriving before-values: {probe_res.get('error') or 'patch_ncd probe failed'}",
-                                extra={"probe_result": probe_res},
-                            )
-                        auto_undo_partial_reason = "probe_failed"
-                    if probe_res.get("ok"):
-                        for idx_ap, ap in enumerate(probe_res.get("applied_patches") or []):
-                            b_hex = str(ap.get("before_hex") or "").strip().upper()
-                            if b_hex:
-                                src_p = (
-                                    eff_save_patches[idx_ap]
-                                    if idx_ap < len(eff_save_patches) and isinstance(eff_save_patches[idx_ap], dict)
-                                    else {}
-                                )
-                                up: dict[str, Any] = {
-                                    "did_hex": ap.get("did_hex") or src_p.get("did_hex"),
-                                    "start": ap.get("start") if ap.get("start") is not None else src_p.get("start"),
-                                    "end": ap.get("end") if ap.get("end") is not None else src_p.get("end"),
-                                    "value_hex": b_hex,
-                                }
-                                eff_mask = ap.get("mask_bin") or ap.get("mask") or ap.get("mask_hex") or src_p.get("mask") or src_p.get("mask_bin")
-                                if eff_mask:
-                                    up["mask"] = eff_mask
-                                if src_p.get("memory_layout"):
-                                    up["memory_layout"] = src_p["memory_layout"]
-                                eff_schema = ap.get("coding_schema") or src_p.get("coding_schema")
-                                if eff_schema:
-                                    up["coding_schema"] = eff_schema
-                                if src_p.get("ncd_data_type"):
-                                    up["ncd_data_type"] = src_p["ncd_data_type"]
-                                fn_n = str(ap.get("function") or ap.get("function_name") or "").strip()
-                                if _ocm_is_trimmed_name(fn_n) and src_p.get("function_name") and not _ocm_is_trimmed_name(src_p.get("function_name")):
-                                    fn_n = str(src_p["function_name"]).strip()
-                                if _ocm_is_trimmed_name(fn_n) and up.get("did_hex") and up.get("start") is not None:
-                                    u_st = int(up["start"])
-                                    raw_u_en = up.get("end")
-                                    u_en = int(raw_u_en) if raw_u_en is not None else u_st
-                                    k_u = (
-                                        _ocm_norm_did(up["did_hex"]),
-                                        u_st,
-                                        u_en,
-                                        _ocm_norm_mask_bin(eff_mask, None),
-                                    )
-                                    fn_n = fn_name_by_coord.get(k_u, "")
-                                if fn_n and not _ocm_is_trimmed_name(fn_n):
-                                    up["function_name"] = fn_n
-                                undo_patches.append(up)
-                finally:
-                    tmp_probe_ncd.unlink(missing_ok=True)
+                undo_patches, auto_undo_partial_reason, undo_probe_err = _derive_undo_patches_via_probe(
+                    esys_java,
+                    cfg.paths.exports_dir,
+                    eff_psdz_caf=eff_psdz_caf,
+                    eff_save_patches=eff_save_patches,
+                    ncd_file_path=ncd_file_path,
+                    fa_xml_path=fa_xml_path,
+                    generate_undo_cheatsheet=generate_undo_cheatsheet,
+                )
+                if undo_probe_err is not None:
+                    return undo_probe_err
 
-            # A16: Verify coordinate-complete initial values for UNDO before modifying any XML
+            # A16 + P1-09: Verify coordinate-complete initial values AND full block restoration without conflicts for UNDO
             undo_complete = False
             missing_undo_coords: list[str] = []
+            undo_restore_errs: list[str] = []
+            undo_restore_conflicts: list[dict[str, Any]] = []
             if want_undo:
                 undo_complete, missing_undo_coords = verify_undo_patches_complete(eff_save_patches, undo_patches)
                 if not undo_complete:
@@ -1079,6 +774,23 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                             extra={"missing_undo_coordinates": missing_undo_coords},
                         )
                     auto_undo_partial_reason = auto_undo_partial_reason or "incomplete_missing_initial_values"
+                else:
+                    restore_ok, undo_restore_errs, undo_restore_conflicts = verify_undo_restores_block(
+                        eff_save_patches, undo_patches, caf_struct=caf_struct_for_ocm
+                    )
+                    if not restore_ok:
+                        undo_complete = False
+                        if generate_undo_cheatsheet is True:
+                            return err_response(
+                                "ERR_UNDO_GENERATION_FAILED",
+                                "Requested generate_undo_cheatsheet=True failed UNDO conflict/block-restoration check: "
+                                + "; ".join(undo_restore_errs),
+                                extra={
+                                    "undo_errors": undo_restore_errs,
+                                    "undo_conflicts": undo_restore_conflicts,
+                                },
+                            )
+                        auto_undo_partial_reason = "undo_conflict_or_restore_failed"
 
             eff_author = (cheatsheet_author or "").strip() or "AI-Bridge"
             cs_mode_norm = (cheatsheet_mode or "append").strip().lower()
@@ -1100,11 +812,15 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                     "overwrite": (undo_mode == "overwrite_entry"),
                 })
 
+            # P1-08: After successful PSdZ validation, persist the FULL validated eff_psdz_caf (with version)
+            # in primary XML, UNDO XML, and collision-retry XML writes; preserve explicit offline draft mode.
+            xml_save_caf_id = eff_psdz_caf if (psdz_validated and ".caf." in eff_psdz_caf.lower()) else caf_id
+
             auto_undo_collision_err = ""
             try:
                 saved_batch = save_cheatsheet_entries_atomic(
                     cs_catalog,
-                    caf_id=caf_id,
+                    caf_id=xml_save_caf_id,
                     entries_spec=entries_to_write,
                     ecu_name=cheatsheet_ecu,
                     series=cheatsheet_series,
@@ -1119,7 +835,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                     try:
                         saved_batch = save_cheatsheet_entries_atomic(
                             cs_catalog,
-                            caf_id=caf_id,
+                            caf_id=xml_save_caf_id,
                             entries_spec=[entries_to_write[0]],
                             ecu_name=cheatsheet_ecu,
                             series=cheatsheet_series,
@@ -1175,56 +891,30 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
 
             # Optionally persist newly discovered parameter/option names into OpenCAFDMap `names/my_names.tsv`
             if also_save_ocm_names and ocm_store.available:
-                ocm_export_rows: list[dict[str, Any]] = []
-                base_comment = (ocm_name_comment or "").strip() or f"Cheatsheet ({cheatsheet_file}): {cheatsheet_description.strip()}"
-                m_ver_exp = re.search(r"\.caf\.(\d+_\d+_\d+)", eff_psdz_caf or caf_id, re.IGNORECASE)
-                ver_scope_exp = m_ver_exp.group(1) if (ocm_name_verified and m_ver_exp) else ""
-                for idx_p, sp in enumerate(eff_save_patches):
-                    if not isinstance(sp, dict) or sp.get("start") is None or not sp.get("did_hex"):
-                        continue
-                    s_fn = str(sp.get("function_name") or "").strip()
-                    if s_fn and not _ocm_is_trimmed_name(s_fn):
-                        ocm_export_rows.append({
-                            "did_hex": sp["did_hex"],
-                            "start": sp["start"],
-                            "end": sp.get("end", sp["start"]),
-                            "mask": sp.get("mask") or sp.get("mask_bin") or "11111111b",
-                            "name": s_fn,
-                            "comment": base_comment,
-                            "verified": bool(ocm_name_verified),
-                            **({"versions": ver_scope_exp} if ver_scope_exp else {}),
-                        })
-                    s_opt = str(sp.get("option_name") or "").strip() or (orig_opt_names[idx_p] if idx_p < len(orig_opt_names) else "")
-                    s_vh = str(sp.get("value_hex") or "").strip()
-                    if s_opt and s_vh and not _ocm_is_trimmed_opt(s_opt):
-                        ocm_export_rows.append({
-                            "did_hex": sp["did_hex"],
-                            "start": sp["start"],
-                            "end": sp.get("end", sp["start"]),
-                            "mask": sp.get("mask") or sp.get("mask_bin") or "11111111b",
-                            "value_hex": s_vh,
-                            "name": s_opt,
-                            "comment": base_comment,
-                            "verified": bool(ocm_name_verified),
-                            **({"versions": ver_scope_exp} if ver_scope_exp else {}),
-                        })
-                if ocm_export_rows:
-                    try:
-                        ocm_exp = ocm_store.save_custom_names(
-                            eff_psdz_caf or caf_id,
-                            ocm_export_rows,
-                            caf_structure=caf_struct_for_ocm,
-                            force_override_verified=False,
-                        )
-                        saved["ocm_names_saved"] = ocm_exp.get("saved", [])
-                        if ocm_exp.get("skipped_verified_conflicts"):
-                            saved["ocm_names_skipped_verified"] = ocm_exp["skipped_verified_conflicts"]
-                    except ValueError as exc:
-                        saved.setdefault("warnings", []).append(f"OpenCAFDMap name export skipped: {exc}")
+                _export_cheatsheet_names_to_ocm(
+                    ocm_store,
+                    eff_psdz_caf=eff_psdz_caf,
+                    caf_id=caf_id,
+                    eff_save_patches=eff_save_patches,
+                    orig_opt_names=orig_opt_names,
+                    caf_struct_for_ocm=caf_struct_for_ocm,
+                    cheatsheet_file=cheatsheet_file,
+                    cheatsheet_description=cheatsheet_description,
+                    ocm_name_comment=ocm_name_comment,
+                    ocm_name_verified=ocm_name_verified,
+                    saved=saved,
+                )
 
             # Refresh OpenCAFDMap cache so bidirectional XML cheat-sheet fallback & my_names.tsv are live immediately
             if ocm_store.available:
-                ocm_store.reload(eff_psdz_caf or caf_id)
+                try:
+                    ocm_store.reload(eff_psdz_caf or caf_id)
+                except (OSError, ValueError, RuntimeError) as reload_exc:
+                    saved["ocm_reload_error"] = str(reload_exc)
+                    saved["partial"] = True
+                    saved.setdefault("warnings", []).append(
+                        f"OpenCAFDMap cache reload failed (cheatsheet entry saved): {reload_exc}"
+                    )
 
             try:
                 safety.write_audit(
@@ -1240,8 +930,10 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                         "ok": True,
                     },
                 )
-            except OSError as audit_exc:
+            except (OSError, RuntimeError, ValueError) as audit_exc:
+                saved["audit_error"] = str(audit_exc)
                 saved["audit_warning"] = f"Audit log write failed (cheatsheet entry saved): {audit_exc}"
+                saved["partial"] = True
             return _json(saved)
         if delete_cheat_id and delete_cheat_id.strip():
             try:
@@ -1251,11 +943,20 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             except ValueError as exc:
                 return err_response("ERR_INVALID_INPUT", str(exc))
             if ocm_store.available:
-                ocm_store.reload()
+                try:
+                    ocm_store.reload()
+                except (OSError, ValueError, RuntimeError) as reload_exc:
+                    deleted["ocm_reload_error"] = str(reload_exc)
+                    deleted["partial"] = True
+                    deleted.setdefault("warnings", []).append(
+                        f"OpenCAFDMap cache reload failed (cheatsheet entry deleted): {reload_exc}"
+                    )
             try:
                 safety.write_audit("esys_cheatsheet_delete", {"cheat_id": delete_cheat_id.strip(), "ok": True})
-            except OSError as audit_exc:
+            except (OSError, RuntimeError, ValueError) as audit_exc:
+                deleted["audit_error"] = str(audit_exc)
                 deleted["audit_warning"] = f"Audit log write failed (cheatsheet entry deleted): {audit_exc}"
+                deleted["partial"] = True
             return _json(deleted)
         has_apply_targets = bool((cheat_id and cheat_id.strip()) or (cheat_ids and any(str(c).strip() for c in cheat_ids)) or patches or preset)
         if (
@@ -1351,6 +1052,15 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             preset_info = F48_CODING_PRESETS.get(p_key)
             if not preset_info:
                 return err_response("ERR_INVALID_INPUT", f"Unknown coding preset '{preset}'. Available: {sorted(F48_CODING_PRESETS)}")
+            # P1-07: Check canonical CAFD family against preset cafd_prefix BEFORE merging preset patches
+            if not caf_id or not str(caf_id).strip():
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    f"caf_id is required when applying preset '{p_key}' (expected CAFD family {preset_info.get('cafd_prefix')}).",
+                )
+            preset_caf_mismatch = verify_preset_cafd_match(p_key, preset_info, caf_id)
+            if preset_caf_mismatch:
+                return err_response("ERR_CAFD_MISMATCH", preset_caf_mismatch)
             for idx_pr, pr_p in enumerate(preset_info["patches"]):
                 eff_patches.append(dict(pr_p))
                 patch_sources.append(f"preset:{p_key}[{idx_pr}]")
@@ -1367,13 +1077,22 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         if not ncd_file_path and not fa_xml_path:
             return err_response("ERR_INVALID_INPUT", "Provide base `ncd_file_path` (from live backup) OR `fa_xml_path` (to generate factory base NCD).")
 
+        # P1-01/P1-04/P1-05/P1-06: Strict MCP-boundary validation & alias/mask canonicalization BEFORE OpenCAFDMap / conflict merging
+        eff_patches, input_val_errs = validate_and_normalize_patch_inputs(eff_patches)
+        if input_val_errs:
+            return err_response(
+                "ERR_INVALID_INPUT",
+                "; ".join(input_val_errs),
+                extra={"validation_errors": input_val_errs, "caf_id": caf_id},
+            )
+
         # Auto-resolve symbolic function_name / option_name on trimmed CAFDs via OpenCAFDMap (fail-closed on ambiguity)
         ocm_resolutions: list[dict[str, Any]] = []
         ocm_caf_struct: dict[str, Any] | None = None
         needs_symbolic_ocm = any(
             isinstance(rp, dict)
             and (
-                (bool(rp.get("function_name")) and (rp.get("start") is None or not (rp.get("did_hex") or rp.get("group") or rp.get("did"))))
+                (bool(rp.get("function_name")) and (rp.get("start") is None or not rp.get("did_hex")))
                 or (bool(rp.get("option_name")) and not str(rp.get("value_hex") or "").strip())
             )
             for rp in eff_patches
@@ -1389,17 +1108,10 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                         extra={"opencafdmap_errors": ocm_errs, "caf_id": caf_id},
                     )
 
-        # A05: Resolve remaining symbolic/index/option patches against PSdZ CAFD & check bit conflicts across ALL sources
+        # A05 + P1-02 + P1-03: Always resolve against exact PSdZ CAFD (even when full coordinates are supplied)
+        # so coding_schema, ncd_data_type, memory_layout, group length, and option_name vs value_hex are verified.
         caf_struct_for_conflict = ocm_caf_struct
-        needs_caf_coord_lookup = any(
-            isinstance(rp, dict)
-            and (
-                (rp.get("start") is None and (bool(rp.get("function_name")) or rp.get("function_index") is not None or rp.get("index") is not None))
-                or (bool(rp.get("option_name")) and not str(rp.get("value_hex") or "").strip())
-            )
-            for rp in eff_patches
-        )
-        if caf_struct_for_conflict is None and needs_caf_coord_lookup:
+        if caf_struct_for_conflict is None:
             try:
                 insp_c = esys_java.call("inspect_caf", {"target": caf_id}, timeout_s=60.0)
                 if isinstance(insp_c, dict) and insp_c.get("ok"):
@@ -1407,13 +1119,23 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             except Exception:
                 caf_struct_for_conflict = None
         if caf_struct_for_conflict is not None:
-            eff_patches = resolve_patches_against_caf_struct(eff_patches, caf_struct_for_conflict)
+            resolve_errs: list[str] = []
+            eff_patches = resolve_patches_against_caf_struct(eff_patches, caf_struct_for_conflict, errors=resolve_errs)
+            if resolve_errs:
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    "; ".join(resolve_errs),
+                    extra={"validation_errors": resolve_errs, "caf_id": caf_id},
+                )
 
-        eff_patches, patch_conflicts = detect_and_merge_patch_conflicts(
-            eff_patches,
-            sources=patch_sources,
-            caf_struct=caf_struct_for_conflict,
-        )
+        try:
+            eff_patches, patch_conflicts = detect_and_merge_patch_conflicts(
+                eff_patches,
+                sources=patch_sources,
+                caf_struct=caf_struct_for_conflict,
+            )
+        except ValueError as exc:
+            return err_response("ERR_INVALID_INPUT", str(exc), extra={"caf_id": caf_id})
         if patch_conflicts:
             return err_response(
                 "ERR_PATCH_CONFLICT",
@@ -1488,22 +1210,12 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             if preview_only:
                 Path(out_path).unlink(missing_ok=True)
 
-        if not preview_only and not out_ncd_file and res.get("ok"):
-            cur_out = Path(str(res.get("out_ncd_file") or out_path))
-            if cur_out.is_file() and not is_valid_esys_ncd_filename(cur_out.name):
-                resolved_esys_name = format_esys_ncd_filename(
-                    str(res.get("caf") or caf_id),
-                    btld=str(res.get("btld") or btld or ""),
-                    tag=unique_tag(),
-                )
-                if resolved_esys_name:
-                    new_out = cur_out.parent / resolved_esys_name
-                    try:
-                        cur_out.replace(new_out)
-                        out_path = str(new_out)
-                        res["out_ncd_file"] = out_path
-                    except OSError:
-                        pass
+        if not preview_only and not out_ncd_file:
+            renamed_out = _canonicalize_generated_ncd_file(
+                res, Path(out_path), caf_id_fallback=caf_id, btld=btld, prefer_res_btld=True
+            )
+            if renamed_out:
+                out_path = renamed_out
 
         if ocm_resolutions:
             res["opencafdmap_resolutions"] = ocm_resolutions
@@ -1516,27 +1228,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         if preview_only:
             res["preview_only"] = True
             res["out_ncd_file"] = None
-            review_rows = []
-            for ap in res.get("applied_patches") or []:
-                b_hex = str(ap.get("before_hex") or "").upper()
-                a_hex = str(ap.get("after_hex") or "").upper()
-                r_row: dict[str, Any] = {
-                    "did_hex": ap.get("did_hex"),
-                    "start": ap.get("start"),
-                    "end": ap.get("end"),
-                    "mask": ap.get("mask_bin") or ap.get("mask") or ap.get("mask_hex"),
-                    "function": ap.get("function") or ap.get("function_name") or ap.get("name"),
-                    "before_hex": b_hex,
-                    "before_option": ap.get("before_option"),
-                    "after_hex": a_hex,
-                    "after_option": ap.get("after_option"),
-                    "changed": b_hex != a_hex,
-                }
-                if ap.get("name_source"):
-                    r_row["name_source"] = ap["name_source"]
-                    r_row["name_verified"] = ap.get("name_verified")
-                review_rows.append(r_row)
-            res["review_changes"] = review_rows
+            res["review_changes"] = _build_preview_review_rows(res.get("applied_patches") or [])
         if preset_info:
             res["preset_used"] = preset.strip().lower()
             res["preset_meta"] = {"ecu": preset_info["ecu"], "diag_hex": preset_info["diag_hex"], "description": preset_info["description"]}
@@ -1559,19 +1251,24 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                     "One or more selected XML cheatsheet entries use symbolic option names (e.g. 'aktiv'/'nicht_aktiv') which require an untrimmed CAFD. "
                     "Replace the option name with raw hex (e.g. '01'/'00' or 'werte=01') in the XML or pass explicit value_hex patches."
                 )
-        safety.write_audit(
-            "esys_fdl_patch_ncd",
-            {
-                "caf_id": caf_id,
-                "mode": m,
-                "preset": preset,
-                "cheat_id": cheat_id,
-                "cheat_ids": req_cheat_ids,
-                "preview_only": preview_only,
-                "out_ncd_file": None if preview_only else out_path,
-                "ok": res.get("ok"),
-            },
-        )
+        try:
+            safety.write_audit(
+                "esys_fdl_patch_ncd",
+                {
+                    "caf_id": caf_id,
+                    "mode": m,
+                    "preset": preset,
+                    "cheat_id": cheat_id,
+                    "cheat_ids": req_cheat_ids,
+                    "preview_only": preview_only,
+                    "out_ncd_file": None if preview_only else out_path,
+                    "ok": res.get("ok"),
+                },
+            )
+        except (OSError, RuntimeError, ValueError) as audit_exc:
+            res["audit_error"] = str(audit_exc)
+            res["audit_warning"] = f"Audit log write failed (NCD patch result preserved): {audit_exc}"
+            res["partial"] = True
         return _bounded(res, prefix="patch_ncd")
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
@@ -1612,14 +1309,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             if caf_d_meta and isinstance(diff_res, dict):
                 diff_res.update(caf_d_meta)
             if ocm_store.available and diff_res.get("ok") and diff_res.get("diffs"):
-                caf_struct = None
-                try:
-                    insp_d = esys_java.call("inspect_caf", {"target": eff_caf_d, **({"did_filter": did_filter} if did_filter else {})}, timeout_s=60.0)
-                    if insp_d.get("ok"):
-                        caf_struct = insp_d
-                except Exception:
-                    caf_struct = None
-                ocm_store.enrich_diff_result(eff_caf_d, diff_res, caf_structure=caf_struct)
+                _enrich_diff_with_ocm(esys_java, ocm_store, eff_caf_d, diff_res, did_filter=did_filter)
             _annotate_diff_equality_metadata(diff_res, did_filter=did_filter)
             return _bounded(diff_res, prefix="diff_ncd")
 
@@ -1699,59 +1389,13 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         if caf_res_meta and isinstance(res, dict):
             res.update(caf_res_meta)
         if untrim and ocm_store.available and res.get("ok") and (res.get("diff_groups") or res.get("diffs")):
-            caf_struct = None
-            try:
-                insp = esys_java.call("inspect_caf", {"target": eff_caf_id, **({"did_filter": did_filter} if did_filter else {})}, timeout_s=60.0)
-                if insp.get("ok"):
-                    caf_struct = insp
-            except Exception:
-                caf_struct = None
-            ocm_store.enrich_diff_result(eff_caf_id, res, caf_structure=caf_struct)
-        if res.get("ok") and isinstance(res.get("diff_groups"), list):
-            off = max(0, int(offset))
-            lim = max(1, min(int(limit), 300))
-            paged_groups = []
-            total_fns = 0
-            returned_fns = 0
-            raw_only_blocks = 0
-            for dg in res["diff_groups"]:
-                fns = dg.get("diff_functions") or dg.get("functions") or []
-                if fns:
-                    kept = []
-                    for fn in fns:
-                        if off <= total_fns < off + lim:
-                            kept.append(fn)
-                            returned_fns += 1
-                        total_fns += 1
-                    if kept:
-                        dg_clean = {k: v for k, v in dg.items() if k != "functions"}
-                        paged_groups.append({**dg_clean, "diff_functions": kept, "diff_function_count": len(kept)})
-                else:
-                    raw_only_blocks += 1
-                    # Preserve raw-only changed blocks that have no decoded function entries (#126)
-                    if off <= total_fns < off + lim:
-                        paged_groups.append({**dg, "diff_functions": [], "diff_function_count": 0, "raw_only": True})
-                        returned_fns += 1
-                    total_fns += 1
-            res["diff_groups"] = paged_groups
-            res["total_diffs"] = total_fns
-            res["returned_diffs"] = returned_fns
-            res["offset"] = off
-            res["limit"] = lim
-            res["truncated"] = (off + returned_fns) < total_fns
-            _annotate_diff_equality_metadata(res, did_filter=did_filter, raw_block_count_hint=raw_only_blocks)
-        elif res.get("ok") and isinstance(res.get("diffs"), list):
-            off = max(0, int(offset))
-            lim = max(1, min(int(limit), 300))
-            all_diffs = res["diffs"]
-            sliced = all_diffs[off : off + lim]
-            res["diffs"] = sliced
-            res["total_diffs"] = len(all_diffs)
-            res["returned_diffs"] = len(sliced)
-            res["offset"] = off
-            res["limit"] = lim
-            res["truncated"] = (off + len(sliced)) < len(all_diffs)
-            _annotate_diff_equality_metadata(res, did_filter=did_filter)
-        elif res.get("ok"):
+            _enrich_diff_with_ocm(esys_java, ocm_store, eff_caf_id, res, did_filter=did_filter)
+        if res.get("ok"):
+            raw_only_blocks = _paginate_coding_plan_diff(res, offset=offset, limit=limit)
+            if raw_only_blocks is not None:
+                _annotate_diff_equality_metadata(res, did_filter=did_filter, raw_block_count_hint=raw_only_blocks)
+            else:
+                _annotate_diff_equality_metadata(res, did_filter=did_filter)
+        elif isinstance(res, dict) and res.get("filter_matched") is False:
             _annotate_diff_equality_metadata(res, did_filter=did_filter)
         return _bounded(res, prefix="coding_diff")

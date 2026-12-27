@@ -460,13 +460,20 @@ class TestD05AuditResourceAndCompletenessMetadata:
         )
 
         orig_read_text = Path.read_text
+        orig_open = Path.open
 
         def _failing_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
             if self.name == "audit_2026-12-25.jsonl":
                 raise PermissionError("access denied")
             return orig_read_text(self, *args, **kwargs)
 
+        def _failing_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if self.name == "audit_2026-12-25.jsonl":
+                raise PermissionError("access denied")
+            return orig_open(self, *args, **kwargs)
+
         monkeypatch.setattr(Path, "read_text", _failing_read_text)
+        monkeypatch.setattr(Path, "open", _failing_open)
 
         meta = gate.read_recent_audit_with_metadata(limit=40)
         assert meta["count"] == 1

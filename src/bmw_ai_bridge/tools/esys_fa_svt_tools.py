@@ -10,6 +10,7 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
+from ..file_io import atomic_write_bytes
 from ..mcp_helpers import (
     MUTATING_VEHICLE_ANN,
     RO_LIVE_ANN,
@@ -317,8 +318,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             out_fa = cfg.paths.exports_dir / f"FA_edited_{fa_det_hash}.xml"
         else:
             out_fa = cfg.paths.exports_dir / f"FA_edited_{unique_tag()}.xml"
-        out_fa.parent.mkdir(parents=True, exist_ok=True)
-        out_fa.write_bytes(fa_xml_bytes)
+        atomic_write_bytes(out_fa, fa_xml_bytes)
 
         psdz_validation: dict[str, Any] | None = None
         must_validate = validate_with_psdz or write_to_vcm
@@ -511,6 +511,16 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
                 if vcm_ece_staged_live:
                     out_l["vcm_staged_ece_fa"] = vcm_fa_live
+                # P0-03: Re-check original telemetry freshness right before -writeVcmMaster
+                stale_before_master = orch.assert_telemetry_fresh_before_mutation(spec, ctx)
+                if stale_before_master is not None:
+                    return {
+                        **out_l,
+                        **stale_before_master,
+                        "ok": False,
+                        "partial_ok": False,
+                        "completed_steps": [],
+                    }
                 args_m = ["-writeVcmMaster", "FA", *conn_args, "-in", vcm_fa_live]
                 m_res = esys_cli.run_batch(args_m, use_server=use_server, dry_run=False, log_prefix="vcm_write")
                 out_l["vcm_write_master"] = m_res
@@ -519,6 +529,26 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                     if write_backup_too:
                         out_l["vcm_write_backup"] = {"ok": False, "skipped": True, "reason": "Aborted backup write because Master VCM write failed."}
                 elif write_backup_too:
+                    # P0-03: Re-check original telemetry freshness after Master VCM write and right before Backup VCM write!
+                    stale_before_backup = orch.assert_telemetry_fresh_before_mutation(spec, ctx)
+                    if stale_before_backup is not None:
+                        out_l["vcm_write_backup"] = {
+                            **stale_before_backup,
+                            "skipped": True,
+                            "reason": "Aborted VCM Backup write because live telemetry expired after VCM Master write.",
+                        }
+                        out_l["ok"] = False
+                        out_l["partial_ok"] = True
+                        out_l["completed_steps"] = ["vcm_write_master"]
+                        out_l["blocked_by_safety"] = True
+                        out_l["error_code"] = stale_before_backup["error_code"]
+                        out_l["error"] = (
+                            f"VCM Master FA write succeeded, but live telemetry expired before VCM Backup write "
+                            f"({stale_before_backup.get('telemetry_failure_reason', 'stale')}). "
+                            "VCM Backup was NOT started; refresh telemetry via vehicle_connect before writing VCM Backup."
+                        )
+                        out_l["telemetry_failure_reason"] = stale_before_backup.get("telemetry_failure_reason", "")
+                        return out_l
                     args_b = ["-writeVcmBackup", "FA", *conn_args, "-in", vcm_fa_live]
                     b_res = esys_cli.run_batch(args_b, use_server=use_server, dry_run=False, log_prefix="vcm_write_bkp")
                     out_l["vcm_write_backup"] = b_res
@@ -558,7 +588,13 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 extra_block_details=lambda _ctx: res,
             )
             return _bounded(g_res, prefix="fa_edit")
-        safety.write_audit("esys_fa_edit", {"edited_fa": str(out_fa), "changes": changes, "write_to_vcm": False, "ok": res["ok"]})
+        try:
+            safety.write_audit("esys_fa_edit", {"edited_fa": str(out_fa), "changes": changes, "write_to_vcm": False, "ok": res["ok"]})
+        except Exception as audit_err:
+            res = dict(res)
+            res["audit_write_ok"] = False
+            res["audit_write_error"] = f"{type(audit_err).__name__}: {audit_err}"
+            res["post_publish_error"] = {"stage": "audit_log", "error": f"{type(audit_err).__name__}: {audit_err}"}
         return _bounded(res, prefix="fa_edit")
 
     @mcp.tool(annotations=RO_LIVE_ANN)
@@ -669,9 +705,10 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             or _extract_series_from_fa(fa_xml_path)
             or ctx_series_kis
         )
+        eff_limit = max(1, min(int(limit), 500))
         p: dict[str, Any] = {
             "action": act,
-            "limit": max(1, min(int(limit), 500)),
+            "limit": eff_limit,
         }
         if eff_series:
             p["series"] = eff_series
@@ -689,4 +726,112 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             p["svt_file"] = svt_xml_path
         if norm_diag_addrs:
             p["diag_addrs"] = norm_diag_addrs
-        return _bounded(esys_java.call("kis_lookup", p, timeout_s=120.0), prefix=f"kis_{act}")
+        kis_res = esys_java.call("kis_lookup", p, timeout_s=120.0)
+        kis_res = _normalize_kis_pagination(act, kis_res, page_limit=eff_limit)
+        return _bounded(kis_res, prefix=f"kis_{act}")
+
+
+def _normalize_kis_pagination(action: str, res: Any, *, page_limit: int) -> Any:
+    """Ensures consistent page-aligned representations, total counts, page_size, and `truncated` across KIS actions (P2-13)."""
+    if not isinstance(res, dict) or res.get("ok") is not True:
+        return res
+
+    out = dict(res)
+    out["page_size"] = page_limit
+
+    if action == "check_missing_swes":
+        raw_missing = out.get("missing_sgbmids")
+        raw_by_class = out.get("missing_by_class")
+        missing_list = [str(x) for x in raw_missing] if isinstance(raw_missing, list) else []
+
+        item_to_class: dict[str, str] = {}
+        class_total_items = 0
+        if isinstance(raw_by_class, dict):
+            for cls_name, cls_items in raw_by_class.items():
+                if isinstance(cls_items, list):
+                    class_total_items += len(cls_items)
+                    for it in cls_items:
+                        s_it = str(it)
+                        if s_it not in item_to_class:
+                            item_to_class[s_it] = str(cls_name)
+
+        reported_total = out.get("total_missing_count")
+        if not isinstance(reported_total, int) or isinstance(reported_total, bool):
+            reported_total = out.get("missing_count")
+        if not isinstance(reported_total, int) or isinstance(reported_total, bool):
+            reported_total = 0
+        total_missing = max(reported_total, len(missing_list), class_total_items)
+
+        page_items = missing_list[:page_limit]
+        page_by_class: dict[str, list[str]] = {}
+        for it in page_items:
+            cls = item_to_class.get(it)
+            if not cls:
+                cls = it.split("_", 1)[0].upper() if "_" in it else "OTHER"
+            page_by_class.setdefault(cls, []).append(it)
+
+        truncated = bool(out.get("truncated")) or (total_missing > len(page_items))
+        out["missing_sgbmids"] = page_items
+        out["missing_by_class"] = page_by_class
+        out["missing_count"] = total_missing
+        out["total_missing_count"] = total_missing
+        out["total_count"] = total_missing
+        out["returned_count"] = len(page_items)
+        out["truncated"] = truncated
+        return out
+
+    if action == "potential_cafds":
+        raw_mappings = out.get("mappings")
+        mappings_list = list(raw_mappings) if isinstance(raw_mappings, list) else []
+        rep_total_raw = out.get("total_mapping_count")
+        if not isinstance(rep_total_raw, int) or isinstance(rep_total_raw, bool):
+            rep_total_raw = out.get("total_count")
+        if not isinstance(rep_total_raw, int) or isinstance(rep_total_raw, bool):
+            rep_total_raw = out.get("mapping_count")
+        rep_total = rep_total_raw if (isinstance(rep_total_raw, int) and not isinstance(rep_total_raw, bool)) else 0
+        total_mappings = max(rep_total, len(mappings_list))
+        page_mappings = mappings_list[:page_limit]
+        truncated = bool(out.get("truncated")) or (total_mappings > len(page_mappings))
+        out["mappings"] = page_mappings
+        out["mapping_count"] = len(page_mappings)
+        out["returned_count"] = len(page_mappings)
+        out["total_mapping_count"] = total_mappings
+        out["total_count"] = total_mappings
+        out["truncated"] = truncated
+        return out
+
+    if action == "potential_swes":
+        raw_ecus = out.get("ecus")
+        ecus_list = list(raw_ecus) if isinstance(raw_ecus, list) else []
+        rep_total_raw = out.get("total_ecu_count")
+        if not isinstance(rep_total_raw, int) or isinstance(rep_total_raw, bool):
+            rep_total_raw = out.get("total_count")
+        if not isinstance(rep_total_raw, int) or isinstance(rep_total_raw, bool):
+            rep_total_raw = out.get("ecu_count")
+        rep_total = rep_total_raw if (isinstance(rep_total_raw, int) and not isinstance(rep_total_raw, bool)) else 0
+        total_ecus = max(rep_total, len(ecus_list))
+        page_ecus = ecus_list[:page_limit]
+        truncated = bool(out.get("truncated")) or (total_ecus > len(page_ecus))
+        out["ecus"] = page_ecus
+        out["ecu_count"] = len(page_ecus)
+        out["returned_count"] = len(page_ecus)
+        out["total_ecu_count"] = total_ecus
+        out["total_count"] = total_ecus
+        out["truncated"] = truncated
+        return out
+
+    if action in ("update_horizon", "list_isteps"):
+        raw_isteps = out.get("isteps")
+        if isinstance(raw_isteps, list):
+            total_c = out.get("total_count")
+            total_n = total_c if (isinstance(total_c, int) and not isinstance(total_c, bool)) else len(raw_isteps)
+            out["truncated"] = bool(out.get("truncated")) or (total_n > len(raw_isteps))
+            out["returned_count"] = len(raw_isteps)
+    elif action == "istep_swes":
+        raw_ecus = out.get("ecus")
+        if isinstance(raw_ecus, list):
+            total_c = out.get("total_ecu_count")
+            total_n = total_c if (isinstance(total_c, int) and not isinstance(total_c, bool)) else len(raw_ecus)
+            out["truncated"] = bool(out.get("truncated")) or (total_n > len(raw_ecus))
+            out["returned_count"] = len(raw_ecus)
+    return out
