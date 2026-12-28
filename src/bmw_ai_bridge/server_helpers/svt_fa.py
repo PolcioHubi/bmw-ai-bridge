@@ -376,36 +376,51 @@ def _check_idr_backup_target_dir_empty(
     return None
 
 
-def _collect_idr_backup_files(
+def _walk_idr_backup_dir(
     backup_dir: Path,
     *,
-    target_vin: str,
-) -> tuple[dict[str, str], dict[str, int], dict[str, Any] | None]:
-    """Inventories & SHA-256 hashes all non-empty non-manifest IDR backup files, rejecting symlinks & foreign VIN XMLs."""
-    tgt_v = (target_vin or "").strip().upper()
-    if not backup_dir.exists() or not backup_dir.is_dir():
-        return {}, {}, None
+    resolved_bdir: Path | None = None,
+) -> tuple[list[tuple[Path, str, int]], set[str], dict[str, Any] | None]:
+    """Single shared strict IDR directory iterator (#25).
+
+    - Reports `os.walk` `onerror` and `stat()` errors (never silently skipping unreadable subdirs/files).
+    - Rejects symlinks and directory junctions.
+    - Applies the exact `_IDR_MAX_SCAN_FILES` (5000) data-file limit EXCLUDING top-level manifest files
+      identically on both creation and verification (`4999` and `5000` pass; `5001` rejected).
+    - Collects all valid 17-char VINs found in XML files (up to `_IDR_MAX_XML_SCAN`).
+
+    Returns `(data_files, xml_vins, error_dict_or_none)` where each item in `data_files`
+    is `(abs_path, rel_posix_path, size_bytes)`.
+    """
     try:
         _assert_no_symlink_or_junction(backup_dir, "idr_backup_path")
     except OSError as exc:
-        return {}, {}, {
+        return [], set(), {
             "ok": False,
             "blocked_by_safety": True,
             "error_code": "ERR_SAFETY_BLOCKED",
             "error": str(exc),
         }
-    resolved_bdir = backup_dir.resolve()
-    files_sha256: dict[str, str] = {}
-    file_sizes: dict[str, int] = {}
-    total_files = 0
+    root_res = resolved_bdir if resolved_bdir is not None else backup_dir.resolve()
+    data_files: list[tuple[Path, str, int]] = []
+    xml_vins: set[str] = set()
+    walk_errors: list[OSError] = []
+    data_file_count = 0
     xml_count = 0
-    foreign_xml_vins: set[str] = set()
-    for dirpath, dirnames, filenames in os.walk(resolved_bdir, followlinks=False):
+
+    for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False, onerror=walk_errors.append):
+        if walk_errors:
+            return [], set(), {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_IDR_SCAN_FAILED",
+                "error": f"Failed to traverse IDR backup directory '{backup_dir}' (unreadable subdirectory): {walk_errors[0]}",
+            }
         dp = Path(dirpath)
         for dn in sorted(dirnames, key=str.lower):
             sub = dp / dn
             if sub.is_symlink() or getattr(sub, "is_junction", lambda: False)():
-                return {}, {}, {
+                return [], set(), {
                     "ok": False,
                     "blocked_by_safety": True,
                     "error_code": "ERR_SAFETY_BLOCKED",
@@ -414,50 +429,73 @@ def _collect_idr_backup_files(
         for fn in sorted(filenames, key=str.lower):
             fp = dp / fn
             if fp.is_symlink():
-                return {}, {}, {
+                return [], set(), {
                     "ok": False,
                     "blocked_by_safety": True,
                     "error_code": "ERR_SAFETY_BLOCKED",
                     "error": f"Refusing symlink file inside IDR backup directory: {fp}",
                 }
-            if fp.parent == resolved_bdir and fn.lower() in _IDR_MANIFEST_NAMES_LOWER:
+            is_top_manifest = dp == root_res and fn.lower() in _IDR_MANIFEST_NAMES_LOWER
+            if is_top_manifest:
                 continue
-            total_files += 1
-            if total_files > _IDR_MAX_SCAN_FILES:
-                return {}, {}, {
+            data_file_count += 1
+            if data_file_count > _IDR_MAX_SCAN_FILES:
+                return [], set(), {
                     "ok": False,
                     "blocked_by_safety": True,
                     "error_code": "ERR_SAFETY_BLOCKED",
-                    "error": f"IDR backup directory '{backup_dir}' contains >{_IDR_MAX_SCAN_FILES} files; refusing unverified inventory.",
+                    "error": f"IDR backup directory '{backup_dir}' contains >{_IDR_MAX_SCAN_FILES} data files; refusing unverified inventory fail-closed.",
+                }
+            try:
+                st = fp.stat()
+            except OSError as exc:
+                return [], set(), {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_IDR_SCAN_FAILED",
+                    "error": f"Failed to stat IDR backup file '{fp}': {exc}",
                 }
             if fp.suffix.lower() == ".xml":
                 xml_count += 1
                 if xml_count > _IDR_MAX_XML_SCAN:
-                    return {}, {}, {
+                    return [], set(), {
                         "ok": False,
                         "blocked_by_safety": True,
                         "error_code": "ERR_SAFETY_BLOCKED",
-                        "error": f"IDR backup directory '{backup_dir}' contains >{_IDR_MAX_XML_SCAN} XML files.",
+                        "error": f"IDR backup directory '{backup_dir}' contains >{_IDR_MAX_XML_SCAN} XML files; refusing unverified directory fail-closed.",
                     }
                 fv = extract_fa_xml_vin(fp)
-                if fv and is_valid_vin(fv) and is_valid_vin(tgt_v) and fv != tgt_v:
-                    foreign_xml_vins.add(fv)
+                if fv and is_valid_vin(fv):
+                    xml_vins.add(fv)
                 for sv in extract_svt_xml_vins(fp):
-                    if is_valid_vin(sv) and is_valid_vin(tgt_v) and sv != tgt_v:
-                        foreign_xml_vins.add(sv)
-            try:
-                st = fp.stat()
-            except OSError as exc:
-                return {}, {}, {
-                    "ok": False,
-                    "blocked_by_safety": True,
-                    "error_code": "ERR_SAFETY_BLOCKED",
-                    "error": f"Failed to stat IDR backup file '{fp}': {exc}",
-                }
-            if st.st_size > 0:
-                rel = fp.relative_to(resolved_bdir).as_posix()
-                files_sha256[rel] = sha256_file(fp)
-                file_sizes[rel] = int(st.st_size)
+                    if is_valid_vin(sv):
+                        xml_vins.add(sv)
+            rel = fp.relative_to(root_res).as_posix()
+            data_files.append((fp, rel, int(st.st_size)))
+
+    if walk_errors:
+        return [], set(), {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_IDR_SCAN_FAILED",
+            "error": f"Failed to traverse IDR backup directory '{backup_dir}' (unreadable subdirectory): {walk_errors[0]}",
+        }
+    return data_files, xml_vins, None
+
+
+def _collect_idr_backup_files(
+    backup_dir: Path,
+    *,
+    target_vin: str,
+) -> tuple[dict[str, str], dict[str, int], dict[str, Any] | None]:
+    """Inventories & SHA-256 hashes all non-empty non-manifest IDR backup files using the shared strict walker (#25)."""
+    tgt_v = (target_vin or "").strip().upper()
+    if not backup_dir.exists() or not backup_dir.is_dir():
+        return {}, {}, None
+    data_files, xml_vins, walk_err = _walk_idr_backup_dir(backup_dir)
+    if walk_err is not None:
+        return {}, {}, walk_err
+    foreign_xml_vins = sorted(v for v in xml_vins if is_valid_vin(tgt_v) and v != tgt_v)
     if foreign_xml_vins:
         return {}, {}, {
             "ok": False,
@@ -465,11 +503,25 @@ def _collect_idr_backup_files(
             "error_code": "ERR_VIN_MISMATCH",
             "error": (
                 f"IDR backup directory '{backup_dir}' contains XML bound to foreign VIN(s) "
-                f"{sorted(foreign_xml_vins)} != target VIN '{tgt_v}'; refusing manifest publication."
+                f"{foreign_xml_vins} != target VIN '{tgt_v}'; refusing manifest publication."
             ),
-            "foreign_vins": sorted(foreign_xml_vins),
+            "foreign_vins": foreign_xml_vins,
             "target_vin": tgt_v,
         }
+    files_sha256: dict[str, str] = {}
+    file_sizes: dict[str, int] = {}
+    for fp, rel, size in data_files:
+        if size > 0:
+            try:
+                files_sha256[rel] = sha256_file(fp)
+            except OSError as exc:
+                return {}, {}, {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_IDR_SCAN_FAILED",
+                    "error": f"Failed to hash IDR backup file '{fp}': {exc}",
+                }
+            file_sizes[rel] = size
     return files_sha256, file_sizes, None
 
 
@@ -597,6 +649,16 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
     # NEVER match substrings of UUIDs or arbitrary parent temp paths (#69, #165)!
     path_foreign_vins = _extract_path_foreign_vins(resolved_bdir, tgt_v)
 
+    # 1b. Walk backup_dir using the single shared strict IDR iterator (#25) BEFORE manifest checks:
+    # catches unreadable subdirs (`os.walk` onerror), `stat()` failures, symlinks, and the exact 5000 data-file limit
+    # (excluding top-level manifest files identically to `_collect_idr_backup_files`).
+    data_files, xml_vins, walk_err = _walk_idr_backup_dir(bdir, resolved_bdir=resolved_bdir)
+    if walk_err is not None:
+        return walk_err
+    disk_all_rel = {rel for _, rel, _ in data_files}
+    disk_non_empty_rel = {rel for _, rel, sz in data_files if sz > 0}
+    non_manifest_data_files = len(disk_non_empty_rel)
+
     # 2. Inspect explicit manifests inside backup_dir (REQUIRED positive provenance + readiness!)
     manifest_vins: set[str] = set()
     manifest_found_any = False
@@ -637,6 +699,13 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
         manifest_vins.add(mvin)
 
         is_golden = man_name.lower() == "golden_manifest.json"
+        raw_sv = mdata.get("schema_version")
+        is_v2_idr = (
+            man_name.lower() == _IDR_MANIFEST_PRIMARY
+            and isinstance(raw_sv, int)
+            and not isinstance(raw_sv, bool)
+            and raw_sv >= 2
+        )
         man_ok = True
         if "ok" in mdata and mdata.get("ok") is False:
             manifest_not_ready_errors.append(f"IDR manifest '{man_name}' is marked ok=False.")
@@ -651,9 +720,13 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
                 )
                 man_ok = False
 
-        # Validate recorded files list/dict when present
+        # Validate recorded files list/dict when present (and require both files + sha256 in v2 format)
         files_field = mdata.get("files")
         files_dict_map: dict[str, str] = {}
+        manifest_listed_rel: set[str] = set()
+        if is_v2_idr and ("files" not in mdata or "sha256" not in mdata):
+            manifest_errors.append(f"IDR manifest '{man_name}' (schema_version={raw_sv}) must include both 'files' and 'sha256'.")
+            man_ok = False
         if "files" in mdata:
             if isinstance(files_field, list):
                 if not files_field:
@@ -666,11 +739,27 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
                             man_ok = False
                             continue
                         fp = _resolve_manifest_file_in_dir(resolved_bdir, item, allow_snapshot_basename_fallback=False)
-                        if fp is None or fp.stat().st_size <= 0:
+                        if fp is None:
                             manifest_integrity_errors.append(
-                                f"IDR manifest '{man_name}' references missing or empty backup file '{item}'."
+                                f"IDR manifest '{man_name}' references missing or unsafe backup file '{item}'."
                             )
                             man_ok = False
+                            continue
+                        try:
+                            f_sz = fp.stat().st_size
+                        except OSError as exc:
+                            manifest_integrity_errors.append(
+                                f"IDR manifest '{man_name}' cannot stat backup file '{item}': {exc}"
+                            )
+                            man_ok = False
+                            continue
+                        if f_sz <= 0:
+                            manifest_integrity_errors.append(
+                                f"IDR manifest '{man_name}' references empty backup file '{item}'."
+                            )
+                            man_ok = False
+                            continue
+                        manifest_listed_rel.add(fp.relative_to(resolved_bdir).as_posix())
             elif isinstance(files_field, dict):
                 if not files_field:
                     manifest_not_ready_errors.append(f"IDR manifest '{man_name}' records 0 backup files.")
@@ -681,17 +770,34 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
                             continue
                         files_dict_map[str(fk)] = fv
                         fp = _resolve_manifest_file_in_dir(resolved_bdir, fv, allow_snapshot_basename_fallback=is_golden)
-                        if fp is None or fp.stat().st_size <= 0:
+                        if fp is None:
                             manifest_integrity_errors.append(
-                                f"IDR manifest '{man_name}' references missing or empty backup file '{fk}' -> '{fv}'."
+                                f"IDR manifest '{man_name}' references missing or unsafe backup file '{fk}' -> '{fv}'."
                             )
                             man_ok = False
+                            continue
+                        try:
+                            f_sz = fp.stat().st_size
+                        except OSError as exc:
+                            manifest_integrity_errors.append(
+                                f"IDR manifest '{man_name}' cannot stat backup file '{fk}' -> '{fv}': {exc}"
+                            )
+                            man_ok = False
+                            continue
+                        if f_sz <= 0:
+                            manifest_integrity_errors.append(
+                                f"IDR manifest '{man_name}' references empty backup file '{fk}' -> '{fv}'."
+                            )
+                            man_ok = False
+                            continue
+                        manifest_listed_rel.add(fp.relative_to(resolved_bdir).as_posix())
             else:
                 manifest_errors.append(f"IDR manifest '{man_name}' has malformed 'files' field.")
                 man_ok = False
 
         # Validate SHA-256 digests when present
         sha_field = mdata.get("sha256")
+        manifest_sha_rel: set[str] = set()
         if "sha256" in mdata:
             if not isinstance(sha_field, dict) or not sha_field:
                 manifest_not_ready_errors.append(f"IDR manifest '{man_name}' has empty or malformed 'sha256' map.")
@@ -710,79 +816,58 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
                         target_ref,
                         allow_snapshot_basename_fallback=is_golden,
                     )
-                    if fp is None or fp.stat().st_size <= 0:
+                    if fp is None:
                         manifest_integrity_errors.append(
-                            f"IDR manifest '{man_name}' SHA-256 target '{sk}' is missing or empty."
+                            f"IDR manifest '{man_name}' SHA-256 target '{sk}' is missing or unsafe."
                         )
                         man_ok = False
                         continue
-                    actual_sha = sha256_file(fp)
+                    try:
+                        f_sz = fp.stat().st_size
+                        actual_sha = sha256_file(fp) if f_sz > 0 else ""
+                    except OSError as exc:
+                        manifest_integrity_errors.append(
+                            f"IDR manifest '{man_name}' cannot read/hash '{sk}': {exc}"
+                        )
+                        man_ok = False
+                        continue
+                    if f_sz <= 0:
+                        manifest_integrity_errors.append(
+                            f"IDR manifest '{man_name}' SHA-256 target '{sk}' is empty."
+                        )
+                        man_ok = False
+                        continue
                     if actual_sha.lower() != exp_sha.strip().lower():
                         manifest_integrity_errors.append(
                             f"IDR manifest '{man_name}' SHA-256 mismatch for '{sk}' "
                             f"(expected {exp_sha.strip()[:12]}..., got {actual_sha[:12]}...)."
                         )
                         man_ok = False
+                        continue
+                    manifest_sha_rel.add(fp.relative_to(resolved_bdir).as_posix())
+
+        # #25: In schema_version >= 2 IDR manifests, require EXACT full set match between
+        # directory data files, manifest 'files', and manifest 'sha256' (legacy formats distinguished explicitly).
+        if is_v2_idr and man_ok:
+            if manifest_listed_rel != manifest_sha_rel:
+                missing_shas = sorted(manifest_listed_rel - manifest_sha_rel)
+                extra_shas = sorted(manifest_sha_rel - manifest_listed_rel)
+                manifest_integrity_errors.append(
+                    f"IDR manifest '{man_name}' (v2) 'files' and 'sha256' key sets disagree "
+                    f"(missing_sha={missing_shas[:5]}, extra_sha={extra_shas[:5]})."
+                )
+                man_ok = False
+            if disk_all_rel != manifest_listed_rel:
+                extra_on_disk = sorted(disk_all_rel - manifest_listed_rel)
+                missing_on_disk = sorted(manifest_listed_rel - disk_all_rel)
+                manifest_integrity_errors.append(
+                    f"IDR manifest '{man_name}' (v2) directory file set does not match manifest "
+                    f"(extra_on_disk={extra_on_disk[:5]}, missing_on_disk={missing_on_disk[:5]})."
+                )
+                man_ok = False
 
         if man_ok and mvin == tgt_v:
             valid_matching_manifests += 1
-
-    # 3. Walk backup_dir: inspect ALL XML files for conflicting/foreign VINs AND verify non-empty backup data files exist
-    xml_vins: set[str] = set()
-    xml_count = 0
-    total_files = 0
-    non_manifest_data_files = 0
-    for dirpath, dirnames, filenames in os.walk(resolved_bdir, followlinks=False):
-        dp = Path(dirpath)
-        for dn in sorted(dirnames, key=str.lower):
-            sub = dp / dn
-            if sub.is_symlink() or getattr(sub, "is_junction", lambda: False)():
-                return {
-                    "ok": False,
-                    "blocked_by_safety": True,
-                    "error_code": "ERR_SAFETY_BLOCKED",
-                    "error": f"Refusing symlink/junction inside IDR backup directory: {sub}",
-                }
-        for fn in sorted(filenames, key=str.lower):
-            fp = dp / fn
-            if fp.is_symlink():
-                return {
-                    "ok": False,
-                    "blocked_by_safety": True,
-                    "error_code": "ERR_SAFETY_BLOCKED",
-                    "error": f"Refusing symlink file inside IDR backup directory: {fp}",
-                }
-            total_files += 1
-            if total_files > _IDR_MAX_SCAN_FILES:
-                return {
-                    "ok": False,
-                    "blocked_by_safety": True,
-                    "error_code": "ERR_SAFETY_BLOCKED",
-                    "error": f"IDR backup directory '{backup_dir_str}' contains >{_IDR_MAX_SCAN_FILES} files; refusing unverified directory fail-closed.",
-                }
-            is_top_manifest = dp == resolved_bdir and fn.lower() in _IDR_MANIFEST_NAMES_LOWER
-            if not is_top_manifest:
-                try:
-                    if fp.stat().st_size > 0:
-                        non_manifest_data_files += 1
-                except OSError:
-                    pass
-            if fp.suffix.lower() != ".xml":
-                continue
-            xml_count += 1
-            if xml_count > _IDR_MAX_XML_SCAN:
-                return {
-                    "ok": False,
-                    "blocked_by_safety": True,
-                    "error_code": "ERR_SAFETY_BLOCKED",
-                    "error": f"IDR backup directory '{backup_dir_str}' contains >{_IDR_MAX_XML_SCAN} XML files; refusing unverified directory fail-closed.",
-                }
-            fv = extract_fa_xml_vin(fp)
-            if fv and is_valid_vin(fv):
-                xml_vins.add(fv)
-            for sv in extract_svt_xml_vins(fp):
-                if is_valid_vin(sv):
-                    xml_vins.add(sv)
 
     # Priority 1: Reject ANY foreign VIN found in path, manifest, OR XML files!
     foreign_vins = sorted(v for v in (path_foreign_vins | manifest_vins | xml_vins) if v != tgt_v)

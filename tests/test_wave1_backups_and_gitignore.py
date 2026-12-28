@@ -36,9 +36,13 @@ def _make_backup(
     bdir.mkdir(parents=True, exist_ok=True)
     fa_file = _sample_f48_fa_xml(bdir / "FA.xml", vin=vin)
 
+    ecus_list = svt_ecus or ["40"]
     ecus_xml = "".join(
-        f'<ecu><diagnosticAddress physicalOffsetAsHex="{e.lower().removeprefix("0x")}"/></ecu>'
-        for e in (svt_ecus or ["40"])
+        f'<ecu><diagnosticAddress physicalOffsetAsHex="{e.lower().removeprefix("0x")}"/>'
+        f'<standardSGBMID><processClass>CAFD</processClass><id>000017B{idx:X}</id>'
+        '<mainVersion>85</mainVersion><subVersion>10</subVersion><patchVersion>28</patchVersion>'
+        '</standardSGBMID></ecu>'
+        for idx, e in enumerate(ecus_list)
     )
     svt_file = bdir / "SVT_ist.xml"
     svt_file.write_text(
@@ -61,9 +65,9 @@ def _make_backup(
         for idx, raw_ecu in enumerate(ncd_ecus):
             ecu_hex = raw_ecu.lower().removeprefix("0x").zfill(2)
             cafd_id = f"000017b{idx:x}"
-            ncd_file = ncds_dir / f"0x{ecu_hex}_cafd_{cafd_id}.ncd"
-            ncd_file.write_text(f"S00A0000{cafd_id.upper()}550A1CBB\nS804000000FB\n", encoding="utf-8")
-            key = f"ncd_{ecu_hex}_cafd_{cafd_id}"
+            ncd_file = ncds_dir / f"0x{ecu_hex}_cafd_{cafd_id}.caf.085_010_028.ncd"
+            ncd_file.write_text(f"S00A0000{cafd_id.upper()}550A1CA5\nS804000000FB\n", encoding="utf-8")
+            key = f"ncd_{ecu_hex}_cafd_{cafd_id}.caf.085_010_028"
             files[key] = str(ncd_file)
             shas[key] = sha256_file(ncd_file)
             ncd_count += 1
@@ -73,6 +77,7 @@ def _make_backup(
         "ok": True,
         "vin": vin,
         "created_utc": created_iso,
+        "svt_ist_source": "ecu_direct",
         "files": files,
         "sha256": shas,
         "ncd_count": ncd_count,

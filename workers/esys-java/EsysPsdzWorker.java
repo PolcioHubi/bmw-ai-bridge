@@ -178,6 +178,7 @@ public final class EsysPsdzWorker {
             }
             try {
                 PROTO_OUT.println(PsdzPathXmlUtils.GSON.toJson(resp));
+                PROTO_OUT.flush();
             } catch (Throwable serErr) {
                 Map<String, Object> fallbackErr = new LinkedHashMap<>();
                 fallbackErr.put("ok", false);
@@ -186,10 +187,15 @@ public final class EsysPsdzWorker {
                     fallbackErr.put("_req_id", reqId);
                 }
                 PROTO_OUT.println(PsdzPathXmlUtils.GSON.toJson(fallbackErr));
+                PROTO_OUT.flush();
             }
             if (PROTO_OUT.checkError()) {
                 break;
             }
+        }
+        try {
+            PROTO_OUT.flush();
+        } catch (Throwable ignored) {
         }
     }
 

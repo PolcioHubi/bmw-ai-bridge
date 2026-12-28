@@ -584,9 +584,16 @@ class TestC10PerAttemptResultDirAndSnapshot:
                 confirm_plan_hash=dry_a["plan_hash"],
             ))
             assert live_stale["ok"] is False
-            assert live_stale["error_code"] == "ERR_STALE_OR_MISSING_TA_REPORT"
+            assert live_stale["error_code"] == "ERR_EXECUTION_STATE_UNKNOWN"
+            assert live_stale.get("diagnostic_error_code") == "ERR_STALE_OR_MISSING_TA_REPORT"
+            assert live_stale.get("execution_state") == "UNKNOWN"
+            assert live_stale.get("unresolved") is True
             assert old_report.exists() and old_report.read_text(encoding="utf-8") == "<report>old attempt</report>"
             assert len(seen_pre_snaps) == 1 and len(seen_pre_snaps[0]) == 1
+
+            # #27: Attempt 1 latched the bus on UNKNOWN post-launch TA outcome; operator clears latch before Attempt 2.
+            clr_latch = orch.arbiter.clear_unresolved_operation(operator_verified_ecu_state=True)
+            assert clr_latch["ok"] is True, clr_latch
 
             # Attempt 2: worker creates a NEW report -> MUST PASS & preserve old_report!
             mode_state["write_new"] = True

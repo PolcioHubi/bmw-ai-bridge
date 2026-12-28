@@ -29,7 +29,7 @@ _VO_METADATA_CLASSES: frozenset[str] = frozenset({"SIGNATURE", "TL_ID"})
 
 @dataclass(frozen=True)
 class DiffNcdEvaluation:
-    """Structured outcome of evaluating a Java worker `diff_ncd` payload (A08, P1-15)."""
+    """Structured outcome of evaluating a Java worker `diff_ncd` payload (A08, P1-15, #08, #10, #28)."""
 
     status: Literal["match", "mismatch", "evidence_missing", "error"]
     diff_count: int
@@ -37,6 +37,11 @@ class DiffNcdEvaluation:
     reason: str = ""
     metadata_diff_count: int = 0
     metadata_diffs: tuple[dict[str, Any], ...] = ()
+    diff_functions_count: int = 0
+    diff_bytes_count: int = 0
+    diff_blocks_count: int = 0
+    raw_block_diff_count: int = 0
+    comparison_mode: str = ""
 
 
 @dataclass(frozen=True)
@@ -141,17 +146,47 @@ def _extract_header_cafd_info(path: Path) -> tuple[tuple[str, int, int, int] | N
     return hdr_sgbmid, hdr_cafds, size_bytes
 
 
-def _is_vo_metadata_diff_entry(entry: dict[str, Any]) -> bool:
-    """Returns True ONLY when a diff entry belongs strictly to SIGNATURE or TL_ID metadata blocks (P1-15)."""
+def _classify_vo_metadata_entry(entry: dict[str, Any]) -> Literal["metadata", "config", "ambiguous"]:
+    """Classifies a diff entry for VO readback checking consistency across metadata_block, metadata_kind, class, and OCM (#10)."""
     if not isinstance(entry, dict):
-        return False
-    if entry.get("raw_mismatch") or entry.get("unmapped_block"):
-        return False
+        return "config"
+    meta_flag = entry.get("metadata_block")
+    meta_kind = str(entry.get("metadata_kind") or "").strip().upper()
     dg_cls = str(entry.get("datagroup_class") or "").strip().upper()
-    if dg_cls:
-        return dg_cls in _VO_METADATA_CLASSES
     dg_name = str(entry.get("datagroup") or "").strip().upper()
-    return dg_name in _VO_METADATA_CLASSES
+    ocm_untrusted = (
+        str(entry.get("name_source") or "").strip().lower() == "opencafdmap"
+        or entry.get("name_verified") is False
+    )
+
+    if meta_flag is True:
+        if meta_kind not in _VO_METADATA_CLASSES:
+            return "ambiguous"
+        if dg_cls and dg_cls not in {"SYSTEM", "UNMAPPED", meta_kind}:
+            return "ambiguous"
+        return "metadata"
+    if meta_flag is False:
+        if meta_kind in _VO_METADATA_CLASSES or dg_cls in _VO_METADATA_CLASSES:
+            return "ambiguous"
+        return "config"
+
+    # Legacy payload without explicit metadata_block boolean
+    if meta_kind in _VO_METADATA_CLASSES:
+        if dg_cls and dg_cls not in {"SYSTEM", "UNMAPPED", meta_kind}:
+            return "ambiguous"
+        return "metadata"
+    if entry.get("raw_mismatch") or entry.get("unmapped_block"):
+        return "config"
+    if dg_cls:
+        return "metadata" if dg_cls in _VO_METADATA_CLASSES else "config"
+    if dg_name and not ocm_untrusted:
+        return "metadata" if dg_name in _VO_METADATA_CLASSES else "config"
+    return "config"
+
+
+def _is_vo_metadata_diff_entry(entry: dict[str, Any]) -> bool:
+    """Returns True ONLY when a diff entry belongs strictly to SIGNATURE or TL_ID metadata blocks (P1-15, #10)."""
+    return _classify_vo_metadata_entry(entry) == "metadata"
 
 
 def evaluate_diff_ncd_result(
@@ -159,7 +194,7 @@ def evaluate_diff_ncd_result(
     *,
     separate_metadata_diffs: bool = False,
 ) -> DiffNcdEvaluation:
-    """Evaluates Java worker `diff_ncd` response requiring positive comparison evidence for a match (A08, P1-15)."""
+    """Evaluates Java worker `diff_ncd` response requiring positive comparison evidence for a match (A08, P1-15, #08, #10, #28)."""
     if not isinstance(diff_res, dict) or not diff_res.get("ok"):
         err = (
             str(diff_res.get("error") or "diff_ncd returned ok=False")
@@ -189,51 +224,143 @@ def evaluate_diff_ncd_result(
     raw_count_val = _opt_int(diff_res.get("raw_block_diff_count"))
     raw_count = max(raw_count_val if (raw_count_val is not None and raw_count_val > 0) else 0, len(raw_blocks_list))
 
-    total_count = parsed_count + raw_count
-    combined_entries = [*diffs_list, *raw_blocks_list]
+    coding_mode = str(diff_res.get("coding_mode") or "").strip().lower()
+    raw_bytes_fallback = bool(diff_res.get("raw_bytes_fallback"))
+    comp_mode = str(diff_res.get("comparison_mode") or "").strip().lower()
+    if not comp_mode:
+        if raw_bytes_fallback or coding_mode == "advanced":
+            comp_mode = "advanced_bytes"
+        elif coding_mode == "advanced_fdl":
+            comp_mode = "advanced_fdl"
+        else:
+            comp_mode = "coding1_decoded"
+
+    fn_cnt_opt = _opt_int(diff_res.get("diff_functions_count"))
+    byte_cnt_opt = _opt_int(diff_res.get("diff_bytes_count"))
+    blk_cnt_opt = _opt_int(diff_res.get("diff_blocks_count"))
+
+    # #28: Separate counters without double-counting the same byte or function+block
+    if comp_mode == "advanced_bytes":
+        eff_byte_cnt = max(byte_cnt_opt if (byte_cnt_opt is not None and byte_cnt_opt >= 0) else 0, parsed_count)
+        eff_fn_cnt = fn_cnt_opt if (fn_cnt_opt is not None and fn_cnt_opt >= 0) else 0
+        total_count = eff_byte_cnt if eff_byte_cnt > 0 else raw_count
+        combined_entries = list(diffs_list) if diffs_list else list(raw_blocks_list)
+    else:
+        eff_fn_cnt = max(fn_cnt_opt if (fn_cnt_opt is not None and fn_cnt_opt >= 0) else 0, parsed_count)
+        eff_byte_cnt = byte_cnt_opt if (byte_cnt_opt is not None and byte_cnt_opt >= 0) else 0
+        if eff_fn_cnt == 0:
+            total_count = raw_count
+            combined_entries = list(raw_blocks_list)
+        else:
+            decoded_dids = {str(d.get("did_hex") or "").strip().upper() for d in diffs_list if d.get("did_hex")}
+            extra_raw_list = [
+                rb for rb in raw_blocks_list
+                if not (str(rb.get("did_hex") or "").strip().upper() in decoded_dids)
+            ]
+            if raw_blocks_list:
+                extra_raw_cnt = len(extra_raw_list)
+            else:
+                covered_blks = len(decoded_dids) or (blk_cnt_opt or 0)
+                extra_raw_cnt = max(0, raw_count - covered_blks) if covered_blks > 0 else 0
+            total_count = eff_fn_cnt + extra_raw_cnt
+            combined_entries = [*diffs_list, *extra_raw_list]
+
+    all_dids = {str(e.get("did_hex") or "").strip().upper() for e in (*diffs_list, *raw_blocks_list) if e.get("did_hex")}
+    eff_blk_cnt = max(blk_cnt_opt if (blk_cnt_opt is not None and blk_cnt_opt >= 0) else 0, len(all_dids), raw_count)
+
+    def _ev(
+        status: Literal["match", "mismatch", "evidence_missing", "error"],
+        diff_count: int,
+        diffs: list[dict[str, Any]],
+        reason: str = "",
+        metadata_diff_count: int = 0,
+        metadata_diffs: tuple[dict[str, Any], ...] = (),
+    ) -> DiffNcdEvaluation:
+        return DiffNcdEvaluation(
+            status=status,
+            diff_count=diff_count,
+            diffs=diffs,
+            reason=reason,
+            metadata_diff_count=metadata_diff_count,
+            metadata_diffs=metadata_diffs,
+            diff_functions_count=eff_fn_cnt,
+            diff_bytes_count=eff_byte_cnt,
+            diff_blocks_count=eff_blk_cnt,
+            raw_block_diff_count=raw_count,
+            comparison_mode=comp_mode,
+        )
 
     comp_ev = diff_res.get("comparison_evidence")
     compared_blocks = _opt_int(diff_res.get("compared_blocks"))
     compared_functions = _opt_int(diff_res.get("compared_functions"))
     total_functions = _opt_int(diff_res.get("total_functions"))
     eff_functions = compared_functions if compared_functions is not None else total_functions
-    coding_mode = str(diff_res.get("coding_mode") or "").strip().lower()
-    config_compared_blocks = _opt_int(
-        diff_res.get("config_compared_blocks")
-        if "config_compared_blocks" in diff_res
-        else diff_res.get("data_blocks_compared")
-    )
+    config_equal = diff_res.get("config_equal")
+
+    # #08: Canonical compared_config_blocks with legacy fallback, distinguishing None (missing) vs 0
+    config_compared_blocks: int | None = None
+    for _cfg_k in ("compared_config_blocks", "config_compared_blocks", "data_blocks_compared"):
+        if _cfg_k in diff_res and diff_res.get(_cfg_k) is not None:
+            config_compared_blocks = _opt_int(diff_res.get(_cfg_k))
+            break
 
     if separate_metadata_diffs and total_count > 0:
-        meta_entries = [e for e in combined_entries if _is_vo_metadata_diff_entry(e)]
-        cfg_entries = [e for e in combined_entries if not _is_vo_metadata_diff_entry(e)]
+        meta_entries: list[dict[str, Any]] = []
+        cfg_entries: list[dict[str, Any]] = []
+        ambig_entries: list[dict[str, Any]] = []
+        for e in combined_entries:
+            cls_e = _classify_vo_metadata_entry(e)
+            if cls_e == "metadata":
+                meta_entries.append(e)
+            elif cls_e == "ambiguous":
+                ambig_entries.append(e)
+            else:
+                cfg_entries.append(e)
+        if ambig_entries:
+            return _ev(
+                "evidence_missing",
+                0,
+                [],
+                reason="metadata_classification_ambiguous: inconsistent metadata_block/metadata_kind/datagroup_class",
+                metadata_diff_count=len(meta_entries),
+                metadata_diffs=tuple(meta_entries),
+            )
         # If numeric counts exceed itemized entries, treat the unexplained remainder as config mismatch (fail-closed)
         unexplained = max(0, total_count - len(combined_entries))
         if cfg_entries or unexplained > 0:
-            return DiffNcdEvaluation(
-                status="mismatch",
-                diff_count=len(cfg_entries) + unexplained,
-                diffs=cfg_entries,
+            return _ev(
+                "mismatch",
+                len(cfg_entries) + unexplained,
+                cfg_entries,
                 reason="coding_differences_detected",
                 metadata_diff_count=len(meta_entries),
                 metadata_diffs=tuple(meta_entries),
             )
         # All detected diffs are strictly SIGNATURE / TL_ID metadata diffs.
-        # Verify positive user/configuration data was actually compared (fail-closed on missing user data).
+        # Verify positive user/configuration data was actually compared and worker config_equal is not False.
         if comp_ev is False:
-            return DiffNcdEvaluation(
-                status="evidence_missing",
-                diff_count=0,
-                diffs=[],
+            return _ev(
+                "evidence_missing",
+                0,
+                [],
                 reason="comparison_evidence_missing: diff_ncd reported comparison_evidence=False",
                 metadata_diff_count=len(meta_entries),
                 metadata_diffs=tuple(meta_entries),
             )
+        if config_equal is False:
+            return _ev(
+                "evidence_missing",
+                0,
+                [],
+                reason="comparison_evidence_missing: diff_ncd reported config_equal=False despite metadata-only diffs",
+                metadata_diff_count=len(meta_entries),
+                metadata_diffs=tuple(meta_entries),
+            )
         if config_compared_blocks is not None and config_compared_blocks <= 0:
-            return DiffNcdEvaluation(
-                status="evidence_missing",
-                diff_count=0,
-                diffs=[],
+            return _ev(
+                "evidence_missing",
+                0,
+                [],
                 reason="comparison_evidence_missing: no user/configuration data blocks were compared (metadata-only NCD)",
                 metadata_diff_count=len(meta_entries),
                 metadata_diffs=tuple(meta_entries),
@@ -246,76 +373,53 @@ def evaluate_diff_ncd_result(
             or (compared_blocks is not None and compared_blocks > min_meta_blocks)
         )
         if not has_user_data_evidence:
-            return DiffNcdEvaluation(
-                status="evidence_missing",
-                diff_count=0,
-                diffs=[],
+            return _ev(
+                "evidence_missing",
+                0,
+                [],
                 reason="comparison_evidence_missing: no configuration/user data blocks compared alongside metadata diffs",
                 metadata_diff_count=len(meta_entries),
                 metadata_diffs=tuple(meta_entries),
             )
-        return DiffNcdEvaluation(
-            status="match",
-            diff_count=0,
-            diffs=[],
+        return _ev(
+            "match",
+            0,
+            [],
             reason="config_match_metadata_diffs_only",
             metadata_diff_count=len(meta_entries),
             metadata_diffs=tuple(meta_entries),
         )
 
     if total_count > 0:
-        return DiffNcdEvaluation(
-            status="mismatch",
-            diff_count=total_count,
-            diffs=combined_entries,
-            reason="coding_differences_detected",
-        )
+        return _ev("mismatch", total_count, combined_entries, reason="coding_differences_detected")
 
     # Check explicit lack of comparison evidence BEFORE matches_target=False so 0-block empty comparisons
     # are surfaced as comparison_evidence_missing (ERR_READBACK_FAILED) rather than false match or ambiguous mismatch.
     if comp_ev is False:
-        return DiffNcdEvaluation(
-            status="evidence_missing",
-            diff_count=0,
-            diffs=[],
-            reason="comparison_evidence_missing: diff_ncd reported comparison_evidence=False",
-        )
+        return _ev("evidence_missing", 0, [], reason="comparison_evidence_missing: diff_ncd reported comparison_evidence=False")
     if separate_metadata_diffs and config_compared_blocks is not None and config_compared_blocks <= 0:
-        return DiffNcdEvaluation(
-            status="evidence_missing",
-            diff_count=0,
-            diffs=[],
-            reason="comparison_evidence_missing: no user/configuration data blocks were compared",
+        return _ev("evidence_missing", 0, [], reason="comparison_evidence_missing: no user/configuration data blocks were compared")
+    if separate_metadata_diffs and config_equal is False:
+        return _ev(
+            "evidence_missing",
+            0,
+            [],
+            reason="comparison_evidence_missing: diff_ncd reported config_equal=False with 0 itemized diffs",
         )
     if compared_blocks is not None and compared_blocks <= 0:
-        return DiffNcdEvaluation(
-            status="evidence_missing",
-            diff_count=0,
-            diffs=[],
-            reason=f"comparison_evidence_missing: diff_ncd compared {compared_blocks} block(s)",
-        )
+        return _ev("evidence_missing", 0, [], reason=f"comparison_evidence_missing: diff_ncd compared {compared_blocks} block(s)")
     if coding_mode == "advanced_fdl" and eff_functions is not None and eff_functions <= 0:
-        return DiffNcdEvaluation(
-            status="evidence_missing",
-            diff_count=0,
-            diffs=[],
-            reason=f"comparison_evidence_missing: diff_ncd compared {eff_functions} function(s)",
-        )
+        return _ev("evidence_missing", 0, [], reason=f"comparison_evidence_missing: diff_ncd compared {eff_functions} function(s)")
     if diff_res.get("filter_matched") is False:
-        return DiffNcdEvaluation(
-            status="evidence_missing",
-            diff_count=0,
-            diffs=[],
-            reason="comparison_evidence_missing: diff_ncd did_filter matched 0 items",
-        )
+        return _ev("evidence_missing", 0, [], reason="comparison_evidence_missing: diff_ncd did_filter matched 0 items")
 
     matches_target = diff_res.get("matches_target")
     raw_bytes_equal = diff_res.get("raw_bytes_equal")
     if matches_target is False or raw_bytes_equal is False:
-        return DiffNcdEvaluation(
-            status="mismatch",
-            diff_count=1,
-            diffs=[
+        return _ev(
+            "mismatch",
+            1,
+            [
                 {
                     "raw_mismatch": True,
                     "matches_target": matches_target,
@@ -327,45 +431,25 @@ def evaluate_diff_ncd_result(
 
     # Positive match requires explicit matches_target=True AND quantitative comparison evidence.
     has_diffs_list = isinstance(diff_res.get("diffs"), list) or isinstance(diff_res.get("differences"), list)
-    has_positive_scope = (compared_blocks is not None and compared_blocks > 0) or (
-        eff_functions is not None and eff_functions > 0
+    has_positive_scope = (
+        (config_compared_blocks is not None and config_compared_blocks > 0)
+        if (separate_metadata_diffs and config_compared_blocks is not None)
+        else (
+            (compared_blocks is not None and compared_blocks > 0)
+            or (eff_functions is not None and eff_functions > 0)
+        )
     )
     if matches_target is not True:
-        return DiffNcdEvaluation(
-            status="evidence_missing",
-            diff_count=0,
-            diffs=[],
-            reason="comparison_evidence_missing: diff_ncd did not explicitly confirm matches_target=True",
-        )
+        return _ev("evidence_missing", 0, [], reason="comparison_evidence_missing: diff_ncd did not explicitly confirm matches_target=True")
     if not has_positive_scope:
-        return DiffNcdEvaluation(
-            status="evidence_missing",
-            diff_count=0,
-            diffs=[],
-            reason="comparison_evidence_missing: diff_ncd omitted positive compared_blocks/compared_functions count",
-        )
+        return _ev("evidence_missing", 0, [], reason="comparison_evidence_missing: diff_ncd omitted positive compared_blocks/compared_functions count")
     if not has_diffs_list:
-        return DiffNcdEvaluation(
-            status="evidence_missing",
-            diff_count=0,
-            diffs=[],
-            reason="comparison_evidence_missing: diff_ncd omitted diffs list",
-        )
+        return _ev("evidence_missing", 0, [], reason="comparison_evidence_missing: diff_ncd omitted diffs list")
     if "raw_bytes_equal" in diff_res and raw_bytes_equal is not True:
-        return DiffNcdEvaluation(
-            status="evidence_missing",
-            diff_count=0,
-            diffs=[],
-            reason="comparison_evidence_missing: diff_ncd raw_bytes_equal is not True",
-        )
+        return _ev("evidence_missing", 0, [], reason="comparison_evidence_missing: diff_ncd raw_bytes_equal is not True")
     if coding_mode == "advanced_fdl" and eff_functions is None:
-        return DiffNcdEvaluation(
-            status="evidence_missing",
-            diff_count=0,
-            diffs=[],
-            reason="comparison_evidence_missing: advanced_fdl diff_ncd omitted compared_functions",
-        )
-    return DiffNcdEvaluation(status="match", diff_count=0, diffs=[])
+        return _ev("evidence_missing", 0, [], reason="comparison_evidence_missing: advanced_fdl diff_ncd omitted compared_functions")
+    return _ev("match", 0, [])
 
 
 def _count_diff_ncd_changes(diff_res: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
@@ -710,12 +794,20 @@ def _compare_ncd_pair(
 
     ev = evaluate_diff_ncd_result(diff_res, separate_metadata_diffs=separate_metadata_diffs)
     meta_list = list(ev.metadata_diffs)
+    counter_fields: dict[str, Any] = {
+        "diff_functions_count": ev.diff_functions_count,
+        "diff_bytes_count": ev.diff_bytes_count,
+        "diff_blocks_count": ev.diff_blocks_count,
+        "raw_block_diff_count": ev.raw_block_diff_count,
+        "comparison_mode": ev.comparison_mode,
+    }
     if ev.status == "match":
         return {
             "status": "match",
             "method": "diff_ncd",
             "diff_count": 0,
             "diffs": [],
+            **counter_fields,
             "metadata_diff_count": ev.metadata_diff_count,
             "metadata_diffs": meta_list,
             "reason": ev.reason,
@@ -728,6 +820,7 @@ def _compare_ncd_pair(
             "method": "diff_ncd",
             "diff_count": ev.diff_count,
             "diffs": ev.diffs,
+            **counter_fields,
             "metadata_diff_count": ev.metadata_diff_count,
             "metadata_diffs": meta_list,
             "expected_sha256": exp_sha,
@@ -738,6 +831,7 @@ def _compare_ncd_pair(
         "method": "diff_ncd",
         "diff_count": 0,
         "diffs": [],
+        **counter_fields,
         "metadata_diff_count": ev.metadata_diff_count,
         "metadata_diffs": meta_list,
         "expected_sha256": exp_sha,
@@ -753,8 +847,8 @@ def _check_vo_ncd_integrity(
     eff_fa_path: str,
     full_sgbmid: str,
     readback_path: Path,
-) -> tuple[str, str]:
-    """Runs independent `verify_ncd` integrity check without ever treating unverified signature as valid (P1-15)."""
+) -> tuple[str, str, dict[str, Any]]:
+    """Runs independent `verify_ncd` integrity check consuming Java's structured fields without inferring signature from CAF/FP (#09)."""
     try:
         v_res = esys_java.call(
             "verify_ncd",
@@ -764,25 +858,74 @@ def _check_vo_ncd_integrity(
     except UnresolvedExecutionError:
         raise
     except Exception as exc:
-        return "unverified", f"verify_ncd unavailable ({type(exc).__name__}: {exc})"
+        return "unverified", f"verify_ncd unavailable ({type(exc).__name__}: {exc})", {}
 
-    if not isinstance(v_res, dict) or not v_res.get("ok"):
-        err = (
-            str(v_res.get("error") or "verify_ncd returned ok=False")
-            if isinstance(v_res, dict)
-            else "verify_ncd returned non-dict response"
+    if not isinstance(v_res, dict):
+        return "unverified", "verify_ncd returned non-dict response", {}
+
+    caf_fp_ok = v_res.get("verified_against_caf_and_fp")
+    ncd_valid_flag = v_res.get("ncd_valid_flag")
+    factory_ref_ok = v_res.get("factory_reference_ok")
+    sig_verified = v_res.get("signature_verified")
+    raw_int_status = str(v_res.get("integrity_status") or "").strip().lower()
+    details: dict[str, Any] = {
+        k: v
+        for k, v in (
+            ("verified_against_caf_and_fp", caf_fp_ok),
+            ("ncd_valid_flag", ncd_valid_flag),
+            ("factory_reference_ok", factory_ref_ok),
+            ("signature_verified", sig_verified),
+            ("worker_integrity_status", raw_int_status or None),
         )
-        return "unverified", err
+        if v is not None
+    }
 
-    for flag_key in ("signature_valid", "valid", "verified"):
-        val = v_res.get(flag_key)
-        if val is True:
-            return "verified", f"verify_ncd confirmed {flag_key}=True"
-        if val is False:
-            detail = str(v_res.get("reason") or v_res.get("error") or f"verify_ncd reported {flag_key}=False")
-            return "invalid", detail
+    # Explicit rejection/invalidity MUST map to "invalid" (verification error), NEVER "unverified" (even if ok=False)
+    if raw_int_status in {"rejected", "invalid"}:
+        detail = str(v_res.get("reason") or v_res.get("error") or f"verify_ncd reported integrity_status='{raw_int_status}'")
+        return "invalid", detail, details
+    if caf_fp_ok is False:
+        detail = str(v_res.get("reason") or v_res.get("error") or "verify_ncd reported verified_against_caf_and_fp=False")
+        return "invalid", detail, details
+    if ncd_valid_flag is False:
+        detail = str(v_res.get("reason") or v_res.get("error") or "verify_ncd reported ncd_valid_flag=False")
+        return "invalid", detail, details
+    if sig_verified is False:
+        detail = str(v_res.get("reason") or v_res.get("error") or "verify_ncd reported signature_verified=False")
+        return "invalid", detail, details
+    for legacy_k in ("signature_valid", "valid", "verified"):
+        if v_res.get(legacy_k) is False:
+            detail = str(v_res.get("reason") or v_res.get("error") or f"verify_ncd reported {legacy_k}=False")
+            return "invalid", detail, details
 
-    return "unverified", "verify_ncd did not explicitly confirm signature validity"
+    if factory_ref_ok is False:
+        err = str(v_res.get("error") or v_res.get("reason") or "verify_ncd factory_reference_ok=False (reference unavailable)")
+        return "unverified", err, details
+    if not v_res.get("ok"):
+        err = str(v_res.get("error") or "verify_ncd returned ok=False")
+        return "unverified", err, details
+
+    # Positive signature verification: do NOT infer signature validity solely from verified_against_caf_and_fp=True
+    if sig_verified is True:
+        return "verified", "verify_ncd confirmed signature_verified=True", details
+    if raw_int_status == "verified" and sig_verified is not False and caf_fp_ok is not False and ncd_valid_flag is not False:
+        return "verified", "verify_ncd confirmed integrity_status='verified'", details
+    if raw_int_status == "unverified":
+        detail = str(v_res.get("reason") or "verify_ncd reported integrity_status='unverified' (signature not independently confirmed)")
+        return "unverified", detail, details
+
+    has_structured = any(
+        k in v_res
+        for k in ("verified_against_caf_and_fp", "ncd_valid_flag", "factory_reference_ok", "signature_verified", "integrity_status")
+    )
+    if not has_structured:
+        for flag_key in ("signature_valid", "valid", "verified"):
+            if v_res.get(flag_key) is True:
+                return "verified", f"verify_ncd confirmed {flag_key}=True", details
+
+    if caf_fp_ok is True:
+        return "unverified", "verify_ncd matched CAF/FP but did not independently confirm cryptographic signature", details
+    return "unverified", "verify_ncd did not explicitly confirm signature validity", details
 
 
 def _fail_readback(
@@ -1057,8 +1200,9 @@ def _verify_fa_coding_readback(
 
         integrity_status = "not_checked"
         integrity_detail = ""
+        integrity_fields: dict[str, Any] = {}
         if cmp_res["status"] == "match" and meta_cnt > 0:
-            integrity_status, integrity_detail = _check_vo_ncd_integrity(
+            integrity_status, integrity_detail, integrity_fields = _check_vo_ncd_integrity(
                 esys_java=esys_java,
                 eff_fa_path=eff_fa_path,
                 full_sgbmid=full_sgbmid,
@@ -1081,6 +1225,11 @@ def _verify_fa_coding_readback(
             "reference_available": True,
             "method": cmp_res["method"],
             "diff_count": cmp_res["diff_count"],
+            **({
+                k: cmp_res[k]
+                for k in ("diff_functions_count", "diff_bytes_count", "diff_blocks_count", "raw_block_diff_count", "comparison_mode")
+                if k in cmp_res
+            }),
             "config_match": cmp_res["status"] == "match",
             "metadata_diff_count": meta_cnt,
             "metadata_diffs": meta_list,
@@ -1089,6 +1238,8 @@ def _verify_fa_coding_readback(
         }
         if integrity_detail:
             entry["integrity_detail"] = integrity_detail
+        if integrity_fields:
+            entry["integrity_checks"] = integrity_fields
         if cmp_res["status"] == "mismatch":
             total_diff_count += int(cmp_res["diff_count"])
             all_diffs.extend(cmp_res["diffs"])
@@ -1492,6 +1643,9 @@ def run_coding_readback_verification(
         written_resolved.append((meta, eff_written_path, w_cid, full_sgbmid, w_err))
         if w_cid:
             expected_id_counts[w_cid] += 1
+            if expected_id_counts[w_cid] > 1 and w_err is None:
+                w_err = f"ERR_NCD_TARGET_COLLISION: duplicate written NCD target for ECU 0x{ecu_norm.upper()} CAFD '{w_cid}'."
+                written_resolved[-1] = (meta, eff_written_path, w_cid, full_sgbmid, w_err)
             written_records[idx]["cafd_id"] = w_cid
         if full_sgbmid:
             written_records[idx]["cafd_sgbmid"] = full_sgbmid
@@ -1585,6 +1739,11 @@ def run_coding_readback_verification(
             "readback_ncd_sha256": cmp_res.get("readback_sha256"),
             "method": cmp_res["method"],
             "diff_count": cmp_res["diff_count"],
+            **({
+                k: cmp_res[k]
+                for k in ("diff_functions_count", "diff_bytes_count", "diff_blocks_count", "raw_block_diff_count", "comparison_mode")
+                if k in cmp_res
+            }),
             "match": cmp_res["status"] == "match",
         }
         if cmp_res["status"] == "mismatch":

@@ -30,7 +30,7 @@ def normalize_did_hex(raw: Any) -> str:
     return normalize_did(raw, with_prefix=True, strict=True)
 
 
-def _normalize_hex_bytes(raw: str) -> str:
+def _normalize_hex_bytes(raw: Any) -> str:
     """Normalizes hex byte strings ('01', '0x00, 0x01', '00, 01', '0xAABB') to uppercase even-length hex, or '' if invalid."""
     return normalize_hex_bytes(raw, strict_even=True)
 

@@ -1281,7 +1281,9 @@ def test_wave12_esys_ultra_offline_parity(cfg, tmp_path, monkeypatch):
                 jb = str(params.get("job") or "").upper()
                 sg = str(params.get("sgbd") or "").lower()
                 if jb == "IDENT":
-                    return {"ok": sg in ("g_cas", "g_kombi", "g_motor")}
+                    if sg in ("g_cas", "g_kombi", "g_motor"):
+                        return {"ok": True}
+                    return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
                 if jb == "STEUERGERAETE_RESET":
                     reset_called.append(sg)
                     return {"ok": True, "job_status": "OKAY"}

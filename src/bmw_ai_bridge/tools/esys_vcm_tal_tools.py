@@ -501,7 +501,27 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     w_args, c_cfg, out_d = _build_vcm_write(ctx, explicit_target=True, write_file_override=snap_wf)
                 except ValueError as ve:
                     return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_INPUT", "error": str(ve)}
-                r = esys_cli.run_batch(w_args, use_server=use_server, dry_run=False, log_prefix="vcm")
+                # #02 + #05: Re-check original telemetry freshness after prep/staging AND right before Popen!
+                fresh_chk_vcm = orch.make_freshness_checker(spec, ctx)
+                stale_pre_vcm = fresh_chk_vcm()
+                if stale_pre_vcm is not None:
+                    out_stale: dict[str, Any] = {
+                        **stale_pre_vcm,
+                        "out_dir": str(out_d),
+                        "execution_outcome": "NOT_SENT",
+                        "completed_steps": [],
+                    }
+                    if c_cfg is not None:
+                        out_stale["connection_config"] = str(c_cfg)
+                    return out_stale
+                r = orch.dispatch_with_freshness(
+                    esys_cli.run_batch,
+                    w_args,
+                    use_server=use_server,
+                    dry_run=False,
+                    log_prefix="vcm",
+                    assert_fresh=fresh_chk_vcm,
+                )
                 if c_cfg is not None:
                     r["connection_config"] = str(c_cfg)
                 r["out_dir"] = str(out_d)
@@ -958,7 +978,19 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                         if dir_err is not None:
                             return dir_err
                     out_idr_tal.parent.mkdir(parents=True, exist_ok=True)
-                    r_idr = esys_java.call("idr_tal", p_call, timeout_s=120.0, mutating=(im == "restore_live"))
+                    # #02 + #05: Re-check original telemetry freshness after validation/prep AND right before Java stdin write!
+                    fresh_chk_idr = orch.make_freshness_checker(idr_spec, ctx)
+                    stale_pre_idr = fresh_chk_idr()
+                    if stale_pre_idr is not None:
+                        return {**stale_pre_idr, "idr_mode": im, "execution_outcome": "NOT_SENT", "completed_steps": []}
+                    r_idr = orch.dispatch_with_freshness(
+                        esys_java.call,
+                        "idr_tal",
+                        p_call,
+                        timeout_s=120.0,
+                        mutating=(im == "restore_live"),
+                        assert_fresh=fresh_chk_idr,
+                    )
                     if im == "backup_live" and isinstance(r_idr, dict) and r_idr.get("ok"):
                         if not is_valid_vin(ctx.vin):
                             r_idr["ok"] = False
@@ -974,8 +1006,13 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                             if scan_err is not None:
                                 r_idr["ok"] = False
                                 r_idr["blocked_by_safety"] = True
+                                r_idr["local_idr_error"] = True
+                                r_idr["do_not_rerun_tal"] = True
                                 r_idr["error_code"] = scan_err.get("error_code", "ERR_SAFETY_BLOCKED")
-                                r_idr["error"] = scan_err.get("error", "IDR backup directory verification failed.")
+                                r_idr["error"] = (
+                                    f"{scan_err.get('error', 'IDR backup directory verification failed.')} "
+                                    "(Local IDR inventory error — inspect local backup directory/permissions; do NOT re-run live TAL.)"
+                                )
                                 r_idr["idr_backup_ready_for_restore"] = False
                                 return r_idr
                         has_data_files = bool(files_sha256)
@@ -999,8 +1036,13 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                             )
                         except OSError as exc:
                             r_idr["ok"] = False
+                            r_idr["local_idr_error"] = True
+                            r_idr["do_not_rerun_tal"] = True
                             r_idr["error_code"] = "ERR_IDR_MANIFEST_WRITE_FAILED"
-                            r_idr["error"] = f"IDR backup_live succeeded, but atomic manifest write failed: {exc}"
+                            r_idr["error"] = (
+                                f"IDR backup_live succeeded, but local atomic manifest write failed: {exc} "
+                                "(Inspect local disk/permissions; do NOT re-run live TAL.)"
+                            )
                             r_idr["idr_backup_status"] = "manifest_write_failed"
                             r_idr["idr_backup_ready_for_restore"] = False
                             return r_idr

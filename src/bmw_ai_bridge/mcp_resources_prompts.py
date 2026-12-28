@@ -6,7 +6,7 @@ from .arbiter import VehicleBusArbiter
 from .cheatsheets import CheatsheetCatalog
 from .clients.esys_client import ESYS_BATCH_CATALOG, ESYS_EXIT_CODES
 from .clients.ista_kb import IstaKnowledgeBase
-from .config import BridgeConfig, telemetry_freshness_limits
+from .config import BridgeConfig, effective_voltage_limits, telemetry_freshness_limits
 from .doctor import merge_ista_kb_health, run_doctor
 from .mcp_helpers import json_dumps
 from .presets import (
@@ -73,9 +73,12 @@ def register_resources_and_prompts(
             else []
         )
         limits = telemetry_freshness_limits(s)
+        v_limits = effective_voltage_limits(s)
         return json_dumps({
-            "min_voltage_coding_v": s.min_voltage_coding_v,
-            "min_voltage_flash_v": s.min_voltage_flash_v,
+            "min_voltage_coding_v": v_limits["coding_min_v"],
+            "min_voltage_flash_v": v_limits["flash_min_v"],
+            "min_voltage_clear_faults_v": v_limits["clear_faults_min_v"],
+            "max_safe_voltage_v": v_limits["max_safe_v"],
             "require_engine_off": s.require_engine_off,
             "protect_dme": dme_on,
             "protect_dme_address_hex": (f"0x{normalize_ecu_hex(s.protect_dme_address_hex).upper()}" if (dme_on and normalize_ecu_hex(s.protect_dme_address_hex)) else ""),
@@ -89,8 +92,14 @@ def register_resources_and_prompts(
             "effective_telemetry_max_age_seconds": limits["default_max_age_seconds"],
             "effective_flash_telemetry_max_age_seconds": limits["flash_max_age_seconds"],
             "effective_security_lifecycle_telemetry_max_age_seconds": limits["security_lifecycle_max_age_seconds"],
+            "vehicle_writes_require_dry_run_plan": True,
+            "all_writes_require_dry_run_plan": False,
             "plan_hash_required_for_all_vehicle_writes": True,
-            "plan_hash_required_for_all_writes": True,
+            "plan_hash_required_for_all_writes": False,
+            "plan_hash_required_for_all_writes_scope": (
+                "Legacy field (false because local-only disk tools do not require dry_run/confirm_plan_hash; "
+                "use vehicle_writes_require_dry_run_plan / plan_hash_required_for_all_vehicle_writes for vehicle mutations)."
+            ),
             "plan_hash_required_for_flash": True,
             "local_writes_policy": "Local-only export/report/config/OpenCAFDMap tools write to local disk without dry_run or confirm_plan_hash and are annotated with readOnlyHint=false.",
         })
@@ -201,7 +210,7 @@ def register_resources_and_prompts(
     def prompt_f48_diagnostics(vin: str = "", enet_ip: str = "", series: str = "") -> str:
         return (
             f"Run a complete BMW diagnostic session (VIN={vin or 'auto-detect'}, series={series or 'auto-detect'}, ENET/ICOM IP={enet_ip or 'auto-discover'}):\n"
-            "1. Call `bridge_doctor(compact=True)` to verify E-Sys, ISTA+, EDIABAS, and OpenCAFDMap health.\n"
+            "1. Call `bridge_doctor(compact=True)` to verify E-Sys, ISTA+, EDIABAS, OpenCAFDMap health, and `bus_available` / `bus_unavailable_reasons`.\n"
             "2. If `enet_ip` is unknown, call `vehicle_discover_enet` to locate the gateway IP via UDP HSFZ/DoIP v2/v3.\n"
             "3. Call `vehicle_connect` to auto-detect vehicle architecture (BN2020/E-series/Motorrad), real VIN, KL30 voltage, and engine/BEV RPM.\n"
             "4. Call `vehicle_health_report` (or `ista_vehicle_test` with `scan_mode='auto', decode_faults=True, include_freeze_frames=True`) to scan all responding ECUs, battery/IBS, CBS intervals, and powertrain health.\n"
@@ -214,11 +223,13 @@ def register_resources_and_prompts(
     )
     def prompt_safe_fdl_coding(vin: str, ecu_diag_hex: str, goal: str) -> str:
         limits = telemetry_freshness_limits(cfg.safety)
+        v_limits = effective_voltage_limits(cfg.safety)
         coding_ttl = limits["default_max_age_seconds"]
+        coding_min_v = v_limits["coding_min_v"]
         return (
             f"Safely FDL-code ECU {ecu_diag_hex} on VIN {vin} for goal: {goal}\n"
             "1. Verify `0x12` (DME/DDE) and `0x13` (V8/V12 DME2) are NOT targeted unless the user explicitly requested DME override.\n"
-            "2. Call `vehicle_connect` to capture fresh KL30 voltage (>= 12.2 V) and verify RPM == 0 (or BEV standstill).\n"
+            f"2. Call `vehicle_connect` to capture fresh KL30 voltage (>= {coding_min_v:.1f} V) and verify RPM == 0 (or BEV standstill).\n"
             "3. Call `vehicle_snapshot_backup(vin=..., include_ncds=True)` so FA, SVT, AND original `.ncd` files are archived with SHA-256 checksums.\n"
             "4. Search ready community XML cheat sheets via `esys_fdl_patch_ncd(search_cheatsheets=..., caf_id=...)` OR inspect the ECU's CAFD via `esys_cafd_inspect_search(caf_id=..., query=...)` (OpenCAFDMap automatically untrims PSdZData 4.62.12 CAFDs & resolves symbolic `function_name`/`option_name`; warn the user if any matched name has `name_verified=False`).\n"
             "5. Preview exact BEFORE->AFTER changes with `esys_fdl_patch_ncd(..., preview_only=True)`, then write the patched `.ncd` (`preview_only=False`) and verify with `esys_diff_compare(mode='ncd_vs_ncd')`.\n"
@@ -233,13 +244,15 @@ def register_resources_and_prompts(
     )
     def prompt_retrofit_vo_coding(vin: str, add_salapa: str, target_ecus: str) -> str:
         limits = telemetry_freshness_limits(cfg.safety)
+        v_limits = effective_voltage_limits(cfg.safety)
         sec_ttl = limits["security_lifecycle_max_age_seconds"]
+        sec_min_v = v_limits["security_lifecycle_min_v"]
         return (
             f"Perform safe VO/FA retrofit on VIN {vin}: add SALAPA [{add_salapa}], target ECUs [{target_ecus}].\n"
             "1. Create verified Golden Backup with `vehicle_snapshot_backup(vin=..., include_ncds=True)`.\n"
             "2. Edit FA offline with `esys_fa_edit` (PSdZ validates FA + decodes English/German SALAPA changes).\n"
             "3. Preview EVERY resulting FDL change on each target ECU with `esys_coding_plan_diff` BEFORE touching the car!\n"
-            f"4. Write FA to VCM Master + Backup via `esys_fa_edit(write_to_vcm=True, write_backup_too=True, confirm_vehicle_stationary_pn_brake=True)` (security_lifecycle risk: requires stabilized PSU >= 13.2 V and fresh `vehicle_connect` <= {sec_ttl:g} s; dry-run -> confirm_plan_hash -> execute).\n"
+            f"4. Write FA to VCM Master + Backup via `esys_fa_edit(write_to_vcm=True, write_backup_too=True, confirm_vehicle_stationary_pn_brake=True)` (security_lifecycle risk: requires stabilized PSU >= {sec_min_v:.1f} V and fresh `vehicle_connect` <= {sec_ttl:g} s; dry-run -> confirm_plan_hash -> execute).\n"
             "5. VO-code each target ECU individually via `esys_coding_execute(coding_type='fa', confirm_vehicle_stationary_pn_brake=True)` (dry-run -> confirm_plan_hash -> live) — NEVER code `0x12`/`0x13` DME unless explicitly authorized.\n"
             "6. Clear transient faults and re-scan with `ista_vehicle_test`."
         )
@@ -249,12 +262,14 @@ def register_resources_and_prompts(
         description="Universal BMW 12V battery replacement, optional capacity/AGM VO update, IBS registration, and verification.",
     )
     def prompt_battery_replacement(vin: str, changed_spec: str = "no") -> str:
+        v_limits = effective_voltage_limits(cfg.safety)
+        svc_min_v = v_limits["service_actuation_min_v"]
         return (
             f"Guide 12V battery replacement on BMW (VIN={vin}, changed_spec={changed_spec}):\n"
-            "1. Connect via `vehicle_connect` and inspect current IBS data via `ista_abl_session(action='run_service_procedure', procedure_name='universal_battery_ibs_status')`.\n"
+            "1. Connect via `vehicle_connect` and read ACTUAL live IBS measurements via `ista_abl_session(action='run_service_procedure', procedure_name='universal_battery_ibs_status', dry_run=False)` (note: `dry_run=True` only returns the procedure description without executing on the vehicle — verify real IBS voltage/current/SoC/SoH results were returned).\n"
             "2. If battery capacity or type (AGM vs EFB) changed, update E-word in FA via `esys_fa_edit` and VO-code the body controller (FEM/BDC/BCP/CAS, 0x40) — keep DME 0x12/0x13 protected.\n"
-            "3. With ignition ON and engine OFF (RPM == 0), preview `ista_abl_session(action='run_service_procedure', procedure_name='universal_battery_register', dry_run=True)` then execute with `dry_run=False, confirm_plan_hash=...`.\n"
-            "4. Re-read IBS status via `ista_abl_session(action='run_service_procedure', procedure_name='universal_battery_ibs_status')` and clear low-voltage faults via `ediabas_clear_faults` (dry_run=True -> confirm_plan_hash -> dry_run=False)."
+            f"3. With ignition ON, engine OFF (RPM == 0), and voltage >= {svc_min_v:.1f} V, preview the mutating registration with `ista_abl_session(action='run_service_procedure', procedure_name='universal_battery_register', dry_run=True)` then execute with `dry_run=False, confirm_plan_hash=...`.\n"
+            "4. Re-read ACTUAL live IBS status via `ista_abl_session(action='run_service_procedure', procedure_name='universal_battery_ibs_status', dry_run=False)` to confirm updated IBS data, then clear low-voltage faults via `ediabas_clear_faults` (dry_run=True -> confirm_plan_hash -> dry_run=False)."
         )
 
     @mcp.prompt(
@@ -262,11 +277,13 @@ def register_resources_and_prompts(
         description="BMW transmission & xDrive AWD fluid service (ZF 8HP / Aisin / Haldex / VTG) with live ATF temp, repair docs, torques & calibration.",
     )
     def prompt_drivetrain_service(vin: str, model: str = "") -> str:
+        v_limits = effective_voltage_limits(cfg.safety)
+        svc_min_v = v_limits["service_actuation_min_v"]
         return (
             f"Guide BMW transmission & AWD fluid service for VIN {vin} (chassis={model or 'auto-detect'}):\n"
             "1. Fetch official BMW repair instructions, torques, and fluid specs via `ista_search_documents`, `ista_torques_and_specs(query='transmission')` / `'transfer box'` / `'drain plug'`, and `ista_torques_and_specs(mode='fluids', query='transmission fluid')`.\n"
             "2. Monitor live ATF temperature via `ediabas_live_telemetry` (e.g. `aisin_trans` for UKL/F48 or `g_egs` `STATUS_LESEN` for ZF 8HP) until inside the official BMW level-check temperature window.\n"
-            "3. With engine OFF (RPM == 0, KL15 ON, voltage >= 12.2 V), run the appropriate adaptation/calibration procedure via `ista_abl_session(action='run_service_procedure')`.\n"
+            f"3. With engine OFF (RPM == 0, KL15 ON, voltage >= {svc_min_v:.1f} V), run the appropriate adaptation/calibration procedure via `ista_abl_session(action='run_service_procedure')` (dry_run=True -> confirm_plan_hash -> dry_run=False).\n"
             "4. Verify zero faults on `g_egs` and `g_lmv`."
         )
 

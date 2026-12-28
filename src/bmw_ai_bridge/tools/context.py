@@ -210,28 +210,59 @@ def _annotate_diff_equality_metadata(
     if "raw_bytes_equal" not in res and isinstance(raw_blk_cnt, int) and raw_blk_cnt > 0:
         res["raw_bytes_equal"] = False
 
+    coding_mode = str(res.get("coding_mode") or "").strip().lower()
+    comp_mode = str(res.get("comparison_mode") or "").strip().lower()
+
+    defined_fns: int | None = None
+    for k_def in ("defined_functions", "total_functions"):
+        v_def = res.get(k_def)
+        if isinstance(v_def, int) and not isinstance(v_def, bool):
+            defined_fns = v_def
+            break
+    skipped_fns: int | None = None
+    v_skip = res.get("skipped_functions")
+    if isinstance(v_skip, int) and not isinstance(v_skip, bool):
+        skipped_fns = v_skip
+
+    # #11: Distinguish defined_functions, compared_functions, and skipped_functions.
+    # Never treat defined_functions/total_functions as compared_functions when compared_functions or defined_functions is present.
+    compared_fns: int | None = None
+    v_cmp = res.get("compared_functions")
+    if isinstance(v_cmp, int) and not isinstance(v_cmp, bool):
+        compared_fns = v_cmp
+    elif "compared_functions" not in res and "defined_functions" not in res and "skipped_functions" not in res:
+        v_leg = res.get("total_functions")
+        if isinstance(v_leg, int) and not isinstance(v_leg, bool):
+            compared_fns = v_leg
+
+    if defined_fns is not None and "defined_functions" not in res:
+        res["defined_functions"] = defined_fns
+    if skipped_fns is not None:
+        res["skipped_functions"] = skipped_fns
+
+    raw_bytes_fallback = (
+        bool(res.get("raw_bytes_fallback"))
+        or comp_mode == "advanced_bytes"
+        or (coding_mode == "advanced" and (compared_fns is None or compared_fns <= 0))
+    )
+
+    # #20: Prefer Java `functional_diffs_count` (config-only function diffs, excluding metadata-only diffs)
+    # over `diff_functions_count` (which includes metadata diffs), keeping raw bytes & metadata separate.
     fn_diff_cnt: int | None = None
-    for k_cnt in ("functional_diffs_count", "changed_function_count", "diff_count"):
+    for k_cnt in ("functional_diffs_count", "diff_functions_count", "changed_function_count", "diff_count"):
+        if k_cnt == "diff_count" and raw_bytes_fallback:
+            continue
         v_cnt = res.get(k_cnt)
         if isinstance(v_cnt, int) and not isinstance(v_cnt, bool) and v_cnt >= 0:
             fn_diff_cnt = v_cnt
             break
-    if fn_diff_cnt is None and isinstance(res.get("diffs"), list):
+    if fn_diff_cnt is None and not raw_bytes_fallback and isinstance(res.get("diffs"), list):
         fn_diff_cnt = len(res["diffs"])
 
-    compared_fns: int | None = None
-    for k_cmp in ("compared_functions", "total_functions"):
-        v_cmp = res.get(k_cmp)
-        if isinstance(v_cmp, int) and not isinstance(v_cmp, bool):
-            compared_fns = v_cmp
-            break
-    coding_mode = str(res.get("coding_mode") or "").strip().lower()
-    raw_bytes_fallback = bool(res.get("raw_bytes_fallback")) or (
-        coding_mode == "advanced" and (compared_fns is None or compared_fns <= 0)
-    )
     comp_evidence = res.get("comparison_evidence")
 
-    # P1-27: semantic_equal is computed ONLY when real decoded functions were compared with comparison_evidence=True.
+    # P1-27 / #11: semantic_equal is computed strictly from compared_functions > 0 with comparison_evidence=True;
+    # never conflate raw byte equality with function equality.
     if res.get("filter_matched") is False:
         res["semantic_equal"] = None
         res["semantic_equal_reason"] = "did_filter_unmatched"
@@ -243,7 +274,9 @@ def _annotate_diff_equality_metadata(
         res["semantic_equal_reason"] = "raw_bytes_only_no_function_decoder"
     elif compared_fns is None or compared_fns <= 0:
         res["semantic_equal"] = None
-        res["semantic_equal_reason"] = "no_compared_functions"
+        res["semantic_equal_reason"] = (
+            "all_functions_skipped" if (skipped_fns is not None and skipped_fns > 0) else "no_compared_functions"
+        )
     elif fn_diff_cnt is not None:
         res["semantic_equal"] = (fn_diff_cnt == 0)
         res.pop("semantic_equal_reason", None)
@@ -434,6 +467,7 @@ class ServerContext:
         if cls._is_session_close_unresolved(close_status):
             payload["session_close"] = close_status
             payload["session_close_unresolved"] = True
+            payload["do_not_retry_vehicle_operation"] = True
             payload["bus_latched_unresolved"] = bool(close_status.get("bus_latched_unresolved", False))
             if close_status.get("bus_latch_persist_failed"):
                 payload["bus_latch_persist_failed"] = True
@@ -452,7 +486,7 @@ class ServerContext:
             payload.setdefault("session_close", close_status)
         return payload
 
-    def _inject_session_close_json(self, raw_out: Any, close_status: dict[str, Any] | None) -> Any:
+    def _inject_session_close_json(self, raw_out: Any, close_status: dict[str, Any] | None, *, max_bytes: int = 80_000) -> Any:
         if not isinstance(close_status, dict) or not isinstance(raw_out, str):
             return raw_out
         if not raw_out.lstrip().startswith("{"):
@@ -464,7 +498,30 @@ class ServerContext:
         if not isinstance(parsed, dict):
             return raw_out
         self.attach_session_close(parsed, close_status)
-        return json.dumps(parsed, ensure_ascii=False, indent=2)
+        existing_full = str(parsed.get("full_output_path") or "").strip()
+        data_exp = ""
+        data_exp_field = ""
+        if not existing_full:
+            if str(parsed.get("report_json_path") or "").strip():
+                data_exp = str(parsed["report_json_path"]).strip()
+                data_exp_field = "report_json_path"
+            elif str(parsed.get("samples_export_path") or "").strip():
+                data_exp = str(parsed["samples_export_path"]).strip()
+                data_exp_field = "samples_export_path"
+            elif str(parsed.get("export_json_path") or "").strip():
+                data_exp = str(parsed["export_json_path"]).strip()
+                data_exp_field = "report_json_path"
+        # Never write a second overflow file or write in RO mode; strictly enforce UTF-8 max_bytes (#39, #46, #47).
+        return json_bounded(
+            parsed,
+            exports_dir=None,
+            max_bytes=max_bytes,
+            write_overflow_file=False,
+            existing_export_path=existing_full,
+            data_export_path=data_exp,
+            data_export_field=data_exp_field,
+            export_scope=str(parsed.get("export_scope") or ""),
+        )
 
     def release_ediabas_session_status(
         self,
@@ -552,23 +609,85 @@ class ServerContext:
                 if close_res is not None and not close_res.get("skipped"):
                     self._tls.last_session_close = close_res
 
+    def consume_pending_session_close(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Attaches any pending thread-local `session_close` onto `payload` before export/serialization (#39)."""
+        close_res = getattr(self._tls, "last_session_close", None)
+        if isinstance(payload, dict) and isinstance(close_res, dict):
+            self.attach_session_close(payload, close_res)
+            self._tls.session_close_attached = True
+        return payload
+
     def wrap_tool_errors(self, fn: Any) -> Any:
         base_wrapped = _base_wrap_tool_errors(fn, observer=self.ui_bus)
 
         @functools.wraps(fn)
         def _with_session_close(*args: Any, **kwargs: Any) -> str:
             self._tls.last_session_close = None
+            self._tls.session_close_attached = False
             try:
                 out = base_wrapped(*args, **kwargs)
             finally:
                 close_res = getattr(self._tls, "last_session_close", None)
+                already_attached = bool(getattr(self._tls, "session_close_attached", False))
                 self._tls.last_session_close = None
+                self._tls.session_close_attached = False
+            if already_attached:
+                return str(out)
             return str(self._inject_session_close_json(out, close_res))
 
         return _with_session_close
 
-    def _bounded(self, data: Any, prefix: str = "mcp_output", max_bytes: int = 80_000) -> str:
-        return json_bounded(data, exports_dir=self.cfg.paths.exports_dir, max_bytes=max_bytes, spill_prefix=prefix)
+    def _bounded(
+        self,
+        data: Any,
+        prefix: str = "mcp_output",
+        max_bytes: int = 80_000,
+        *,
+        write_overflow_file: bool = True,
+        existing_export_path: str = "",
+        data_export_path: str = "",
+        data_export_field: str = "",
+        export_scope: str = "",
+    ) -> str:
+        payload = data
+        close_res = getattr(self._tls, "last_session_close", None)
+        if isinstance(data, dict) and isinstance(close_res, dict) and not getattr(self._tls, "session_close_attached", False):
+            payload = dict(data)
+            self.attach_session_close(payload, close_res)
+            self._tls.session_close_attached = True
+        eff_data_export = str(data_export_path or "").strip()
+        eff_data_field = str(data_export_field or "").strip()
+        if not eff_data_export and not existing_export_path and isinstance(payload, dict):
+            if str(payload.get("report_json_path") or "").strip():
+                eff_data_export = str(payload["report_json_path"]).strip()
+                eff_data_field = eff_data_field or "report_json_path"
+            elif str(payload.get("samples_export_path") or "").strip():
+                eff_data_export = str(payload["samples_export_path"]).strip()
+                eff_data_field = eff_data_field or "samples_export_path"
+            elif str(payload.get("export_json_path") or "").strip():
+                eff_data_export = str(payload["export_json_path"]).strip()
+                eff_data_field = eff_data_field or "report_json_path"
+        eff_write_overflow = write_overflow_file and not eff_data_export
+        return json_bounded(
+            payload,
+            exports_dir=self.cfg.paths.exports_dir,
+            max_bytes=max_bytes,
+            spill_prefix=prefix,
+            write_overflow_file=eff_write_overflow,
+            existing_export_path=existing_export_path,
+            data_export_path=eff_data_export,
+            data_export_field=eff_data_field,
+            export_scope=export_scope,
+        )
+
+    def _bounded_ro(self, data: Any, prefix: str = "mcp_output", max_bytes: int = 80_000) -> str:
+        """Read-only bounded JSON response helper: never writes overflow spill files to disk (#30)."""
+        return self._bounded(
+            data,
+            prefix=prefix,
+            max_bytes=max_bytes,
+            write_overflow_file=False,
+        )
 
     def _latch_if_unresolved(
         self,

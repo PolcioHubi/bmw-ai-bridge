@@ -1,14 +1,18 @@
 from __future__ import annotations
 
-import base64
 import re
 import sqlite3
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from ...file_io import atomic_write_bytes, atomic_write_text
 from .db import IstaDbBase
+from .export import (
+    _SourceAggregator as _SourceAggregator,
+)
+from .export import (
+    export_document_payload,
+    inspect_svg_diagram_payload,
+)
 from .parsers import (
     _CHASSIS_ENGINE_FAMILIES,
     _CHASSIS_OR_ENGINE_RE,
@@ -21,225 +25,16 @@ from .parsers import (
     parse_fault_hex_query,
     parse_pinout_table,
 )
-from .svg import inspect_svg_xml, sanitize_svg_bytes, sanitize_svg_xml
 from .vin import decode_vin_offline_record
 from .xml_decode import (
     _ENGINE_CODE_RE,
+    _assess_conjunctive_validity,
     _assess_model_validity,
     _doc_header_slice,
-    _extract_assets,
-    _extract_doc_meta,
-    _extract_validity_attr,
+    _extract_all_validity_attrs,
+    _extract_all_validity_tags,
     _norm_chassis_code,
-    _strip_xml_readable,
-    _tag_text,
-    _unique_doc_slug,
 )
-
-
-class _SourceAggregator:
-    """Tracks per-source status, errors, warnings, partial state, and model-filter relaxation across multi-source KB queries."""
-
-    def __init__(self) -> None:
-        self.source_status: dict[str, dict[str, Any]] = {}
-        self.source_errors: dict[str, str] = {}
-        self.warnings: list[str] = []
-        self.any_ok: bool = False
-        self.any_failed: bool = False
-        self.any_partial: bool = False
-        self.any_relaxed: bool = False
-
-    def add_warning(self, msg: str) -> None:
-        text = str(msg or "").strip()
-        if text and text not in self.warnings:
-            self.warnings.append(text)
-
-    @staticmethod
-    def tag_record(
-        record: dict[str, Any],
-        *,
-        partial: bool = False,
-        model_filter_relaxed: bool = False,
-        warnings: list[str] | None = None,
-    ) -> dict[str, Any]:
-        item = dict(record)
-        if model_filter_relaxed or item.get("model_filter_relaxed"):
-            item["model_filter_relaxed"] = True
-        if partial or item.get("partial"):
-            item["partial"] = True
-        existing = [str(w).strip() for w in (item.get("warnings") or []) if str(w).strip()]
-        extra = [str(w).strip() for w in (warnings or []) if str(w).strip()]
-        merged_w = list(dict.fromkeys(existing + extra))
-        if merged_w:
-            item["warnings"] = merged_w
-        return item
-
-    def record_subresult(
-        self,
-        source: str,
-        res: dict[str, Any],
-        *,
-        relaxed_override: bool = False,
-        model_filter: str = "",
-        hits_override: list[dict[str, Any]] | None = None,
-    ) -> list[dict[str, Any]]:
-        ok = bool(res.get("ok"))
-        err = str(res.get("error") or "").strip()
-        sub_partial = bool(res.get("partial"))
-        raw_hits = list(hits_override) if hits_override is not None else list(res.get("results") or [])
-        sub_relaxed = bool(res.get("model_filter_relaxed")) or (bool(relaxed_override) and bool(raw_hits))
-        sub_warnings = [str(w).strip() for w in (res.get("warnings") or []) if str(w).strip()]
-        sub_db_errs = [str(e).strip() for e in (res.get("db_errors") or []) if str(e).strip()]
-        sub_src_errs = res.get("source_errors")
-        if isinstance(sub_src_errs, dict):
-            for sk, sv in sub_src_errs.items():
-                if sv:
-                    self.source_errors[f"{source}:{sk}"] = str(sv)
-
-        if ok:
-            self.any_ok = True
-            if sub_partial or sub_db_errs:
-                self.any_partial = True
-                if not err and sub_db_errs:
-                    err = "; ".join(sub_db_errs)
-                if err:
-                    self.source_errors[source] = err
-                for w in sub_warnings:
-                    self.add_warning(w)
-                if not sub_warnings and err:
-                    self.add_warning(f"Source '{source}' returned partial results: {err}")
-        else:
-            self.any_failed = True
-            self.any_partial = True
-            if not err:
-                err = f"Source '{source}' query failed"
-            self.source_errors[source] = err
-            self.add_warning(f"Source '{source}' failed: {err}")
-
-        relax_warn = ""
-        if sub_relaxed:
-            self.any_relaxed = True
-            relax_warn = (
-                f"Source '{source}' relaxed model_filter '{model_filter}' to find fallback matches; verify applicability."
-                if model_filter
-                else f"Source '{source}' used relaxed model filtering; verify applicability."
-            )
-            self.add_warning(relax_warn)
-
-        prev = self.source_status.get(source)
-        if prev is None:
-            self.source_status[source] = {
-                "ok": ok,
-                "count": len(raw_hits) if ok else 0,
-                "error": err,
-                "partial": bool(sub_partial or (not ok)),
-                "model_filter_relaxed": bool(sub_relaxed),
-            }
-        else:
-            prev["ok"] = bool(prev["ok"]) or ok
-            if ok:
-                prev["count"] = int(prev["count"]) + len(raw_hits)
-            if err and err not in str(prev["error"]):
-                prev["error"] = f"{prev['error']}; {err}" if prev["error"] else err
-            prev["partial"] = bool(prev["partial"] or sub_partial or (not ok))
-            prev["model_filter_relaxed"] = bool(prev["model_filter_relaxed"] or sub_relaxed)
-
-        if not ok:
-            return []
-
-        rec_warnings: list[str] = []
-        if sub_partial or sub_db_errs:
-            for w in sub_warnings:
-                if w not in rec_warnings:
-                    rec_warnings.append(w)
-            if not rec_warnings and err:
-                rec_warnings.append(f"Source '{source}' returned partial results: {err}")
-        if relax_warn and relax_warn not in rec_warnings:
-            rec_warnings.append(relax_warn)
-
-        return [
-            self.tag_record(
-                hit,
-                partial=sub_partial or bool(sub_db_errs),
-                model_filter_relaxed=sub_relaxed,
-                warnings=rec_warnings,
-            )
-            for hit in raw_hits
-        ]
-
-    def record_direct(
-        self,
-        source: str,
-        *,
-        ok: bool,
-        count: int,
-        error: str = "",
-        partial: bool = False,
-        model_filter_relaxed: bool = False,
-        warnings: list[str] | None = None,
-    ) -> None:
-        err = str(error or "").strip()
-        if ok:
-            self.any_ok = True
-        else:
-            self.any_failed = True
-            self.any_partial = True
-            if not err:
-                err = f"Source '{source}' query failed"
-        if partial:
-            self.any_partial = True
-        if model_filter_relaxed:
-            self.any_relaxed = True
-        if err:
-            self.source_errors[source] = err
-            if not ok:
-                self.add_warning(f"Source '{source}' failed: {err}")
-            elif partial:
-                self.add_warning(f"Source '{source}' returned partial results: {err}")
-        for w in warnings or ():
-            self.add_warning(w)
-        prev = self.source_status.get(source)
-        if prev is None:
-            self.source_status[source] = {
-                "ok": ok,
-                "count": int(count),
-                "error": err,
-                "partial": bool(partial or (not ok)),
-                "model_filter_relaxed": bool(model_filter_relaxed),
-            }
-        else:
-            prev["ok"] = bool(prev["ok"]) or ok
-            prev["count"] = int(prev["count"]) + int(count)
-            if err and err not in str(prev["error"]):
-                prev["error"] = f"{prev['error']}; {err}" if prev["error"] else err
-            prev["partial"] = bool(prev["partial"] or partial or (not ok))
-            prev["model_filter_relaxed"] = bool(prev["model_filter_relaxed"] or model_filter_relaxed)
-
-    @property
-    def all_failed(self) -> bool:
-        return bool(self.source_status) and not self.any_ok
-
-    @property
-    def is_partial(self) -> bool:
-        return bool(self.any_partial or self.any_failed)
-
-    def first_error(self, fallback: str = "All ISTA KB sources failed") -> str:
-        for err in self.source_errors.values():
-            if err:
-                return err
-        for st in self.source_status.values():
-            if st.get("error"):
-                return str(st["error"])
-        return fallback
-
-    def apply_summary(self, payload: dict[str, Any]) -> dict[str, Any]:
-        payload["partial"] = self.is_partial
-        payload["model_filter_relaxed"] = self.any_relaxed
-        payload["source_status"] = self.source_status
-        payload["warnings"] = list(self.warnings)
-        if self.source_errors:
-            payload["source_errors"] = dict(self.source_errors)
-        return payload
 
 
 class IstaKnowledgeBase(IstaDbBase):
@@ -341,7 +136,7 @@ class IstaKnowledgeBase(IstaDbBase):
         }
         if raw_type not in valid_info_types:
             hint_abl = (
-                " For ISTA ABL testmodules, use ista_abl_session(action='search', query=...)."
+                " For ISTA ABL testmodules, use ista_abl_session(action='search', abl_name=...)."
                 if raw_type == "ABL"
                 else ""
             )
@@ -530,235 +325,16 @@ class IstaKnowledgeBase(IstaDbBase):
         max_media: int = 12,
         max_chars: int = 12000,
     ) -> dict[str, Any]:
-        doc_id_clean = str(doc_id or "").strip()
-        if not doc_id_clean:
-            return {"ok": False, "error": "doc_id is required"}
-        missing_err = self._missing_xml_dbs_error(doc_id=doc_id_clean)
-        if missing_err is not None:
-            return missing_err
-
-        self._local.last_fetch_errors = []
-        xml_text, resolved_source_db = self._fetch_raw_document(doc_id_clean, source_db=source_db)
-        fetch_errs = list(getattr(self._local, "last_fetch_errors", None) or [])
-        if not xml_text:
-            if fetch_errs:
-                return {
-                    "ok": False,
-                    "error": f"ISTA SQLite database read failed while loading '{doc_id}': {'; '.join(fetch_errs)}",
-                    "db_errors": fetch_errs,
-                }
-            return {"ok": False, "error": f"Document ID '{doc_id}' not found in ISTA XML databases."}
-        source_db = resolved_source_db
-
-        meta = _extract_doc_meta(xml_text)
-        plain = _strip_xml_readable(xml_text)
-        stream_refs, graphic_refs = _extract_assets(xml_text)
-        safe_id = _unique_doc_slug(doc_id_clean, source_db=source_db)
-
-        max_chars = max(200, min(int(max_chars), 200_000))
-        root_local = (meta["root_tag"] or "").split(":")[-1].lower()
-        is_svg_doc = root_local == "svg"
-        exported_path = ""
-        if export_raw:
-            ext = ".svg" if is_svg_doc else ".xml"
-            out_p = self.cfg.paths.exports_dir / f"ista_{meta['doc_type'].lower()}_{safe_id}{ext}"
-            if is_svg_doc:
-                try:
-                    raw_to_write = sanitize_svg_xml(xml_text)
-                except (ET.ParseError, ValueError) as exc:
-                    return {
-                        "ok": False,
-                        "doc_id": str(doc_id_clean),
-                        "error": f"SVG document '{doc_id_clean}' failed sanitization: {exc}",
-                    }
-            else:
-                raw_to_write = xml_text
-            atomic_write_text(out_p, raw_to_write, encoding="utf-8")
-            exported_path = str(out_p)
-
-        do_media = bool(export_streams or export_media)
-        media_cap = max(1, min(int(max_media), 40))
-        max_total_media_bytes = 128 * 1024 * 1024  # 128 MiB aggregate cap per call across all exported streams/assets
-        total_exported_bytes = 0
-        media_budget_exceeded = False
-        exported_streams: list[dict[str, Any]] = []
-        exported_media: list[dict[str, Any]] = []
-        media_errors: list[dict[str, Any]] = []
-
-        if do_media:
-            media_dir = self.cfg.paths.exports_dir / f"doc_media_{safe_id}"
-            # 1. Referenced numeric stream IDs: count media_cap against SUCCESSFUL exports (not missing/failed streams, #81, #406)
-            for sid in stream_refs[: max(media_cap * 3, 20)]:
-                if len(exported_media) >= media_cap:
-                    break
-                rem_budget = max_total_media_bytes - total_exported_bytes
-                if rem_budget <= 0:
-                    media_budget_exceeded = True
-                    break
-                sres = self.export_stream_asset(sid, out_dir=media_dir, max_bytes=rem_budget)
-                if sres.get("ok"):
-                    sz = int(sres.get("size_bytes") or 0)
-                    total_exported_bytes += sz
-                    exported_streams.append(sres)
-                    exported_media.append(
-                        {
-                            "kind": "stream",
-                            "ref": str(sid),
-                            "extension": sres["extension"],
-                            "size_bytes": sz,
-                            "path": sres["path"],
-                        }
-                    )
-                elif sres.get("budget_exceeded"):
-                    media_budget_exceeded = True
-                    break
-                else:
-                    media_errors.append({"ref": str(sid), "error": str(sres.get("error") or "export failed")})
-
-            # 2. Inline embedded <svg>...</svg> technical illustrations inside non-SVG XML documents
-            if (not media_budget_exceeded) and len(exported_media) < media_cap and (not is_svg_doc) and "<svg" in xml_text.lower():
-                for idx, m_svg in enumerate(
-                    re.finditer(r"<svg\b(?:[^>/]|/(?!>))*>.*?</svg>", xml_text, re.IGNORECASE | re.DOTALL),
-                    start=1,
-                ):
-                    if len(exported_media) >= media_cap:
-                        break
-                    svg_body = m_svg.group(0)
-                    try:
-                        svg_clean = sanitize_svg_xml(svg_body)
-                    except (ET.ParseError, ValueError) as exc:
-                        media_errors.append({"ref": f"inline_svg_{idx}", "error": f"SVG sanitization failed: {exc}"})
-                        continue
-                    sz = len(svg_clean.encode("utf-8"))
-                    if total_exported_bytes + sz > max_total_media_bytes:
-                        media_budget_exceeded = True
-                        break
-                    svg_p = media_dir / f"inline_{idx}.svg"
-                    atomic_write_text(svg_p, svg_clean, encoding="utf-8")
-                    total_exported_bytes += sz
-                    exported_media.append(
-                        {
-                            "kind": "inline_svg",
-                            "ref": f"inline_svg_{idx}",
-                            "extension": ".svg",
-                            "size_bytes": sz,
-                            "path": str(svg_p),
-                        }
-                    )
-
-            # 3. Embedded data:image/*;base64,... URIs (if present in REP/FUB/SIT HTML fragments)
-            if (not media_budget_exceeded) and len(exported_media) < media_cap and "data:image/" in xml_text.lower():
-                for idx, m_b64 in enumerate(
-                    re.finditer(
-                        r"data:image/(png|jpeg|jpg|gif|webp|svg\+xml);base64,([A-Za-z0-9+/=\r\n]{32,})(?=[\"'<> \t)]|$)",
-                        xml_text,
-                        re.IGNORECASE,
-                    ),
-                    start=1,
-                ):
-                    if len(exported_media) >= media_cap:
-                        break
-                    fmt = m_b64.group(1).lower()
-                    ext_b = ".svg" if "svg" in fmt else (".jpg" if fmt == "jpeg" else f".{fmt}")
-                    try:
-                        raw_img = base64.b64decode(re.sub(r"\s+", "", m_b64.group(2)), validate=True)
-                        if not raw_img:
-                            continue
-                        if ext_b == ".svg":
-                            try:
-                                raw_img = sanitize_svg_bytes(raw_img)
-                            except (ET.ParseError, ValueError) as exc:
-                                media_errors.append({"ref": f"embedded_{idx}", "error": f"SVG sanitization failed: {exc}"})
-                                continue
-                        if total_exported_bytes + len(raw_img) > max_total_media_bytes:
-                            media_budget_exceeded = True
-                            break
-                        img_p = media_dir / f"embedded_{idx}{ext_b}"
-                        atomic_write_bytes(img_p, raw_img)
-                        total_exported_bytes += len(raw_img)
-                        exported_media.append(
-                            {
-                                "kind": "embedded_base64",
-                                "ref": f"embedded_{idx}",
-                                "extension": ext_b,
-                                "size_bytes": len(raw_img),
-                                "path": str(img_p),
-                            }
-                        )
-                    except Exception:
-                        continue
-
-            # 4. If the document itself is an SVG wiring/component diagram and export_raw was False, export it once as media
-            if (not media_budget_exceeded) and len(exported_media) < media_cap and is_svg_doc and not exported_path:
-                try:
-                    svg_doc_clean = sanitize_svg_xml(xml_text)
-                except (ET.ParseError, ValueError) as exc:
-                    media_errors.append({"ref": doc_id_clean, "error": f"SVG sanitization failed: {exc}"})
-                    svg_doc_clean = ""
-                if svg_doc_clean:
-                    sz = len(svg_doc_clean.encode("utf-8"))
-                    if total_exported_bytes + sz <= max_total_media_bytes:
-                        svg_p = media_dir / f"diagram_{safe_id}.svg"
-                        atomic_write_text(svg_p, svg_doc_clean, encoding="utf-8")
-                        total_exported_bytes += sz
-                        exported_media.append(
-                            {
-                                "kind": "document_svg",
-                                "ref": doc_id_clean,
-                                "extension": ".svg",
-                                "size_bytes": sz,
-                                "path": str(svg_p),
-                            }
-                        )
-                    else:
-                        media_budget_exceeded = True
-
-        local_files_written: list[str] = []
-        if exported_path:
-            local_files_written.append(exported_path)
-        for m_item in exported_media:
-            mp = str(m_item.get("path") or "")
-            if mp and mp not in local_files_written:
-                local_files_written.append(mp)
-        if exported_path and exported_media:
-            export_scope = "raw_document+media"
-        elif exported_path:
-            export_scope = "raw_document"
-        elif exported_media:
-            export_scope = "media"
-        else:
-            export_scope = "none"
-
-        out: dict[str, Any] = {
-            "ok": True,
-            "doc_id": str(doc_id_clean),
-            "source_db": source_db,
-            "doc_type": meta["doc_type"],
-            "root_tag": meta["root_tag"],
-            "title": meta["title"],
-            **({"media_total_bytes": total_exported_bytes, "media_budget_exceeded": media_budget_exceeded} if do_media else {}),
-            "validity": meta["validity"],
-            "aw_number": meta["aw_number"],
-            "raw_length": len(xml_text),
-            "exported_path": exported_path,
-            "local_files_written": local_files_written,
-            "export_scope": export_scope,
-            "stream_refs": stream_refs,
-            "graphic_refs": graphic_refs,
-            "exported_streams": exported_streams,
-            "exported_media": exported_media,
-            **({"media_errors": media_errors} if media_errors else {}),
-            "text": plain[:max_chars] + ("\n... [truncated]" if len(plain) > max_chars else ""),
-        }
-        if meta["doc_type"] == "PIB":
-            out["parsed_pinout"] = parse_pinout_table(xml_text)
-        if fetch_errs:
-            out["partial"] = True
-            out["db_errors"] = fetch_errs
-            out["warnings"] = [
-                f"Could not verify newer revisions/deletions in all ISTA databases: {'; '.join(fetch_errs)}"
-            ]
-        return out
+        return export_document_payload(
+            self,
+            doc_id,
+            source_db=source_db,
+            export_raw=export_raw,
+            export_streams=export_streams,
+            export_media=export_media,
+            max_media=max_media,
+            max_chars=max_chars,
+        )
 
     def search_wiring_and_pinouts(self, query: str, model_filter: str = "", limit: int = 15) -> dict[str, Any]:
         """Searches real BMW SVG wiring diagrams (SSP in ENGB + OTHER), connector pinouts (PIB), and plug images (CON)."""
@@ -944,6 +520,28 @@ class IstaKnowledgeBase(IstaDbBase):
     def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
         """Parses <PLUGTABLE> / <PINTABLE> XML rows into structured JSON."""
         return parse_pinout_table(xml_text)
+
+    def _fetch_doc_for_extract(
+        self,
+        doc: dict[str, Any],
+        agg_errors: list[str],
+    ) -> tuple[str, str, list[str]]:
+        """Fetches a document with meta, tags ONLY that doc on DB fetch error, and accumulates aggregate errors (#24)."""
+        xml_text, actual_db, _rev_mod, doc_errs = self._fetch_raw_document_with_meta(
+            doc["doc_id"], source_db=str(doc.get("source_db") or "")
+        )
+        if doc_errs:
+            for fe in doc_errs:
+                if fe not in agg_errors:
+                    agg_errors.append(fe)
+            doc["partial"] = True
+            doc["db_errors"] = list(doc_errs)
+            doc.setdefault("warnings", []).append(
+                f"Could not verify newer revisions/deletions for '{doc['doc_id']}': {'; '.join(doc_errs)}"
+            )
+        if xml_text and actual_db:
+            doc["source_db"] = actual_db
+        return xml_text, actual_db, doc_errs
 
     def lookup_component(
         self,
@@ -1132,21 +730,29 @@ class IstaKnowledgeBase(IstaDbBase):
         def _strip_pin_internal(pin_row: dict[str, Any]) -> dict[str, Any]:
             return {k: v for k, v in pin_row.items() if not k.startswith("_")}
 
+        pinout_fetch_errors: list[str] = []
+        pinout_fetch_failed_only = False
         if pinouts:
             if "*" in comp:
                 all_suggested: set[str] = set()
                 matched_pins: list[dict[str, Any]] = []
                 scan_limit = max(6, lim)
+                any_pib_loaded = False
 
                 def _scan_pib_cards_for_exact(cards: list[dict[str, Any]]) -> bool:
-                    nonlocal matched_pins, exact_connector_found
+                    nonlocal matched_pins, exact_connector_found, any_pib_loaded
                     for card in cards[: min(len(cards), scan_limit)]:
-                        c_xml, _ = self._fetch_raw_document(card["doc_id"], source_db=str(card.get("source_db") or ""))
+                        c_xml, _c_db, c_errs = self._fetch_doc_for_extract(card, pinout_fetch_errors)
                         if not c_xml:
                             continue
+                        any_pib_loaded = True
                         c_pins = [p for p in parse_pinout_table(c_xml) if _pin_matches_model(p, str(card.get("title") or ""))]
                         filtered = [_strip_pin_internal(p) for p in c_pins if (p.get("connector") or "").upper() == comp]
                         if filtered:
+                            if c_errs:
+                                for row in filtered:
+                                    row["partial"] = True
+                                    row["db_errors"] = list(c_errs)
                             matched_pins = filtered
                             exact_connector_found = True
                             return True
@@ -1165,6 +771,8 @@ class IstaKnowledgeBase(IstaDbBase):
                     fb_pibs = [c for c in fb_raw if str(c.get("doc_id") or "") not in seen_pib_ids]
                     if fb_pibs:
                         found_exact = _scan_pib_cards_for_exact(fb_pibs)
+                if not any_pib_loaded and pinout_fetch_errors:
+                    pinout_fetch_failed_only = True
                 if not matched_pins:
                     exact_connector_found = False
                     eff_pins = []
@@ -1175,22 +783,39 @@ class IstaKnowledgeBase(IstaDbBase):
                 parsed_pinout = eff_pins[:pin_cap]
                 parsed_pinout_truncated = (parsed_pinout_total > len(parsed_pinout)) or (not found_exact and len(pinouts) > scan_limit)
             else:
+                any_pib_loaded = False
                 # #747: Iterate across candidate PIB cards until one yields readable XML/pins (not just pinouts[0])
                 for card in pinouts[: min(len(pinouts), max(6, lim))]:
-                    top_xml, _ = self._fetch_raw_document(card["doc_id"], source_db=str(card.get("source_db") or ""))
+                    top_xml, _top_db, top_errs = self._fetch_doc_for_extract(card, pinout_fetch_errors)
                     if not top_xml:
                         continue
+                    any_pib_loaded = True
                     eff_pins = [
                         _strip_pin_internal(p)
                         for p in parse_pinout_table(top_xml)
                         if _pin_matches_model(p, str(card.get("title") or ""))
                     ]
                     if eff_pins:
+                        if top_errs:
+                            for row in eff_pins:
+                                row["partial"] = True
+                                row["db_errors"] = list(top_errs)
                         parsed_pinout_total = len(eff_pins)
                         parsed_pinout = eff_pins[:pin_cap]
                         parsed_pinout_truncated = parsed_pinout_total > len(parsed_pinout)
                         parsed_pinout_doc_id = str(card.get("doc_id") or "")
                         break
+                if not any_pib_loaded and pinout_fetch_errors:
+                    pinout_fetch_failed_only = True
+        if pinout_fetch_errors:
+            agg.record_direct(
+                "PIB_FETCH",
+                ok=not pinout_fetch_failed_only,
+                count=len(parsed_pinout),
+                error="; ".join(pinout_fetch_errors),
+                partial=True,
+                warnings=[f"Pinout document fetch encountered ISTA DB error(s): {'; '.join(pinout_fetch_errors)}"],
+            )
 
         # 3. Installation locations (EBO across ENGB + OTHER)
         locations = _comp_search(comp, info_type="EBO", mf=model_filter)
@@ -1269,31 +894,12 @@ class IstaKnowledgeBase(IstaDbBase):
         source_db: str = "",
     ) -> dict[str, Any]:
         """Inspects a BMW SVG wiring diagram and optionally exports a highlighted SVG."""
-        doc_id_clean = str(doc_id or "").strip()
-        if not doc_id_clean:
-            return {"ok": False, "error": "doc_id is required"}
-        missing_err = self._missing_xml_dbs_error(doc_id=doc_id_clean)
-        if missing_err is not None:
-            return missing_err
-
-        self._local.last_fetch_errors = []
-        xml_text, resolved_source_db = self._fetch_raw_document(doc_id_clean, source_db=source_db)
-        fetch_errs = list(getattr(self._local, "last_fetch_errors", None) or [])
-        if not xml_text:
-            if fetch_errs:
-                return {
-                    "ok": False,
-                    "error": f"ISTA SQLite database read failed while loading SVG '{doc_id_clean}': {'; '.join(fetch_errs)}",
-                    "db_errors": fetch_errs,
-                }
-            return {"ok": False, "error": f"SVG document '{doc_id_clean}' not found in ISTA XML databases."}
-        return inspect_svg_xml(
-            xml_text,
-            doc_id=doc_id_clean,
-            source_db=resolved_source_db,
-            exports_dir=self.cfg.paths.exports_dir,
+        return inspect_svg_diagram_payload(
+            self,
+            doc_id,
             highlight_ids=highlight_ids,
             export_highlighted=export_highlighted,
+            source_db=source_db,
         )
 
     def search_torques(
@@ -1383,23 +989,24 @@ class IstaKnowledgeBase(IstaDbBase):
         excluded_other_models: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str, str, str, str, bool]] = set()
 
-        # Parse top matching documents (cap at 6 docs to guarantee < 2s latency), preserving source_db (#260)
+        torque_fetch_errors: list[str] = []
+        torque_docs_loaded = 0
+        # Parse top matching documents (cap at 6 docs to guarantee < 2s latency), preserving source_db (#260, #24)
         for doc in docs[: min(lim, 6)]:
-            xml_text, _ = self._fetch_raw_document(doc["doc_id"], source_db=str(doc.get("source_db") or ""))
+            xml_text, actual_db, doc_fetch_errs = self._fetch_doc_for_extract(doc, torque_fetch_errors)
             if not xml_text:
                 continue
+            torque_docs_loaded += 1
             doc_hdr = _doc_header_slice(xml_text)
-            full_doc_val = (
-                _tag_text(doc_hdr, "VALIDITY")
-                or _tag_text(doc_hdr, "VALIDITYINFO")
-                or _extract_validity_attr(doc_hdr, collapse_ws=True)
-                or str(doc.get("validity") or "")
-            )
-            doc_m_status = (
-                _assess_model_validity(full_doc_val, str(doc.get("title") or ""), model_filter)
-                if model_filter and full_doc_val
-                else "unverified"
-            )
+            doc_val_levels: list[str] = []
+            for v in (
+                _extract_all_validity_attrs(doc_hdr, collapse_ws=True)
+                + _extract_all_validity_tags(doc_hdr)
+                + ([str(doc.get("validity") or "")] if doc.get("validity") else [])
+            ):
+                vs = str(v or "").strip()
+                if vs and vs not in doc_val_levels:
+                    doc_val_levels.append(vs)
             parsed = _extract_torques_from_xml(
                 xml_text,
                 doc["doc_id"],
@@ -1408,34 +1015,30 @@ class IstaKnowledgeBase(IstaDbBase):
                 m_tokens,
             )
             for t in parsed:
-                if doc.get("source_db"):
-                    t["source_db"] = doc["source_db"]
+                if actual_db or doc.get("source_db"):
+                    t["source_db"] = actual_db or doc["source_db"]
                 if doc.get("model_filter_relaxed"):
                     t["model_filter_relaxed"] = True
-                if doc.get("partial"):
+                if doc.get("partial") or doc_fetch_errs:
                     t["partial"] = True
+                if doc_fetch_errs:
+                    t["db_errors"] = list(doc_fetch_errs)
                 if doc.get("warnings"):
                     t["warnings"] = list(doc["warnings"])
-                # Check BOTH document-level and row-level untruncated validity BEFORE deduplication (#261)
+                # Conjunctively evaluate ALL levels (document, section, table, row attr, row child, nested) (#48)
                 if model_filter:
-                    row_val = str(t.get("_full_validity") or t.get("validity") or "")
-                    row_m_status = (
-                        _assess_model_validity(row_val, str(t.get("doc_title") or ""), model_filter)
-                        if row_val
-                        else "unverified"
-                    )
-                    if row_m_status == "mismatch" or doc_m_status == "mismatch":
-                        m_status = "mismatch"
-                    elif row_m_status == "match":
-                        m_status = "match"
-                    elif not row_val:
-                        m_status = (
-                            "match"
-                            if doc_m_status == "match"
-                            else _assess_model_validity(full_doc_val, str(t.get("doc_title") or ""), model_filter)
-                        )
+                    raw_levels = t.get("_validity_levels")
+                    if isinstance(raw_levels, (list, tuple)) and raw_levels:
+                        entry_levels = [str(x) for x in raw_levels if str(x or "").strip()]
                     else:
-                        m_status = "unverified"
+                        row_val = str(t.get("_full_validity") or t.get("validity") or "").strip()
+                        entry_levels = [row_val] if row_val else []
+                    all_levels = doc_val_levels + entry_levels
+                    m_status = _assess_conjunctive_validity(
+                        all_levels,
+                        str(t.get("doc_title") or ""),
+                        model_filter,
+                    )
                     t["model_match"] = m_status
                     if m_status == "mismatch":
                         excluded_other_models.append({k: v for k, v in t.items() if not k.startswith("_")})
@@ -1460,6 +1063,15 @@ class IstaKnowledgeBase(IstaDbBase):
             row = {k: v for k, v in t.items() if not k.startswith("_")}
             final_torques.append(row)
 
+        if torque_fetch_errors:
+            agg.record_direct(
+                "TORQUE_DOC_FETCH",
+                ok=torque_docs_loaded > 0,
+                count=len(final_torques),
+                error="; ".join(torque_fetch_errors),
+                partial=True,
+                warnings=[f"Torque document fetch encountered ISTA DB error(s): {'; '.join(torque_fetch_errors)}"],
+            )
         out_tq: dict[str, Any] = {
             "ok": True,
             "query": query,
@@ -1632,23 +1244,24 @@ class IstaKnowledgeBase(IstaDbBase):
 
         all_specs: list[dict[str, Any]] = []
         excluded_other_models: list[dict[str, Any]] = []
-        # Parse top 6 highest-priority docs to keep total latency < 1.5s, preserving source_db (#260)
+        fluid_fetch_errors: list[str] = []
+        fluid_docs_loaded = 0
+        # Parse top 6 highest-priority docs to keep total latency < 1.5s, preserving source_db (#260, #24)
         for doc in merged_docs[: min(lim, 6)]:
-            xml_text, _ = self._fetch_raw_document(doc["doc_id"], source_db=str(doc.get("source_db") or ""))
+            xml_text, actual_db, doc_fetch_errs = self._fetch_doc_for_extract(doc, fluid_fetch_errors)
             if not xml_text:
                 continue
+            fluid_docs_loaded += 1
             doc_hdr = _doc_header_slice(xml_text)
-            full_doc_val = (
-                _tag_text(doc_hdr, "VALIDITY")
-                or _tag_text(doc_hdr, "VALIDITYINFO")
-                or _extract_validity_attr(doc_hdr, collapse_ws=True)
-                or str(doc.get("validity") or "")
-            )
-            doc_m_status = (
-                _assess_model_validity(full_doc_val, str(doc.get("title") or ""), model_filter)
-                if model_filter and full_doc_val
-                else "unverified"
-            )
+            doc_val_levels = []
+            for v in (
+                _extract_all_validity_attrs(doc_hdr, collapse_ws=True)
+                + _extract_all_validity_tags(doc_hdr)
+                + ([str(doc.get("validity") or "")] if doc.get("validity") else [])
+            ):
+                vs = str(v or "").strip()
+                if vs and vs not in doc_val_levels:
+                    doc_val_levels.append(vs)
             parsed = _extract_fluid_specs_from_xml(
                 xml_text,
                 doc["doc_id"],
@@ -1658,31 +1271,29 @@ class IstaKnowledgeBase(IstaDbBase):
                 m_tokens,
             )
             for sp in parsed:
+                if actual_db or doc.get("source_db"):
+                    sp["source_db"] = actual_db or doc["source_db"]
                 if doc.get("model_filter_relaxed"):
                     sp["model_filter_relaxed"] = True
-                if doc.get("partial"):
+                if doc.get("partial") or doc_fetch_errs:
                     sp["partial"] = True
+                if doc_fetch_errs:
+                    sp["db_errors"] = list(doc_fetch_errs)
                 if doc.get("warnings"):
                     sp["warnings"] = list(doc["warnings"])
                 if model_filter:
-                    row_val = str(sp.get("_full_validity") or sp.get("validity") or "")
-                    row_m_status = (
-                        _assess_model_validity(row_val, str(sp.get("doc_title") or ""), model_filter)
-                        if row_val
-                        else "unverified"
-                    )
-                    if row_m_status == "mismatch" or doc_m_status == "mismatch":
-                        m_status = "mismatch"
-                    elif row_m_status == "match":
-                        m_status = "match"
-                    elif not row_val:
-                        m_status = (
-                            "match"
-                            if doc_m_status == "match"
-                            else _assess_model_validity(full_doc_val, str(sp.get("doc_title") or ""), model_filter)
-                        )
+                    raw_levels = sp.get("_validity_levels")
+                    if isinstance(raw_levels, (list, tuple)) and raw_levels:
+                        entry_levels = [str(x) for x in raw_levels if str(x or "").strip()]
                     else:
-                        m_status = "unverified"
+                        row_val = str(sp.get("_full_validity") or sp.get("validity") or "").strip()
+                        entry_levels = [row_val] if row_val else []
+                    all_levels = doc_val_levels + entry_levels
+                    m_status = _assess_conjunctive_validity(
+                        all_levels,
+                        str(sp.get("doc_title") or ""),
+                        model_filter,
+                    )
                     sp["model_match"] = m_status
                     if m_status == "mismatch":
                         excluded_other_models.append({k: v for k, v in sp.items() if not k.startswith("_")})
@@ -1692,6 +1303,15 @@ class IstaKnowledgeBase(IstaDbBase):
         all_specs.sort(key=lambda x: (1 if x.get("model_match") == "match" else 0, x.get("_score", 0)), reverse=True)
         final_specs = [{k: v for k, v in s.items() if not k.startswith("_")} for s in all_specs[: lim * 2]]
 
+        if fluid_fetch_errors:
+            agg.record_direct(
+                "FLUID_DOC_FETCH",
+                ok=fluid_docs_loaded > 0,
+                count=len(final_specs),
+                error="; ".join(fluid_fetch_errors),
+                partial=True,
+                warnings=[f"Fluids/specs document fetch encountered ISTA DB error(s): {'; '.join(fluid_fetch_errors)}"],
+            )
         out_fl: dict[str, Any] = {
             "ok": True,
             "query": query,

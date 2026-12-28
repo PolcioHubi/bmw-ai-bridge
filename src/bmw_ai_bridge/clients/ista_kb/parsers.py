@@ -6,6 +6,8 @@ from typing import Any
 from .xml_decode import (
     _clean_xml_inline,
     _doc_header_slice,
+    _extract_all_validity_attrs,
+    _extract_all_validity_tags,
     _extract_validity_attr,
     _strip_xml_readable,
     _tag_text,
@@ -507,6 +509,86 @@ def parse_pinout_table(xml_text: str) -> list[dict[str, Any]]:
     return rows
 
 
+_OPEN_TAG_WITH_VAL_RE = re.compile(
+    r"<([A-Za-z0-9_:-]+)\b((?:[^>/]|/(?!>))*\b(?:VALIDITYINFO|VALIDITIES|VALIDITY)\s*=\s*(?:\"[^\"]+\"|'[^']+')[^>]*)>",
+    re.IGNORECASE,
+)
+
+_TT_TOKEN_RE = re.compile(
+    r"<(?:[A-Za-z0-9_-]+:)?ROW\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?ROW>"
+    r"|<(/?)(?:[A-Za-z0-9_-]+:)?(TABLE|TBODY|THEAD|SECTION)\b((?:[^>/]|/(?!>))*)(/?)>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _merge_validity_levels(*groups: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """Combines multi-level validity strings outer-to-inner, deduplicating while preserving order (#48)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for grp in groups:
+        for raw in grp:
+            s = str(raw or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+    return tuple(out)
+
+
+def _collect_enclosing_validity_spans(xml_text: str) -> list[tuple[int, int, tuple[str, ...]]]:
+    """Computes `(start, end, validities)` spans for all XML elements carrying a validity attribute (#48)."""
+    if not xml_text:
+        return []
+    tag_names: set[str] = set()
+    for m in _OPEN_TAG_WITH_VAL_RE.finditer(xml_text):
+        if not m.group(0).rstrip().endswith("/>"):
+            tag_names.add(m.group(1))
+    if not tag_names:
+        return []
+    alt = "|".join(re.escape(n) for n in sorted(tag_names, key=len, reverse=True))
+    tag_re = re.compile(rf"<(/?)({alt})\b((?:[^>/]|/(?!>))*)(/?)>", re.IGNORECASE)
+    stacks: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+    spans: list[tuple[int, int, tuple[str, ...]]] = []
+    for m in tag_re.finditer(xml_text):
+        is_close = bool(m.group(1))
+        tname = m.group(2).lower()
+        attrs = m.group(3)
+        is_self = bool(m.group(4))
+        if is_self:
+            continue
+        if not is_close:
+            vals = tuple(_extract_all_validity_attrs(attrs, collapse_ws=True))
+            stacks.setdefault(tname, []).append((m.start(), vals))
+        else:
+            st = stacks.get(tname)
+            if st:
+                start_pos, vals = st.pop()
+                if vals:
+                    spans.append((start_pos, m.end(), vals))
+    # Any unclosed outer container tags still enclose up to end of xml_text
+    end_all = len(xml_text)
+    for st in stacks.values():
+        for start_pos, vals in st:
+            if vals:
+                spans.append((start_pos, end_all, vals))
+    spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    return spans
+
+
+def _enclosing_validities_for_span(
+    spans: list[tuple[int, int, tuple[str, ...]]],
+    start: int,
+    end: int,
+) -> tuple[str, ...]:
+    """Returns outer-to-inner validity constraints from elements strictly enclosing `(start, end)`."""
+    if not spans:
+        return ()
+    groups: list[tuple[str, ...]] = []
+    for s, e, vals in spans:
+        if s < start and end <= e:
+            groups.append(vals)
+    return _merge_validity_levels(*groups)
+
+
 def _extract_torques_from_xml(
     xml_text: str,
     doc_id: str,
@@ -522,6 +604,7 @@ def _extract_torques_from_xml(
     xml_text = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
     q_low = [t.lower() for t in query_tokens if len(t) >= 2]
     m_low = [t.lower() for t in model_tokens if len(t) >= 2]
+    enclosing_spans = _collect_enclosing_validity_spans(xml_text)
 
     # Format A: Modern Tightening_Mod (<*:INCLUDE_TIGHTENING> / standalone <*:TIGHTENING> blocks with any namespace prefix, #263, #264)
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?(?:INCLUDE_TIGHTENING|TIGHTENING)\b", xml_text, re.IGNORECASE):
@@ -548,7 +631,8 @@ def _extract_torques_from_xml(
             inc_body = m_inc.group(2)
             m_lid = re.search(r'LINKID\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', attrs, re.IGNORECASE)
             link_id = (m_lid.group(1) or m_lid.group(2) or "") if m_lid else ""
-            inc_validity = _extract_validity_attr(attrs)
+            ancestor_vals = _enclosing_validities_for_span(enclosing_spans, m_inc.start(), m_inc.end())
+            inc_attr_vals = _extract_all_validity_attrs(attrs, collapse_ws=True)
 
             tigh_blocks = list(
                 re.finditer(
@@ -557,13 +641,17 @@ def _extract_torques_from_xml(
                     re.IGNORECASE | re.DOTALL,
                 )
             )
-            if not tigh_blocks:
+            inc_prefix_vals: list[str] = []
+            if tigh_blocks:
+                inc_prefix_vals = _extract_all_validity_tags(inc_body[: tigh_blocks[0].start()])
+            else:
                 tigh_blocks = [m_inc]
 
             for m_tb in tigh_blocks:
                 tb_attrs = m_tb.group(1)
                 tb_body = m_tb.group(2)
-                validity = _extract_validity_attr(tb_attrs, fallback=inc_validity)
+                tb_attr_vals = _extract_all_validity_attrs(tb_attrs, collapse_ws=True)
+                tb_tag_vals = _extract_all_validity_tags(tb_body)
 
                 component = _tag_text(tb_body, "CONNECTION")
                 dimension = _tag_text(tb_body, "DIMENSION")
@@ -581,12 +669,14 @@ def _extract_torques_from_xml(
 
                 values: list[str] = []
                 notes_list: list[str] = []
+                td_attr_vals: list[str] = []
                 for m_td in re.finditer(
-                    r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING_DATA\b(?:[^>/]|/(?!>))*>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING_DATA>",
+                    r"<(?:[A-Za-z0-9_-]+:)?TIGHTENING_DATA\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENING_DATA>",
                     tb_body,
                     re.IGNORECASE | re.DOTALL,
                 ):
-                    td_xml = m_td.group(1)
+                    td_attr_vals.extend(_extract_all_validity_attrs(m_td.group(1), collapse_ws=True))
+                    td_xml = m_td.group(2)
                     desc = _tag_text(td_xml, "DESCRIPTION")
                     val = _tag_text(td_xml, "VALUE")
                     unit = _tag_text(td_xml, "UNIT")
@@ -610,6 +700,17 @@ def _extract_torques_from_xml(
                         values.append(f"{desc}: {txt_val}" if desc else txt_val)
                     elif desc:
                         notes_list.append(desc)
+
+                # Conjunctively preserve all validity levels: ancestor -> INCLUDE_TIGHTENING -> TIGHTENING -> TIGHTENING_DATA (#48)
+                val_levels = _merge_validity_levels(
+                    ancestor_vals,
+                    inc_attr_vals,
+                    inc_prefix_vals,
+                    tb_attr_vals,
+                    tb_tag_vals,
+                    td_attr_vals,
+                )
+                validity = "; ".join(val_levels)
 
                 for nt in extra_notes:
                     if nt not in notes_list:
@@ -641,32 +742,71 @@ def _extract_torques_from_xml(
                         **({"notes_truncated": True} if notes_trunc else {}),
                         "validity": validity[:200],
                         "_full_validity": validity,
+                        "_validity_levels": val_levels,
                         "_score": score,
                     }
                 )
 
     # Format B: Classic <TIGHTENINGTORQUES> (<TABLE>...<TBODY><ROW>) anywhere in document (not just first 600 chars!)
     for m_tt in re.finditer(
-        r"<(?:[A-Za-z0-9_-]+:)?TIGHTENINGTORQUES\b(?:[^>/]|/(?!>))*>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENINGTORQUES>",
+        r"<(?:[A-Za-z0-9_-]+:)?TIGHTENINGTORQUES\b((?:[^>/]|/(?!>))*)>(.*?)</(?:[A-Za-z0-9_-]+:)?TIGHTENINGTORQUES>",
         xml_text,
         re.IGNORECASE | re.DOTALL,
     ):
-        tt_xml = m_tt.group(1)
+        tt_attrs = m_tt.group(1)
+        tt_xml = m_tt.group(2)
+        tt_ancestor_vals = _enclosing_validities_for_span(enclosing_spans, m_tt.start(), m_tt.end())
+        tt_attr_vals = _extract_all_validity_attrs(tt_attrs, collapse_ws=True)
+        first_struct = _TT_TOKEN_RE.search(tt_xml)
+        tt_hdr_vals = _extract_all_validity_tags(tt_xml[: first_struct.start()] if first_struct else "")
+        tt_base_vals = _merge_validity_levels(tt_ancestor_vals, tt_attr_vals, tt_hdr_vals)
+
         current_entry: dict[str, Any] | None = None
-        current_full_validity = ""
-        for m_row in re.finditer(
-            r"<(?:[A-Za-z0-9_-]+:)?ROW\b(?:[^>/]|/(?!>))*>(.*?)</(?:[A-Za-z0-9_-]+:)?ROW>",
-            tt_xml,
-            re.IGNORECASE | re.DOTALL,
-        ):
-            row_xml = m_row.group(1)
+        current_row_own_vals: tuple[str, ...] = ()
+        container_stack: list[tuple[str, tuple[str, ...]]] = []
+
+        for m_tok in _TT_TOKEN_RE.finditer(tt_xml):
+            if m_tok.group(4) is not None:
+                # Structural boundary: TABLE / TBODY / THEAD / SECTION (#48, #49)
+                is_close = bool(m_tok.group(3))
+                tag_u = m_tok.group(4).upper()
+                c_attrs = m_tok.group(5) or ""
+                is_self = bool(m_tok.group(6))
+                # Always reset merge context at table/tbody/thead/section boundaries (#49)
+                current_entry = None
+                current_row_own_vals = ()
+                if is_self:
+                    continue
+                if not is_close:
+                    c_vals = tuple(_extract_all_validity_attrs(c_attrs, collapse_ws=True))
+                    container_stack.append((tag_u, c_vals))
+                else:
+                    for idx_s in range(len(container_stack) - 1, -1, -1):
+                        if container_stack[idx_s][0] == tag_u:
+                            del container_stack[idx_s:]
+                            break
+                continue
+
+            row_attrs = m_tok.group(1) or ""
+            row_xml = m_tok.group(2) or ""
             if re.search(r"<(?:[A-Za-z0-9_-]+:)?(?:TYPEHEADER|TORQUEHEADER)\b", row_xml, re.IGNORECASE):
+                # Reset merge context at header rows so subsequent rows never merge across headers (#49)
+                current_entry = None
+                current_row_own_vals = ()
                 continue
             rel = _tag_text(row_xml, "RELATION")
             addr = _tag_text(row_xml, "ADDRESS")
             screw = _tag_text(row_xml, "SCREW")
             op_step = _tag_text(row_xml, "OPERATINGSTEP")
-            validities = _tag_text(row_xml, "VALIDITIES")
+            # Capture ALL row-level validities: ROW attributes AND child <VALIDITIES>/<VALIDITY>/<VALIDITYINFO> (#48)
+            row_own_vals = _merge_validity_levels(
+                _extract_all_validity_attrs(row_attrs, collapse_ws=True),
+                _extract_all_validity_tags(row_xml),
+            )
+            stack_vals = _merge_validity_levels(*(c_vals for _, c_vals in container_stack))
+            row_levels = _merge_validity_levels(tt_base_vals, stack_vals, row_own_vals)
+            validities = "; ".join(row_levels)
+
             # Preserve multi-step torque lines inside <TORQUE><P>...</P><P>...</P></TORQUE> BEFORE flattening
             m_tq = re.search(
                 r"<(?:[A-Za-z0-9_-]+:)?TORQUE(?:\s+(?:[^>/]|/(?!>))*)?>(.*?)</(?:[A-Za-z0-9_-]+:)?TORQUE>",
@@ -690,18 +830,27 @@ def _extract_torques_from_xml(
                 continue
 
             # Merge multi-step continuation rows (empty RELATION & empty SCREW) into the previous torque entry
-            # ONLY when the row does NOT introduce a different link_id/address or a new/conflicting validity (#88, #265)!
-            same_addr = (
-                (not addr) or (not current_entry.get("link_id")) or (addr == current_entry.get("link_id"))
-                if current_entry is not None
-                else False
-            )
-            cur_full_val = current_full_validity.strip().lower() if current_entry is not None else ""
-            same_val = (
-                ((not validities) or (bool(cur_full_val) and validities.strip().lower() == cur_full_val))
-                if current_entry is not None
-                else False
-            )
+            # ONLY when:
+            # - row has NO explicit address (unaddressed stage 2 continuation), OR
+            # - BOTH previous entry and row have a confirmed matching NON-EMPTY link_id/address (#49)
+            # AND row does not introduce a new/conflicting validity (#88, #265, #48)!
+            if current_entry is None:
+                same_addr = False
+            elif not addr:
+                same_addr = True
+            else:
+                prev_lid = str(current_entry.get("link_id") or "").strip()
+                same_addr = bool(prev_lid) and addr.strip() == prev_lid
+
+            if current_entry is None:
+                same_val = False
+            elif not row_own_vals:
+                same_val = True
+            else:
+                same_val = bool(current_row_own_vals) and tuple(
+                    v.strip().lower() for v in row_own_vals
+                ) == tuple(v.strip().lower() for v in current_row_own_vals)
+
             if not rel and not screw and current_entry is not None and same_addr and same_val:
                 for tv in t_vals:
                     step_str = f"{op_step}: {tv}" if (op_step and op_step.lower() not in tv.lower()) else tv
@@ -735,11 +884,12 @@ def _extract_torques_from_xml(
                 "notes": op_step[:240],
                 "validity": validities[:200],
                 "_full_validity": validities,
+                "_validity_levels": row_levels,
                 "_score": score,
             }
             entries.append(entry)
             current_entry = entry
-            current_full_validity = validities
+            current_row_own_vals = row_own_vals
 
     return entries
 
@@ -762,6 +912,7 @@ def _extract_fluid_specs_from_xml(
     m_low = [t.lower() for t in model_tokens if len(t) >= 2]
 
     # 1. Modern <*:TD_GENERAL> blocks with any namespace prefix (#263, #271)
+    enclosing_spans = _collect_enclosing_validity_spans(xml_text)
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?TD_GENERAL\b", xml_text, re.IGNORECASE):
         td_gen_rows: list[dict[str, Any]] = []
         for m_td in re.finditer(
@@ -771,7 +922,12 @@ def _extract_fluid_specs_from_xml(
         ):
             attrs = m_td.group(1)
             body = m_td.group(2)
-            validity = _extract_validity_attr(attrs)
+            val_levels = _merge_validity_levels(
+                _enclosing_validities_for_span(enclosing_spans, m_td.start(), m_td.end()),
+                _extract_all_validity_attrs(attrs, collapse_ws=True),
+                _extract_all_validity_tags(body),
+            )
+            validity = "; ".join(val_levels)
             desc = _tag_text(body, "DESCRIPTION")
             defn = _tag_text(body, "DEFINITION")
             cond_spec = _tag_text(body, "SPECIFICATION")
@@ -795,6 +951,7 @@ def _extract_fluid_specs_from_xml(
                 "value": value_str[:200],
                 "validity": validity[:200],
                 "_full_validity": validity,
+                "_validity_levels": val_levels,
                 "_score": score,
             }
             if defn:
@@ -803,13 +960,12 @@ def _extract_fluid_specs_from_xml(
         td_gen_rows.sort(key=lambda r: r["_score"], reverse=True)
         specs.extend(td_gen_rows)
 
-    # 2. Classic <TECHNICALDATA> table rows anywhere in document (#268, #269, #270)
+    # 2. Classic <TECHNICALDATA> table rows anywhere in document (#268, #269, #270, #48)
     if re.search(r"<(?:[A-Za-z0-9_-]+:)?TECHNICALDATA\b", xml_text, re.IGNORECASE):
         doc_hdr = _doc_header_slice(xml_text)
-        doc_val = (
-            _tag_text(doc_hdr, "VALIDITY")
-            or _tag_text(doc_hdr, "VALIDITYINFO")
-            or _extract_validity_attr(doc_hdr, collapse_ws=True)
+        doc_vals = _merge_validity_levels(
+            _extract_all_validity_attrs(doc_hdr, collapse_ws=True),
+            _extract_all_validity_tags(doc_hdr),
         )
         td_rows: list[dict[str, Any]] = []
         for m_row in re.finditer(
@@ -822,12 +978,13 @@ def _extract_fluid_specs_from_xml(
             rel = _tag_text(rxml, "RELATION")
             unit = _tag_text(rxml, "UNIT")
             meas = _tag_text(rxml, "MEASURE")
-            row_val = (
-                _extract_validity_attr(rattrs)
-                or _tag_text(rxml, "VALIDITIES")
-                or _tag_text(rxml, "VALIDITY")
+            row_levels = _merge_validity_levels(
+                doc_vals,
+                _enclosing_validities_for_span(enclosing_spans, m_row.start(), m_row.end()),
+                _extract_all_validity_attrs(rattrs, collapse_ws=True),
+                _extract_all_validity_tags(rxml),
             )
-            eff_val = row_val or doc_val
+            eff_val = "; ".join(row_levels)
             if not (rel and (meas or unit)):
                 continue
             unit_present = bool(unit and re.search(rf"(?<![A-Za-z]){re.escape(unit)}(?![A-Za-z0-9])", meas, re.IGNORECASE))
@@ -845,6 +1002,7 @@ def _extract_fluid_specs_from_xml(
                     "value": val[:200],
                     "validity": eff_val[:200],
                     "_full_validity": eff_val,
+                    "_validity_levels": row_levels,
                     "_score": score,
                 }
             )

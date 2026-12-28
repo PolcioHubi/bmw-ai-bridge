@@ -142,7 +142,7 @@ namespace BmwIstaBridge
             bool isMutatingJob = WorkerSafetyGuard.IsJobMutating(cleanJob);
             string opLabel = $"ediabas_job:{cleanSgbd}.{cleanJob}";
 
-            if (_handle == 0 || _apiJob == null)
+            if (!_initialized || _handle == 0 || _apiJob == null)
             {
                 return new Dictionary<string, object>
                 {
@@ -221,8 +221,12 @@ namespace BmwIstaBridge
                 if (state != 1 || errCode != 0)
                 {
                     string errText = GetErrorText();
-                    if (string.IsNullOrWhiteSpace(errText) && timedOut)
-                        errText = $"EDIABAS job timed out after {effectiveTimeout}ms";
+                    if (string.IsNullOrWhiteSpace(errText))
+                    {
+                        errText = timedOut
+                            ? $"EDIABAS job timed out after {effectiveTimeout}ms"
+                            : $"EDIABAS API error after job dispatch (state={state}, ediabas_error_code={errCode})";
+                    }
                     var errResp = new Dictionary<string, object>
                     {
                         ["ok"] = false,
@@ -236,7 +240,10 @@ namespace BmwIstaBridge
                         ["error"] = errText,
                         ["elapsed_ms"] = sw.ElapsedMilliseconds
                     };
-                    if ((timedOut && isMutatingJob) || handleDetachedBusy)
+                    // After _apiJob has been dispatched on a mutating job, ANY API error before JOB_STATUS is read
+                    // (timeout, non-timeout state != 1 || errCode != 0, or detached busy handle) has NO proof that
+                    // the ECU rejected the mutation -> ALWAYS classify as UNKNOWN, never CONFIRMED_REJECTED (#01).
+                    if ((jobDispatched && isMutatingJob) || handleDetachedBusy)
                     {
                         errResp["execution_state"] = "UNKNOWN";
                         errResp["execution_outcome"] = "UNKNOWN";
@@ -246,6 +253,8 @@ namespace BmwIstaBridge
                         errResp["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN";
                         errResp["error_code_str"] = "ERR_EXECUTION_STATE_UNKNOWN";
                         errResp["process_left_running"] = handleDetachedBusy;
+                        errResp["busy_dispatch_thread"] = handleDetachedBusy;
+                        errResp["worker_idle_after_unknown"] = !handleDetachedBusy;
                         if (handleDetachedBusy)
                             errResp["detach_worker"] = true;
                         errResp["pid"] = Process.GetCurrentProcess().Id;
@@ -259,7 +268,10 @@ namespace BmwIstaBridge
                     }
                     else
                     {
-                        errResp["execution_outcome"] = "CONFIRMED_REJECTED";
+                        // Strictly read-only job failed with an EDIABAS API error before JOB_STATUS could be read
+                        errResp["execution_outcome"] = "API_ERROR";
+                        errResp["ediabas_error_code"] = errCode;
+                        errResp["process_left_running"] = false;
                     }
                     return errResp;
                 }
@@ -439,12 +451,15 @@ namespace BmwIstaBridge
                     }
                 }
 
-                // Collect JOB_STATUS across ALL result sets (functional broadcast jobs return one set per ECU: sets 1..N)
+                // Collect JOB_STATUS across ALL result sets (functional broadcast jobs return one set per ECU: sets 1..N).
+                // On single-ECU jobs (is_broadcast=false), Set 0 carries JOB_STATUS=OKAY and data sets 1..N legitimately
+                // omit JOB_STATUS — do NOT count single-ECU data sets as missing_ecu_job_status_sets (#35).
+                bool isBroadcast = WorkerSafetyGuard.IsFunctionalBroadcastSgbd(cleanSgbd);
                 var jobStatuses = new List<string>();
                 bool anyOkay = false;
                 bool anyErrorStatus = false;
                 string firstErrorStatus = "";
-                int ecuSetsWithoutJobStatus = 0;
+                int dataSetsWithoutJobStatus = 0;
                 for (int rsIdx = 0; rsIdx < resultSets.Count; rsIdx++)
                 {
                     var rs = resultSets[rsIdx];
@@ -473,9 +488,10 @@ namespace BmwIstaBridge
                     // Track any non-empty ECU set >= 1 that omitted JOB_STATUS so mutating broadcasts cannot mask partial failure!
                     if (rsIdx >= 1 && rs.Count > 0 && !foundStatusInSet)
                     {
-                        ecuSetsWithoutJobStatus++;
+                        dataSetsWithoutJobStatus++;
                     }
                 }
+                int broadcastMissingJobStatusSets = isBroadcast ? dataSetsWithoutJobStatus : 0;
 
                 // Read-only functional broadcast probes (e.g. f01 IDENT_FUNKTIONAL) succeed if at least one ECU returned OKAY
                 // (non-fitted optional ECUs may return negative responses; broadcast_optional_ecu_errors is reported separately).
@@ -486,10 +502,9 @@ namespace BmwIstaBridge
                 //   (4) UNKNOWN (result/status lost after dispatch: !hasSets, unreadSetsCount > 0, jobStatusFieldReadError,
                 //       jobStatuses.Count == 0, broadcastMutatingMissingStatus, or unnamed unread field in statusless broadcast set).
                 // Auxiliary field errors when JOB_STATUS itself is definitively confirmed are reported separately.
-                bool isBroadcast = WorkerSafetyGuard.IsFunctionalBroadcastSgbd(cleanSgbd);
                 bool isBuiltInInfoJob = cleanJob.Equals("INFO", StringComparison.OrdinalIgnoreCase);
                 bool hasDataLoss = resultSetsReadFailed || unreadSetsCount > 0 || unreadFieldsCount > 0 || binaryTruncated;
-                bool broadcastMutatingMissingStatus = isBroadcast && isMutatingJob && ecuSetsWithoutJobStatus > 0;
+                bool broadcastMutatingMissingStatus = isBroadcast && isMutatingJob && broadcastMissingJobStatusSets > 0;
                 bool mutatingResultUnknown = isMutatingJob && (
                     resultSetsReadFailed
                     || unreadSetsCount > 0
@@ -517,7 +532,7 @@ namespace BmwIstaBridge
                             : (jobStatusFieldReadError
                                 ? "JOB_STATUS_READ_ERROR"
                                 : (broadcastMutatingMissingStatus
-                                    ? $"MISSING_JOB_STATUS ({ecuSetsWithoutJobStatus} ECU set(s) without JOB_STATUS)"
+                                    ? $"MISSING_JOB_STATUS ({broadcastMissingJobStatusSets} ECU set(s) without JOB_STATUS)"
                                     : "MISSING_JOB_STATUS"))))
                     : (ecuOk
                         ? (anyErrorStatus ? $"OKAY (partial; also {firstErrorStatus})" : (anyOkay ? "OKAY" : ""))
@@ -525,7 +540,7 @@ namespace BmwIstaBridge
                             ? firstErrorStatus
                             : (jobStatuses.Count == 0 ? "MISSING_JOB_STATUS" : "ERROR")));
 
-                bool readIncomplete = hasDataLoss || (isBroadcast && ecuSetsWithoutJobStatus > 0);
+                bool readIncomplete = hasDataLoss || broadcastMissingJobStatusSets > 0;
                 var response = new Dictionary<string, object>
                 {
                     ["ok"] = ecuOk,
@@ -540,8 +555,9 @@ namespace BmwIstaBridge
                     ["broadcast_optional_ecu_errors"] = isBroadcast && anyOkay && anyErrorStatus,
                     ["data_loss"] = hasDataLoss,
                     ["read_incomplete"] = readIncomplete,
-                    ["partial_ecu_errors"] = (anyOkay && anyErrorStatus) || (isBroadcast && ecuSetsWithoutJobStatus > 0) || hasDataLoss,
-                    ["missing_ecu_job_status_sets"] = ecuSetsWithoutJobStatus,
+                    ["partial_ecu_errors"] = (anyOkay && anyErrorStatus) || broadcastMissingJobStatusSets > 0 || hasDataLoss,
+                    ["missing_ecu_job_status_sets"] = broadcastMissingJobStatusSets,
+                    ["broadcast_missing_job_status_sets"] = broadcastMissingJobStatusSets,
                     ["unread_sets_count"] = unreadSetsCount,
                     ["unread_fields_count"] = unreadFieldsCount,
                     ["sets_count"] = resultSets.Count,
@@ -572,6 +588,8 @@ namespace BmwIstaBridge
                     response["pid"] = Process.GetCurrentProcess().Id;
                     response["process_name"] = "BmwIstaBridge.exe";
                     response["process_left_running"] = false;
+                    response["busy_dispatch_thread"] = false;
+                    response["worker_idle_after_unknown"] = true;
                     response["error_text"] = unkErr;
                     response["error"] = unkErr;
                 }

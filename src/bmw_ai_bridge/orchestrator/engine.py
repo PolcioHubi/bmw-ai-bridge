@@ -14,7 +14,7 @@ from ..clients.esys_client import EsysClient, resolve_installed_esys_project
 from ..clients.esys_java_client import EsysJavaWorkerClient
 from ..clients.ista_client import IstaDotNetClient
 from ..clients.ista_kb import IstaKnowledgeBase
-from ..config import BridgeConfig
+from ..config import BridgeConfig, MAX_SAFE_VOLTAGE_V, effective_min_voltage_v, resolve_voltage_bounds
 from ..diagnostics import EdiabasScanner
 from ..presets import resolve_bmw_platform
 from ..safety import OperationRisk, PreflightResult, SafetyGate, _extract_sgbd_stem, normalize_ecu_hex
@@ -225,26 +225,28 @@ class ExecutionOrchestrator:
                 return None
             return fv if math.isfinite(fv) else None
 
-        live_v = _finite_float(fresh_ctx.get("voltage_v")) if fresh_ctx.get("voltage_source") == "live_ediabas" else None
-        if live_v is None:
-            return _stale("voltage_expired_or_missing")
-        if spec.risk == "clear_faults":
-            if live_v < 10.5 or live_v > 15.8:
-                return _stale(f"voltage_out_of_range({live_v:.2f}V)")
-        elif spec.risk in ("coding", "flash", "fsc", "security_lifecycle", "service_actuation"):
-            hard_floor_v = 12.5 if spec.risk in ("flash", "security_lifecycle") else 11.5
-            cfg_min_raw = (
-                self.cfg.safety.min_voltage_flash_v
-                if spec.risk in ("flash", "security_lifecycle")
-                else self.cfg.safety.min_voltage_coding_v
+        if fresh_ctx.get("voltage_source") == "live_ediabas":
+            live_v_min, live_v_max, live_v_err = resolve_voltage_bounds(
+                fresh_ctx.get("voltage_v"),
+                fresh_ctx.get("voltage_min_v"),
+                fresh_ctx.get("voltage_max_v"),
             )
-            cfg_min_f = _finite_float(cfg_min_raw)
-            min_v = max(cfg_min_f, hard_floor_v) if cfg_min_f is not None else hard_floor_v
-            if live_v < min_v or live_v > 15.8:
-                return _stale(f"voltage_out_of_range({live_v:.2f}V,required>={min_v:.1f}V)")
+        else:
+            live_v_min, live_v_max, live_v_err = None, None, None
+        if live_v_err is not None or live_v_min is None or live_v_max is None:
+            return _stale("voltage_expired_or_missing")
+        if spec.risk in ("clear_faults", "coding", "flash", "fsc", "security_lifecycle", "service_actuation"):
+            min_v = effective_min_voltage_v(self.cfg.safety, spec.risk)
+            if live_v_min < min_v:
+                return _stale(f"voltage_out_of_range({live_v_min:.3f}V,required>={min_v:.1f}V)")
+            if live_v_max > MAX_SAFE_VOLTAGE_V:
+                return _stale(f"voltage_out_of_range({live_v_max:.3f}V,max<={MAX_SAFE_VOLTAGE_V:.1f}V)")
 
         need_rpm = bool(spec.require_rpm or spec.allow_engine_running)
         if need_rpm:
+            live_rpm_conflict = str(fresh_ctx.get("rpm_conflict") or "").strip()
+            if live_rpm_conflict:
+                return _stale(f"rpm_conflict({live_rpm_conflict})")
             live_r = _finite_float(fresh_ctx.get("rpm")) if fresh_ctx.get("rpm_source") == "live_ediabas" else None
             if live_r is None:
                 return _stale("rpm_expired_or_missing")
@@ -297,6 +299,26 @@ class ExecutionOrchestrator:
     ) -> Callable[[], dict[str, Any] | None]:
         """Returns a zero-arg callable that re-checks original telemetry freshness without refreshing timestamps (P0-03)."""
         return lambda: self.assert_telemetry_fresh_before_mutation(spec, ctx)
+
+    @staticmethod
+    def dispatch_with_freshness(
+        fn: Callable[..., Any],
+        *args: Any,
+        assert_fresh: Callable[[], dict[str, Any] | None] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Invokes a client dispatch method passing `assert_fresh` whenever its signature accepts it (#05)."""
+        if assert_fresh is not None:
+            try:
+                sig = inspect.signature(fn)
+                accepts = "assert_fresh" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts = False
+            if accepts:
+                return fn(*args, assert_fresh=assert_fresh, **kwargs)
+        return fn(*args, **kwargs)
 
     def fresh_vehicle_ctx(
         self,
@@ -611,13 +633,30 @@ class ExecutionOrchestrator:
         has_egs = standstill_snap["has_egs"]
         extra_pf_kwargs: dict[str, Any] = {}
         supports_gear_conflict_kw = False
+        use_live_v_bounds = (
+            fresh_ctx.get("voltage_source") == "live_ediabas"
+            and (voltage_v is None or trust_only_live)
+            and ctx_obj.voltage_v is not None
+        )
+        eff_v_min = fresh_ctx.get("voltage_min_v") if use_live_v_bounds else None
+        eff_v_max = fresh_ctx.get("voltage_max_v") if use_live_v_bounds else None
+        eff_rpm_conflict = (
+            str(fresh_ctx.get("rpm_conflict") or "").strip() or None
+            if (rpm is None or trust_only_live)
+            else None
+        )
         try:
             pf_sig = inspect.signature(self.safety.evaluate_preflight)
-            if "gear_conflict" in pf_sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in pf_sig.parameters.values()
-            ):
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in pf_sig.parameters.values())
+            if "gear_conflict" in pf_sig.parameters or has_var_kw:
                 extra_pf_kwargs["gear_conflict"] = eff_gear_conflict
                 supports_gear_conflict_kw = True
+            if "voltage_min_v" in pf_sig.parameters or has_var_kw:
+                extra_pf_kwargs["voltage_min_v"] = eff_v_min
+            if "voltage_max_v" in pf_sig.parameters or has_var_kw:
+                extra_pf_kwargs["voltage_max_v"] = eff_v_max
+            if "rpm_conflict" in pf_sig.parameters or has_var_kw:
+                extra_pf_kwargs["rpm_conflict"] = eff_rpm_conflict
         except (TypeError, ValueError):
             pass
         pf = self.safety.evaluate_preflight(
@@ -626,7 +665,7 @@ class ExecutionOrchestrator:
             voltage_v=ctx_obj.voltage_v,
             rpm=ctx_obj.rpm,
             target_ecus_hex=list(spec.target_ecus_hex or []),
-            target_cafd_ids=list(spec.target_cafd_ids or []),
+            target_cafd_ids=(list(spec.target_cafd_ids) if spec.target_cafd_ids is not None else None),
             target_sgbd=spec.target_sgbd,
             fallback_sgbd=spec.fallback_sgbd,
             target_sgbds=list(spec.target_sgbds or []),
@@ -800,13 +839,6 @@ class ExecutionOrchestrator:
                 res["plan_registered"] = True
                 res["plan_ttl_seconds"] = int(spec.ttl_s)
         if not registered_hash:
-            res["ok"] = False
-            res["plan_registered"] = False
-            res.pop("plan_hash", None)
-            res.pop("plan_ttl_seconds", None)
-            preflight.plan_hash = ""
-            preflight.plan_registered = False
-            preflight.diagnostic_digest = ""
             remediation_next_step = (
                 "Inspect the dry-run error details and resolve the issue, then re-run with dry_run=True to prepare a new execution plan."
             )
@@ -814,7 +846,8 @@ class ExecutionOrchestrator:
                 res["error_code"] = "ERR_PLAN_REGISTRY_FULL"
                 res["error"] = plan_reg_full_err
                 remediation_next_step = (
-                    "Revoke or execute pending plans via vehicle_safety_status(action='revoke_all_plans') and re-run dry_run=True."
+                    "Inspect active plans via vehicle_safety_preflight(action='list_plans'), then deliberately revoke an obsolete plan "
+                    "via vehicle_safety_preflight(action='revoke_plan', plan_hash='<chosen_plan_hash>') and re-run with dry_run=True."
                 )
             if artifact_drift_err:
                 res["blocked_by_safety"] = True
@@ -852,8 +885,9 @@ class ExecutionOrchestrator:
                     "error",
                     f"Dry-run for '{spec.op}' did not explicitly return ok=True; no executable plan_hash was registered.",
                 )
-            self._scrub_failed_dry_run_instructions(
+            self._invalidate_dry_run_plan(
                 res,
+                preflight,
                 stale_hashes=(computed_hash,),
                 remediation_next_step=remediation_next_step,
             )
@@ -875,18 +909,12 @@ class ExecutionOrchestrator:
                 },
             )
         except OSError as audit_err:
-            if registered_hash:
-                self.safety.revoke_plan(registered_hash)
-            res["ok"] = False
-            res["plan_registered"] = False
-            res.pop("plan_hash", None)
-            res.pop("plan_ttl_seconds", None)
-            preflight.plan_hash = ""
-            res["preflight"] = preflight.to_dict()
             res["error_code"] = "ERR_AUDIT_WRITE_FAILED"
             res["error"] = f"Audit log write failed during dry-run; registered plan was revoked (fail-closed): {audit_err}"
-            self._scrub_failed_dry_run_instructions(
+            self._invalidate_dry_run_plan(
                 res,
+                preflight,
+                registered_hash=registered_hash,
                 stale_hashes=(computed_hash, registered_hash),
                 remediation_next_step=(
                     "Resolve the audit log write error (check audit directory permissions/storage), "
@@ -902,11 +930,98 @@ class ExecutionOrchestrator:
                     res[msg_key] = res[msg_key].replace(computed_hash, registered_hash)
             cur_next = res.get("next_step")
             if not isinstance(cur_next, str) or not cur_next.strip() or registered_hash not in cur_next:
+                tool_hint = self._public_tool_name_for_spec(spec)
                 res["next_step"] = (
-                    f"Review preview and preflight, then re-call '{spec.op}' with dry_run=False, "
+                    f"Review preview and preflight, then re-call '{tool_hint}' with dry_run=False, "
                     f"confirm_plan_hash='{registered_hash}'."
                 )
         return res
+
+    @staticmethod
+    def _public_tool_name_for_spec(spec: GuardedPlanSpec) -> str:
+        """Maps GuardedPlanSpec to its real registered public MCP tool name (#33, #44)."""
+        explicit_pub = str(
+            getattr(spec, "public_tool_name", "")
+            or (spec.extra_plan_fields.get("public_tool_name") if isinstance(spec.extra_plan_fields, dict) else "")
+            or ""
+        ).strip()
+        if explicit_pub:
+            return explicit_pub
+        ev = str(spec.audit_event or "").strip()
+        op = str(spec.op or "").strip()
+        explicit_map = {
+            "esys_coding_execute": "esys_coding_execute",
+            "esys_tal_execute": "esys_tal_execute",
+            "ediabas_run_job": "ediabas_run_job",
+            "ediabas_clear_faults": "ediabas_clear_faults",
+            "esys_fa_edit": "esys_fa_edit",
+            "esys_fsc_swt": "esys_fsc_swt",
+            "esys_server_abort_tal": "esys_ecu_advanced",
+            "esys_ecu_advanced": "esys_ecu_advanced",
+            "esys_secure_diagnostics": "esys_secure_diagnostics",
+            "esys_read_vcm": "esys_read_vcm",
+            "ista_reboot_ecus": "ista_abl_session",
+            "ista_execute_abl": "ista_abl_session",
+            "ista_test_automation": "ista_abl_session",
+            "ista_service_procedure": "ista_abl_session",
+        }
+        if ev in explicit_map:
+            return explicit_map[ev]
+        if ev.startswith("esys_idr_"):
+            return "esys_svt_tal_calculate"
+        op_map = {
+            "coding": "esys_coding_execute",
+            "ediabas_job": "ediabas_run_job",
+            "clear_faults": "ediabas_clear_faults",
+            "tal_execute": "esys_tal_execute",
+            "write_fa": "esys_fa_edit",
+            "reboot_ecus": "ista_abl_session",
+            "execute_abl": "ista_abl_session",
+            "ista_test_automation": "ista_abl_session",
+            "server_abort_tal": "esys_ecu_advanced",
+        }
+        if op in op_map:
+            return op_map[op]
+        if op.startswith("service_"):
+            return "ista_abl_session"
+        if op.startswith("vcm_"):
+            return "esys_read_vcm"
+        if op.startswith("idr_"):
+            return "esys_svt_tal_calculate"
+        if op.startswith("swt_"):
+            return "esys_fsc_swt"
+        if op.startswith("secure_lifecycle_") or op.startswith("secure_diag_"):
+            return "esys_secure_diagnostics"
+        return ev or op
+
+    def _invalidate_dry_run_plan(
+        self,
+        res: dict[str, Any],
+        preflight: Any,
+        *,
+        registered_hash: str = "",
+        stale_hashes: tuple[str, ...] = (),
+        remediation_next_step: str = "",
+    ) -> None:
+        """Single invalidation path for failed or audit-rolled-back dry-runs (#32, #44)."""
+        if registered_hash:
+            self.safety.revoke_plan(registered_hash)
+        res["ok"] = False
+        res["plan_registered"] = False
+        res.pop("plan_hash", None)
+        res.pop("plan_ttl_seconds", None)
+        preflight.plan_hash = ""
+        preflight.plan_registered = False
+        preflight.diagnostic_digest = ""
+        res["preflight"] = preflight.to_dict()
+        self._scrub_failed_dry_run_instructions(
+            res,
+            stale_hashes=stale_hashes,
+            remediation_next_step=(
+                remediation_next_step
+                or "Resolve the dry-run or registration error, then re-run with dry_run=True to register a new execution plan."
+            ),
+        )
 
     def _check_external_bus_holders(self, spec: GuardedPlanSpec, vin: str) -> dict[str, Any] | None:
         """Blocks live writes when external BMW GUI processes (ISTAGUI/IstaOperation/E-Sys) hold or may hold the bus."""
@@ -1317,6 +1432,13 @@ class ExecutionOrchestrator:
                             )
                             if exc_pid is not None:
                                 self.arbiter.register_detached_worker(exc_pid, process_name=exc_proc)
+                            completed_exc = getattr(live_exc, "_bmw_completed_steps", None)
+                            partial_exc = getattr(live_exc, "_bmw_partial_results", None)
+                            reason_exc = f"Live operation '{spec.bus_operation}' aborted with exception {type(live_exc).__name__}: {live_exc}"
+                            if isinstance(completed_exc, list) and completed_exc:
+                                reason_exc = (
+                                    f"{reason_exc} (completed_steps={completed_exc}; do NOT repeat completed steps)"
+                                )
                             latch_exc = self.arbiter.mark_unresolved_operation(
                                 operation=spec.bus_operation,
                                 owner=spec.bus_owner,
@@ -1324,9 +1446,14 @@ class ExecutionOrchestrator:
                                 pid=exc_pid,
                                 vin=ctx.vin,
                                 error_code="ERR_EXECUTION_STATE_UNKNOWN",
-                                reason=f"Live operation '{spec.bus_operation}' aborted with exception {type(live_exc).__name__}: {live_exc}",
+                                reason=reason_exc,
                                 stage_dir_path=str(stage_dir_path) if stage_dir_path is not None else "",
                             )
+                            if isinstance(completed_exc, list) and completed_exc:
+                                latch_exc["completed_steps"] = list(completed_exc)
+                                latch_exc["partial_ok"] = True
+                            if isinstance(partial_exc, dict) and partial_exc:
+                                latch_exc["partial_results"] = dict(partial_exc)
                             try:
                                 setattr(live_exc, "_bmw_unresolved_latch", latch_exc)
                                 setattr(live_exc, "_bmw_unresolved_op", spec.bus_operation)
@@ -1350,7 +1477,7 @@ class ExecutionOrchestrator:
                             in_flight_marker_id=in_flight_marker_id,
                         )
                     elif in_flight_marker_id:
-                        # B04 + P1-24: Clear durable in_flight_operation marker; surface persistence failure without retrying ECU op!
+                        # B04 + P1-24 + #04: Clear durable in_flight_operation marker; surface clear/persistence failure without retrying ECU op!
                         if not self.arbiter.clear_in_flight_operation(marker_id=in_flight_marker_id):
                             arbiter_clear_failed_info = handle_clear_in_flight_failure(
                                 res,
@@ -1361,6 +1488,19 @@ class ExecutionOrchestrator:
                                 vin=ctx.vin,
                                 ecu_ok=bool(res.get("ok")),
                             )
+                            clear_detail = str(getattr(self.arbiter, "_last_in_flight_clear_error", "") or "").strip()
+                            if clear_detail and not (
+                                getattr(self.arbiter, "_persist_failure_error", "")
+                                or getattr(self.arbiter, "_state_corrupt_error", "")
+                            ):
+                                arbiter_clear_failed_info["arbiter_state_error"] = clear_detail
+                                res["arbiter_state_error"] = clear_detail
+                                res["arbiter_warning"] = (
+                                    f"ECU operation completed ({'ok=True' if arbiter_clear_failed_info['ecu_operation_ok'] else 'ok=False'}), "
+                                    f"but clearing durable in_flight_operation marker '{in_flight_marker_id}' failed ({clear_detail}). "
+                                    "Vehicle bus lock is retained and operator verification is required before the next bus operation. "
+                                    "Do NOT retry the completed vehicle operation."
+                                )
                 finally:
                     cleanup_snapshot_dir(stage_dir_path, keep=keep_stage_dir)
                     session_close_info = self._release_ediabas_session_and_capture(
@@ -1450,7 +1590,21 @@ class ExecutionOrchestrator:
                 reason=str(raw_err),
             )
 
-        return EdiabasScanner(self.ista_net, ista_kb=self.ista_kb, latch_fn=_latch)
+        def _make_ocm_store() -> Any | None:
+            ocm_dir = getattr(getattr(self.cfg, "paths", None), "opencafdmap_dir", None)
+            if ocm_dir is None:
+                return None
+            from ..opencafdmap import OpenCafdMapStore
+
+            store = OpenCafdMapStore(ocm_dir)
+            return store if store.available else None
+
+        return EdiabasScanner(
+            self.ista_net,
+            ista_kb=self.ista_kb,
+            ocm_store_factory=_make_ocm_store,
+            latch_fn=_latch,
+        )
 
     def execute_readonly(
         self,

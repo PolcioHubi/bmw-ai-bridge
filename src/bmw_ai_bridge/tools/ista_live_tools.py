@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
-import os
 import re
 import tempfile
 from pathlib import Path
@@ -13,6 +12,8 @@ from typing import Annotated, Any, Callable
 
 from pydantic import Field
 
+from ..diagnostics import is_ecu_not_fitted_response, is_ecu_transport_error
+from ..diagnostics.scanner import project_decoded_dtc
 from ..mcp_helpers import (
     MUTATING_VEHICLE_ANN,
     RO_LIVE_ANN,
@@ -40,8 +41,6 @@ from ..presets import (
     resolve_bmw_platform,
 )
 from ..safety import (
-    OperationRisk,
-    _extract_sgbd_stem,
     is_dme_sgbd,
     is_valid_sgbd_name,
 )
@@ -50,6 +49,30 @@ from ..server_helpers import (
     _protected_dme_addrs,
     _resolve_live_ctx,
     _resolve_safe_export_path,
+)
+from ..server_helpers.ista_live_helpers import (
+    _ABL_NON_EXECUTION_STATUSES as _ABL_NON_EXECUTION_STATUSES,
+    _ABL_POSITIVE_COMPLETION_STATUSES as _ABL_POSITIVE_COMPLETION_STATUSES,
+    _ABL_SEARCH_ACTION_LIMITATION as _ABL_SEARCH_ACTION_LIMITATION,
+    _TA_CONFIG_MAX_BYTES as _TA_CONFIG_MAX_BYTES,
+    _VALID_ABL_SESSION_ACTIONS as _VALID_ABL_SESSION_ACTIONS,
+    _classify_abl_effective_risk,
+    _diff_result_dir_snapshot as _diff_result_dir_snapshot,
+    _enforce_new_ta_report_artifact,
+    _evaluate_abl_support_and_warnings,
+    _evaluate_functional_vehicle_test,
+    _norm_abl_identifier as _norm_abl_identifier,
+    _normalize_reset_target_key as _normalize_reset_target_key,
+    _partition_reboot_targets,
+    _read_bounded_ta_config as _read_bounded_ta_config,
+    _read_live_ta_bytes as _read_live_ta_bytes,
+    _resolve_existing_ta_workflow_config,
+    _serialize_pre_launch_snapshot,
+    _snapshot_result_dir as _snapshot_result_dir,
+    _snapshot_result_dir_detailed,
+    _validate_staged_abl_snapshot,
+    _validate_staged_ta_snapshot,
+    _verify_abl_execution_evidence as _verify_abl_execution_evidence,
 )
 from .context import ServerContext
 from .param_types import (
@@ -66,195 +89,6 @@ from .param_types import (
     VoltageParam,
 )
 
-_TA_CONFIG_MAX_BYTES = 16 * 1024 * 1024
-_VALID_ABL_SESSION_ACTIONS: tuple[str, ...] = (
-    "inspect_contract", "read_sessions", "service_procedures", "test_automation",
-    "run_service_procedure", "reboot_ecus", "search", "inspect_abl", "execute_abl",
-)
-_ABL_POSITIVE_COMPLETION_STATUSES: frozenset[str] = frozenset({
-    "completed", "complete", "ok", "okay", "passed", "pass",
-    "success", "succeeded", "finished", "done", "executed", "completed_with_faults",
-})
-_ABL_NON_EXECUTION_STATUSES: frozenset[str] = frozenset({
-    "failed", "error", "aborted", "crashed", "timeout", "timed_out", "timed out",
-    "faulted", "unsuccessful", "cancelled", "canceled", "interrupted",
-    "incomplete", "partial", "unfinished", "in_progress", "in progress", "running",
-    "pending", "queued", "skipped", "not_run", "not_executed", "planned", "calculated",
-})
-_ABL_SEARCH_ACTION_LIMITATION = (
-    "BMW TestAutomation.exe SearchAction only searches generated therapyplan/vehicle XML reports "
-    "and does NOT directly launch arbitrary ABL Testmodule DLLs. Use ista_abl_session(action='search') "
-    "or action='inspect_abl' to inspect ABL modules, or ista_abl_session(action='service_procedures') "
-    "to list supported direct EDIABAS service procedures."
-)
-
-
-def _norm_abl_identifier(name: str) -> str:
-    s = str(name or "").strip()
-    if s.lower().endswith(".dll"):
-        s = s[:-4]
-    return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
-
-
-def _verify_abl_execution_evidence(run_res: dict[str, Any], abl_name: str) -> dict[str, Any]:
-    """Fail-closed C07 proof check: requires positive report evidence that the requested ABL completed."""
-    target_norm = _norm_abl_identifier(abl_name)
-    raw_stem = abl_name.strip()[:-4] if abl_name.strip().lower().endswith(".dll") else abl_name.strip()
-    parsed = run_res.get("parsed_results") if isinstance(run_res, dict) else None
-    if not isinstance(parsed, dict):
-        return {"abl_executed": False, "requested_abl": abl_name, "reason": f"TestAutomation finished without parsed report proof for ABL '{abl_name}'; refusing to claim ABL execution."}
-    if parsed.get("ok") is not True or parsed.get("partial") is True or int(parsed.get("skipped_source_files") or 0) > 0:
-        return {"abl_executed": False, "requested_abl": abl_name, "report_status": parsed.get("status"), "reason": f"Parsed TestAutomation report is not clean/complete (status={parsed.get('status')!r}, partial={bool(parsed.get('partial'))}); execution of ABL '{abl_name}' is not proven."}
-    rep_status = str(parsed.get("status") or "").strip().lower()
-    if rep_status not in ("ok", "completed_with_faults", "completed"):
-        return {"abl_executed": False, "requested_abl": abl_name, "report_status": parsed.get("status"), "reason": f"Parsed TestAutomation report status '{parsed.get('status')}' does not prove completion of ABL '{abl_name}'."}
-    raw_items = [it for k in ("abl_executions", "executed_modules", "test_plan_items") if isinstance(parsed.get(k), list) for it in parsed[k] if isinstance(it, dict)]
-    matched_completed: list[dict[str, Any]] = []
-    matched_incomplete: list[dict[str, Any]] = []
-    other_modules: list[str] = []
-    exact_tok_re = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(raw_stem)}(?![A-Za-z0-9_])", re.IGNORECASE) if raw_stem else None
-    for item in raw_items:
-        cands = [str(item.get(ck) or "").strip() for ck in ("id", "name", "module", "abl_name", "title") if str(item.get(ck) or "").strip()]
-        if not any((_norm_abl_identifier(c) == target_norm and bool(target_norm)) or (exact_tok_re is not None and bool(exact_tok_re.search(c))) for c in cands):
-            if cands:
-                other_modules.append(cands[0])
-            continue
-        st = str(item.get("status") or item.get("state") or item.get("result") or "").strip().lower()
-        if st in _ABL_NON_EXECUTION_STATUSES:
-            matched_incomplete.append({"item": item, "status": st})
-        elif st in _ABL_POSITIVE_COMPLETION_STATUSES or ((item.get("completed") is True or item.get("executed") is True) and not st):
-            matched_completed.append(item)
-        else:
-            matched_incomplete.append({"item": item, "status": st or "missing_status"})
-    if matched_incomplete:
-        bad_statuses = sorted({m["status"] for m in matched_incomplete})
-        return {"abl_executed": False, "requested_abl": abl_name, "matched_incomplete_count": len(matched_incomplete), "reason": f"Parsed report recorded ABL '{abl_name}' without positive completion (statuses={bad_statuses})."}
-    if not matched_completed:
-        other_uniq = list(dict.fromkeys(other_modules))[:10]
-        detail = f" Observed other module(s): {other_uniq}." if other_uniq else " Report contained no trace of the requested ABL module."
-        return {"abl_executed": False, "requested_abl": abl_name, **({"other_modules": other_uniq} if other_uniq else {}), "reason": f"TestAutomation exited with code 0, but parsed report lacked positive execution evidence for ABL '{abl_name}'.{detail}"}
-    return {"abl_executed": True, "requested_abl": abl_name, "evidence_count": len(matched_completed), "evidence_items": matched_completed[:10]}
-
-
-def _read_live_ta_bytes(path: Path, label: str) -> tuple[bytes | None, dict[str, Any] | None]:
-    """Reads bounded TA config bytes during live execution or returns a structured fail-closed error dict."""
-    try:
-        return _read_bounded_ta_config(path), None
-    except ValueError as exc:
-        return None, {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": str(exc)}
-    except OSError as exc:
-        return None, {"ok": False, "blocked_by_safety": True, "error_code": "ERR_FILE_NOT_FOUND", "error": f"Unable to read {label} '{path}': {exc}"}
-
-
-def _read_bounded_ta_config(path: Path, max_bytes: int = _TA_CONFIG_MAX_BYTES) -> bytes:
-    """Single-pass bounded read (max_bytes + 1) of a TestAutomation JSON config before UTF-8/BOM decoding.
-
-    Returns the exact raw bytes on disk so callers reuse identical bytes for SHA-256 hashing,
-    risk classification, result-dir extraction, and target-binding validation within a phase.
-    """
-    if max_bytes <= 0:
-        raise ValueError("max_bytes must be a positive integer.")
-    with path.open("rb") as fh:
-        raw = fh.read(max_bytes + 1)
-    if len(raw) > max_bytes:
-        raise ValueError(
-            f"TestAutomation config '{path.name}' exceeds maximum allowed size of {max_bytes} bytes "
-            f"({max_bytes / (1024 * 1024):.0f} MiB)."
-        )
-    try:
-        raw.decode("utf-8-sig", errors="strict")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"TestAutomation config '{path.name}' is not valid UTF-8: {exc}") from exc
-    return raw
-
-
-def _snapshot_result_dir(result_dir: Path, *, max_files: int = 10000) -> dict[str, tuple[int, int]]:
-    """Captures a read-only pre-launch file snapshot mapping normalized path -> (mtime_ns, size).
-
-    Never deletes or modifies pre-existing reports in result_dir.
-    """
-    snap: dict[str, tuple[int, int]] = {}
-    if not result_dir.exists() or not result_dir.is_dir():
-        return snap
-    count = 0
-    for root, _dirs, files in os.walk(result_dir, followlinks=False):
-        root_p = Path(root)
-        for fname in files:
-            if count >= max_files:
-                return snap
-            fp = root_p / fname
-            try:
-                if fp.is_symlink():
-                    continue
-                st = fp.stat()
-                norm_key = os.path.normcase(str(fp.resolve()))
-                snap[norm_key] = (int(st.st_mtime_ns), int(st.st_size))
-                count += 1
-            except OSError:
-                continue
-    return snap
-
-
-def _diff_result_dir_snapshot(
-    pre_snap: dict[str, tuple[int, int]],
-    post_snap: dict[str, tuple[int, int]],
-) -> list[str]:
-    """Returns sorted normalized paths of files newly created or modified (mtime_ns/size changed) after pre_snap."""
-    changed: list[str] = []
-    for norm_path, sig in post_snap.items():
-        prev_sig = pre_snap.get(norm_path)
-        if prev_sig is None or prev_sig != sig:
-            changed.append(norm_path)
-    changed.sort()
-    return changed
-
-
-def _serialize_pre_launch_snapshot(
-    pre_snap: dict[str, tuple[int, int]],
-    *,
-    limit: int = 500,
-) -> list[dict[str, Any]]:
-    return [
-        {"path": norm_p, "mtime_ns": m_ns, "size": sz}
-        for norm_p, (m_ns, sz) in sorted(pre_snap.items())[:limit]
-    ]
-
-
-def _enforce_new_ta_report_artifact(
-    run_res: dict[str, Any],
-    result_dir: Path,
-    pre_snap: dict[str, tuple[int, int]],
-) -> dict[str, Any]:
-    """Fail-closed post-launch C10 check: requires at least one new/modified report artifact in result_dir."""
-    if not isinstance(run_res, dict):
-        return run_res
-    if _detect_unresolved_execution(run_res) is not None or run_res.get("timed_out"):
-        return run_res
-    if run_res.get("ok") is not True:
-        return run_res
-    post_snap = _snapshot_result_dir(result_dir)
-    new_or_changed = _diff_result_dir_snapshot(pre_snap, post_snap)
-    out = dict(run_res)
-    if not new_or_changed:
-        out["ok"] = False
-        out["error_code"] = "ERR_STALE_OR_MISSING_TA_REPORT"
-        out["error"] = (
-            f"TestAutomation exited with ok=True, but no new or modified report artifact was created in "
-            f"'{result_dir}' after launch (pre-existing files: {len(pre_snap)})."
-        )
-        out["pre_launch_file_count"] = len(pre_snap)
-        out["new_report_artifacts"] = []
-        return out
-    out["new_report_artifacts"] = new_or_changed[:50]
-    out["new_report_artifact_count"] = len(new_or_changed)
-    return out
-
-
-def _normalize_reset_target_key(sgbd: str) -> str:
-    """Case-insensitive normalized SGBD target key preserving distinction between group names and specific PRGs."""
-    return sgbd.strip().rstrip(".").lower()
-
-
 def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
     cfg = ctx.cfg
     orch = ctx.orch
@@ -264,6 +98,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
     _ediabas_bus_lease = ctx._ediabas_bus_lease
     wrap_tool_errors = ctx.wrap_tool_errors
     _bounded = ctx._bounded
+    _bounded_ro = ctx._bounded_ro
     _latch_if_unresolved = ctx._latch_if_unresolved
     _allowed_ta_result_roots = ctx._allowed_ta_result_roots
     _infer_vehicle_architecture = ctx._infer_vehicle_architecture
@@ -350,128 +185,10 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         f"ista_vehicle_test aborted on UNKNOWN FS_LESEN_FUNKTIONAL ({func_prg}); bus latched safely.",
                         extra={"execution_state": "UNKNOWN", "bus_latched_unresolved": bool(lt_fs.get("persisted")), "unresolved_operation": lt_fs, "ident_funktional": id_res, "fs_lesen_funktional": fs_res},
                     )
-                def _norm_func_ecu_key(row_d: dict[str, Any]) -> tuple[str, str]:
-                    ru = {str(k).upper(): v for k, v in row_d.items()}
-                    for ak in ("ID_SG_ADR", "ADR", "ECU_ADR"):
-                        if ak in ru and ru[ak] is not None and str(ru[ak]).strip() != "":
-                            av = ru[ak]
-                            if isinstance(av, int) and not isinstance(av, bool):
-                                return ("addr", f"0x{av:02X}")
-                            s_av = str(av).strip()
-                            try:
-                                if s_av.lower().startswith("0x"):
-                                    return ("addr", f"0x{int(s_av, 16):02X}")
-                                if re.fullmatch(r"[0-9A-Fa-f]{1,2}", s_av):
-                                    return ("addr", f"0x{int(s_av, 16):02X}")
-                            except ValueError:
-                                pass
-                            return ("addr", s_av.upper())
-                    var_v = str(ru.get("VARIANTE") or ru.get("ECU_SGBD") or "").strip().upper()
-                    return ("variant", var_v) if var_v else ("", "")
-
-                func_failed_sets: list[dict[str, Any]] = []
-                ident_keys: set[tuple[str, str]] = set()
-                fs_keys: set[tuple[str, str]] = set()
-                unidentified_rows = 0
-                worker_read_loss = False
-                for job_label, job_res in (("ident_funktional", id_res), ("fs_lesen_funktional", fs_res)):
-                    if not isinstance(job_res, dict):
-                        continue
-                    sets_list = job_res.get("sets") or []
-                    saw_missing_in_sets = False
-                    for idx_s, row_s in enumerate(sets_list[1:], start=1):
-                        if not isinstance(row_s, dict):
-                            unidentified_rows += 1
-                            func_failed_sets.append({"job": job_label, "set_index": idx_s, "status": "UNIDENTIFIED_ECU", "ecu": ""})
-                            continue
-                        ru_s = {str(k).upper(): v for k, v in row_s.items()}
-                        st_val = str(ru_s.get("JOB_STATUS") or ru_s.get("STATUS") or "").strip().upper()
-                        key_kind, ecu_adr = _norm_func_ecu_key(row_s)
-                        if st_val in ("OKAY", "OK"):
-                            if ecu_adr:
-                                if job_label == "ident_funktional":
-                                    ident_keys.add((key_kind, ecu_adr))
-                                else:
-                                    fs_keys.add((key_kind, ecu_adr))
-                            else:
-                                unidentified_rows += 1
-                                func_failed_sets.append({"job": job_label, "set_index": idx_s, "status": "UNIDENTIFIED_ECU", "ecu": ""})
-                        else:
-                            if not st_val:
-                                saw_missing_in_sets = True
-                            if not ecu_adr:
-                                unidentified_rows += 1
-                            func_failed_sets.append({"job": job_label, "set_index": idx_s, "status": st_val or "MISSING_STATUS", "ecu": ecu_adr})
-                    if (
-                        job_res.get("missing_job_status")
-                        or job_res.get("job_status_missing")
-                        or int(job_res.get("missing_ecu_job_status_sets") or 0) > 0
-                    ) and not saw_missing_in_sets:
-                        func_failed_sets.append({"job": job_label, "set_index": 0, "status": "MISSING_STATUS", "ecu": ""})
-                    if (
-                        job_res.get("partial_ecu_errors")
-                        or job_res.get("binary_truncated")
-                        or job_res.get("sets_truncated")
-                        or job_res.get("fields_truncated")
-                        or int(job_res.get("unread_sets_count") or 0) > 0
-                        or int(job_res.get("unread_fields_count") or 0) > 0
-                    ):
-                        worker_read_loss = True
-                        func_failed_sets.append({
-                            "job": job_label,
-                            "set_index": 0,
-                            "status": "PARTIAL_WORKER_READ_LOSS",
-                            "ecu": "",
-                        })
-                ident_ok_flag = bool(id_res.get("ok"))
-                fs_ok_flag = bool(fs_res.get("ok"))
-                ident_addrs = {v for _k, v in ident_keys}
-                fs_addrs = {v for _k, v in fs_keys}
-                ident_kinds = {k for k, _v in ident_keys}
-                fs_kinds = {k for k, _v in fs_keys}
-                if ident_ok_flag and not ident_keys:
-                    func_failed_sets.append({"job": "ident_funktional", "set_index": 0, "status": "NO_ECU_IDENTIFIED", "ecu": ""})
-                if fs_ok_flag and not fs_keys:
-                    func_failed_sets.append({"job": "fs_lesen_funktional", "set_index": 0, "status": "NO_ECU_IDENTIFIED", "ecu": ""})
-                comparable_ecu_sets = bool(ident_keys) and bool(fs_keys) and (ident_kinds == fs_kinds)
-                if bool(ident_keys) and bool(fs_keys) and not comparable_ecu_sets:
-                    func_failed_sets.append({"job": "fs_lesen_funktional", "set_index": 0, "status": "INCOMPARABLE_ECU_IDENTIFIERS", "ecu": ""})
-                missing_fs_ecus = sorted(v for _k, v in (ident_keys - fs_keys)) if (ident_keys and fs_keys) else sorted(ident_addrs - fs_addrs)
-                missing_ident_ecus = sorted(v for _k, v in (fs_keys - ident_keys)) if (ident_keys and fs_keys) else []
-                for m_adr in missing_fs_ecus:
-                    func_failed_sets.append({"job": "fs_lesen_funktional", "set_index": 0, "status": "MISSING_IN_FS_LESEN", "ecu": m_adr})
-                for m_id in missing_ident_ecus:
-                    func_failed_sets.append({"job": "ident_funktional", "set_index": 0, "status": "MISSING_IN_IDENT", "ecu": m_id})
-                fs_failed_sets = [f for f in func_failed_sets if f["job"] == "fs_lesen_funktional"]
-                transport_ok = bool(ident_ok_flag and fs_ok_flag)
-                dtc_scan_complete = (
-                    transport_ok
-                    and comparable_ecu_sets
-                    and unidentified_rows == 0
-                    and not missing_fs_ecus
-                    and not missing_ident_ecus
-                    and not func_failed_sets
-                    and not worker_read_loss
+                return _bounded_ro(
+                    _evaluate_functional_vehicle_test(id_res, fs_res, mode=mode, func_prg=func_prg),
+                    prefix="vehicle_test",
                 )
-                partial_func = (not dtc_scan_complete) and (ident_ok_flag or fs_ok_flag or bool(ident_addrs) or bool(fs_addrs))
-                return _bounded({
-                    "ok": bool(transport_ok and bool(fs_addrs)),
-                    "transport_ok": transport_ok,
-                    "dtc_read_ok": bool(fs_ok_flag and bool(fs_addrs) and not fs_failed_sets and not worker_read_loss),
-                    "dtc_scan_complete": dtc_scan_complete,
-                    "partial_scan": partial_func,
-                    "comparable_ecu_sets": comparable_ecu_sets,
-                    "ident_ecu_count": len(ident_keys),
-                    "fs_ecu_count": len(fs_keys),
-                    "unidentified_rows": unidentified_rows,
-                    "missing_fs_ecus": missing_fs_ecus,
-                    **({"missing_ident_ecus": missing_ident_ecus} if missing_ident_ecus else {}),
-                    "functional_failed_sets": func_failed_sets,
-                    "scan_mode": mode,
-                    "functional_prg": func_prg,
-                    "ident_funktional": id_res,
-                    "fs_lesen_funktional": fs_res,
-                }, prefix="vehicle_test")
 
             if sgbd_list:
                 targets = list(sgbd_list)
@@ -511,19 +228,11 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     results.append({"sgbd": e.group, "responding": False, "error": e.extra.get("error", "")})
                     continue
                 decoded_dtcs = [
-                    {
-                        "fault_hex": f["fault_hex"],
-                        "ecu_text": f.get("ecu_text", ""),
-                        "status": f.get("status", ""),
-                        **({"raw_code": f["raw_code"]} if f.get("raw_code") is not None else {}),
-                        **({"unparsed_dtc": True} if f.get("unparsed_dtc") else {}),
-                        **({"prg_hits": f.get("prg_hits", [])} if decode_faults else {}),
-                        **({"prg_lookup_error": f["prg_lookup_error"]} if f.get("prg_lookup_error") else {}),
-                        **({"freeze_frame": f.get("freeze_frame")} if include_freeze_frames else {}),
-                        **({"freeze_frame_error": f["freeze_frame_error"]} if f.get("freeze_frame_error") else {}),
-                        **({"detail_partial": f["detail_partial"]} if include_freeze_frames and "detail_partial" in f else {}),
-                        **({"detail_partial_reasons": f["detail_partial_reasons"]} if f.get("detail_partial_reasons") else {}),
-                    }
+                    project_decoded_dtc(
+                        f,
+                        decode_faults=decode_faults,
+                        include_freeze_frames=include_freeze_frames,
+                    )
                     for f in e.faults
                 ]
                 if compact:
@@ -553,7 +262,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     })
 
         ok_count = sum(1 for r in results if r.get("responding"))
-        return _bounded({
+        return _bounded_ro({
             "ok": vt_scan.ok,
             "scan_mode": mode,
             "architecture": arch,
@@ -620,49 +329,15 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 cand_sgbds = raw_targets
 
             disc_rb = ctx_prev_rb.get("discovered_ecus") or {}
-            dyn_dme_rb = {
-                _extract_sgbd_stem(str(disc_rb.get(k) or ""))
-                for k in ("g_motor", "g_motor2", "d_motor", "d_motor2", "g_mrmot", "d_mrmot", "g_re_dme", "d_0012", "d_0013")
-                if disc_rb.get(k)
-            }
-            dyn_dme_rb.discard("")
-
-            excluded_dme_sgbds: list[str] = []
-            target_sgbds: list[str] = []
-            seen_excl_keys: set[str] = set()
-            seen_target_keys: set[str] = set()
-            for sg in cand_sgbds:
-                sg_norm_key = _normalize_reset_target_key(sg)
-                sg_stem = _extract_sgbd_stem(sg)
-                if (is_dme_sgbd(sg) or (sg_stem and sg_stem in dyn_dme_rb)) and not allow_dme_flash:
-                    if sg_norm_key not in seen_excl_keys:
-                        seen_excl_keys.add(sg_norm_key)
-                        excluded_dme_sgbds.append(sg)
-                    continue
-                if sg_norm_key not in seen_target_keys:
-                    seen_target_keys.add(sg_norm_key)
-                    target_sgbds.append(sg)
+            target_sgbds, excluded_dme_sgbds = _partition_reboot_targets(
+                cand_sgbds, disc_rb, allow_dme_flash=allow_dme_flash,
+            )
             if not target_sgbds:
                 return err_response(
                     "ERR_SAFETY_BLOCKED",
                     f"All requested reboot targets ({cand_sgbds}) are protected DME/DDE SGBDs; pass allow_dme_flash=True to explicitly authorize engine ECU reset.",
                     extra={"blocked_by_safety": True, "excluded_dme_sgbds": excluded_dme_sgbds},
                 )
-            # Defer central gateway ECUs (BDC/BCP/FEM/CAS/ZGW/ZGM/JBBFE incl. .prg/.grp suffixes) to the END of reboot list
-            # so resetting the gateway does NOT cut ENET/DoIP/D-CAN routing for all subsequent ECUs!
-            _gw_reboot_exact = {
-                "g_cas", "g_zgw", "d_zgm", "d_cas", "g_mrzgw", "g_jbbfe", "d_jbbfe",
-                "bdc", "bcp", "fem", "zgw", "zgm", "cas", "jbbfe",
-            }
-            _gw_reboot_prefixes = ("bdc", "bcp", "fem", "zgw", "zgm", "cas", "jbbfe", "g_jbbfe", "d_jbbfe")
-
-            def _is_gw_reboot(sg_name: str) -> bool:
-                st = _extract_sgbd_stem(sg_name)
-                return st in _gw_reboot_exact or st.startswith(_gw_reboot_prefixes)
-
-            non_gw_sgbds = [sg for sg in target_sgbds if not _is_gw_reboot(sg)]
-            gw_sgbds = [sg for sg in target_sgbds if _is_gw_reboot(sg)]
-            target_sgbds = non_gw_sgbds + gw_sgbds
 
             def _reboot_dry(_ctx: ResolvedExecutionContext, _pf: Any) -> dict[str, Any]:
                 return {
@@ -675,6 +350,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 }
 
             def _reboot_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+                rb_fresh = orch.make_freshness_checker(rb_spec, ctx)
                 init_r = ista_net.call("ediabas_init", {"interface": ctx.interface, "remote_host": ctx.enet_ip})
                 unres_init = _detect_unresolved_execution(init_r)
                 if unres_init is not None:
@@ -694,7 +370,47 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 results_rb: list[dict[str, Any]] = []
                 ok_cnt = 0
                 fail_cnt = 0
-                for sg in target_sgbds:
+
+                def _rb_stale_abort(stale_err: dict[str, Any], *, idx: int, aborted_sg: str) -> dict[str, Any]:
+                    completed_ecus = [str(item.get("sgbd") or "") for item in results_rb if item.get("ok") is True]
+                    unexec_ecus = list(target_sgbds[idx:])
+                    has_partial = ok_cnt > 0
+                    return {
+                        **stale_err,
+                        "ok": False,
+                        "action": "reboot_ecus",
+                        "partial_ok": has_partial,
+                        "execution_outcome": "PARTIAL_STALE_ABORT" if has_partial else "NOT_SENT",
+                        "rebooted_ok": ok_cnt,
+                        "rebooted_failed": fail_cnt,
+                        "completed_steps": completed_ecus,
+                        "unexecuted_targets": unexec_ecus,
+                        "aborted_before_sgbd": aborted_sg,
+                        "excluded_dme_sgbds": excluded_dme_sgbds,
+                        "results": results_rb,
+                    }
+
+                rb_call_base_kw: dict[str, Any] = {
+                    "timeout_s": 45.0,
+                    "authorize_write": True,
+                    "allow_dme_write": grant.allow_dme_write,
+                    "plan_hash": grant.plan_hash,
+                }
+                try:
+                    sig_rb = inspect.signature(ista_net.call)
+                    if "assert_fresh" in sig_rb.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_rb.parameters.values()
+                    ):
+                        rb_call_base_kw["assert_fresh"] = rb_fresh
+                except (TypeError, ValueError):
+                    pass
+
+                # #02: Re-check freshness AFTER ediabas_init / worker startup
+                stale_after_init = rb_fresh()
+                if stale_after_init is not None:
+                    return _rb_stale_abort(stale_after_init, idx=0, aborted_sg=target_sgbds[0])
+
+                for idx, sg in enumerate(target_sgbds):
                     if is_all_reboot:
                         # Only reset actually fitted/responding ECUs when rebooting ALL
                         id_r = ista_net.call("ediabas_job", {"sgbd": sg, "job": "IDENT", "interface": ctx.interface, "remote_host": ctx.enet_ip})
@@ -716,16 +432,52 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                                 "results": results_rb,
                             }
                         if not id_r.get("ok"):
-                            results_rb.append({"sgbd": sg, "skipped": True, "reason": "not_responding_to_ident"})
-                            continue
+                            if is_ecu_not_fitted_response(id_r):
+                                results_rb.append({
+                                    "sgbd": sg,
+                                    "skipped": True,
+                                    "reason": "optional_ecu_not_fitted",
+                                    "error": id_r.get("error_text") or id_r.get("error"),
+                                })
+                                continue
+                            fail_cnt += 1
+                            is_transport_err = is_ecu_transport_error(id_r)
+                            err_kind = "transport_error" if is_transport_err else "ident_read_error"
+                            err_msg = str(id_r.get("error_text") or id_r.get("error") or "IDENT failed")
+                            results_rb.append({
+                                "sgbd": sg,
+                                "ok": False,
+                                "stage": "IDENT",
+                                "error_kind": err_kind,
+                                "error": err_msg,
+                            })
+                            completed_ecus = [str(item.get("sgbd") or "") for item in results_rb if item.get("ok") is True]
+                            unexec_ecus = list(target_sgbds[idx + 1 :])
+                            return {
+                                "ok": False,
+                                "action": "reboot_ecus",
+                                "error_code": "ERR_TRANSPORT_ERROR" if is_transport_err else "ERR_IDENT_FAILED",
+                                "error": f"IDENT on '{sg}' failed ({err_kind}: {err_msg}); aborted remaining ECU reboots.",
+                                "partial_ok": ok_cnt > 0,
+                                "rebooted_ok": ok_cnt,
+                                "rebooted_failed": fail_cnt,
+                                "completed_steps": completed_ecus,
+                                "unexecuted_targets": unexec_ecus,
+                                "aborted_at_sgbd": sg,
+                                "excluded_dme_sgbds": excluded_dme_sgbds,
+                                "results": results_rb,
+                            }
+                    # #02: Re-check original telemetry freshness AFTER IDENT and right BEFORE each STEUERGERAETE_RESET!
+                    stale_pre_rst = rb_fresh()
+                    if stale_pre_rst is not None:
+                        return _rb_stale_abort(stale_pre_rst, idx=idx, aborted_sg=sg)
                     r_rst = ista_net.call(
                         "ediabas_job",
                         {"sgbd": sg, "job": "STEUERGERAETE_RESET", "args": "", "interface": ctx.interface, "remote_host": ctx.enet_ip, "timeout_ms": 30000},
-                        timeout_s=45.0,
-                        authorize_write=True,
-                        allow_dme_write=grant.allow_dme_write,
-                        plan_hash=grant.plan_hash,
+                        **rb_call_base_kw,
                     )
+                    if isinstance(r_rst, dict) and r_rst.get("error_code") == "ERR_TELEMETRY_STALE":
+                        return _rb_stale_abort(r_rst, idx=idx, aborted_sg=sg)
                     unres_rst = _detect_unresolved_execution(r_rst)
                     if unres_rst is not None or r_rst.get("timed_out"):
                         fail_cnt += 1
@@ -916,40 +668,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
 
             t_risk, _, t_actions = classify_test_automation_config(cfg_out_path, config_bytes=abl_cfg_bytes)
-            # Escalate risk fail-closed: combine TestAutomation classifier + ABL name/job coding/flash hints
-            _risk_rank: dict[str, int] = {
-                "read": 0, "clear_faults": 1, "service_actuation": 2,
-                "coding": 3, "fsc": 4, "flash": 5, "security_lifecycle": 6,
-            }
-            eff_abl_risk: OperationRisk = "service_actuation"
-            if _risk_rank.get(t_risk, 5) > _risk_rank[eff_abl_risk]:
-                eff_abl_risk = t_risk
-            abl_upper = abl_real_name.upper()
-            ref_jobs_upper = " ".join(str(x).upper() for x in (insp.get("referenced_ediabas_jobs") or []))
-            if any(
-                k in abl_upper or k in ref_jobs_upper
-                for k in (
-                    "EWS", "ISN", "SK_SCHREIBEN", "SFA", "C_FG_SCHREIBEN",
-                    "FG_NR_SCHREIBEN", "FG_SCHREIBEN", "VIN_SCHREIBEN",
-                    "SECOC", "IPSEC", "MACSEC", "CERT", "ZERTIFIKAT",
-                    "TOKEN", "LCS", "ACL", "KEY_SCHREIBEN", "SCHLUESSEL",
-                )
-            ):
-                if _risk_rank["security_lifecycle"] > _risk_rank[eff_abl_risk]:
-                    eff_abl_risk = "security_lifecycle"
-            if any(k in abl_upper or k in ref_jobs_upper for k in ("FLASH", "PROGRAMMIER", "PROGRAMMING", "TAL_EXEC", "BTLD", "SWFL")):
-                if _risk_rank["flash"] > _risk_rank[eff_abl_risk]:
-                    eff_abl_risk = "flash"
-            if any(k in abl_upper or k in ref_jobs_upper for k in ("FSC", "SWT")):
-                if _risk_rank["fsc"] > _risk_rank[eff_abl_risk]:
-                    eff_abl_risk = "fsc"
-            if any(k in abl_upper or k in ref_jobs_upper for k in ("CODIER", "CODING", "CAFD", "FA_SCHREIBEN")):
-                if _risk_rank["coding"] > _risk_rank[eff_abl_risk]:
-                    eff_abl_risk = "coding"
-            abl_jobs_truncated = bool(insp.get("referenced_ediabas_jobs_truncated"))
-            if abl_jobs_truncated:
-                if _risk_rank["security_lifecycle"] > _risk_rank[eff_abl_risk]:
-                    eff_abl_risk = "security_lifecycle"
+            eff_abl_risk, abl_jobs_truncated = _classify_abl_effective_risk(t_risk, abl_real_name, insp)
 
             actual_abl_res_dir = extract_test_automation_result_dir(abl_cfg_bytes)
             if not actual_abl_res_dir:
@@ -988,30 +707,9 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 cfg.paths.ista_release_bin / "TestAutomationResult",
             )
 
-            has_search_action = any(a.lower() == "searchaction" for a in t_actions)
-            has_direct_abl_action = any(
-                ("abl" in a.lower()) or a.lower() in ("executetestmoduleaction", "runtestmoduleaction")
-                for a in t_actions
+            abl_direct_supported, ta_supports_search, limitation_msg, preview_warnings = (
+                _evaluate_abl_support_and_warnings(t_actions, built)
             )
-            ta_supports_search = bool(built["supports_search_action"]) if "supports_search_action" in built else has_search_action
-            if "abl_direct_execution_supported" in built:
-                abl_direct_supported = bool(built["abl_direct_execution_supported"])
-            elif "supported" in built:
-                abl_direct_supported = bool(built["supported"])
-            else:
-                abl_direct_supported = has_direct_abl_action or (has_search_action and ta_supports_search)
-            if not has_direct_abl_action and (not has_search_action or not ta_supports_search):
-                abl_direct_supported = False
-            preview_warnings = [str(w) for w in (built.get("warnings") or []) if str(w).strip()]
-            limitation_msg = str(built.get("limitation") or "").strip()
-            if not limitation_msg and not has_direct_abl_action:
-                limitation_msg = (
-                    _ABL_SEARCH_ACTION_LIMITATION
-                    if ta_supports_search
-                    else "Installed TestAutomation.exe does not support SearchAction or direct ABL Testmodule execution; the named ABL cannot be executed directly via TestAutomation."
-                )
-            if limitation_msg and not any(limitation_msg.lower() in w.lower() for w in preview_warnings):
-                preview_warnings.append(limitation_msg)
 
             def _abl_dry(ctx: ResolvedExecutionContext, pf: Any) -> dict[str, Any]:
                 ta_bind_err = validate_test_automation_target_binding(
@@ -1063,50 +761,124 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
             def _abl_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
                 exp_abl_sha = str((grant.artifact_hashes.get("ta_config") or {}).get("sha256") or "").strip().lower()
                 snap_cfg = Path(grant.verified_snapshots.get("ta_config", str(cfg_out_path)))
-                snap_cfg_bytes, read_err = _read_live_ta_bytes(snap_cfg, "staged ABL TestAutomation config")
-                if read_err is not None or snap_cfg_bytes is None:
-                    return read_err or {"ok": False, "error_code": "ERR_FILE_NOT_FOUND"}
-                if exp_abl_sha and hashlib.sha256(snap_cfg_bytes).hexdigest() != exp_abl_sha:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_PLAN_HASH_MISMATCH", "error": f"Staged ABL TestAutomation snapshot '{snap_cfg.name}' hash mismatch; refusing execution."}
-                _, _, snap_actions = classify_test_automation_config(snap_cfg, config_bytes=snap_cfg_bytes)
-                if not any(a.lower() == "searchaction" or ("abl" in a.lower()) or a.lower() in ("executetestmoduleaction", "runtestmoduleaction") for a in snap_actions):
-                    return {"ok": False, "supported": False, "abl_direct_execution_supported": False, "abl_executed": False, "error_code": "ERR_ABL_DIRECT_EXECUTION_UNSUPPORTED", "error": f"Staged TestAutomation config lacks direct ABL execution and SearchAction for '{abl_real_name}'.", "abl_name": abl_real_name}
-                snap_res_dir = extract_test_automation_result_dir(snap_cfg_bytes)
-                if not snap_res_dir:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": f"Staged ABL TestAutomation config '{snap_cfg.name}' is missing 'TestAutomationResult'; refusing execution."}
-                try:
-                    _assert_no_symlink_or_junction(Path(snap_res_dir), "TestAutomationResult")
-                except OSError as exc:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": str(exc)}
-                if Path(snap_res_dir).resolve() != Path(res_dir_path).resolve():
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_PLAN_HASH_MISMATCH", "error": f"Staged ABL TestAutomationResult '{snap_res_dir}' does not match planned reserved directory '{res_dir_path}'."}
-                ta_bind_err = validate_test_automation_target_binding(
-                    snap_cfg, expected_ip=ctx.enet_ip, expected_vin=ctx.vin, expected_interface=ctx.interface,
-                    config_bytes=snap_cfg_bytes, allowed_result_roots=_ta_allowed_roots,
-                    is_mutating=True, require_full_vin=True, require_result_dir=True,
+                snap_res_dir, snap_err = _validate_staged_abl_snapshot(
+                    snap_cfg=snap_cfg,
+                    exp_abl_sha=exp_abl_sha,
+                    res_dir_path=res_dir_path,
+                    abl_real_name=abl_real_name,
+                    expected_ip=ctx.enet_ip,
+                    expected_vin=ctx.vin,
+                    expected_interface=ctx.interface,
+                    allowed_result_roots=_ta_allowed_roots,
                 )
-                if ta_bind_err:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": ta_bind_err}
-                pre_snap = _snapshot_result_dir(Path(snap_res_dir))
+                if snap_err is not None or snap_res_dir is None:
+                    return snap_err or {"ok": False, "error_code": "ERR_SAFETY_BLOCKED"}
+                pre_snap = _snapshot_result_dir_detailed(Path(snap_res_dir))
+                if not pre_snap.get("complete", False):
+                    return {
+                        "ok": False,
+                        "error_code": "ERR_TA_SNAPSHOT_INCOMPLETE",
+                        "error": (
+                            f"Pre-launch result directory snapshot is incomplete for '{snap_res_dir}' "
+                            f"(truncated={bool(pre_snap.get('truncated'))}, errors={len(pre_snap.get('errors') or [])}); "
+                            "refusing to launch mutating TestAutomation."
+                        ),
+                        "abl_executed": False,
+                        "abl_name": abl_real_name,
+                        "classified_risk": eff_abl_risk,
+                        "detected_actions": t_actions,
+                        "config_path": str(cfg_out_path),
+                        "result_dir": snap_res_dir,
+                        "attempt_tag": attempt_tag,
+                        "ta_process_launched": False,
+                        "execution_outcome": "NOT_SENT",
+                        "pre_snapshot_complete": False,
+                        "snapshot_errors": list(pre_snap.get("errors") or [])[:50],
+                        "completed_steps": [],
+                    }
                 if hasattr(ista_net, "release_enet_session"):
                     try:
                         ista_net.release_enet_session()
                     except Exception:
                         pass
+                abl_fresh = orch.make_freshness_checker(spec, ctx)
+                stale_pre_abl = abl_fresh()
+                if stale_pre_abl is not None:
+                    return {
+                        **stale_pre_abl,
+                        "abl_executed": False,
+                        "abl_name": abl_real_name,
+                        "classified_risk": eff_abl_risk,
+                        "detected_actions": t_actions,
+                        "config_path": str(cfg_out_path),
+                        "result_dir": snap_res_dir,
+                        "attempt_tag": attempt_tag,
+                        "execution_outcome": "NOT_SENT",
+                        "completed_steps": [],
+                    }
+                abl_call_kw: dict[str, Any] = {
+                    "timeout_s": float(max(60, eff_timeout + 30)),
+                    "authorize_write": True,
+                    "allow_mutating_ta": grant.allow_mutating_ta,
+                    "plan_hash": grant.plan_hash,
+                    "expected_config_sha256": exp_abl_sha,
+                }
+                try:
+                    sig_abl = inspect.signature(ista_net.call)
+                    if "assert_fresh" in sig_abl.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_abl.parameters.values()
+                    ):
+                        abl_call_kw["assert_fresh"] = abl_fresh
+                except (TypeError, ValueError):
+                    pass
                 run_res = ista_net.call(
                     "ista_test_automation",
-                    {"config_json_path": str(snap_cfg), "dry_run": False, "timeout_sec": eff_timeout, "pre_launch_snapshot": _serialize_pre_launch_snapshot(pre_snap)},
-                    timeout_s=float(max(60, eff_timeout + 30)),
-                    authorize_write=True, allow_mutating_ta=grant.allow_mutating_ta,
-                    plan_hash=grant.plan_hash, expected_config_sha256=exp_abl_sha,
+                    {
+                        "config_json_path": str(snap_cfg),
+                        "dry_run": False,
+                        "timeout_sec": eff_timeout,
+                        "pre_launch_snapshot": _serialize_pre_launch_snapshot(pre_snap),
+                        "pre_launch_snapshot_complete": bool(pre_snap.get("complete", True)) if isinstance(pre_snap, dict) and "complete" in pre_snap else True,
+                    },
+                    **abl_call_kw,
                 )
-                run_res = _enforce_new_ta_report_artifact(run_res, Path(snap_res_dir), pre_snap)
+                if isinstance(run_res, dict) and run_res.get("error_code") == "ERR_TELEMETRY_STALE":
+                    return {
+                        **run_res,
+                        "abl_executed": False,
+                        "abl_name": abl_real_name,
+                        "classified_risk": eff_abl_risk,
+                        "detected_actions": t_actions,
+                        "config_path": str(cfg_out_path),
+                        "result_dir": snap_res_dir,
+                        "attempt_tag": attempt_tag,
+                        "ta_process_launched": False,
+                        "execution_outcome": "NOT_SENT",
+                        "completed_steps": [],
+                    }
+                run_res = _enforce_new_ta_report_artifact(run_res, Path(snap_res_dir), pre_snap, is_mutating=True)
                 out_live: dict[str, Any] = {
                     "ok": False, "abl_executed": False, "abl_name": abl_real_name,
                     "classified_risk": eff_abl_risk, "detected_actions": t_actions,
                     "config_path": str(cfg_out_path), "result_dir": snap_res_dir, "attempt_tag": attempt_tag, "execution": run_res,
                 }
-                if _detect_unresolved_execution(run_res) is not None or run_res.get("timed_out"):
+                if isinstance(run_res, dict):
+                    if "ta_process_launched" in run_res:
+                        out_live["ta_process_launched"] = bool(run_res["ta_process_launched"])
+                    if run_res.get("execution_outcome"):
+                        out_live["execution_outcome"] = run_res["execution_outcome"]
+                if (
+                    _detect_unresolved_execution(run_res) is not None
+                    or run_res.get("timed_out")
+                    or run_res.get("unresolved") is True
+                    or str(run_res.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
+                ):
+                    out_live["execution_state"] = "UNKNOWN"
+                    out_live["execution_outcome"] = "UNKNOWN"
+                    out_live["unresolved"] = True
+                    out_live["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+                    if run_res.get("error"):
+                        out_live["error"] = run_res["error"]
                     return out_live
                 if run_res.get("ok") is True:
                     proof = _verify_abl_execution_evidence(run_res, abl_real_name)
@@ -1114,6 +886,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     if proof.get("abl_executed") is True:
                         out_live["ok"] = True
                         out_live["abl_executed"] = True
+                        out_live["execution_outcome"] = "CONFIRMED_OK"
                     else:
                         out_live["error_code"] = "ERR_ABL_EXECUTION_UNPROVEN"
                         out_live["error"] = str(proof.get("reason") or f"Execution of ABL '{abl_real_name}' was not proven by parsed report.")
@@ -1229,14 +1002,25 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         except Exception:
                             pass
                     ro_params: dict[str, Any] = {"config_json_path": str(cfg_p), "dry_run": False, "timeout_sec": eff_ta_timeout}
-                    if initial_res_dir:
-                        ro_params["pre_launch_snapshot"] = _serialize_pre_launch_snapshot(_snapshot_result_dir(Path(initial_res_dir)))
+                    ro_pre_snap = _snapshot_result_dir_detailed(Path(initial_res_dir)) if initial_res_dir else None
+                    if ro_pre_snap is not None:
+                        ro_params["pre_launch_snapshot"] = _serialize_pre_launch_snapshot(ro_pre_snap)
+                        ro_params["pre_launch_snapshot_complete"] = bool(ro_pre_snap["complete"])
                     res = ista_net.call(
                         "ista_test_automation",
                         ro_params,
                         timeout_s=float(max(60, eff_ta_timeout + 30)),
                         expected_config_sha256=initial_cfg_sha,
                     )
+                    if ro_pre_snap is not None and initial_res_dir:
+                        res = _enforce_new_ta_report_artifact(res, Path(initial_res_dir), ro_pre_snap)
+                    if isinstance(res, dict) and res.get("tree_terminated") is False:
+                        res["ok"] = False
+                        res["process_left_running"] = True
+                        res["execution_state"] = "UNKNOWN"
+                        res["execution_outcome"] = "UNKNOWN"
+                        res["unresolved"] = True
+                        res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
                     lt_ta = _latch_if_unresolved(
                         res,
                         owner="ista_operation",
@@ -1301,43 +1085,48 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
 
             def _ta_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
                 expected_cfg_sha = str((grant.artifact_hashes.get("ta_config") or {}).get("sha256") or "").strip().lower()
-                if not expected_cfg_sha:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_PLAN_HASH_MISMATCH", "error": "Approved plan is missing bound SHA-256 for ta_config; refusing TestAutomation execution."}
                 snap_ta_cfg = Path(grant.verified_snapshots.get("ta_config", str(cfg_p)))
-                # First verify original cfg_p was not tampered on disk after plan approval; then execute immutable snap_ta_cfg
-                live_cfg_bytes, live_read_err = _read_live_ta_bytes(cfg_p, "TestAutomation config during live execution")
-                if live_read_err is not None or live_cfg_bytes is None:
-                    return live_read_err or {"ok": False, "error_code": "ERR_FILE_NOT_FOUND"}
-                live_cfg_sha = hashlib.sha256(live_cfg_bytes).hexdigest()
-                if live_cfg_sha != expected_cfg_sha:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_PLAN_HASH_MISMATCH", "error": f"TestAutomation config '{cfg_p.name}' was modified on disk after plan approval (expected sha256={expected_cfg_sha[:12]}..., got {live_cfg_sha[:12]}...); refusing execution."}
-                snap_cfg_bytes, snap_read_err = _read_live_ta_bytes(snap_ta_cfg, "staged TestAutomation config during live execution")
-                if snap_read_err is not None or snap_cfg_bytes is None:
-                    return snap_read_err or {"ok": False, "error_code": "ERR_FILE_NOT_FOUND"}
-                if hashlib.sha256(snap_cfg_bytes).hexdigest() != expected_cfg_sha:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_PLAN_HASH_MISMATCH", "error": f"Staged TestAutomation snapshot '{snap_ta_cfg.name}' hash mismatch; refusing execution."}
-                live_risk, _, live_actions = classify_test_automation_config(snap_ta_cfg, config_bytes=snap_cfg_bytes)
-                if live_risk != ta_risk:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_PLAN_HASH_MISMATCH", "error": f"TestAutomation config risk changed from '{ta_risk}' to '{live_risk}' after plan approval; refusing execution.", "detected_actions": live_actions}
-                snap_res_dir = extract_test_automation_result_dir(snap_cfg_bytes)
-                if not snap_res_dir:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": f"Staged TestAutomation config '{snap_ta_cfg.name}' is missing 'TestAutomationResult'; refusing execution."}
-                try:
-                    _assert_no_symlink_or_junction(Path(snap_res_dir), "TestAutomationResult")
-                except OSError as exc:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": str(exc)}
-                ta_bind_err = validate_test_automation_target_binding(
-                    snap_ta_cfg, expected_ip=ctx.enet_ip, expected_vin=ctx.vin, expected_interface=ctx.interface,
-                    config_bytes=snap_cfg_bytes, allowed_result_roots=_allowed_ta_result_roots(),
-                    is_mutating=True, require_full_vin=True, require_result_dir=True,
+                live_risk, live_actions, snap_res_dir, snap_err = _validate_staged_ta_snapshot(
+                    cfg_p=cfg_p,
+                    snap_ta_cfg=snap_ta_cfg,
+                    expected_cfg_sha=expected_cfg_sha,
+                    expected_risk=ta_risk,
+                    expected_ip=ctx.enet_ip,
+                    expected_vin=ctx.vin,
+                    expected_interface=ctx.interface,
+                    allowed_result_roots=_allowed_ta_result_roots(),
                 )
-                if ta_bind_err:
-                    return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_SAFETY_BLOCKED", "error": ta_bind_err}
-                pre_snap = _snapshot_result_dir(Path(snap_res_dir))
+                if snap_err is not None or live_risk is None or snap_res_dir is None:
+                    return snap_err or {"ok": False, "error_code": "ERR_SAFETY_BLOCKED"}
+                pre_snap = _snapshot_result_dir_detailed(Path(snap_res_dir))
+                if not pre_snap.get("complete", False):
+                    return {
+                        "ok": False,
+                        "error_code": "ERR_TA_SNAPSHOT_INCOMPLETE",
+                        "error": (
+                            f"Pre-launch result directory snapshot is incomplete for '{snap_res_dir}' "
+                            f"(truncated={bool(pre_snap.get('truncated'))}, errors={len(pre_snap.get('errors') or [])}); "
+                            "refusing to launch mutating TestAutomation."
+                        ),
+                        "classified_risk": live_risk,
+                        "detected_actions": live_actions,
+                        "result_dir": snap_res_dir,
+                        "ta_process_launched": False,
+                        "execution_outcome": "NOT_SENT",
+                        "pre_snapshot_complete": False,
+                        "snapshot_errors": list(pre_snap.get("errors") or [])[:50],
+                    }
                 ta_fresh_chk = orch.make_freshness_checker(spec, ctx)
                 stale_pre_ta = ta_fresh_chk()
                 if stale_pre_ta is not None:
-                    return {**stale_pre_ta, "classified_risk": live_risk, "detected_actions": live_actions, "result_dir": snap_res_dir}
+                    return {
+                        **stale_pre_ta,
+                        "classified_risk": live_risk,
+                        "detected_actions": live_actions,
+                        "result_dir": snap_res_dir,
+                        "ta_process_launched": False,
+                        "execution_outcome": "NOT_SENT",
+                    }
                 ta_call_kw: dict[str, Any] = {
                     "timeout_s": float(max(60, eff_ta_timeout + 30)),
                     "authorize_write": True, "allow_mutating_ta": grant.allow_mutating_ta,
@@ -1351,12 +1140,25 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     pass
                 r = ista_net.call(
                     "ista_test_automation",
-                    {"config_json_path": str(snap_ta_cfg), "dry_run": False, "timeout_sec": eff_ta_timeout, "pre_launch_snapshot": _serialize_pre_launch_snapshot(pre_snap)},
+                    {
+                        "config_json_path": str(snap_ta_cfg),
+                        "dry_run": False,
+                        "timeout_sec": eff_ta_timeout,
+                        "pre_launch_snapshot": _serialize_pre_launch_snapshot(pre_snap),
+                        "pre_launch_snapshot_complete": bool(pre_snap["complete"]),
+                    },
                     **ta_call_kw,
                 )
                 if isinstance(r, dict) and r.get("error_code") == "ERR_TELEMETRY_STALE":
-                    return {**r, "classified_risk": live_risk, "detected_actions": live_actions, "result_dir": snap_res_dir}
-                r = _enforce_new_ta_report_artifact(r, Path(snap_res_dir), pre_snap)
+                    return {
+                        **r,
+                        "classified_risk": live_risk,
+                        "detected_actions": live_actions,
+                        "result_dir": snap_res_dir,
+                        "ta_process_launched": False,
+                        "execution_outcome": "NOT_SENT",
+                    }
+                r = _enforce_new_ta_report_artifact(r, Path(snap_res_dir), pre_snap, is_mutating=True)
                 r["classified_risk"] = live_risk
                 r["detected_actions"] = live_actions
                 r["result_dir"] = snap_res_dir
@@ -1527,11 +1329,16 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 return _json({
                     "ok": True,
                     "dry_run": True,
+                    "executed": False,
                     "procedure": proc_key,
                     **proc,
                     "mutating": False,
                     "sgbd": primary_sgbd,
                     "fallback_grp": fallback_sgbd,
+                    "note": (
+                        "Dry-run preview only (procedure description, not executed on the vehicle). "
+                        "Pass dry_run=False to execute this read-only service procedure and read live data."
+                    ),
                 })
             eff_vin, _, _, eff_ip = _resolve_live_ctx(arbiter, vin=vin, enet_ip=enet_ip, interface=interface)
             ro_ctx = ResolvedExecutionContext(
@@ -1625,40 +1432,13 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
             wf_cfg_bytes: bytes
             if existing_cfg is not None:
                 cfg_p = existing_cfg
-                try:
-                    wf_cfg_bytes = _read_bounded_ta_config(cfg_p)
-                except ValueError as exc:
-                    return err_response("ERR_SAFETY_BLOCKED", str(exc), extra={"blocked_by_safety": True})
-                except OSError as exc:
-                    return err_response("ERR_FILE_NOT_FOUND", f"Unreadable TestAutomation config '{cfg_p}': {exc}")
-                cfg_res_dir = extract_test_automation_result_dir(wf_cfg_bytes)
-                if result_dir:
-                    try:
-                        _assert_no_symlink_or_junction(Path(result_dir), "result_dir")
-                        caller_res_dir = str(_resolve_safe_export_path(result_dir, cfg.paths.exports_dir, allow_dir=True))
-                        if cfg_res_dir:
-                            _assert_no_symlink_or_junction(Path(cfg_res_dir), "TestAutomationResult")
-                    except (OSError, ValueError) as exc:
-                        return err_response("ERR_INVALID_INPUT", str(exc))
-                    if not cfg_res_dir:
-                        return err_response(
-                            "ERR_INVALID_INPUT",
-                            f"Existing config '{cfg_p.name}' does not declare 'TestAutomationResult', so caller result_dir '{caller_res_dir}' cannot be applied to the unmodified JSON. Add 'TestAutomationResult' to the JSON or omit config_json_path.",
-                        )
-                    if Path(cfg_res_dir).resolve() != Path(caller_res_dir).resolve():
-                        return err_response(
-                            "ERR_INVALID_INPUT",
-                            f"Caller result_dir '{caller_res_dir}' conflicts with existing config's TestAutomationResult '{cfg_res_dir}'. Omit result_dir or match the config.",
-                        )
-                    out_res_dir = cfg_res_dir
-                else:
-                    if cfg_res_dir:
-                        try:
-                            _assert_no_symlink_or_junction(Path(cfg_res_dir), "TestAutomationResult")
-                        except OSError as exc:
-                            return err_response("ERR_INVALID_INPUT", str(exc))
-                    # C09: NEVER fabricate a fallback directory (such as existing_cfg.parent) not present in the JSON!
-                    out_res_dir = cfg_res_dir
+                res_bytes, out_res_dir, cfg_err = _resolve_existing_ta_workflow_config(
+                    cfg_p, result_dir=result_dir, exports_dir=cfg.paths.exports_dir,
+                )
+                if cfg_err is not None or res_bytes is None:
+                    code, msg, ext = cfg_err or ("ERR_FILE_NOT_FOUND", f"Unreadable TestAutomation config '{cfg_p}'", None)
+                    return err_response(code, msg, extra=ext)
+                wf_cfg_bytes = res_bytes
             else:
                 if config_json_path:
                     try:
@@ -1737,14 +1517,25 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     except Exception:
                         pass
                 wf_run_params: dict[str, Any] = {"config_json_path": str(cfg_p), "dry_run": False, "timeout_sec": eff_timeout}
-                if out_res_dir:
-                    wf_run_params["pre_launch_snapshot"] = _serialize_pre_launch_snapshot(_snapshot_result_dir(Path(out_res_dir)))
+                wf_pre_snap = _snapshot_result_dir_detailed(Path(out_res_dir)) if out_res_dir else None
+                if wf_pre_snap is not None:
+                    wf_run_params["pre_launch_snapshot"] = _serialize_pre_launch_snapshot(wf_pre_snap)
+                    wf_run_params["pre_launch_snapshot_complete"] = bool(wf_pre_snap["complete"])
                 run_res = ista_net.call(
                     "ista_test_automation",
                     wf_run_params,
                     timeout_s=float(max(60, eff_timeout + 30)),
                     expected_config_sha256=wf_cfg_sha,
                 )
+                if wf_pre_snap is not None and out_res_dir:
+                    run_res = _enforce_new_ta_report_artifact(run_res, Path(out_res_dir), wf_pre_snap)
+                if isinstance(run_res, dict) and run_res.get("tree_terminated") is False:
+                    run_res["ok"] = False
+                    run_res["process_left_running"] = True
+                    run_res["execution_state"] = "UNKNOWN"
+                    run_res["execution_outcome"] = "UNKNOWN"
+                    run_res["unresolved"] = True
+                    run_res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
                 lt_ta = _latch_if_unresolved(
                     run_res,
                     owner="ista_operation",
@@ -1754,20 +1545,25 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
             safety.write_audit("ista_test_automation_workflow", {"workflow": workflow, "ok": run_res.get("ok"), "result_dir": out_res_dir or None, "unresolved": bool(lt_ta)})
             if lt_ta is not None:
-                return _bounded(
-                    {
-                        "ok": False,
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "execution_state": "UNKNOWN",
-                        "bus_latched_unresolved": bool(lt_ta.get("persisted")),
-                        "unresolved_operation": lt_ta,
-                        "workflow": workflow,
-                        "config_path": str(cfg_p),
-                        "result_dir": out_res_dir or None,
-                        "execution": run_res,
-                    },
-                    prefix="ta_run",
-                )
+                unk_wf: dict[str, Any] = {
+                    "ok": False,
+                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                    "execution_state": "UNKNOWN",
+                    "bus_latched_unresolved": bool(lt_ta.get("persisted")),
+                    "unresolved_operation": lt_ta,
+                    "workflow": workflow,
+                    "config_path": str(cfg_p),
+                    "result_dir": out_res_dir or None,
+                    "execution": run_res,
+                }
+                if isinstance(run_res, dict):
+                    if "parent_exited" in run_res:
+                        unk_wf["parent_exited"] = bool(run_res["parent_exited"])
+                    if "tree_terminated" in run_res:
+                        unk_wf["tree_terminated"] = bool(run_res["tree_terminated"])
+                    if "process_left_running" in run_res:
+                        unk_wf["process_left_running"] = bool(run_res["process_left_running"])
+                return _bounded(unk_wf, prefix="ta_run")
             return _bounded({"ok": bool(run_res.get("ok")), "workflow": workflow, "config_path": str(cfg_p), "result_dir": out_res_dir or None, "execution": run_res}, prefix="ta_run")
 
         return err_response("ERR_INVALID_INPUT", f"Unknown mode '{mode}'. Use 'build', 'run', or 'parse_result'.")

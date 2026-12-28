@@ -521,8 +521,9 @@ class TestA02PositiveParsedSvtMatch:
                     dry_run=True,
                 )
             )
-            assert r_min_dry["ok"] is False and r_min_dry.get("plan_registered") is False
+            assert r_min_dry["ok"] is False and not r_min_dry.get("plan_registered"), r_min_dry
             assert not r_min_dry.get("plan_hash"), r_min_dry
+            assert "no cafd" in str(r_min_dry.get("error") or "").lower(), r_min_dry
 
             # Full namespaced SVT succeeds identically across dry-run (original) and live (verified snapshot)!
             r_ns_dry = json.loads(

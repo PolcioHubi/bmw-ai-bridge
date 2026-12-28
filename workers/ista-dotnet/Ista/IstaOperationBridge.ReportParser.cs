@@ -35,6 +35,18 @@ namespace BmwIstaBridge
             public long Length;
         }
 
+        internal sealed class DirectorySnapshotResult
+        {
+            public readonly Dictionary<string, FileSnapshotEntry> Entries = new Dictionary<string, FileSnapshotEntry>(StringComparer.OrdinalIgnoreCase);
+            public bool Complete = true;
+            public bool DepthTruncated;
+            public bool MaxFilesReached;
+            public int ErrorCount;
+            public readonly List<string> Errors = new List<string>();
+            public readonly List<string> Omissions = new List<string>();
+            public bool DirExisted;
+        }
+
         internal enum StatusScope
         {
             Run = 0,
@@ -221,7 +233,11 @@ namespace BmwIstaBridge
             string resultDir,
             DateTime? minModifiedUtc,
             Dictionary<string, FileSnapshotEntry> preRunSnapshot,
-            bool requirePositiveCompletion)
+            bool requirePositiveCompletion,
+            bool preRunSnapshotComplete = true,
+            List<string> preRunSnapshotErrors = null,
+            List<string> preRunSnapshotOmissions = null,
+            bool dedicatedRunDir = false)
         {
             string targetDir = (resultDir ?? "").Trim();
             bool explicitDir = !string.IsNullOrWhiteSpace(targetDir);
@@ -316,31 +332,41 @@ namespace BmwIstaBridge
             var skippedSourceReasons = new List<string>();
             var skippedOversizedFiles = new List<string>();
             var candidatePaths = new List<string>();
+            var postWalkErrors = new List<string>();
+            var postSnapshotOmissions = new List<string>();
+            int postWalkErrorCount = 0;
+            bool postSnapshotComplete = true;
+            var correlatedReportFiles = new List<string>();
+            string finalReportFile = null;
 
             if (targetExists)
             {
                 bool walkDepthTruncated = false;
                 bool walkMaxFilesTruncated = false;
                 // When preRunSnapshot is supplied, do NOT filter by minModifiedUtc inside walk so newly created files
-                // on coarse FS clocks are never dropped before snapshot comparison (minModifiedUtc is applied only when snapshot truncated).
+                // on coarse FS clocks are never dropped before snapshot comparison (minModifiedUtc is applied only when snapshot incomplete).
                 IEnumerable<string> walked = SafeWalkFilesWithDepthFlag(
                     targetDir,
                     "*.*",
                     true,
                     out walkDepthTruncated,
                     out walkMaxFilesTruncated,
+                    out postWalkErrorCount,
+                    postWalkErrors,
                     minModifiedUtc: preRunSnapshot == null ? minModifiedUtc : null);
                 if (walkDepthTruncated)
                 {
                     acc.DepthTruncated = true;
                     skippedSourceFiles++;
                     skippedSourceReasons.Add("directory_depth_cap");
+                    postSnapshotOmissions.Add("post_directory_depth_cap");
                 }
                 if (walkMaxFilesTruncated)
                 {
                     filesTruncated = true;
                     skippedSourceFiles++;
                     skippedSourceReasons.Add("walk_max_files_cap");
+                    postSnapshotOmissions.Add("post_walk_max_files_cap");
                 }
                 // Filter out TestAutomation input config JSONs AND unchanged pre-launch files BEFORE applying the 100-file cap (#114, C10),
                 // and prioritize parseable report extensions over auxiliary/binary files so 100 helper files never evict a real report (#624).
@@ -366,7 +392,13 @@ namespace BmwIstaBridge
                             }
                             return !IsConfigJsonFile(fullP, fi);
                         }
-                        catch { return false; }
+                        catch (Exception ex)
+                        {
+                            postWalkErrorCount++;
+                            if (postWalkErrors.Count < 50)
+                                postWalkErrors.Add($"post_stat({p}): {ex.GetType().Name}: {ex.Message}");
+                            return false;
+                        }
                     })
                     .OrderByDescending(p =>
                     {
@@ -401,6 +433,13 @@ namespace BmwIstaBridge
                 {
                     candidatePaths.AddRange(filtered);
                 }
+                if (postWalkErrorCount > 0)
+                {
+                    skippedSourceFiles += postWalkErrorCount;
+                    skippedSourceReasons.Add($"post_snapshot_read_errors({postWalkErrorCount})");
+                    postSnapshotOmissions.Add($"post_snapshot_read_errors({postWalkErrorCount})");
+                }
+                postSnapshotComplete = !walkDepthTruncated && !walkMaxFilesTruncated && postWalkErrorCount == 0;
             }
 
             // Only fall back to global ISTA protocols directory and standalone <ista_home>\Print when caller omitted resultDir
@@ -436,7 +475,19 @@ namespace BmwIstaBridge
             {
                 FileInfo fi;
                 try { fi = new FileInfo(filePath); }
-                catch { continue; }
+                catch (Exception ex)
+                {
+                    postWalkErrorCount++;
+                    postSnapshotComplete = false;
+                    skippedSourceFiles++;
+                    if (postWalkErrors.Count < 50)
+                        postWalkErrors.Add($"candidate_stat({filePath}): {ex.GetType().Name}: {ex.Message}");
+                    if (!skippedSourceReasons.Contains("candidate_stat_error"))
+                        skippedSourceReasons.Add("candidate_stat_error");
+                    if (!postSnapshotOmissions.Contains("post_candidate_stat_error"))
+                        postSnapshotOmissions.Add("post_candidate_stat_error");
+                    continue;
+                }
 
                 // Skip TestAutomation input config JSONs so a config-only folder reports "empty" instead of "ok"
                 if (IsConfigJsonFile(filePath, fi))
@@ -467,22 +518,28 @@ namespace BmwIstaBridge
                     continue;
                 }
 
+                bool hadRunPositiveBefore = acc.HasRunPositiveCompletion;
                 try
                 {
+                    bool parsedThisFile = false;
                     if (ext == ".xml")
                     {
-                        if (ParseXmlReport(filePath, acc))
-                            parsedReportCount++;
+                        parsedThisFile = ParseXmlReport(filePath, acc);
                     }
                     else if (ext == ".json")
                     {
-                        if (ParseJsonReport(filePath, acc))
-                            parsedReportCount++;
+                        parsedThisFile = ParseJsonReport(filePath, acc);
                     }
                     else if (ext == ".html" || ext == ".htm" || ext == ".log" || ext == ".txt")
                     {
-                        if (ParseTextOrHtmlReport(filePath, acc))
-                            parsedReportCount++;
+                        parsedThisFile = ParseTextOrHtmlReport(filePath, acc);
+                    }
+                    if (parsedThisFile)
+                    {
+                        parsedReportCount++;
+                        correlatedReportFiles.Add(fi.FullName);
+                        if (!hadRunPositiveBefore && acc.HasRunPositiveCompletion && finalReportFile == null)
+                            finalReportFile = fi.FullName;
                     }
                 }
                 catch (Exception ex)
@@ -502,9 +559,25 @@ namespace BmwIstaBridge
                 skippedSourceReasons.Add("text_scan_char_cap");
             }
 
+            var allSnapshotErrors = new List<string>();
+            if (preRunSnapshotErrors != null)
+            {
+                foreach (var e in preRunSnapshotErrors)
+                    if (allSnapshotErrors.Count < 50) allSnapshotErrors.Add(e);
+            }
+            foreach (var e in postWalkErrors)
+                if (allSnapshotErrors.Count < 50) allSnapshotErrors.Add(e);
+
+            var allSnapshotOmissions = new List<string>();
+            if (preRunSnapshotOmissions != null)
+                allSnapshotOmissions.AddRange(preRunSnapshotOmissions);
+            allSnapshotOmissions.AddRange(postSnapshotOmissions);
+
+            bool snapshotUncertain = !preRunSnapshotComplete || !postSnapshotComplete;
+            bool reportCorrelated = !string.IsNullOrEmpty(finalReportFile) && correlatedReportFiles.Count > 0;
             bool isPartial = skippedSourceFiles > 0;
             bool displayListTruncated = acc.EcusTruncated || acc.DtcsTruncated || acc.TestPlanTruncated || acc.MeasurePlanTruncated;
-            bool positiveCompletion = acc.HasRunPositiveCompletion && !acc.HasErrors && !acc.HasCancelled && !acc.HasIncomplete && parseErrors.Count == 0 && !isPartial;
+            bool positiveCompletion = acc.HasRunPositiveCompletion && !acc.HasErrors && !acc.HasCancelled && !acc.HasIncomplete && parseErrors.Count == 0 && !isPartial && !snapshotUncertain && reportCorrelated;
 
             string status;
             if (!Directory.Exists(targetDir) && scannedFiles.Count == 0)
@@ -528,18 +601,18 @@ namespace BmwIstaBridge
             else
                 status = "ok";
 
-            // Any parse error, missing default directory, uninspected source file (C12), or missing run-level final completion (P1-21)
-            // must keep execution_confirmed=false so a single step/module/ECU status cannot confirm the entire ISTA run.
-            bool parseOk = parseErrors.Count == 0 && status != "parse_error" && status != "not_found" && !isPartial;
-            bool executionConfirmed = parseOk && !isPartial && (status == "ok" || status == "completed_with_faults") && positiveCompletion;
-            bool anyTruncated = filesTruncated || displayListTruncated || acc.DepthTruncated || isPartial;
+            // Any parse error, missing default directory, uninspected source file (C12), incomplete pre/post snapshot (#20),
+            // or missing run-level final completion (P1-21) must keep execution_confirmed=false.
+            bool parseOk = parseErrors.Count == 0 && status != "parse_error" && status != "not_found" && !isPartial && !snapshotUncertain;
+            bool executionConfirmed = parseOk && !isPartial && !snapshotUncertain && reportCorrelated && (status == "ok" || status == "completed_with_faults") && positiveCompletion;
+            bool anyTruncated = filesTruncated || displayListTruncated || acc.DepthTruncated || isPartial || snapshotUncertain;
             var outDict = new Dictionary<string, object>
             {
                 ["ok"] = parseOk,
                 ["result_dir"] = targetDir,
                 ["exists"] = Directory.Exists(targetDir),
                 ["status"] = status,
-                ["partial"] = isPartial,
+                ["partial"] = isPartial || snapshotUncertain,
                 ["skipped_source_files"] = skippedSourceFiles,
                 ["display_list_truncated"] = displayListTruncated,
                 ["positive_completion"] = positiveCompletion,
@@ -548,6 +621,13 @@ namespace BmwIstaBridge
                 ["step_positive_completion"] = acc.HasStepPositiveCompletion,
                 ["ecu_positive_completion"] = acc.HasEcuPositiveCompletion,
                 ["execution_confirmed"] = executionConfirmed,
+                ["pre_snapshot_complete"] = preRunSnapshotComplete,
+                ["post_snapshot_complete"] = postSnapshotComplete,
+                ["dedicated_run_dir"] = dedicatedRunDir,
+                ["snapshot_errors"] = allSnapshotErrors,
+                ["snapshot_omissions"] = allSnapshotOmissions,
+                ["final_report_file"] = finalReportFile,
+                ["correlated_report_files"] = correlatedReportFiles,
                 ["file_count"] = scannedFiles.Count,
                 ["parsed_report_count"] = parsedReportCount,
                 ["truncated"] = anyTruncated,
@@ -573,6 +653,8 @@ namespace BmwIstaBridge
             {
                 if (parseErrors.Count > 0)
                     outDict["error"] = $"TestAutomation result encountered {parseErrors.Count} parse error(s) (status='{status}').";
+                else if (snapshotUncertain)
+                    outDict["error"] = $"TestAutomation result directory snapshot was incomplete (pre_complete={preRunSnapshotComplete}, post_complete={postSnapshotComplete}; omissions={string.Join(", ", allSnapshotOmissions)}); report correlation cannot be confirmed.";
                 else if (isPartial)
                     outDict["error"] = $"TestAutomation result is partial: {skippedSourceFiles} source file(s)/region(s) were skipped ({string.Join(", ", skippedSourceReasons)}); execution cannot be confirmed.";
                 else
@@ -1680,45 +1762,6 @@ namespace BmwIstaBridge
                 flushSeg();
             }
             return sawReportMarker || acc.Dtcs.Count > dtcsBefore || (acc.HasErrors && !errorsBefore) || (acc.HasCancelled && !cancelledBefore) || (acc.HasIncomplete && !incompleteBefore);
-        }
-
-        private static bool IsSimulationConfigDict(Dictionary<string, object> root)
-        {
-            if (root == null) return false;
-            bool hasConfigKey = false;
-            bool hasResultKey = false;
-            foreach (var kv in root)
-            {
-                string kl = (kv.Key ?? "").ToLowerInvariant();
-                if (kl == "vehiclesactions" || kl == "globalactions")
-                    hasConfigKey = true;
-                else if (kl == "ecus" || kl == "dtcs" || kl == "faults" || kl == "status"
-                         || kl == "vehicletest" || kl == "test_plan" || kl == "testplan" || kl == "test_plan_items"
-                         || kl == "measure_plan" || kl == "measureplan" || kl == "measure_plan_items")
-                    hasResultKey = true;
-            }
-            // Do not reject a diagnostic result report just because it also carries GlobalActions (#430)
-            return hasConfigKey && !hasResultKey;
-        }
-
-        private static bool IsSimulationConfigJson(string path, FileInfo fi)
-        {
-            if (fi == null || !fi.Extension.Equals(".json", StringComparison.OrdinalIgnoreCase)) return false;
-            if (fi.Length <= 0 || fi.Length > 2 * 1024 * 1024) return false;
-            try
-            {
-                string raw;
-                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (var sr = new StreamReader(fs, Encoding.UTF8))
-                {
-                    raw = sr.ReadToEnd();
-                }
-                var ser = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
-                if (ser.DeserializeObject(raw) is Dictionary<string, object> root)
-                    return IsSimulationConfigDict(root);
-            }
-            catch { }
-            return false;
         }
     }
 }

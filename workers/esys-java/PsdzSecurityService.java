@@ -152,6 +152,7 @@ final class PsdzSecurityService {
         Map<String, String> errors = new LinkedHashMap<>();
         out.put("gateway_uri", ctx.gatewayUri);
         out.put("interface", ctx.iface);
+        Exception primaryErr = null;
 
         try {
             MessageLocalizer localizer = PsdzSessionManager.tryLocateLocalizer();
@@ -891,15 +892,17 @@ final class PsdzSecurityService {
                 }
             }
             out.put("errors", errors);
-            return out;
+        } catch (Exception ex) {
+            primaryErr = ex;
         } finally {
-            if (conn != null) {
-                try {
-                    conn.close();
-                } catch (Throwable ignored) {
-                }
+            PsdzLiveVehicleService.CloseResult closeRes = PsdzLiveVehicleService.closeOwnedConnection(conn, true);
+            if (primaryErr != null) {
+                out = PsdzLiveVehicleService.buildOwnedConnectionErrorResponse(out, primaryErr, closeRes);
+            } else {
+                closeRes.applyTo(out);
             }
         }
+        return out;
     }
 
     static Map<String, Object> handleLiveKdsCheck(JsonObject req) throws Exception {
@@ -928,6 +931,7 @@ final class PsdzSecurityService {
         out.put("read_only", true);
         out.put("gateway_uri", ctx.gatewayUri);
         out.put("interface", ctx.iface);
+        Exception primaryErr = null;
         try {
             String reqVin = PsdzPathXmlUtils.optString(req, "vin");
             if (reqVin != null && !reqVin.isBlank()) {
@@ -1129,10 +1133,17 @@ final class PsdzSecurityService {
                     : "KDS check returned no valid data");
             }
             out.put("errors", errors);
-            return out;
+        } catch (Exception ex) {
+            primaryErr = ex;
         } finally {
-            try { conn.close(); } catch (Throwable ignored) {}
+            PsdzLiveVehicleService.CloseResult closeRes = PsdzLiveVehicleService.closeOwnedConnection(conn, true);
+            if (primaryErr != null) {
+                out = PsdzLiveVehicleService.buildOwnedConnectionErrorResponse(out, primaryErr, closeRes);
+            } else {
+                closeRes.applyTo(out);
+            }
         }
+        return out;
     }
 
     static Map<String, Object> handleLiveProgrammingTokenRequest(JsonObject req) throws Exception {
@@ -1223,6 +1234,8 @@ final class PsdzSecurityService {
         PsdzSessionManager.LiveConnContext ctx = PsdzSessionManager.openPsdzConnection(req);
         Connection conn = ctx.conn;
         File tmpOut = new File(parentDir, "." + outFile.getName() + "." + UUID.randomUUID().toString().replace("-", "").substring(0, 8) + ".tmp");
+        Map<String, Object> out = null;
+        Exception primaryErr = null;
         try {
             PsdzSessionManager.verifyLiveVinMatches(conn, vinStr, true);
             Object res;
@@ -1267,7 +1280,7 @@ final class PsdzSecurityService {
             boolean hasResult = ptr != null;
             boolean ok = hasResult && failList.isEmpty() && (!tokList.isEmpty() || wroteFresh);
             boolean partialOk = hasResult && !failList.isEmpty() && (!tokList.isEmpty() || wroteFresh);
-            Map<String, Object> out = new LinkedHashMap<>();
+            out = new LinkedHashMap<>();
             out.put("ok", ok);
             out.put("partial_ok", partialOk);
             if (!ok) {
@@ -1283,11 +1296,22 @@ final class PsdzSecurityService {
             out.put("token_count", tokList.size());
             out.put("tokens", tokList);
             out.put("failures", failList);
-            return out;
+        } catch (Exception ex) {
+            primaryErr = ex;
         } finally {
             try { Files.deleteIfExists(tmpOut.toPath()); } catch (Throwable ignored) {}
-            try { conn.close(); } catch (Throwable ignored) {}
+            PsdzLiveVehicleService.CloseResult closeRes = PsdzLiveVehicleService.closeOwnedConnection(conn, true);
+            if (primaryErr != null) {
+                Map<String, Object> errBase = new LinkedHashMap<>();
+                errBase.put("mode", m);
+                errBase.put("gateway_uri", ctx.gatewayUri);
+                errBase.put("out_file", outFile.getAbsolutePath());
+                out = PsdzLiveVehicleService.buildOwnedConnectionErrorResponse(errBase, primaryErr, closeRes);
+            } else if (out != null) {
+                closeRes.applyTo(out);
+            }
         }
+        return out;
     }
 
     private static Map<String, Object> formatKdsDataRecord(

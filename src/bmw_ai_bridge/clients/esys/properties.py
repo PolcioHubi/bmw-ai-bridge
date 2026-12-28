@@ -600,7 +600,39 @@ class EsysPropertiesMixin:
                                 raise ValueError(f"NTFS Alternate Data Stream (':') is not allowed in NCD_LIST entry: {item!r}")
                             return _prop_val(item, field_name="NCD_LIST")
                     return _prop_path(item, reject_semicolon=True)
-                lines.append("NCD_LIST = " + ";".join(_ncd_item_prop(n) for n in clean_ncds))
+
+                from .constants import ESYS_NCD_FILENAME_RE as _NCD_CANON_RE
+
+                dedup_props: list[str] = []
+                seen_prop_paths: set[str] = set()
+                seen_btld_cafd: dict[tuple[str, str], tuple[str, bytes | None]] = {}
+                for raw_n in clean_ncds:
+                    prop_s = _ncd_item_prop(raw_n)
+                    key_p = prop_s.lower()
+                    if key_p in seen_prop_paths:
+                        continue
+                    p_raw = Path(raw_n)
+                    m_bc = _NCD_CANON_RE.match(p_raw.name)
+                    if m_bc and m_bc.group(1) != "00000000":
+                        bc_key = (m_bc.group(1).lower(), m_bc.group(2).lower())
+                        cur_b: bytes | None = None
+                        if p_raw.is_file():
+                            try:
+                                cur_b = p_raw.read_bytes()
+                            except OSError:
+                                cur_b = None
+                        if bc_key in seen_btld_cafd:
+                            prev_n, prev_b = seen_btld_cafd[bc_key]
+                            if prev_b is None or cur_b is None or prev_b != cur_b:
+                                raise ValueError(
+                                    f"ERR_NCD_TARGET_COLLISION: NCD_LIST contains conflicting files for "
+                                    f"BTLD {bc_key[0].upper()} / CAFD {bc_key[1].upper()}: '{prev_n}' vs '{p_raw.name}'."
+                                )
+                            continue
+                        seen_btld_cafd[bc_key] = (p_raw.name, cur_b)
+                    seen_prop_paths.add(key_p)
+                    dedup_props.append(prop_s)
+                lines.append("NCD_LIST = " + ";".join(dedup_props))
         if path_ncd:
             lines.append(f"PATH_NCD = {_prop_path(path_ncd)}")
 

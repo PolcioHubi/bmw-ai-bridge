@@ -89,7 +89,7 @@ _TAL_CATEGORY_CANON: dict[str, str] = {
 
 @dataclass(frozen=True)
 class SvtEcuEntry:
-    """Parsed CAFD & BTLD inventory for a single ECU diagnostic address in an SVT XML."""
+    """Parsed CAFD, BTLD, and SWFL SVK inventory for a single ECU diagnostic address in an SVT XML."""
 
     ecu_hex: str
     cafd_ids: frozenset[str]  # Uppercase 8-hex CAFD IDs
@@ -98,6 +98,8 @@ class SvtEcuEntry:
     base_variant: str = ""
     ecu_variant: str = ""
     svk_meta: str = ""
+    svk_components: frozenset[tuple[str, str, int, int, int]] = frozenset()  # (class, id8_lower, main, sub, patch)
+    incomplete_svk_components: frozenset[tuple[str, str]] = frozenset()  # (class, id_or_empty) missing/invalid version
 
     @property
     def primary_btld(self) -> str:
@@ -219,6 +221,8 @@ def parse_svt_ecu_records(svt_path: Path) -> tuple[list[SvtEcuEntry], dict[str, 
         sgbs_l: list[tuple[str, int, int, int]] = []
         sgbs_seen: set[tuple[str, int, int, int]] = set()
         btlds_s: set[str] = set()
+        svk_comps: set[tuple[str, str, int, int, int]] = set()
+        incomplete_svk: set[tuple[str, str]] = set()
 
         for sub in el.iter():
             loc = _local_tag(sub.tag)
@@ -239,26 +243,40 @@ def parse_svt_ecu_records(svt_path: Path) -> tuple[list[SvtEcuEntry], dict[str, 
                         su = txt
                     elif cl == "patchversion":
                         pa = txt
-                if pc == "BTLD" and re.fullmatch(r"[0-9A-Fa-f]{8}", sid):
-                    btlds_s.add(sid.lower())
-                elif pc == "CAFD" and re.fullmatch(r"[0-9A-Fa-f]{8}", sid):
-                    cafds_s.add(sid.upper())
+                if pc in ("CAFD", "BTLD", "SWFL"):
+                    id_ok = bool(re.fullmatch(r"[0-9A-Fa-f]{8}", sid))
+                    ver_ok = False
+                    mi = si = pi = -1
                     if ma.isdigit() and su.isdigit() and pa.isdigit():
                         mi, si, pi = int(ma), int(su), int(pa)
                         if 0 <= mi <= 255 and 0 <= si <= 255 and 0 <= pi <= 255:
+                            ver_ok = True
+                    if pc == "BTLD" and id_ok:
+                        btlds_s.add(sid.lower())
+                    elif pc == "CAFD" and id_ok:
+                        cafds_s.add(sid.upper())
+                        if ver_ok:
                             tup = (sid.lower(), mi, si, pi)
                             if tup not in sgbs_seen:
                                 sgbs_seen.add(tup)
                                 sgbs_l.append(tup)
+                    if id_ok and ver_ok:
+                        svk_comps.add((pc, sid.lower(), mi, si, pi))
+                    else:
+                        incomplete_svk.add((pc, sid.lower() if id_ok else sid))
             elif loc == "cafd":
                 cid_raw = (sub.attrib.get("id") or sub.text or "").strip()
                 m_c = re.search(r"([0-9A-Fa-f]{8})", cid_raw)
                 if m_c:
                     cafds_s.add(m_c.group(1).upper())
                 parsed_c = parse_cafd_sgbmid(cid_raw)
-                if parsed_c is not None and parsed_c not in sgbs_seen:
-                    sgbs_seen.add(parsed_c)
-                    sgbs_l.append(parsed_c)
+                if parsed_c is not None:
+                    if parsed_c not in sgbs_seen:
+                        sgbs_seen.add(parsed_c)
+                        sgbs_l.append(parsed_c)
+                    svk_comps.add(("CAFD", parsed_c[0], parsed_c[1], parsed_c[2], parsed_c[3]))
+                elif m_c:
+                    incomplete_svk.add(("CAFD", m_c.group(1).lower()))
 
         rec = SvtEcuEntry(
             ecu_hex=ecu_norm,
@@ -268,6 +286,8 @@ def parse_svt_ecu_records(svt_path: Path) -> tuple[list[SvtEcuEntry], dict[str, 
             base_variant=base_variant,
             ecu_variant=ecu_variant,
             svk_meta=svk_meta,
+            svk_components=frozenset(svk_comps),
+            incomplete_svk_components=frozenset(incomplete_svk),
         )
         records.append(rec)
         by_addr.setdefault(ecu_norm, []).append(rec)
@@ -313,6 +333,8 @@ def parse_svt_all_ecus(
             sgbs_u: list[tuple[str, int, int, int]] = []
             sgbs_seen: set[tuple[str, int, int, int]] = set()
             btlds_u: set[str] = set()
+            svk_u: set[tuple[str, str, int, int, int]] = set()
+            inc_u: set[tuple[str, str]] = set()
             for r in recs:
                 cafds_u.update(r.cafd_ids)
                 for t in r.cafd_sgbmids:
@@ -320,6 +342,8 @@ def parse_svt_all_ecus(
                         sgbs_seen.add(t)
                         sgbs_u.append(t)
                 btlds_u.update(r.btlds)
+                svk_u.update(r.svk_components)
+                inc_u.update(r.incomplete_svk_components)
             out[ecu_norm] = SvtEcuEntry(
                 ecu_hex=ecu_norm,
                 cafd_ids=frozenset(cafds_u),
@@ -328,6 +352,8 @@ def parse_svt_all_ecus(
                 base_variant=recs[0].base_variant,
                 ecu_variant=recs[0].ecu_variant,
                 svk_meta=recs[0].svk_meta,
+                svk_components=frozenset(svk_u),
+                incomplete_svk_components=frozenset(inc_u),
             )
     return out, None
 
@@ -372,10 +398,17 @@ def compare_svt_metadata_and_software(svt_ist_path: Path, svt_soll_path: Path) -
                 }
             )
             continue
+        # #23: Compare full (process_class, id, main_ver, sub_ver, patch_ver) SVK tuples
+        # for CAFD, BTLD, and SWFL (order-independent), never equating missing/incomplete data with equality.
+        ist_missing_svk = (not r_ist.svk_components) or bool(r_ist.incomplete_svk_components)
+        soll_missing_svk = (not r_soll.svk_components) or bool(r_soll.incomplete_svk_components)
+        missing_svk_data = ist_missing_svk or soll_missing_svk
         sw_diff = (
-            set(r_ist.cafd_sgbmids) != set(r_soll.cafd_sgbmids)
+            r_ist.svk_components != r_soll.svk_components
+            or set(r_ist.cafd_sgbmids) != set(r_soll.cafd_sgbmids)
             or r_ist.cafd_ids != r_soll.cafd_ids
             or set(r_ist.btlds) != set(r_soll.btlds)
+            or missing_svk_data
         )
         meta_diffs: dict[str, dict[str, str]] = {}
         if r_ist.base_variant != r_soll.base_variant:
@@ -386,13 +419,34 @@ def compare_svt_metadata_and_software(svt_ist_path: Path, svt_soll_path: Path) -
             meta_diffs["svk_meta"] = {"ist": r_ist.svk_meta, "soll": r_soll.svk_meta}
 
         if sw_diff:
-            software_changes.append(
-                {
-                    "ecu_hex": f"0x{addr.upper()}",
-                    "change": "software_changed",
-                    "metadata_changes": meta_diffs,
-                }
+            added_svk = sorted(
+                f"{pc}-{sid}-{ma:03d}_{su:03d}_{pa:03d}"
+                for pc, sid, ma, su, pa in (r_soll.svk_components - r_ist.svk_components)
             )
+            removed_svk = sorted(
+                f"{pc}-{sid}-{ma:03d}_{su:03d}_{pa:03d}"
+                for pc, sid, ma, su, pa in (r_ist.svk_components - r_soll.svk_components)
+            )
+            chg_entry: dict[str, Any] = {
+                "ecu_hex": f"0x{addr.upper()}",
+                "change": (
+                    "incomplete_svk_data"
+                    if (missing_svk_data and not added_svk and not removed_svk and r_ist.cafd_ids == r_soll.cafd_ids and set(r_ist.btlds) == set(r_soll.btlds))
+                    else "software_changed"
+                ),
+                "metadata_changes": meta_diffs,
+            }
+            if added_svk:
+                chg_entry["added_svk"] = added_svk
+            if removed_svk:
+                chg_entry["removed_svk"] = removed_svk
+            if missing_svk_data:
+                chg_entry["incomplete_svk_data"] = True
+                if r_ist.incomplete_svk_components:
+                    chg_entry["ist_incomplete_svk"] = sorted(f"{pc}:{sid}" for pc, sid in r_ist.incomplete_svk_components)
+                if r_soll.incomplete_svk_components:
+                    chg_entry["soll_incomplete_svk"] = sorted(f"{pc}:{sid}" for pc, sid in r_soll.incomplete_svk_components)
+            software_changes.append(chg_entry)
         elif meta_diffs:
             metadata_only_changes.append(
                 {
@@ -453,68 +507,109 @@ def parse_svt_ecu_cafds(svt_path: Path, ecu_norm_hex: str) -> ParsedSvtEcuResult
     )
 
 
+@dataclass(frozen=True)
+class SvtEcuCafdRequirement:
+    """Distinguishes valid CAFD requirements, legally CAFD-less ECUs, absent ECUs, and SVT parse/ambiguity errors (#17)."""
+
+    status: str  # "ok" | "empty" | "ecu_absent" | "parse_error"
+    ecu_found: bool
+    cafd_spec_strs: tuple[str, ...]
+    cafd_specs: tuple[tuple[str, str], ...]
+    parse_error: str | None = None
+
+
+def resolve_svt_ecu_required_cafds(
+    svt_path: Path | None,
+    ecu_norm_hex: str,
+) -> SvtEcuCafdRequirement:
+    """Resolves required CAFD specs for a single ECU while separating empty, absent, and parse-error states (#17)."""
+    if svt_path is None or not svt_path.exists():
+        return SvtEcuCafdRequirement(
+            status="parse_error",
+            ecu_found=False,
+            cafd_spec_strs=(),
+            cafd_specs=(),
+            parse_error=f"SVT XML path is missing or unreadable: {svt_path}",
+        )
+    parsed = parse_svt_ecu_cafds(svt_path, ecu_norm_hex)
+    if parsed.parse_error is not None:
+        return SvtEcuCafdRequirement(
+            status="parse_error",
+            ecu_found=False,
+            cafd_spec_strs=(),
+            cafd_specs=(),
+            parse_error=parsed.parse_error,
+        )
+    if not parsed.ecu_found:
+        return SvtEcuCafdRequirement(
+            status="ecu_absent",
+            ecu_found=False,
+            cafd_spec_strs=(),
+            cafd_specs=(),
+            parse_error=None,
+        )
+    specs_set: set[str] = set()
+    versioned_ids: set[str] = set()
+    for cid_l, ma, su, pa in parsed.cafd_sgbmids:
+        specs_set.add(f"{cid_l}.{ma:03d}_{su:03d}_{pa:03d}")
+        versioned_ids.add(cid_l)
+    for cid_u in parsed.cafd_ids:
+        c_low = cid_u.lower()
+        if c_low not in versioned_ids:
+            specs_set.add(c_low)
+    sorted_strs = tuple(sorted(specs_set))
+    if not sorted_strs:
+        return SvtEcuCafdRequirement(
+            status="empty",
+            ecu_found=True,
+            cafd_spec_strs=(),
+            cafd_specs=(),
+            parse_error=None,
+        )
+    parsed_specs: list[tuple[str, str]] = []
+    for tok in sorted_strs:
+        cid, cver = extract_cafd_id_and_version(tok)
+        if cid:
+            parsed_specs.append((cid, cver))
+    return SvtEcuCafdRequirement(
+        status="ok",
+        ecu_found=True,
+        cafd_spec_strs=sorted_strs,
+        cafd_specs=tuple(parsed_specs),
+        parse_error=None,
+    )
+
+
 def resolve_coding_backup_cafds(
     svt_ist_path: Path,
     ecu_norm_hex: str,
     *,
     fallback_ncd_paths: Sequence[str] | None = None,
 ) -> tuple[list[str], str | None]:
-    """Derives Golden Backup coverage CAFD specs STRICTLY from SVT_ist (preserving full versions for FDL and VO).
+    """Derives Golden Backup coverage CAFD specs STRICTLY from SVT_ist (preserving full versions for FDL and VO) (#13).
 
-    Never reads SVT_soll so CAFD supersession (IST v1 -> SOLL v2) requires a backup of IST v1, not future SOLL v2.
-    Falls back to `fallback_ncd_paths` ONLY when SVT_ist contains zero CAFD entries for the ECU (so SafetyGate
-    still reports missing CAFD backups before A02 rejects the CAFD-less SVT).
+    Uses `resolve_svt_ecu_required_cafds` to distinguish `parse_error`, `ecu_absent`, and present ECU without CAFD.
+    NEVER reads SVT_soll and NEVER derives pre-change backup version from target `fallback_ncd_paths`
+    (while still permitting valid v1 -> v2 migration when SVT_ist has v1 and backup covers v1).
     """
-    parsed_ist = parse_svt_ecu_cafds(svt_ist_path, ecu_norm_hex)
-    if parsed_ist.parse_error is not None:
-        return [], parsed_ist.parse_error
-
-    specs: set[str] = set()
-    versioned_ids: set[str] = set()
-    for cid_l, ma, su, pa in parsed_ist.cafd_sgbmids:
-        specs.add(f"{cid_l}.{ma:03d}_{su:03d}_{pa:03d}")
-        versioned_ids.add(cid_l)
-    for cid_u in parsed_ist.cafd_ids:
-        c_low = cid_u.lower()
-        if c_low not in versioned_ids:
-            specs.add(c_low)
-
-    if specs:
-        return sorted(specs), None
-
-    # Minimal SVT_ist fallback (no CAFD entries in SVT_ist): extract from NCD paths for SafetyGate visibility
-    # before A02 rejects the unverified SVT in dry-run/live.
-    if fallback_ncd_paths:
-        from .ncd_staging import (
-            _decode_ncd_header_text,
-            _extract_ncd_cafd_sgbmid_from_bytes,
-            _read_ncd_bytes_for_id,
+    _ = fallback_ncd_paths  # Retained in signature for caller compatibility; never used to forge pre-change versions (#13)
+    req = resolve_svt_ecu_required_cafds(svt_ist_path, ecu_norm_hex)
+    ecu_lbl = f"0x{normalize_ecu_hex(ecu_norm_hex).upper()}" if normalize_ecu_hex(ecu_norm_hex) else str(ecu_norm_hex)
+    if req.status == "parse_error":
+        return [], req.parse_error or f"Failed to parse SVT_ist '{svt_ist_path.name}'."
+    if req.status == "ecu_absent":
+        return (
+            [],
+            f"Target ECU {ecu_lbl} is absent from SVT_ist '{svt_ist_path.name}' (ecu_absent); "
+            "refusing to derive pre-change backup CAFD version from target NCD or SVT_soll.",
         )
-
-        for raw_np in fallback_ncd_paths:
-            np_p = Path(raw_np)
-            file_cafds: set[str] = set()
-            cid_n, ver_n = extract_cafd_id_and_version(np_p.name)
-            if cid_n:
-                file_cafds.add(f"{cid_n}.{ver_n}" if ver_n else cid_n)
-            for mc in re.finditer(r"cafd[_-]?([0-9a-fA-F]{8})", np_p.name, re.IGNORECASE):
-                c_low = mc.group(1).lower()
-                if not any(x == c_low or x.startswith(f"{c_low}.") for x in file_cafds):
-                    file_cafds.add(c_low)
-            if np_p.is_file() and (not file_cafds or all("." not in x for x in file_cafds)):
-                try:
-                    raw_head_c = _read_ncd_bytes_for_id(np_p)
-                    hdr_sgbm = _extract_ncd_cafd_sgbmid_from_bytes(raw_head_c)
-                    if hdr_sgbm:
-                        file_cafds = {f"{hdr_sgbm[0].lower()}.{hdr_sgbm[1]:03d}_{hdr_sgbm[2]:03d}_{hdr_sgbm[3]:03d}"}
-                    elif not file_cafds:
-                        hint_cid, hint_ver = extract_cafd_id_and_version(_decode_ncd_header_text(raw_head_c))
-                        if hint_cid:
-                            file_cafds.add(f"{hint_cid}.{hint_ver}" if hint_ver else hint_cid)
-                except OSError:
-                    pass
-            specs.update(file_cafds)
-    return sorted(specs), None
+    if req.status == "empty":
+        return (
+            [],
+            f"Target ECU {ecu_lbl} is present in SVT_ist '{svt_ist_path.name}' but has no CAFD entries; "
+            "refusing to derive pre-change backup CAFD version from target NCD or SVT_soll.",
+        )
+    return list(req.cafd_spec_strs), None
 
 
 def _validate_local_path_syntax(raw: str, label: str, *, reject_semicolon: bool = False) -> str | None:
@@ -843,7 +938,44 @@ def resolve_ncd_ecu_bindings(
             svt_btlds=chosen_btlds,
         )
 
-    return bindings, None, None
+    # #12: Verify uniqueness of logical (ecu_hex, cafd_id) target across ALL bound NCDs before staging/NCD_LIST.
+    # Different bytes for the same logical target -> reject with ERR_NCD_TARGET_COLLISION.
+    # Identical bytes for the same logical target -> deduplicate explicitly so staging & readback see one canonical entry.
+    # Two distinct ECUs using the same CAFD have distinct keys (ecu_a, cafd) != (ecu_b, cafd) and remain allowed.
+    seen_targets: dict[tuple[str, str], tuple[str, bytes | None]] = {}
+    unique_bindings: dict[str, NcdEcuBinding] = {}
+    for raw_np, b in bindings.items():
+        cafd_id_l = (
+            b.cafd_sgbmid[0].lower()
+            if b.cafd_sgbmid is not None
+            else (extract_cafd_id_from_name(Path(raw_np).name) or "").lower()
+        )
+        if not b.ecu_hex or not cafd_id_l:
+            unique_bindings[raw_np] = b
+            continue
+        tgt_key = (b.ecu_hex, cafd_id_l)
+        cur_bytes: bytes | None = None
+        p_cur = Path(raw_np)
+        if p_cur.is_file():
+            try:
+                cur_bytes = p_cur.read_bytes()
+            except OSError:
+                cur_bytes = None
+        if tgt_key in seen_targets:
+            prev_np, prev_bytes = seen_targets[tgt_key]
+            if prev_bytes is None or cur_bytes is None or prev_bytes != cur_bytes:
+                return (
+                    {},
+                    "ERR_NCD_TARGET_COLLISION",
+                    f"Conflicting NCD files target the same logical ECU/CAFD (0x{b.ecu_hex.upper()}, CAFD {cafd_id_l.upper()}): "
+                    f"'{Path(prev_np).name}' vs '{p_cur.name}' have different contents.",
+                )
+            # Identical duplicate bytes for the same (ecu_hex, cafd_id) -> deduplicate explicitly
+            continue
+        seen_targets[tgt_key] = (raw_np, cur_bytes)
+        unique_bindings[raw_np] = b
+
+    return unique_bindings, None, None
 
 
 def extract_tal_allowed_categories(
@@ -918,16 +1050,34 @@ def parse_tal_lines(root: ET.Element) -> list[ParsedTalLine]:
                 for tok in re.split(r"[\s,;]+", str(av or "").strip()):
                     if not tok:
                         continue
+                    # #14: Any explicit category token (even unrecognized) marks the line as explicit,
+                    # never falling back to implicit/unknown-action wildcard behavior.
+                    saw_explicit = True
                     canon = _TAL_CATEGORY_CANON.get(tok.lower())
-                    if canon:
-                        saw_explicit = True
-                        if canon not in line_active_cats:
-                            line_active_cats.append(canon)
+                    if canon and canon not in line_active_cats:
+                        line_active_cats.append(canon)
+        _NON_ACTION_TAL_CHILD_TAGS = frozenset({
+            "talline", "sgbmid", "sgbmids", "expectedsgbmids", "expectedsgbmid",
+            "prerequisites", "prerequisite", "cause", "throwable", "target",
+            "basevariant", "diagaddress", "diagaddr", "ecu", "identifier",
+            "id", "mainversion", "subversion", "patchversion", "processclass",
+            "comment", "description", "status", "metadata", "info",
+        })
         for sub in el.iter():
             if sub is el:
                 continue
-            canon = _TAL_CATEGORY_CANON.get(_local_tag(sub.tag))
+            sub_loc = _local_tag(sub.tag)
+            canon = _TAL_CATEGORY_CANON.get(sub_loc)
             if not canon:
+                if (
+                    sub.tag in (child.tag for child in el)
+                    and sub_loc not in _NON_ACTION_TAL_CHILD_TAGS
+                    and any(
+                        sub_loc.endswith(sfx)
+                        for sfx in ("deploy", "update", "backup", "restore", "install", "activate", "poll", "transfer", "action")
+                    )
+                ):
+                    saw_explicit = True
                 continue
             saw_explicit = True
             sub_status = ""
@@ -1077,17 +1227,43 @@ def validate_tal_xml_content(
     effective_ecus: set[str] = set()
     effective_cats: set[str] = set()
     cd_deploy_ecus: set[str] = set()
+    implicit_action_ecus: set[str] = set()
+    per_ecu_actions: dict[str, dict[str, Any]] = {}
     saw_implicit_action_line = False
 
     for ln, kept_cats in kept_lines:
-        if ln.ecu_hex:
-            effective_ecus.add(f"0x{ln.ecu_hex.upper()}")
+        ecu_lbl = f"0x{ln.ecu_hex.upper()}" if ln.ecu_hex else ""
+        if ecu_lbl:
+            effective_ecus.add(ecu_lbl)
+            rec = per_ecu_actions.setdefault(
+                ecu_lbl,
+                {"categories": set(), "has_cd_deploy": False, "has_implicit_action_line": False},
+            )
+        else:
+            rec = None
         if ln.has_explicit_categories:
             effective_cats.update(kept_cats)
-            if "cdDeploy" in kept_cats and ln.ecu_hex:
-                cd_deploy_ecus.add(f"0x{ln.ecu_hex.upper()}")
+            if rec is not None:
+                rec["categories"].update(kept_cats)
+            if "cdDeploy" in kept_cats and ecu_lbl:
+                cd_deploy_ecus.add(ecu_lbl)
+                if rec is not None:
+                    rec["has_cd_deploy"] = True
         else:
             saw_implicit_action_line = True
+            if ecu_lbl:
+                implicit_action_ecus.add(ecu_lbl)
+                if rec is not None:
+                    rec["has_implicit_action_line"] = True
+
+    per_ecu_summary: dict[str, dict[str, Any]] = {
+        k: {
+            "categories": sorted(v["categories"]),
+            "has_cd_deploy": bool(v["has_cd_deploy"]),
+            "has_implicit_action_line": bool(v["has_implicit_action_line"]),
+        }
+        for k, v in sorted(per_ecu_actions.items())
+    }
 
     summary: dict[str, Any] = {
         "inspected": True,
@@ -1097,6 +1273,8 @@ def validate_tal_xml_content(
         "effective_ecus_hex": sorted(effective_ecus),
         "effective_categories": sorted(effective_cats),
         "cd_deploy_ecus_hex": sorted(cd_deploy_ecus),
+        "implicit_action_ecus_hex": sorted(implicit_action_ecus),
+        "per_ecu_actions": per_ecu_summary,
         "has_implicit_action_lines": saw_implicit_action_line,
     }
     if effective_lines == 0:

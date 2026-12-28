@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 import os
-import secrets
 import sys
 import threading
 import time
@@ -11,22 +10,35 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
+from .latch_reset import (
+    clear_unresolved_operation as _clear_unresolved_operation_impl,
+)
+from .latch_reset import (
+    detect_orphaned_in_flight_locked as _detect_orphaned_in_flight_locked_impl,
+)
+from .latch_reset import (
+    make_abandoned_latch as _make_abandoned_latch_impl,
+)
 from .processes import (
     _get_process_creation_time,
     _get_process_image_name,
-    _has_live_esys_java_process,
-    _has_live_process_by_name,
-    _has_orphaned_process_by_name,
     _is_pid_alive,
     detect_external_bus_state,
+)
+from .processes import (
+    _has_live_esys_java_process as _has_live_esys_java_process,
+)
+from .processes import (
+    _has_live_process_by_name as _has_live_process_by_name,
+)
+from .processes import (
+    _has_orphaned_process_by_name as _has_orphaned_process_by_name,
 )
 from .state_store import (
     _default_state_file,
     build_in_flight_record,
     build_merged_unresolved_record,
-    build_orphaned_in_flight_latch,
     build_shared_state_payload,
-    cleanup_deferred_stage_dirs,
     cross_process_file_lock,
     merge_unresolved_entries,
     meta_lock_path_for,
@@ -93,14 +105,18 @@ class VehicleBusArbiter:
         self._lock = threading.RLock()
         self._lease: BusLease | None = None
         self._last_vehicle: dict[str, Any] = {}
+        self._known_dual_dme_vins: set[str] = set()
         self._esys_server_connection_open: bool = False
         self._esys_server_session: dict[str, str] = {}
         self._session_generation: int = 0
+        self._state_generation: int = 0
         self._unresolved_operation: dict[str, Any] | None = None
         self._unresolved_operations: list[dict[str, Any]] = []
         self._in_flight_operation: dict[str, Any] | None = None
         self._active_in_flight_marker_id: str = ""
         self._cleared_latch_nonces: list[str] = []
+        self._cleared_in_flight_marker_ids: list[str] = []
+        self._last_in_flight_clear_error: str = ""
         self._acl_applied: bool = False
         self._state_corrupt_error: str = ""
         # Sticky error set whenever _write_shared_state fails (NEVER cleared by reading an older valid JSON file!)
@@ -128,25 +144,7 @@ class VehicleBusArbiter:
             yield
 
     def _make_abandoned_latch(self, *, vin: str = "", reason: str = "") -> dict[str, Any]:
-        return {
-            "active": True,
-            "latch_nonce": secrets.token_hex(12),
-            "prior_nonces": [],
-            "owner": "unknown",
-            "operation": "abandoned_os_mutex",
-            "reason": reason or (
-                f"Previous process holding Windows bus mutex '{self._os_mutex.name}' terminated abnormally (WAIT_ABANDONED). "
-                "Verify no BMW tool/flash is still running and inspect ECU state before clearing."
-            ),
-            "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-            "pid": None,
-            "pid_creation_time": None,
-            "process_name": "",
-            "logical_process_name": "",
-            "vin": (vin or "").strip().upper(),
-            "marked_at_unix": time.time(),
-            "marked_by_pid": os.getpid(),
-        }
+        return _make_abandoned_latch_impl(self, vin=vin, reason=reason)
 
     def _read_shared_state(self) -> dict[str, Any] | None:
         """Reads shared bus state FAIL-CLOSED: corrupt/unreadable or externally deleted latched state sets sticky _state_corrupt_error."""
@@ -160,25 +158,133 @@ class VehicleBusArbiter:
             self._state_corrupt_error = err
         return data
 
+    def _read_independent_disk_snapshot(self) -> tuple[dict[str, Any] | None, str]:
+        """Reads bus_state.json independently of _persist_failure_error for reset/merge safety (#03)."""
+        has_active = bool(
+            (self._unresolved_operation and self._unresolved_operation.get("active"))
+            or any(isinstance(u, dict) and u.get("active") for u in self._unresolved_operations)
+            or (self._in_flight_operation and self._in_flight_operation.get("active"))
+        )
+        data, err = read_shared_state_file(self._state_file, has_active_unresolved=has_active)
+        if err:
+            self._state_corrupt_error = err
+        return data, err
+
+    def _sync_union_from_disk_for_reset(
+        self,
+    ) -> tuple[dict[str, Any] | None, str, list[dict[str, Any]], dict[str, Any] | None, int]:
+        """Under lock during reset, reads disk independently even when _persist_failure_error is set (#03).
+
+        Unions local + disk unresolved_operations so a peer process's newly persisted latch is never lost,
+        preserves _persist_failure_error until a confirmed write succeeds, and returns:
+        (disk_data, disk_err, newly_discovered_disk_entries, disk_in_flight, effective_state_generation).
+        """
+        if not self._persist_failure_error:
+            self._sync_from_disk()
+            cur_inf = (
+                dict(self._in_flight_operation)
+                if isinstance(self._in_flight_operation, dict) and self._in_flight_operation.get("active")
+                else None
+            )
+            return None, self._state_corrupt_error, [], cur_inf, int(self._state_generation)
+
+        data, err = self._read_independent_disk_snapshot()
+        if err or data is None or not data:
+            cur_inf = (
+                dict(self._in_flight_operation)
+                if isinstance(self._in_flight_operation, dict) and self._in_flight_operation.get("active")
+                else None
+            )
+            return data, err, [], cur_inf, int(self._state_generation)
+
+        disk_gen = data.get("state_generation")
+        if isinstance(disk_gen, int) and not isinstance(disk_gen, bool):
+            self._state_generation = max(self._state_generation, int(disk_gen))
+
+        raw_cleared = data.get("cleared_latch_nonces")
+        if isinstance(raw_cleared, list):
+            for cn in raw_cleared:
+                if cn and str(cn) not in self._cleared_latch_nonces:
+                    self._cleared_latch_nonces.append(str(cn))
+            self._cleared_latch_nonces = self._cleared_latch_nonces[-32:]
+
+        raw_cleared_inf = data.get("cleared_in_flight_marker_ids")
+        if isinstance(raw_cleared_inf, list):
+            for cm in raw_cleared_inf:
+                if cm and str(cm) not in self._cleared_in_flight_marker_ids:
+                    self._cleared_in_flight_marker_ids.append(str(cm))
+            self._cleared_in_flight_marker_ids = self._cleared_in_flight_marker_ids[-32:]
+
+        local_entries = self._merge_unresolved_entries(
+            [
+                *self._unresolved_operations,
+                *(
+                    [self._unresolved_operation]
+                    if isinstance(self._unresolved_operation, dict) and self._unresolved_operation.get("active")
+                    else []
+                ),
+            ]
+        )
+        local_nonces = {str(e.get("latch_nonce") or "") for e in local_entries if e.get("latch_nonce")}
+        cleared_set = set(self._cleared_latch_nonces)
+
+        disk_entries: list[dict[str, Any]] = []
+        raw_list = data.get("unresolved_operations")
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if isinstance(entry, dict) and entry.get("active"):
+                    disk_entries.append(dict(entry))
+        unres = data.get("unresolved_operation")
+        if isinstance(unres, dict) and unres.get("active"):
+            disk_entries.append(dict(unres))
+        merged_disk = self._merge_unresolved_entries(disk_entries)
+
+        new_disk_entries = [
+            dict(e)
+            for e in merged_disk
+            if str(e.get("latch_nonce") or "") not in local_nonces
+            and str(e.get("latch_nonce") or "") not in cleared_set
+        ]
+        if merged_disk:
+            unioned = self._merge_unresolved_entries([*local_entries, *merged_disk])
+            self._unresolved_operations = unioned
+            self._unresolved_operation = dict(unioned[-1])
+
+        raw_disk_inf = data.get("in_flight_operation")
+        disk_inf = (
+            dict(raw_disk_inf)
+            if isinstance(raw_disk_inf, dict) and raw_disk_inf.get("active")
+            else None
+        )
+        if disk_inf is not None and not (isinstance(self._in_flight_operation, dict) and self._in_flight_operation.get("active")):
+            self._in_flight_operation = dict(disk_inf)
+
+        return data, "", new_disk_entries, disk_inf, int(self._state_generation)
+
     def _write_shared_state(self, *, critical: bool = False) -> bool:
         """Persists shared bus state atomically with Windows replace-retry; write failure sets sticky _persist_failure_error."""
+        next_state_gen = int(self._state_generation) + 1
         payload = build_shared_state_payload(
             esys_server_connection_open=self._esys_server_connection_open,
             esys_server_session=self._esys_server_session,
             session_generation=self._session_generation,
+            state_generation=next_state_gen,
             unresolved_operation=self._unresolved_operation,
             unresolved_operations=self._unresolved_operations,
             in_flight_operation=self._in_flight_operation,
             cleared_latch_nonces=self._cleared_latch_nonces,
+            cleared_in_flight_marker_ids=self._cleared_in_flight_marker_ids,
         )
         ok, acl_done, err_msg, raw_exc = write_shared_state_file(
             self._state_file,
             payload,
             apply_acl=not self._acl_applied,
+            require_fsync=True,
         )
         if acl_done:
             self._acl_applied = True
         if ok:
+            self._state_generation = next_state_gen
             self._persist_failure_error = ""
             return True
         self._persist_failure_error = err_msg
@@ -204,6 +310,8 @@ class VehicleBusArbiter:
             self._esys_server_session = dict(sess) if (self._esys_server_connection_open and isinstance(sess, dict)) else {}
         if isinstance(data.get("session_generation"), int) and not isinstance(data.get("session_generation"), bool):
             self._session_generation = int(data["session_generation"])
+        if isinstance(data.get("state_generation"), int) and not isinstance(data.get("state_generation"), bool):
+            self._state_generation = max(self._state_generation, int(data["state_generation"]))
         raw_cleared = data.get("cleared_latch_nonces")
         disk_cleared_set: set[str] = {str(x) for x in raw_cleared if x} if isinstance(raw_cleared, list) else set()
         if data.get("cleared_latch_nonce"):
@@ -213,6 +321,12 @@ class VehicleBusArbiter:
                 if cn not in self._cleared_latch_nonces:
                     self._cleared_latch_nonces.append(cn)
             self._cleared_latch_nonces = self._cleared_latch_nonces[-32:]
+        raw_cleared_inf = data.get("cleared_in_flight_marker_ids")
+        if isinstance(raw_cleared_inf, list):
+            for cm in raw_cleared_inf:
+                if cm and str(cm) not in self._cleared_in_flight_marker_ids:
+                    self._cleared_in_flight_marker_ids.append(str(cm))
+            self._cleared_in_flight_marker_ids = self._cleared_in_flight_marker_ids[-32:]
         if "in_flight_operation" in data:
             raw_inf = data.get("in_flight_operation")
             if isinstance(raw_inf, dict) and raw_inf.get("active"):
@@ -260,35 +374,7 @@ class VehicleBusArbiter:
 
     def _detect_orphaned_in_flight_locked(self, *, holds_os_mutex: bool = False) -> dict[str, Any] | None:
         """Returns a fail-closed UNKNOWN latch dict if disk holds an unowned/orphaned in_flight_operation (B04)."""
-        inf = self._in_flight_operation
-        if not (isinstance(inf, dict) and inf.get("active")):
-            return None
-        mid = str(inf.get("marker_id") or "")
-        # Preserve owner access while THIS arbiter instance actively holds the bus lease for its own in-flight mutation!
-        if mid and mid == self._active_in_flight_marker_id and self._lease is not None:
-            return None
-        inf_pid = inf.get("pid")
-        inf_ct = inf.get("pid_creation_time")
-        inf_proc = str(inf.get("process_name") or "")
-        my_pid = os.getpid()
-        if isinstance(inf_pid, int) and inf_pid == my_pid:
-            # Same PID, but not our active marker_id (e.g. unhandled crash or simulated restart in same process).
-            orphaned = True
-            alive_status: bool | None = False
-        elif isinstance(inf_pid, int) and inf_pid > 0:
-            is_alive_fn = _pkg_fn("_is_pid_alive", _is_pid_alive)
-            alive_status = is_alive_fn(
-                inf_pid,
-                inf_proc,
-                expected_creation_time=inf_ct if isinstance(inf_ct, int) else None,
-            )
-            orphaned = (alive_status is not True) or holds_os_mutex
-        else:
-            orphaned = True
-            alive_status = None
-        if not orphaned:
-            return None
-        return build_orphaned_in_flight_latch(inf, alive_status=alive_status, my_pid=my_pid)
+        return _detect_orphaned_in_flight_locked_impl(self, holds_os_mutex=holds_os_mutex)
 
     def begin_in_flight_operation(
         self,
@@ -300,8 +386,11 @@ class VehicleBusArbiter:
         target_ip: str = "",
         interface: str = "",
         active_tal_id: str = "",
+        worker_pid: int | None = None,
+        worker_create_time: int | None = None,
+        worker_process_name: str = "",
     ) -> dict[str, Any]:
-        """Atomically persists a durable in_flight_operation marker on disk BEFORE sending any live write (B04)."""
+        """Atomically persists a durable in_flight_operation marker on disk BEFORE sending any live write (B04, #01)."""
         with self._lock:
             try:
                 with self._meta_locked(timeout_s=5.0):
@@ -329,9 +418,12 @@ class VehicleBusArbiter:
                         target_ip=target_ip,
                         interface=interface,
                         session_generation=self._session_generation,
-                        pid=my_pid,
-                        pid_creation_time=ct_raw if isinstance(ct_raw, int) else None,
-                        process_name=str(img_raw) if img_raw else "",
+                        host_pid=my_pid,
+                        host_create_time=ct_raw if isinstance(ct_raw, int) else None,
+                        host_process_name=str(img_raw) if img_raw else "",
+                        worker_pid=worker_pid,
+                        worker_create_time=worker_create_time,
+                        worker_process_name=worker_process_name,
                         active_tal_id=active_tal_id,
                     )
                     marker_id = str(rec["marker_id"])
@@ -351,28 +443,68 @@ class VehicleBusArbiter:
                 raise BusConflictError(msg) from lk_err
 
     def clear_in_flight_operation(self, *, marker_id: str) -> bool:
-        """Atomically clears the durable in_flight_operation marker ONLY once live_fn returns a resolved outcome (B04)."""
-        mid = str(marker_id or "")
+        """Atomically clears the durable in_flight_operation marker ONLY for a non-empty matching marker_id (#04).
+
+        Returns True ONLY when the active marker matched `marker_id` and was cleared to disk, OR when
+        `marker_id` is explicitly recorded in `cleared_in_flight_marker_ids` (confirmed prior completion).
+        Returns False (never True) for empty, foreign, or unconfirmed missing markers.
+        """
+        mid = str(marker_id or "").strip()
         with self._lock:
-            if mid and self._active_in_flight_marker_id == mid:
-                self._active_in_flight_marker_id = ""
+            if not mid:
+                self._last_in_flight_clear_error = (
+                    "Refusing to clear in_flight_operation with empty marker_id."
+                )
+                return False
             try:
                 with self._meta_locked(timeout_s=5.0):
                     self._sync_from_disk()
-                    if isinstance(self._in_flight_operation, dict) and (
-                        not mid or str(self._in_flight_operation.get("marker_id") or "") == mid
-                    ):
+                    if self._persist_failure_error or self._state_corrupt_error:
+                        self._last_in_flight_clear_error = (
+                            self._persist_failure_error or self._state_corrupt_error
+                        )
+                        return False
+                    cur_inf = self._in_flight_operation
+                    if isinstance(cur_inf, dict) and cur_inf.get("active"):
+                        cur_mid = str(cur_inf.get("marker_id") or "").strip()
+                        if cur_mid != mid:
+                            self._last_in_flight_clear_error = (
+                                f"Foreign marker_id '{mid}' does not match active in_flight_operation "
+                                f"marker_id '{cur_mid or 'NONE'}'."
+                            )
+                            return False
                         prev_inf = self._in_flight_operation
+                        prev_cleared_ids = list(self._cleared_in_flight_marker_ids)
                         self._in_flight_operation = None
+                        if mid not in self._cleared_in_flight_marker_ids:
+                            self._cleared_in_flight_marker_ids.append(mid)
+                        self._cleared_in_flight_marker_ids = self._cleared_in_flight_marker_ids[-32:]
                         if not self._write_shared_state(critical=False):
                             self._in_flight_operation = prev_inf
+                            self._cleared_in_flight_marker_ids = prev_cleared_ids
+                            self._last_in_flight_clear_error = (
+                                self._persist_failure_error or self._state_corrupt_error
+                            )
                             return False
+                        if self._active_in_flight_marker_id == mid:
+                            self._active_in_flight_marker_id = ""
+                        self._last_in_flight_clear_error = ""
                         return True
-                    return True
+                    # No active in_flight_operation: distinguish confirmed prior completion from lack of proof (#04).
+                    if mid in self._cleared_in_flight_marker_ids:
+                        if self._active_in_flight_marker_id == mid:
+                            self._active_in_flight_marker_id = ""
+                        self._last_in_flight_clear_error = ""
+                        return True
+                    self._last_in_flight_clear_error = (
+                        f"in_flight_operation marker '{mid}' is missing from arbiter state with no proof of prior completion."
+                    )
+                    return False
             except (OSError, TimeoutError) as lk_err:
                 msg = f"Failed to acquire metadata lock to clear in-flight mutation marker: {lk_err}"
                 self._persist_failure_error = msg
                 self._state_corrupt_error = msg
+                self._last_in_flight_clear_error = msg
                 return False
 
     def release_active_in_flight_owner(self, marker_id: str) -> None:
@@ -597,6 +729,9 @@ class VehicleBusArbiter:
         pid_ct: int | None = pid_ct_raw if isinstance(pid_ct_raw, int) else None
         actual_img = get_img_fn(clean_pid) if clean_pid is not None else None
         eff_proc_name = str(actual_img) if actual_img else process_name
+        host_pid_now = os.getpid()
+        host_ct_raw = get_ct_fn(host_pid_now)
+        host_ct: int | None = host_ct_raw if isinstance(host_ct_raw, int) else None
         # Signal kernel unresolved event IMMEDIATELY before acquiring metadata lock (B05)
         self._os_mutex.signal_unresolved()
         with self._lock:
@@ -622,6 +757,8 @@ class VehicleBusArbiter:
                     reason=reason,
                     stage_dir_path=stage_dir_path,
                     prior_state_corrupt=bool(self._state_corrupt_error or self._persist_failure_error),
+                    host_pid=host_pid_now,
+                    host_create_time=host_ct,
                 )
                 self._unresolved_operations = merged_all
                 self._unresolved_operation = rec
@@ -698,15 +835,15 @@ class VehicleBusArbiter:
             rec = dict(self._unresolved_operation)
             if len(self._unresolved_operations) > 1:
                 rec["unresolved_operations"] = [dict(u) for u in self._unresolved_operations]
-        pid = rec.get("pid")
-        proc_name = str(rec.get("process_name") or "")
-        pid_ct = rec.get("pid_creation_time")
-        if isinstance(pid, int) and pid > 0:
+        pid = rec.get("worker_pid") if "worker_pid" in rec else rec.get("pid")
+        proc_name = str(rec.get("worker_process_name") or rec.get("process_name") or "")
+        pid_ct = rec.get("worker_create_time") if "worker_create_time" in rec else rec.get("pid_creation_time")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
             is_alive_fn = _pkg_fn("_is_pid_alive", _is_pid_alive)
             rec["process_alive"] = is_alive_fn(
                 pid,
                 proc_name,
-                expected_creation_time=pid_ct if isinstance(pid_ct, int) else None,
+                expected_creation_time=pid_ct if isinstance(pid_ct, int) and not isinstance(pid_ct, bool) else None,
             )
         else:
             rec["process_alive"] = None
@@ -714,511 +851,10 @@ class VehicleBusArbiter:
 
     def clear_unresolved_operation(self, *, operator_verified_ecu_state: bool = False) -> dict[str, Any]:
         """Clears an unresolved-operation bus latch ONLY after confirming the timed-out process has genuinely exited."""
-        if not operator_verified_ecu_state:
-            return {
-                "ok": False,
-                "error_code": "ERR_VERIFICATION_REQUIRED",
-                "error": (
-                    "Refusing to clear unresolved bus lock without explicit operator confirmation "
-                    "(pass operator_verified_ecu_state=True after verifying ECU/fault state)."
-                ),
-            }
-        # Phase 1: Acquire OS mutex briefly ONLY to snapshot state and immediately persist any WAIT_ABANDONED latch
-        # so slow subprocess checks (tasklist / Get-CimInstance) NEVER starve mark_unresolved_operation across processes
-        # and early returns/interrupts can NEVER lose Windows WAIT_ABANDONED state.
-        os_token = self._os_mutex.acquire(5.0)
-        try:
-            abandoned = isinstance(os_token, tuple) and os_token[0] == "win_abandoned"
-            with self._lock:
-                with self._meta_locked(timeout_s=5.0):
-                    self._sync_from_disk()
-                    cur = dict(self._unresolved_operation) if self._unresolved_operation else None
-                    cur_list = self._merge_unresolved_entries(
-                        [*self._unresolved_operations, *([cur] if cur and cur.get("active") else [])]
-                    )
-                    orphan_inf = self._detect_orphaned_in_flight_locked(holds_os_mutex=True)
-                    if (not cur or not cur.get("active")) and orphan_inf is not None:
-                        cur = dict(orphan_inf)
-                        cur_list = [cur]
-                    corrupt_err = self._persist_failure_error or self._state_corrupt_error
-                    if abandoned and (not cur or not cur.get("active")):
-                        cur = self._make_abandoned_latch(
-                            reason=f"Windows bus mutex '{self._os_mutex.name}' was abandoned (WAIT_ABANDONED) before disk state was written.",
-                        )
-                        self._unresolved_operation = dict(cur)
-                        self._unresolved_operations = self._merge_unresolved_entries([*self._unresolved_operations, cur])
-                        cur_list = list(self._unresolved_operations)
-                        self._os_mutex.signal_unresolved()
-                        self._write_shared_state(critical=True)
-            os_ev_signaled = self._os_mutex.is_unresolved_signaled()
-            if (not cur or not cur.get("active")) and not corrupt_err and not os_ev_signaled:
-                return {"ok": True, "cleared": False, "note": "No unresolved bus operation latch was active."}
-        finally:
-            self._os_mutex.release(os_token)
-
-        verified_nonces: set[str] = {
-            str(entry.get("latch_nonce") or "")
-            for entry in cur_list
-            if isinstance(entry, dict) and entry.get("latch_nonce")
-        }
-        verified_inflight_id = (
-            str((orphan_inf.get("in_flight_operation") or {}).get("marker_id") or "")
-            if isinstance(orphan_inf, dict)
-            else ""
+        return _clear_unresolved_operation_impl(
+            self,
+            operator_verified_ecu_state=operator_verified_ecu_state,
         )
-
-        def _persist_abandoned_if_blocked() -> None:
-            # Abandoned latch was already persisted in Phase 1 before releasing the mutex.
-            return
-
-        is_alive_fn = _pkg_fn("_is_pid_alive", _is_pid_alive)
-        has_live_by_name_fn = _pkg_fn("_has_live_process_by_name", _has_live_process_by_name)
-        has_orphaned_by_name_fn = _pkg_fn("_has_orphaned_process_by_name", _has_orphaned_process_by_name)
-        has_esys_java_fn = _pkg_fn("_has_live_esys_java_process", _has_live_esys_java_process)
-
-        if cur and cur.get("active"):
-            pid = cur.get("pid")
-            proc_name = str(cur.get("process_name") or "")
-            pid_ct = cur.get("pid_creation_time")
-            owner_str = str(cur.get("owner") or "").lower()
-            if isinstance(pid, int) and pid > 0:
-                alive = is_alive_fn(
-                    pid,
-                    proc_name,
-                    expected_creation_time=pid_ct if isinstance(pid_ct, int) else None,
-                )
-                if alive is True:
-                    _persist_abandoned_if_blocked()
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_PROCESS_STILL_RUNNING",
-                        "error": f"Process {proc_name or 'worker'} (PID {pid}) is STILL running; cannot clear bus lock until it finishes.",
-                        "unresolved_operation": cur,
-                    }
-                if alive is None:
-                    _persist_abandoned_if_blocked()
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "error": f"Could not verify whether {proc_name or 'worker'} (PID {pid}) has exited; refusing to clear bus lock.",
-                        "unresolved_operation": cur,
-                    }
-            else:
-                # No specific PID recorded (e.g. post-plan exception or abandoned mutex):
-                # verify by image name that the latched worker (incl. BmwIstaBridge.exe for EDIABAS/ISTA/unknown) is NOT still running!
-                names_to_check: list[str] = []
-                if proc_name.strip():
-                    names_to_check.append(Path(proc_name.strip()).name)
-                if (
-                    owner_str in ("ediabas", "ista_operation", "unknown", "")
-                    or owner_str.startswith(("ediabas", "ista"))
-                ) and not any(
-                    n.lower() == "bmwistabridge.exe" for n in names_to_check
-                ):
-                    names_to_check.append("BmwIstaBridge.exe")
-                include_foreign_active = self._mutex_name == _DEFAULT_MUTEX_NAME or self._mutex_name.startswith("Global\\")
-                for chk_img in names_to_check:
-                    # Skip generic non-executable labels that don't end with .exe
-                    if not chk_img.lower().endswith(".exe"):
-                        continue
-                    # Never match the MCP host interpreter image (python.exe/pythonw.exe) for orphaned in-flight records
-                    if chk_img.lower() in ("python.exe", "pythonw.exe"):
-                        continue
-                    # java.exe / javaw.exe are checked specifically for E-Sys/PSdZ via _has_live_esys_java_process below
-                    # to avoid self-deadlocking against unrelated Java processes on the workstation.
-                    if chk_img.lower() in ("java.exe", "javaw.exe"):
-                        continue
-                    if chk_img.lower() == "bmwistabridge.exe":
-                        # Avoid self-deadlocking against this MCP process's own idle persistent BmwIstaBridge.exe
-                        # (any detached hung instance from this process is already enforced via _check_known_detached_workers()).
-                        try:
-                            by_name_alive = has_orphaned_by_name_fn(
-                                chk_img,
-                                include_foreign_parent=include_foreign_active,
-                            )
-                        except TypeError:
-                            by_name_alive = has_orphaned_by_name_fn(chk_img)
-                    else:
-                        by_name_alive = has_live_by_name_fn(chk_img)
-                    if by_name_alive is True:
-                        _persist_abandoned_if_blocked()
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_PROCESS_STILL_RUNNING",
-                            "error": (
-                                f"Process '{chk_img}' is STILL running (latch had no PID); "
-                                "cannot clear bus lock until all matching worker instances exit."
-                            ),
-                            "unresolved_operation": cur,
-                        }
-                    if by_name_alive is None:
-                        _persist_abandoned_if_blocked()
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                            "error": (
-                                f"Could not verify whether '{chk_img}' has exited (latch had no PID); "
-                                "refusing to clear bus lock."
-                            ),
-                            "unresolved_operation": cur,
-                        }
-            # For E-Sys or unknown/abandoned operations without PID, check E-Sys JVMs (plus orphaned EsysPsdzWorker,
-            # or any EsysPsdzWorker when the latch explicitly named java/EsysPsdzWorker without a PID!)
-            no_pid = not (isinstance(pid, int) and pid > 0)
-            explicit_java_latch = "java" in proc_name.lower() or "esyspsdzworker" in proc_name.lower()
-            include_foreign_active = self._mutex_name == _DEFAULT_MUTEX_NAME or self._mutex_name.startswith("Global\\")
-            if owner_str in ("esys", "unknown", "") or "e-sys" in proc_name.lower() or "esys" in proc_name.lower() or explicit_java_latch:
-                try:
-                    esys_java_alive = has_esys_java_fn(
-                        include_managed_worker=bool(no_pid and explicit_java_latch),
-                        include_orphaned_managed_worker=bool(no_pid),
-                        include_foreign_parent=bool(no_pid and include_foreign_active),
-                    )
-                except TypeError:
-                    try:
-                        esys_java_alive = has_esys_java_fn(
-                            include_managed_worker=bool(no_pid and explicit_java_latch),
-                            include_orphaned_managed_worker=bool(no_pid),
-                        )
-                    except TypeError:
-                        esys_java_alive = has_esys_java_fn()
-                if esys_java_alive is True:
-                    _persist_abandoned_if_blocked()
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_PROCESS_STILL_RUNNING",
-                        "error": "An E-Sys / PSdZ JVM (java.exe/javaw.exe) is STILL running; cannot clear bus lock while E-Sys/PSdZ may still be writing.",
-                        "unresolved_operation": cur,
-                    }
-                if esys_java_alive is None:
-                    _persist_abandoned_if_blocked()
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "error": "Could not verify whether child E-Sys/PSdZ java.exe processes have exited; refusing to clear bus lock.",
-                        "unresolved_operation": cur,
-                    }
-            # Check ALL concurrent unresolved entries in unresolved_operations (B05) and prior_workers (CORE-01)
-            for u_entry in cur_list:
-                if not isinstance(u_entry, dict):
-                    continue
-                u_pid = u_entry.get("pid")
-                if isinstance(u_pid, int) and u_pid > 0 and u_pid != cur.get("pid"):
-                    u_proc = str(u_entry.get("process_name") or "")
-                    u_ct = u_entry.get("pid_creation_time")
-                    u_alive = is_alive_fn(
-                        u_pid,
-                        expected_process=u_proc,
-                        expected_creation_time=u_ct if isinstance(u_ct, int) else None,
-                    )
-                    if u_alive is True:
-                        _persist_abandoned_if_blocked()
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_PROCESS_STILL_RUNNING",
-                            "error": f"Concurrent latched worker {u_proc or 'worker'} (PID {u_pid}) is STILL running; cannot clear bus lock until it exits.",
-                            "unresolved_operation": u_entry,
-                        }
-                    if u_alive is None:
-                        _persist_abandoned_if_blocked()
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                            "error": f"Could not verify whether concurrent latched worker {u_proc or 'worker'} (PID {u_pid}) has exited; refusing to clear bus lock.",
-                            "unresolved_operation": u_entry,
-                        }
-            # Check all prior_workers preserved across chained latches (cross-process parity, CORE-01)
-            for pw in (cur.get("prior_workers") or []):
-                if not isinstance(pw, dict):
-                    continue
-                pw_pid = pw.get("pid")
-                if not isinstance(pw_pid, int) or pw_pid <= 0:
-                    continue
-                pw_proc = str(pw.get("process_name") or "")
-                pw_ct = pw.get("pid_creation_time")
-                pw_alive = is_alive_fn(
-                    pw_pid,
-                    expected_process=pw_proc,
-                    expected_creation_time=pw_ct if isinstance(pw_ct, int) else None,
-                )
-                if pw_alive is True:
-                    _persist_abandoned_if_blocked()
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_PROCESS_STILL_RUNNING",
-                        "error": f"Prior latched worker {pw_proc or 'worker'} (PID {pw_pid}) is STILL running; cannot clear bus lock until it exits.",
-                        "unresolved_operation": cur,
-                    }
-                if pw_alive is None:
-                    _persist_abandoned_if_blocked()
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "error": f"Could not verify whether prior latched worker {pw_proc or 'worker'} (PID {pw_pid}) has exited; refusing to clear bus lock.",
-                        "unresolved_operation": cur,
-                    }
-            # Unconditionally check ALL workers detached by this process (never gated on no_pid, CORE-01)
-            det_alive, det_pid, det_proc = self._check_known_detached_workers()
-            if det_alive is True:
-                _persist_abandoned_if_blocked()
-                return {
-                    "ok": False,
-                    "error_code": "ERR_PROCESS_STILL_RUNNING",
-                    "error": f"Detached worker {det_proc or 'worker'} (PID {det_pid}) is STILL running; cannot clear bus lock until it exits.",
-                    "unresolved_operation": cur,
-                }
-            if det_alive is None:
-                _persist_abandoned_if_blocked()
-                return {
-                    "ok": False,
-                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                    "error": f"Could not verify whether detached worker {det_proc or 'worker'} (PID {det_pid}) has exited; refusing to clear bus lock.",
-                    "unresolved_operation": cur,
-                }
-            # Unconditionally verify NO external BMW process (incl. spawned IstaOperation.exe or E-Sys.exe) still holds the bus
-            ext = self.external_bus_state()
-            if ext.get("state") == "unknown":
-                _persist_abandoned_if_blocked()
-                return {
-                    "ok": False,
-                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                    "error": f"External process check failed ({ext.get('error')}); refusing to clear bus lock.",
-                    "unresolved_operation": cur,
-                }
-            if ext.get("state") != "clear":
-                _persist_abandoned_if_blocked()
-                return {
-                    "ok": False,
-                    "error_code": "ERR_PROCESS_STILL_RUNNING",
-                    "error": (
-                        f"External BMW process(es) STILL running ({ext.get('processes')}); "
-                        "wait for all BMW tools/processes to exit before clearing bus lock."
-                    ),
-                    "unresolved_operation": cur,
-                }
-        prior_corrupt = bool(cur and cur.get("prior_state_corrupt"))
-        if corrupt_err or prior_corrupt or (os_ev_signaled and not (cur and cur.get("active"))):
-            # Before clearing a corrupt/tampered state (even if stale `cur` also exists) or kernel unresolved latch,
-            # ensure NO detached/external/orphaned/peer workers hold the bus.
-            det_alive, det_pid, det_proc = self._check_known_detached_workers()
-            if det_alive is True:
-                return {
-                    "ok": False,
-                    "error_code": "ERR_PROCESS_STILL_RUNNING",
-                    "error": f"Detached worker {det_proc or 'worker'} (PID {det_pid}) is STILL running; cannot reset corrupt/kernel bus latch until it exits.",
-                }
-            if det_alive is None:
-                return {
-                    "ok": False,
-                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                    "error": f"Could not verify whether detached worker {det_proc or 'worker'} (PID {det_pid}) has exited; refusing to reset corrupt/kernel bus latch.",
-                }
-            ext = self.external_bus_state()
-            if ext.get("state") != "clear":
-                return {
-                    "ok": False,
-                    "error_code": "ERR_BUS_CONFLICT_EXTERNAL",
-                    "error": f"Cannot reset bus latch while external BMW bus state is '{ext.get('state')}' ({ext.get('processes') or ext.get('error')}).",
-                }
-            include_foreign = self._mutex_name == _DEFAULT_MUTEX_NAME or self._mutex_name.startswith("Global\\")
-            try:
-                orphaned_ista = has_orphaned_by_name_fn(
-                    "BmwIstaBridge.exe",
-                    include_foreign_parent=include_foreign,
-                )
-            except TypeError:
-                orphaned_ista = has_orphaned_by_name_fn("BmwIstaBridge.exe")
-            if orphaned_ista is True:
-                return {
-                    "ok": False,
-                    "error_code": "ERR_PROCESS_STILL_RUNNING",
-                    "error": "An orphaned or peer-owned managed worker 'BmwIstaBridge.exe' is STILL running; cannot reset corrupt/kernel bus latch until it exits.",
-                }
-            if orphaned_ista is None:
-                return {
-                    "ok": False,
-                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                    "error": "Could not verify whether orphaned 'BmwIstaBridge.exe' processes have exited; refusing to reset corrupt/kernel bus latch.",
-                }
-            try:
-                managed_java_alive = has_esys_java_fn(
-                    include_orphaned_managed_worker=True,
-                    include_foreign_parent=include_foreign,
-                )
-            except TypeError:
-                try:
-                    managed_java_alive = has_esys_java_fn(include_orphaned_managed_worker=True)
-                except TypeError:
-                    managed_java_alive = has_esys_java_fn()
-            if managed_java_alive is True:
-                return {
-                    "ok": False,
-                    "error_code": "ERR_PROCESS_STILL_RUNNING",
-                    "error": "An E-Sys/PSdZ JVM (java.exe) is STILL running; cannot reset corrupt/kernel bus latch until it exits.",
-                }
-            if managed_java_alive is None:
-                return {
-                    "ok": False,
-                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                    "error": "Could not verify whether E-Sys/PSdZ JVM (java.exe) processes have exited; refusing to reset corrupt/kernel bus latch.",
-                }
-
-        # Phase 2: Re-acquire OS mutex + short metadata lock ONLY for the fast atomic TOCTOU nonce-check + clear commit!
-        stage_dirs_to_clean: list[str] = []
-        os_token_commit = self._os_mutex.acquire(5.0)
-        try:
-            commit_abandoned = isinstance(os_token_commit, tuple) and os_token_commit[0] == "win_abandoned"
-            with self._lock:
-                with self._meta_locked(timeout_s=5.0):
-                    # Re-sync from disk before TOCTOU check so a peer process's newly written latch is never silently overwritten.
-                    self._sync_from_disk()
-                    if commit_abandoned:
-                        ab_rec = self._make_abandoned_latch(
-                            reason=f"Windows bus mutex '{self._os_mutex.name}' was abandoned (WAIT_ABANDONED) during clear verification.",
-                        )
-                        self._unresolved_operation = dict(ab_rec)
-                        self._unresolved_operations = self._merge_unresolved_entries([*self._unresolved_operations, ab_rec])
-                        self._os_mutex.signal_unresolved()
-                        self._write_shared_state(critical=True)
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
-                            "error": "Another process abandoned the OS bus mutex while verifying previous latch; verify ECU state and retry.",
-                            "unresolved_operation": dict(ab_rec),
-                        }
-                    # Guard against TOCTOU corruption/tampering arriving between Phase 1 checks and Phase 2 commit:
-                    # if state was NOT corrupt in Phase 1 (so orphaned-worker checks were not run) and is corrupt now,
-                    # refuse to silently wipe the newly corrupt state.
-                    new_corrupt_err = self._persist_failure_error or self._state_corrupt_error
-                    if new_corrupt_err and not corrupt_err:
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_BUS_STATE_CORRUPT",
-                            "error": (
-                                f"Shared bus state became corrupt or tampered while verifying previous latch ({new_corrupt_err}); "
-                                "verify all workers have exited and retry clear_unresolved_operation."
-                            ),
-                        }
-                    # Guard against TOCTOU race: if ANY newer active unresolved latch or in-flight marker arrived while we ran slow process checks,
-                    # refuse to wipe it without inspecting its live worker PID.
-                    live_entries = self._merge_unresolved_entries(
-                        [
-                            *self._unresolved_operations,
-                            *(
-                                [self._unresolved_operation]
-                                if isinstance(self._unresolved_operation, dict) and self._unresolved_operation.get("active")
-                                else []
-                            ),
-                        ]
-                    )
-                    live_now = live_entries[-1] if live_entries else None
-                    new_unverified = [
-                        e for e in live_entries if str(e.get("latch_nonce") or "") not in verified_nonces
-                    ]
-                    if new_unverified:
-                        newest = new_unverified[-1]
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
-                            "error": (
-                                f"A newer unresolved operation '{newest.get('operation')}' was recorded while clearing the previous latch; "
-                                "verify ECU state and retry clear_unresolved_operation."
-                            ),
-                            "unresolved_operation": dict(newest),
-                        }
-                    cur_inf_now = self._detect_orphaned_in_flight_locked(holds_os_mutex=True)
-                    cur_inf_id = (
-                        str((cur_inf_now.get("in_flight_operation") or {}).get("marker_id") or "")
-                        if isinstance(cur_inf_now, dict)
-                        else ""
-                    )
-                    if cur_inf_now is not None and cur_inf_id != verified_inflight_id and not (cur and cur.get("active")):
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
-                            "error": (
-                                f"A newer orphaned in-flight operation '{cur_inf_now.get('operation')}' appeared while clearing; "
-                                "verify ECU state and retry clear_unresolved_operation."
-                            ),
-                            "unresolved_operation": dict(cur_inf_now),
-                        }
-                    if cur is not None and cur.get("active") and not cur.get("orphaned_in_flight") and live_now is None and cur_inf_now is None:
-                        if self._os_mutex.is_unresolved_signaled():
-                            return {
-                                "ok": False,
-                                "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
-                                "error": (
-                                    "Previous unresolved operation was cleared by another process, but the OS kernel unresolved event "
-                                    "is still signaled (possible new unpersisted latch); verify all workers have exited and retry clear_unresolved_operation."
-                                ),
-                            }
-                        return {"ok": True, "cleared": False, "note": "Already cleared by another process."}
-                    if not os_ev_signaled and self._os_mutex.is_unresolved_signaled():
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_NEW_UNRESOLVED_OPERATION",
-                            "error": (
-                                "OS kernel unresolved event became signaled while verifying previous latch "
-                                "(possible new unpersisted unresolved operation); verify all workers have exited and retry clear_unresolved_operation."
-                            ),
-                        }
-                    prev_unres = dict(self._unresolved_operation) if isinstance(self._unresolved_operation, dict) else None
-                    prev_unres_list = [dict(x) for x in self._unresolved_operations]
-                    prev_inf = dict(self._in_flight_operation) if isinstance(self._in_flight_operation, dict) else None
-                    prev_corrupt = self._state_corrupt_error
-                    prev_persist = self._persist_failure_error
-                    prev_nonces = list(self._cleared_latch_nonces)
-                    # Clear OS kernel unresolved event FIRST before mutating _cleared_latch_nonces or bus_state.json
-                    # so ERR_PERMISSION_DENIED leaves memory, nonces, and on-disk state completely intact.
-                    if not self._os_mutex.clear_unresolved():
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_PERMISSION_DENIED",
-                            "error": (
-                                f"Access denied clearing OS kernel unresolved event '{self._os_mutex._unresolved_event_name}'. "
-                                "Only the owning user account or an Administrator can clear an active cross-session unresolved bus lock."
-                            ),
-                        }
-                    for rec_src in (cur, self._unresolved_operation, *cur_list, *live_entries):
-                        if isinstance(rec_src, dict):
-                            n0 = str(rec_src.get("latch_nonce") or "")
-                            if n0 and n0 not in self._cleared_latch_nonces:
-                                self._cleared_latch_nonces.append(n0)
-                            for pn in (rec_src.get("prior_nonces") or []):
-                                ps = str(pn or "")
-                                if ps and ps not in self._cleared_latch_nonces:
-                                    self._cleared_latch_nonces.append(ps)
-                            for sd in (rec_src.get("stage_dirs") or []):
-                                if sd and str(sd) not in stage_dirs_to_clean:
-                                    stage_dirs_to_clean.append(str(sd))
-                    self._cleared_latch_nonces = self._cleared_latch_nonces[-32:]
-                    self._unresolved_operation = None
-                    self._unresolved_operations = []
-                    self._in_flight_operation = None
-                    self._active_in_flight_marker_id = ""
-                    self._state_corrupt_error = ""
-                    self._persist_failure_error = ""
-                    persisted = self._write_shared_state(critical=False)
-                    if not persisted:
-                        err_msg = self._persist_failure_error or self._state_corrupt_error
-                        self._unresolved_operation = prev_unres
-                        self._unresolved_operations = prev_unres_list
-                        self._in_flight_operation = prev_inf
-                        self._cleared_latch_nonces = prev_nonces
-                        if not self._state_corrupt_error:
-                            self._state_corrupt_error = prev_corrupt
-                        if not self._persist_failure_error:
-                            self._persist_failure_error = prev_persist
-                        self._os_mutex.signal_unresolved()
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_BUS_STATE_UNWRITABLE",
-                            "error": err_msg,
-                        }
-        finally:
-            self._os_mutex.release(os_token_commit)
-        cleanup_deferred_stage_dirs(stage_dirs_to_clean)
-        return {"ok": True, "cleared": True, "previous_unresolved_operation": cur, "cleared_corrupt_state": bool(corrupt_err or prior_corrupt or os_ev_signaled)}
 
     @property
     def state_file(self) -> Path:
@@ -1322,11 +958,60 @@ class VehicleBusArbiter:
                 "vin": lease.vin if lease else "",
                 "last_vehicle": lv,
             }
+        ext_state = "not_checked"
+        ext_error = ""
+        ext_procs: list[str] = []
         if check_external:
             ext = self.external_bus_state()
             out["external_bus_state"] = ext
-            out["external_bmw_processes"] = list(ext.get("processes") or [])
+            ext_procs = [str(p) for p in (ext.get("processes") or [])]
+            out["external_bmw_processes"] = ext_procs
+            ext_state = str(ext.get("state") or "unknown")
+            ext_error = str(ext.get("error") or "")
+        out["external_process_detection_status"] = ext_state
+        if ext_error:
+            out["external_process_detection_error"] = ext_error
+
+        # Compute bus_available + bus_unavailable_reasons without altering `locked` (mutex semantics) (#45)
+        reasons: list[str] = []
+        hard_blocked = False
+        if eff_locked:
+            hard_blocked = True
+            reasons.append("bus_mutex_locked")
+        if eff_corrupt:
+            hard_blocked = True
+            reasons.append(f"state_corrupt_error: {eff_corrupt}")
+        if eff_unresolved:
+            hard_blocked = True
+            u_op = str(eff_unresolved.get("operation") or eff_unresolved.get("error_code") or "active")
+            reasons.append(f"unresolved_operation: {u_op}")
+        if out.get("esys_server_connection_open"):
+            hard_blocked = True
+            reasons.append("esys_server_session_open")
+        if check_external:
+            if ext_state == "present":
+                hard_blocked = True
+                reasons.append(f"external_bmw_processes_running: {', '.join(ext_procs) or 'detected'}")
+            elif ext_state != "clear":
+                reasons.append(f"external_process_detection_failed: {ext_error or ext_state}")
+        bus_available: bool | None
+        if hard_blocked:
+            bus_available = False
+        elif check_external and ext_state != "clear":
+            bus_available = None
+        else:
+            bus_available = True
+        out["bus_available"] = bus_available
+        out["bus_unavailable_reasons"] = reasons
         return out
+
+    def is_known_dual_dme(self, vin: str) -> bool:
+        """Returns True if this exact 17-char VIN was previously confirmed as a dual-DME (Bank 1 + Bank 2) vehicle (#09)."""
+        clean_vin = (vin or "").strip().upper()
+        if len(clean_vin) != 17:
+            return False
+        with self._lock:
+            return clean_vin in self._known_dual_dme_vins
 
     def record_vehicle_context(
         self,
@@ -1335,7 +1020,11 @@ class VehicleBusArbiter:
         interface: str = "",
         target_ip: str = "",
         voltage_v: float | None = None,
+        voltage_min_v: float | None = None,
+        voltage_max_v: float | None = None,
         rpm: float | None = None,
+        rpm_conflict: str | None = None,
+        rpm_conflict_measured_mono: float | None = None,
         vehicle_speed_kmh: float | None = None,
         gear_position: str = "",
         gear_conflict: str | list[str] | tuple[str, ...] | None = None,
@@ -1345,6 +1034,8 @@ class VehicleBusArbiter:
         gear_measured_mono: float | None = None,
         gear_conflict_measured_mono: float | None = None,
         gear_conflict_source: str = "",
+        rpm_bank1_measured_mono: float | None = None,
+        rpm_bank2_measured_mono: float | None = None,
         series: str = "",
         mainseries: str = "",
         architecture: str = "",
@@ -1352,6 +1043,7 @@ class VehicleBusArbiter:
         gateway_prg: str = "",
         discovered_ecus: dict[str, str] | None = None,
         has_egs: bool | None = None,
+        dual_dme: bool | None = None,
         telemetry_source: str = "live_ediabas",
         reset_if_vin_missing: bool = False,
         clear_missing_telemetry: bool = False,
@@ -1367,6 +1059,10 @@ class VehicleBusArbiter:
         elif isinstance(gear_conflict, (list, tuple, set)):
             gc_toks = sorted({str(x).strip().upper() for x in gear_conflict if str(x).strip()})
             clean_gear_conflict = ",".join(gc_toks) if gc_toks else None
+        clean_rpm_conflict: str | None = None
+        if isinstance(rpm_conflict, str):
+            rc_s = rpm_conflict.strip()
+            clean_rpm_conflict = rc_s if rc_s else None
         with self._lock:
             clean_vin = (vin or "").strip().upper()
             prev_vin = str(self._last_vehicle.get("vin") or "").upper()
@@ -1392,9 +1088,10 @@ class VehicleBusArbiter:
             # VIN-less call has blank-vs-non-blank IP mismatch or unverified telemetry against VIN-bound context,
             # transport family switches without matching VIN, or VIN read fails
             has_telemetry_update = (
-                any(x is not None for x in (voltage_v, rpm, vehicle_speed_kmh))
+                any(x is not None for x in (voltage_v, voltage_min_v, voltage_max_v, rpm, vehicle_speed_kmh))
                 or bool(gear_position)
                 or bool(clean_gear_conflict)
+                or bool(clean_rpm_conflict)
             )
             vehicle_changed = (
                 (bool(clean_vin) and bool(prev_vin) and clean_vin != prev_vin)
@@ -1424,6 +1121,8 @@ class VehicleBusArbiter:
                 return fv if math.isfinite(fv) else None
 
             eff_v = _valid_finite_num(voltage_v)
+            eff_v_min = _valid_finite_num(voltage_min_v)
+            eff_v_max = _valid_finite_num(voltage_max_v)
             eff_rpm = _valid_finite_num(rpm)
             eff_spd = _valid_finite_num(vehicle_speed_kmh)
 
@@ -1451,6 +1150,20 @@ class VehicleBusArbiter:
                 self._last_vehicle["discovered_ecus"] = dict(discovered_ecus)
             if has_egs is not None:
                 self._last_vehicle["has_egs"] = bool(has_egs)
+            confirmed_dual_dme = bool(
+                dual_dme is True
+                or (drivetrain or "").strip().lower() == "dual_dme"
+                or (isinstance(discovered_ecus, dict) and any(k in discovered_ecus for k in ("g_motor2", "d_motor2")))
+            )
+            eff_vin_for_dme = clean_vin or str(self._last_vehicle.get("vin") or "").strip().upper()
+            if confirmed_dual_dme:
+                if len(eff_vin_for_dme) == 17:
+                    self._known_dual_dme_vins.add(eff_vin_for_dme)
+                self._last_vehicle["dual_dme"] = True
+            elif len(eff_vin_for_dme) == 17 and eff_vin_for_dme in self._known_dual_dme_vins:
+                self._last_vehicle["dual_dme"] = True
+            elif dual_dme is False:
+                self._last_vehicle["dual_dme"] = False
 
             def _eff_mono(measured: float | None) -> float:
                 m = _valid_finite_num(measured)
@@ -1458,22 +1171,58 @@ class VehicleBusArbiter:
 
             eff_clear_v = clear_missing_telemetry if clear_missing_voltage is None else bool(clear_missing_voltage)
             eff_clear_rpm = clear_missing_telemetry if clear_missing_rpm is None else bool(clear_missing_rpm)
-            if eff_v is not None:
-                self._last_vehicle["voltage_v"] = eff_v
+            v_pool = [x for x in (eff_v, eff_v_min, eff_v_max) if x is not None]
+            if v_pool:
+                self._last_vehicle["voltage_v"] = eff_v if eff_v is not None else min(v_pool)
+                self._last_vehicle["voltage_min_v"] = min(v_pool)
+                self._last_vehicle["voltage_max_v"] = max(v_pool)
                 self._last_vehicle["voltage_updated_mono"] = _eff_mono(voltage_measured_mono)
                 self._last_vehicle["voltage_source"] = (telemetry_source or "unknown").strip().lower()
             elif eff_clear_v:
                 self._last_vehicle.pop("voltage_v", None)
+                self._last_vehicle.pop("voltage_min_v", None)
+                self._last_vehicle.pop("voltage_max_v", None)
                 self._last_vehicle.pop("voltage_updated_mono", None)
                 self._last_vehicle.pop("voltage_source", None)
-            if eff_rpm is not None:
+            if clean_rpm_conflict is not None:
+                # Conflicting RPM readings: record conflict and clear any stale RPM until a new consistent reading (#07)
+                self._last_vehicle["rpm_conflict"] = clean_rpm_conflict
+                self._last_vehicle["rpm_conflict_updated_mono"] = _eff_mono(
+                    rpm_conflict_measured_mono if rpm_conflict_measured_mono is not None else rpm_measured_mono
+                )
+                self._last_vehicle.pop("rpm", None)
+                self._last_vehicle.pop("rpm_updated_mono", None)
+                self._last_vehicle.pop("rpm_source", None)
+                self._last_vehicle.pop("rpm_bank1_updated_mono", None)
+                self._last_vehicle.pop("rpm_bank2_updated_mono", None)
+            elif eff_rpm is not None:
+                rpm_ts_cands = [
+                    m
+                    for raw_m in (rpm_measured_mono, rpm_bank1_measured_mono, rpm_bank2_measured_mono)
+                    if (m := _valid_finite_num(raw_m)) is not None and m >= 0.0
+                ]
+                eff_rpm_mono = min(min(rpm_ts_cands), now_mono) if rpm_ts_cands else now_mono
                 self._last_vehicle["rpm"] = eff_rpm
-                self._last_vehicle["rpm_updated_mono"] = _eff_mono(rpm_measured_mono)
+                self._last_vehicle["rpm_updated_mono"] = eff_rpm_mono
                 self._last_vehicle["rpm_source"] = (telemetry_source or "unknown").strip().lower()
+                self._last_vehicle.pop("rpm_conflict", None)
+                self._last_vehicle.pop("rpm_conflict_updated_mono", None)
+                b1_m = _valid_finite_num(rpm_bank1_measured_mono)
+                if b1_m is not None and b1_m >= 0.0:
+                    self._last_vehicle["rpm_bank1_updated_mono"] = min(b1_m, now_mono)
+                else:
+                    self._last_vehicle.pop("rpm_bank1_updated_mono", None)
+                b2_m = _valid_finite_num(rpm_bank2_measured_mono)
+                if b2_m is not None and b2_m >= 0.0:
+                    self._last_vehicle["rpm_bank2_updated_mono"] = min(b2_m, now_mono)
+                else:
+                    self._last_vehicle.pop("rpm_bank2_updated_mono", None)
             elif eff_clear_rpm:
                 self._last_vehicle.pop("rpm", None)
                 self._last_vehicle.pop("rpm_updated_mono", None)
                 self._last_vehicle.pop("rpm_source", None)
+                self._last_vehicle.pop("rpm_bank1_updated_mono", None)
+                self._last_vehicle.pop("rpm_bank2_updated_mono", None)
             if eff_spd is not None:
                 self._last_vehicle["vehicle_speed_kmh"] = eff_spd
                 self._last_vehicle["speed_updated_mono"] = _eff_mono(speed_measured_mono)
@@ -1540,18 +1289,38 @@ class VehicleBusArbiter:
             "gateway_prg": ctx.get("gateway_prg", ""),
             "discovered_ecus": ctx.get("discovered_ecus", {}),
             "has_egs": ctx.get("has_egs"),
+            "dual_dme": (
+                True
+                if (ctx.get("dual_dme") is True or (len(ctx_vin) == 17 and ctx_vin in self._known_dual_dme_vins))
+                else ctx.get("dual_dme")
+            ),
             "age_s": round(max(0.0, now_mono - updated_mono), 1),
         }
         v_mono = ctx.get("voltage_updated_mono")
         if isinstance(v_mono, (int, float)) and (now_mono - v_mono) <= voltage_max_age_s and "voltage_v" in ctx:
             out["voltage_v"] = ctx["voltage_v"]
+            if "voltage_min_v" in ctx:
+                out["voltage_min_v"] = ctx["voltage_min_v"]
+            if "voltage_max_v" in ctx:
+                out["voltage_max_v"] = ctx["voltage_max_v"]
             out["voltage_age_s"] = round(max(0.0, now_mono - v_mono), 1)
             out["voltage_source"] = ctx.get("voltage_source", "live_ediabas")
-        r_mono = ctx.get("rpm_updated_mono")
-        if isinstance(r_mono, (int, float)) and (now_mono - r_mono) <= rpm_max_age_s and "rpm" in ctx:
+        rpm_monos = [
+            float(ctx[k])
+            for k in ("rpm_updated_mono", "rpm_bank1_updated_mono", "rpm_bank2_updated_mono")
+            if isinstance(ctx.get(k), (int, float)) and not isinstance(ctx.get(k), bool)
+        ]
+        r_mono = min(rpm_monos) if rpm_monos else None
+        if r_mono is not None and (now_mono - r_mono) <= rpm_max_age_s and "rpm" in ctx:
             out["rpm"] = ctx["rpm"]
             out["rpm_age_s"] = round(max(0.0, now_mono - r_mono), 1)
             out["rpm_source"] = ctx.get("rpm_source", "live_ediabas")
+        if ctx.get("rpm_conflict"):
+            out["rpm_conflict"] = str(ctx["rpm_conflict"])
+            rc_mono = ctx.get("rpm_conflict_updated_mono")
+            if isinstance(rc_mono, (int, float)):
+                out["rpm_conflict_updated_mono"] = rc_mono
+                out["rpm_conflict_age_s"] = round(max(0.0, now_mono - rc_mono), 1)
         s_mono = ctx.get("speed_updated_mono")
         if isinstance(s_mono, (int, float)) and (now_mono - s_mono) <= rpm_max_age_s and "vehicle_speed_kmh" in ctx:
             out["vehicle_speed_kmh"] = ctx["vehicle_speed_kmh"]

@@ -43,6 +43,7 @@ from ..server_helpers import (
     _is_hard_ediabas_init_error,
     _resolve_live_ctx,
 )
+from ..telemetry_completeness import assess_ediabas_telemetry_completeness
 from .context import ServerContext
 from .param_types import (
     AllowDmeFlashParam,
@@ -165,6 +166,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
     _ediabas_bus_lease = ctx._ediabas_bus_lease
     wrap_tool_errors = ctx.wrap_tool_errors
     _bounded = ctx._bounded
+    _bounded_ro = ctx._bounded_ro
     _latch_if_unresolved = ctx._latch_if_unresolved
     _resolve_transport_target = ctx._resolve_transport_target
 
@@ -181,7 +183,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
         res = ista_net.call("sgbd_catalog", {"query": query, "inspect_sgbd": inspect_sgbd, "job_query": job_query, "job_limit": job_limit, "limit": limit})
         if isinstance(res, dict) and inspect_sgbd.strip() and not query.strip():
             res.pop("matches", None)
-        return _bounded(res, prefix="sgbd_catalog")
+        return _bounded_ro(res, prefix="sgbd_catalog")
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
     @wrap_tool_errors
@@ -196,12 +198,12 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
         """Offline Tool32-grade BEST/2 `.prg` inspector: `mode='jobs'` parses header `0x90` Job Info (`JOBCOMMENT`, `ARG`/`ARGTYPE`/`ARGCOMMENT`, `RESULT`/`RESULTTYPE`/`RESULTCOMMENT`); `mode='table'` parses header `0x84` Table Directory & decodes any table (`SG_FUNKTIONEN`, `CBSKENNUNG`, `TAB_EMF_VERFAHREN`, `FARTTEXTE`)!"""
         m = mode.strip().lower()
         if m == "jobs":
-            return _bounded(
+            return _bounded_ro(
                 ista_net.call("sgbd_inspect_job", {"sgbd": sgbd, "job_filter": job_filter, "limit": max(1, min(int(limit), 200))}),
                 prefix=f"sgbd_jobs_{sgbd}",
             )
         if m in ("table", "tables"):
-            return _bounded(
+            return _bounded_ro(
                 ista_net.call("sgbd_inspect_table", {"sgbd": sgbd, "table_name": table_name, "query": query, "limit": max(1, min(int(limit), 500))}),
                 prefix=f"sgbd_table_{sgbd}",
             )
@@ -261,6 +263,24 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 }
 
             def _ed_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+                ed_fresh = orch.make_freshness_checker(spec, ctx)
+                stale_pre_ed = ed_fresh()
+                if stale_pre_ed is not None:
+                    return {**stale_pre_ed, "execution_outcome": "NOT_SENT", "completed_steps": []}
+                ed_call_kw: dict[str, Any] = {
+                    "timeout_s": max(45.0, t_ms / 1000.0 + 15.0),
+                    "authorize_write": True,
+                    "allow_dme_write": grant.allow_dme_write,
+                    "plan_hash": grant.plan_hash,
+                }
+                try:
+                    sig_ed = inspect.signature(ista_net.call)
+                    if "assert_fresh" in sig_ed.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_ed.parameters.values()
+                    ):
+                        ed_call_kw["assert_fresh"] = ed_fresh
+                except (TypeError, ValueError):
+                    pass
                 return ista_net.call(
                     "ediabas_job",
                     {
@@ -272,10 +292,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         "remote_host": ctx.enet_ip,
                         "timeout_ms": t_ms,
                     },
-                    timeout_s=max(45.0, t_ms / 1000.0 + 15.0),
-                    authorize_write=True,
-                    allow_dme_write=grant.allow_dme_write,
-                    plan_hash=grant.plan_hash,
+                    **ed_call_kw,
                 )
 
             spec = GuardedPlanSpec(
@@ -531,21 +548,49 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 export_error = f"{type(exc).__name__}: {exc}"
 
         cap = max(1, min(int(inline_limit), 50))
-        ok_reads = sum(
-            1 for snap in rows for r in (snap.get("readings") or {}).values() if isinstance(r, dict) and r.get("ok")
-        )
-        total_reads = sum(len(snap.get("readings") or {}) for snap in rows)
+        ok_reads = 0
+        call_ok_reads = 0
+        data_loss_reads = 0
+        incomplete_read_details: list[dict[str, Any]] = []
+        total_reads = 0
+        for snap in rows:
+            for r_key, r in (snap.get("readings") or {}).items():
+                total_reads += 1
+                if not isinstance(r, dict):
+                    continue
+                if r.get("ok") is True:
+                    call_ok_reads += 1
+                r_assess = assess_ediabas_telemetry_completeness(r)
+                if r_assess.trusted:
+                    ok_reads += 1
+                elif r_assess.has_data_loss:
+                    data_loss_reads += 1
+                    if len(incomplete_read_details) < 20:
+                        incomplete_read_details.append({
+                            "sample": snap.get("sample"),
+                            "reading": r_key,
+                            "status": r_assess.status,
+                            "reason": r_assess.reason,
+                            "call_ok": bool(r.get("ok")),
+                        })
         failed_reads = total_reads - ok_reads
         inline_rows = list(rows[:cap])
         tel_payload: dict[str, Any] = {
-            "ok": (not aborted_unresolved) and (not budget_exceeded) and total_reads > 0 and ok_reads == total_reads,
-            "partial_ok": (not aborted_unresolved) and ((0 < ok_reads < total_reads) or (budget_exceeded and ok_reads > 0)),
+            "ok": (not aborted_unresolved) and (not budget_exceeded) and total_reads > 0 and ok_reads == total_reads and data_loss_reads == 0,
+            "partial_ok": (not aborted_unresolved) and (
+                (0 < ok_reads < total_reads)
+                or (data_loss_reads > 0 and call_ok_reads > 0)
+                or (budget_exceeded and ok_reads > 0)
+            ),
             "budget_exceeded": budget_exceeded,
             "elapsed_s": round(elapsed_lease_s, 2),
             "lease_budget_s": lease_budget_s,
             "failed_reads": failed_reads,
             "ok_reads": ok_reads,
+            "call_ok_reads": call_ok_reads,
+            "data_loss_reads": data_loss_reads,
             "total_reads": total_reads,
+            **({"incomplete_read_details": incomplete_read_details} if incomplete_read_details else {}),
             "preset": preset or None,
             "sgbd": sgbd or None,
             "samples": len(rows),
@@ -553,6 +598,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
             "omitted_samples": max(0, len(rows) - len(inline_rows)),
             "truncated": len(rows) > len(inline_rows),
             "export_path": export_path,
+            "samples_export_path": export_path,
             "local_files_written": [export_path] if export_path else [],
             "export_scope": "telemetry_samples_json" if export_path else "none",
             **({"export_error": export_error} if export_error else {}),
@@ -598,13 +644,15 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     f"{tel_payload['omitted_samples']} additional sample(s) omitted due to inline_limit={cap} with save_export=False; "
                     "set save_export=True or raise inline_limit (up to 50) to retain more samples."
                 )
-        # Reuse existing export_path instead of writing a duplicate telemetry_*.json overflow file (#583)
+        # Separate raw telemetry samples export from full MCP response copies (#47, #583)
         return json_bounded(
             tel_payload,
-            exports_dir=cfg.paths.exports_dir if (save_export and not export_path) else None,
+            exports_dir=None,
             spill_prefix="telemetry",
-            write_overflow_file=bool(save_export and not export_path),
-            existing_export_path=export_path,
+            write_overflow_file=False,
+            data_export_path=export_path,
+            data_export_field="samples_export_path",
+            export_scope="telemetry_samples_json" if export_path else "none",
         )
 
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
@@ -749,13 +797,25 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
             def _stale_abort(stale_err: dict[str, Any], *, aborted_sgbd: str, aborted_step: str) -> dict[str, Any]:
                 cleared_ok_so_far = sum(1 for item in report if item.get("verified") is True)
                 completed_ecus = [str(item.get("sgbd") or "") for item in report if item.get("verified") is True]
+                any_mutated = cleared_ok_so_far > 0 or any(
+                    (isinstance(item.get("clear_fs"), dict) and item["clear_fs"].get("ok") is True)
+                    or (isinstance(item.get("clear_is"), dict) and item["clear_is"].get("ok") is True)
+                    for item in report
+                )
+                try:
+                    ab_idx = targets.index(aborted_sgbd)
+                    unexec_targets = list(targets[ab_idx:]) if aborted_step == "FS_LOESCHEN" else list(targets[ab_idx + 1 :])
+                except ValueError:
+                    unexec_targets = [t for t in targets if t not in completed_ecus]
                 return {
                     **stale_err,
                     "ok": False,
-                    "partial_ok": cleared_ok_so_far > 0,
+                    "partial_ok": any_mutated,
+                    "execution_outcome": "PARTIAL_STALE_ABORT" if any_mutated else "NOT_SENT",
                     "cleared_ok": cleared_ok_so_far,
                     "total": len(targets),
                     "completed_steps": completed_ecus,
+                    "unexecuted_targets": unexec_targets,
                     "aborted_before_sgbd": aborted_sgbd,
                     "aborted_before_step": aborted_step,
                     "results": report,
@@ -781,19 +841,11 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
             def _is_unresolved_mutating_ediabas(resp: Any) -> bool:
                 if not isinstance(resp, dict):
                     return False
-                if _detect_unresolved_execution(resp) is not None or resp.get("timed_out"):
+                from ..orchestrator.post_exec import detect_unresolved_mutating_result
+
+                if detect_unresolved_mutating_result(resp, bus_owner="ediabas") is not None or resp.get("timed_out"):
                     return True
-                if (
-                    resp.get("unresolved") is True
-                    or str(resp.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
-                    or resp.get("mutating_read_loss") is True
-                    or resp.get("broadcast_mutating_missing_status") is True
-                    or resp.get("partial_read_loss") is True
-                ):
-                    return True
-                ec = str(resp.get("error_code") or "").strip().upper()
-                js = str(resp.get("job_status") or "").strip().upper()
-                return ec in ("PARTIAL_READ_LOSS", "MISSING_JOB_STATUS", "ERR_PARTIAL_READ_LOSS", "ERR_MISSING_JOB_STATUS") or js in ("PARTIAL_READ_LOSS", "MISSING_JOB_STATUS")
+                return False
 
             fresh_checker = orch.make_freshness_checker(spec, ctx)
 
@@ -1045,17 +1097,27 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         f"FS_LOESCHEN on '{sgbd}' ended in UNKNOWN state — aborted remaining targets.",
                     )
 
-                # If FS_LOESCHEN failed (normal denial/error), do NOT proceed to IS_LOESCHEN for this ECU (C03)
+                # If FS_LOESCHEN failed (normal denial/error), do NOT proceed to IS_LOESCHEN for this ECU (C03, #42)
                 if not isinstance(clr_fs, dict) or not clr_fs.get("ok"):
                     entry_fs_fail: dict[str, Any] = {
                         "sgbd": sgbd,
                         "before": before,
                         "clear_fs": clr_fs,
+                        "clear_fs_ok": False,
                         "clear_is": None,
+                        "clear_is_ok": False if include_info_memory else None,
                         "after": None,
-                        "remaining_dtcs": [],
-                        "remaining_unparsed_fault_count": 0,
-                        "remaining_dtc_count": 0,
+                        "remaining_dtcs": None,
+                        "remaining_unparsed_fault_count": None,
+                        "remaining_dtc_count": None,
+                        "remaining_dtc_count_reason": "post_clear_fs_lesen_not_performed_clear_failed",
+                        "fs": {
+                            "clear_ok": False,
+                            "verified": False,
+                            "remaining_dtc_count": None,
+                            "remaining_dtc_count_reason": "post_clear_fs_lesen_not_performed_clear_failed",
+                            "remaining_dtcs": None,
+                        },
                         "fs_verified": False,
                         "is_verified": False if include_info_memory else None,
                         "verified": False,
@@ -1063,6 +1125,10 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     if include_info_memory:
                         entry_fs_fail["before_is"] = before_is
                         entry_fs_fail["after_is"] = None
+                        entry_fs_fail["remaining_is_dtcs"] = None
+                        entry_fs_fail["remaining_is_unparsed_count"] = None
+                        entry_fs_fail["remaining_is_count"] = None
+                        entry_fs_fail["remaining_is_count_reason"] = "is_loeschen_skipped_fs_clear_failed"
                         entry_fs_fail["is_verification_note"] = "Skipped IS_LOESCHEN because FS_LOESCHEN failed."
                     report.append(entry_fs_fail)
                     continue
@@ -1189,37 +1255,62 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                 after_partial_loss = _has_partial_read_loss(after)
                 after_ok = isinstance(after, dict) and bool(after.get("ok")) and not after_partial_loss
-                remaining_dtcs, remaining_unparsed_rows = (
-                    _count_remaining_memory_entries(after, is_info_memory=False)
-                    if after_ok
-                    else ([], 0)
-                )
-                total_remaining_faults = len(remaining_dtcs) + remaining_unparsed_rows
+                clear_fs_ok = bool(isinstance(clr_fs, dict) and clr_fs.get("ok"))
+                obs_dtcs: list[str] = []
+                obs_unparsed = 0
+                if isinstance(after, dict) and after.get("sets"):
+                    obs_dtcs, obs_unparsed = _count_remaining_memory_entries(after, is_info_memory=False)
+                obs_total = len(obs_dtcs) + obs_unparsed
+                remaining_dtcs: list[str] | None
+                remaining_unparsed_rows: int | None
+                total_remaining_faults: int | None
+                remaining_dtc_reason = ""
+                if after_ok:
+                    remaining_dtcs = obs_dtcs
+                    remaining_unparsed_rows = obs_unparsed
+                    total_remaining_faults = obs_total
+                elif after_partial_loss:
+                    remaining_dtcs = None
+                    remaining_unparsed_rows = None
+                    total_remaining_faults = None
+                    remaining_dtc_reason = "post_clear_fs_lesen_partial_read_loss"
+                else:
+                    remaining_dtcs = None
+                    remaining_unparsed_rows = None
+                    total_remaining_faults = None
+                    remaining_dtc_reason = "post_clear_fs_lesen_failed"
                 fs_verified = (
                     isinstance(before, dict) and bool(before.get("ok"))
-                    and isinstance(clr_fs, dict) and bool(clr_fs.get("ok"))
+                    and clear_fs_ok
                     and after_ok
                     and total_remaining_faults == 0
                 )
 
-                # Independent post-clear IS_LESEN verification when include_info_memory=True (C03)
+                # Independent post-clear IS_LESEN verification when include_info_memory=True (C03, #42)
                 after_is: dict[str, Any] | None = None
-                remaining_is_dtcs: list[str] = []
-                remaining_is_unparsed = 0
-                total_remaining_is = 0
+                clear_is_ok: bool | None = (bool(isinstance(clr_is, dict) and clr_is.get("ok")) if include_info_memory else None)
+                remaining_is_dtcs: list[str] | None = None
+                remaining_is_unparsed: int | None = None
+                total_remaining_is: int | None = None
+                remaining_is_reason = ""
+                obs_is_dtcs: list[str] = []
+                obs_is_unparsed = 0
+                after_is_partial_loss = False
                 is_verified: bool | None = None
                 is_verification_note = ""
                 if include_info_memory:
                     if is_skipped_reason:
                         is_verified = False
                         is_verification_note = is_skipped_reason
-                    elif not isinstance(clr_is, dict) or not clr_is.get("ok"):
+                        remaining_is_reason = "is_clear_skipped"
+                    elif not clear_is_ok:
                         is_verified = False
                         is_verification_note = (
                             f"ECU '{sgbd}' does not support IS_LOESCHEN; info memory could not be cleared or verified."
                             if _is_job_unsupported_response(clr_is)
                             else "IS_LOESCHEN failed; info memory clear not confirmed."
                         )
+                        remaining_is_reason = "is_loeschen_unsupported" if _is_job_unsupported_response(clr_is) else "is_loeschen_failed"
                     else:
                         try:
                             after_is = ista_net.call(
@@ -1233,12 +1324,19 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                                 "before": before,
                                 "before_is": before_is,
                                 "clear_fs": clr_fs,
+                                "clear_fs_ok": clear_fs_ok,
                                 "clear_is": clr_is,
+                                "clear_is_ok": clear_is_ok,
                                 "after": after,
                                 "after_is": after_is,
                                 "remaining_dtcs": remaining_dtcs,
                                 "remaining_unparsed_fault_count": remaining_unparsed_rows,
                                 "remaining_dtc_count": total_remaining_faults,
+                                **({"remaining_dtc_count_reason": remaining_dtc_reason} if remaining_dtc_reason else {}),
+                                "remaining_is_dtcs": None,
+                                "remaining_is_unparsed_count": None,
+                                "remaining_is_count": None,
+                                "remaining_is_count_reason": "post_clear_is_lesen_unknown",
                                 "fs_verified": fs_verified,
                                 "is_verified": False,
                                 "verified": False,
@@ -1256,12 +1354,19 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                                 "before": before,
                                 "before_is": before_is,
                                 "clear_fs": clr_fs,
+                                "clear_fs_ok": clear_fs_ok,
                                 "clear_is": clr_is,
+                                "clear_is_ok": clear_is_ok,
                                 "after": after,
                                 "after_is": after_is,
                                 "remaining_dtcs": remaining_dtcs,
                                 "remaining_unparsed_fault_count": remaining_unparsed_rows,
                                 "remaining_dtc_count": total_remaining_faults,
+                                **({"remaining_dtc_count_reason": remaining_dtc_reason} if remaining_dtc_reason else {}),
+                                "remaining_is_dtcs": None,
+                                "remaining_is_unparsed_count": None,
+                                "remaining_is_count": None,
+                                "remaining_is_count_reason": "post_clear_is_lesen_unknown",
                                 "fs_verified": fs_verified,
                                 "is_verified": False,
                                 "verified": False,
@@ -1273,17 +1378,19 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                             )
                         if _is_job_unsupported_response(after_is):
                             is_verified = False
+                            remaining_is_reason = "post_clear_is_lesen_unsupported"
                             is_verification_note = (
                                 f"ECU '{sgbd}' does not support IS_LESEN; info memory clear could not be independently verified."
                             )
                         else:
                             after_is_partial_loss = _has_partial_read_loss(after_is)
                             after_is_ok = isinstance(after_is, dict) and bool(after_is.get("ok")) and not after_is_partial_loss
+                            if isinstance(after_is, dict) and after_is.get("sets"):
+                                obs_is_dtcs, obs_is_unparsed = _count_remaining_memory_entries(after_is, is_info_memory=True)
                             if after_is_ok:
-                                remaining_is_dtcs, remaining_is_unparsed = _count_remaining_memory_entries(
-                                    after_is, is_info_memory=True
-                                )
-                                total_remaining_is = len(remaining_is_dtcs) + remaining_is_unparsed
+                                remaining_is_dtcs = obs_is_dtcs
+                                remaining_is_unparsed = obs_is_unparsed
+                                total_remaining_is = len(obs_is_dtcs) + obs_is_unparsed
                                 if before_is_unsupported:
                                     is_verified = False
                                     is_verification_note = (
@@ -1298,6 +1405,11 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                                     )
                             else:
                                 is_verified = False
+                                remaining_is_reason = (
+                                    "post_clear_is_lesen_partial_read_loss"
+                                    if after_is_partial_loss
+                                    else "post_clear_is_lesen_failed"
+                                )
                                 is_verification_note = (
                                     "Post-clear IS_LESEN suffered partial worker read loss; info memory clear not verified."
                                     if after_is_partial_loss
@@ -1309,14 +1421,29 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     "sgbd": sgbd,
                     "before": before,
                     "clear_fs": clr_fs,
+                    "clear_fs_ok": clear_fs_ok,
                     "clear_is": clr_is,
+                    **({"clear_is_ok": clear_is_ok} if include_info_memory else {}),
                     "after": after,
                     "remaining_dtcs": remaining_dtcs,
                     "remaining_unparsed_fault_count": remaining_unparsed_rows,
                     "remaining_dtc_count": total_remaining_faults,
+                    **({"remaining_dtc_count_reason": remaining_dtc_reason} if remaining_dtc_reason else {}),
+                    **(
+                        {
+                            "observed_remaining_dtcs": obs_dtcs,
+                            "observed_remaining_unparsed_fault_count": obs_unparsed,
+                            "observed_remaining_dtc_count": obs_total,
+                        }
+                        if after_partial_loss
+                        else {}
+                    ),
                     "fs": {
+                        "clear_ok": clear_fs_ok,
                         "verified": fs_verified,
                         "remaining_dtc_count": total_remaining_faults,
+                        **({"remaining_dtc_count_reason": remaining_dtc_reason} if remaining_dtc_reason else {}),
+                        **({"observed_remaining_dtc_count": obs_total} if after_partial_loss else {}),
                         "remaining_dtcs": remaining_dtcs,
                     },
                     "fs_verified": fs_verified,
@@ -1329,6 +1456,12 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     item_entry["remaining_is_dtcs"] = remaining_is_dtcs
                     item_entry["remaining_is_unparsed_count"] = remaining_is_unparsed
                     item_entry["remaining_is_count"] = total_remaining_is
+                    if remaining_is_reason:
+                        item_entry["remaining_is_count_reason"] = remaining_is_reason
+                    if after_is_partial_loss:
+                        item_entry["observed_remaining_is_dtcs"] = obs_is_dtcs
+                        item_entry["observed_remaining_is_unparsed_count"] = obs_is_unparsed
+                        item_entry["observed_remaining_is_count"] = len(obs_is_dtcs) + obs_is_unparsed
                     if is_skipped_reason:
                         item_entry["is_skipped_reason"] = is_skipped_reason
                     if is_verification_note:

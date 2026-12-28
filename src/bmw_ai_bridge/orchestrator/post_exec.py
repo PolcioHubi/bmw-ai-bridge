@@ -29,7 +29,93 @@ _POST_SEND_LOSS_TOKENS = frozenset({
     "MISSING_JOB_STATUS",
     "ERR_PARTIAL_READ_LOSS",
     "ERR_MISSING_JOB_STATUS",
+    "RESULT_SETS_READ_FAILED",
 })
+_EDIABAS_PRE_SEND_ERROR_CODES = frozenset({92, 95, 110})
+_EDIABAS_PRE_SEND_TEXT_MARKERS = (
+    "SYS-0002",
+    "SYS-0005",
+    "OBJECT FILE NOT FOUND",
+    "SGBD FILE NOT FOUND",
+)
+
+
+def _is_undocumented_post_dispatch_ediabas_error(obj: dict[str, Any]) -> bool:
+    """True when a mutating EDIABAS result failed after dispatch without documented ECU JOB_STATUS or NOT_SENT (#01)."""
+    if obj.get("ok") is not False or obj.get("blocked_by_safety") is True:
+        return False
+    # TestAutomation payloads are classified by _is_unconfirmed_post_launch_ta_result, not EDIABAS JOB_STATUS (#27).
+    if (
+        "ta_process_launched" in obj
+        or "parsed_results" in obj
+        or "correlated_report_files" in obj
+        or "log_scan_status" in obj
+    ):
+        return False
+    eo = str(obj.get("execution_outcome") or "").strip().upper()
+    if eo == "NOT_SENT":
+        return False
+    if obj.get("job_sent") is False or obj.get("pre_send") is True:
+        return False
+    js = str(obj.get("job_status") or "").strip()
+    js_list = obj.get("job_statuses")
+    has_js_list = isinstance(js_list, list) and any(
+        str(x or "").strip() and str(x or "").strip().upper() not in _POST_SEND_LOSS_TOKENS for x in js_list
+    )
+    has_documented_js = bool(js and js.upper() not in _POST_SEND_LOSS_TOKENS) or has_js_list
+    if has_documented_js:
+        return False
+    raw_ec = obj.get("error_code")
+    err_txt = f"{obj.get('error_text') or ''} {obj.get('error') or ''}".upper()
+    is_prebus_sgbd_missing = (
+        obj.get("job_sent") is not True
+        and (
+            (isinstance(raw_ec, int) and not isinstance(raw_ec, bool) and raw_ec in _EDIABAS_PRE_SEND_ERROR_CODES)
+            or any(m in err_txt for m in _EDIABAS_PRE_SEND_TEXT_MARKERS)
+        )
+    )
+    if is_prebus_sgbd_missing:
+        return False
+    if (
+        obj.get("ediabas_error_code") is not None
+        or obj.get("api_ok") is False
+        or obj.get("job_sent") is True
+        or eo == "CONFIRMED_REJECTED"
+        or (isinstance(raw_ec, int) and not isinstance(raw_ec, bool))
+    ):
+        return True
+    if ("sgbd" in obj and "job" in obj) and (
+        not isinstance(raw_ec, str)
+        or not raw_ec.strip().upper().startswith("ERR_")
+        or any(tok in err_txt for tok in ("IFH-", "API-", "NET-", "BIP-"))
+    ):
+        return True
+    return False
+
+
+def _is_unconfirmed_post_launch_ta_result(obj: dict[str, Any]) -> bool:
+    """True when a mutating TestAutomation run launched a process and finished without confirmed outcome (#27)."""
+    if obj.get("ok") is not False or obj.get("blocked_by_safety") is True:
+        return False
+    eo = str(obj.get("execution_outcome") or "").strip().upper()
+    if eo in ("NOT_SENT", "CONFIRMED_REJECTED", "CONFIRMED_OK"):
+        return False
+    if obj.get("ta_process_launched") is False:
+        return False
+    launched = obj.get("ta_process_launched") is True or (
+        "exit_code" in obj
+        and ("log_scan_status" in obj or "parsed_results" in obj or "result_dir" in obj)
+    )
+    if not launched:
+        return False
+    ec = str(obj.get("error_code") or "").strip().upper()
+    return (
+        obj.get("execution_confirmed") is False
+        or str(obj.get("log_scan_status") or "").strip().lower() == "incomplete"
+        or obj.get("pre_snapshot_complete") is False
+        or obj.get("post_snapshot_complete") is False
+        or ec in ("ERR_STALE_OR_MISSING_TA_REPORT", "ERR_TA_SNAPSHOT_INCOMPLETE", "ERR_EXECUTION_STATE_UNKNOWN")
+    )
 
 
 def detect_unresolved_mutating_result(
@@ -38,7 +124,7 @@ def detect_unresolved_mutating_result(
     bus_owner: str = "",
     max_depth: int = 12,
 ) -> dict[str, Any] | None:
-    """Detects UNKNOWN / unresolved post-send outcomes including EDIABAS read-loss & missing JOB_STATUS (P0-04)."""
+    """Detects UNKNOWN / unresolved post-send outcomes including EDIABAS read-loss, missing JOB_STATUS, & unconfirmed post-launch TA (#01, #27)."""
     hit = _detect_unresolved_execution(res, max_depth=max_depth)
     if hit is not None:
         return hit
@@ -66,6 +152,8 @@ def detect_unresolved_mutating_result(
                     or js in _POST_SEND_LOSS_TOKENS
                     or rlr in _POST_SEND_LOSS_TOKENS
                     or (is_ed and obj.get("partial_read_loss") is True)
+                    or (is_ed and _is_undocumented_post_dispatch_ediabas_error(obj))
+                    or (bus_owner == "ista_operation" and _is_unconfirmed_post_launch_ta_result(obj))
                 ):
                     return obj
             for k, v in obj.items():
@@ -347,9 +435,18 @@ def handle_live_unresolved_result(
             res["bus_latch_persist_failed"] = True
             res["bus_latch_error"] = str(latch.get("persist_error") or "Failed to persist unresolved bus latch.")
         res["unresolved_operation"] = latch
+    if unres_hit.get("ediabas_error_code") is not None and res.get("ediabas_error_code") is None:
+        res["ediabas_error_code"] = unres_hit["ediabas_error_code"]
+    elif (
+        isinstance(unres_hit.get("error_code"), int)
+        and not isinstance(unres_hit.get("error_code"), bool)
+        and res.get("ediabas_error_code") is None
+    ):
+        res["ediabas_error_code"] = unres_hit["error_code"]
     res["execution_state"] = "UNKNOWN"
     res["execution_outcome"] = "UNKNOWN"
     res["unresolved"] = True
+    res["do_not_retry_vehicle_operation"] = True
     res["ok"] = False
 
 

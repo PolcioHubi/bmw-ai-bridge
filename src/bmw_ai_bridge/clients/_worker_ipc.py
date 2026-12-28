@@ -115,6 +115,34 @@ def close_proc_streams(proc: subprocess.Popen[str], stderr_f: TextIO | None = No
             pass
 
 
+def close_proc_streams_nonblocking(
+    proc: subprocess.Popen[Any],
+    stderr_f: TextIO | None = None,
+    *,
+    join_timeout_s: float = 0.05,
+) -> bool:
+    """Closes process pipes on a daemon thread with bounded join so inherited Windows pipe handles never deadlock.
+
+    Returns True if all handles closed within `join_timeout_s`, False if closing remains deferred
+    in the background daemon thread while a descendant still holds an inherited pipe handle.
+    """
+    streams = [s for s in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None), stderr_f) if s is not None]
+    if not streams:
+        return True
+
+    def _closer() -> None:
+        for st in streams:
+            try:
+                st.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_closer, name="esys-nonblocking-pipe-close", daemon=True)
+    t.start()
+    t.join(timeout=max(0.0, float(join_timeout_s)))
+    return not t.is_alive()
+
+
 def stdout_pump(
     proc: subprocess.Popen[str],
     q: queue.Queue[str | None],
@@ -203,11 +231,15 @@ def make_unknown_state_result(
     pid: int | None = None,
     timed_out: bool = False,
     process_left_running: bool = True,
+    parent_exited: bool | None = None,
+    tree_terminated: bool | None = None,
 ) -> dict[str, Any]:
     """Single Source of Truth for ERR_EXECUTION_STATE_UNKNOWN worker IPC envelopes."""
     out: dict[str, Any] = {
         "ok": False,
         "execution_state": "UNKNOWN",
+        "execution_outcome": "UNKNOWN",
+        "unresolved": True,
         "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
         "process_left_running": process_left_running,
         "pid": pid,
@@ -216,6 +248,10 @@ def make_unknown_state_result(
     }
     if timed_out:
         out["timed_out"] = True
+    if parent_exited is not None:
+        out["parent_exited"] = bool(parent_exited)
+    if tree_terminated is not None:
+        out["tree_terminated"] = bool(tree_terminated)
     return out
 
 

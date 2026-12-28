@@ -284,6 +284,13 @@ class EsysJavaWorkerClient(BusGuardMixin):
                 return True
         return False
 
+    @staticmethod
+    def _has_unresolved_connection_close(res: dict[str, Any]) -> bool:
+        """True when Java PSdZ worker could not confirm connection close (#05)."""
+        if res.get("connection_close_ok") is False:
+            return True
+        return str(res.get("connection_close_state") or "").strip().lower() == "unknown"
+
     def call(
         self,
         cmd: str,
@@ -291,6 +298,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
         *,
         timeout_s: float = 120.0,
         mutating: bool = False,
+        assert_fresh: Callable[[], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         eff_mutating = self._infer_mutating(cmd, params, mutating)
         is_live_cmd = eff_mutating or cmd.startswith("live_") or (
@@ -304,11 +312,84 @@ class EsysJavaWorkerClient(BusGuardMixin):
                 params,
                 timeout_s=timeout_s,
                 mutating=eff_mutating,
+                assert_fresh=assert_fresh,
             )
-            if is_live_cmd and isinstance(res, dict) and self._is_unresolved_result(res):
-                if self._on_unresolved_hook is not None:
-                    self._on_unresolved_hook(cmd, dict(params or {}), res)
+            if is_live_cmd and isinstance(res, dict):
+                close_unres = self._has_unresolved_connection_close(res)
+                if close_unres:
+                    res.setdefault("primary_ok", bool(res.get("ok")))
+                    if res.get("error") is not None:
+                        res.setdefault("primary_error", str(res["error"]))
+                    if res.get("error_code") is not None:
+                        res.setdefault("primary_error_code", str(res["error_code"]))
+                    res["connection_close_ok"] = False
+                    res.setdefault("connection_close_state", "unknown")
+                    res["connection_close_unresolved"] = True
+                    res.setdefault("process_name", "java.exe")
+                    # #31: Retire this exact JVM channel from reuse and send stdin EOF while draining stdout
+                    # so the idle JVM exits cleanly instead of staying alive waiting on stdin, while keeping
+                    # the arbiter latch active until explicit operator verification.
+                    resp_pid = res.get("pid")
+                    if self._proc is not None and (
+                        resp_pid is None or getattr(self._proc, "pid", None) == resp_pid
+                    ):
+                        if resp_pid is None and isinstance(getattr(self._proc, "pid", None), int):
+                            res["pid"] = int(self._proc.pid)
+                        self._cleanup_handles(kill_if_alive=False, close_stdin=True)
+                        res["worker_channel_retired"] = True
+                    if self._on_unresolved_hook is not None:
+                        close_err_msg = str(
+                            res.get("connection_close_error")
+                            or f"PSdZ connection close for '{cmd}' ended in unknown state."
+                        )
+                        latch_probe: dict[str, Any] = {
+                            "ok": False,
+                            "execution_state": "UNKNOWN",
+                            "error_code": "ERR_PSDZ_CONNECTION_CLOSE_UNKNOWN",
+                            "error": close_err_msg,
+                            "pid": res.get("pid"),
+                            "process_name": res.get("process_name", "java.exe"),
+                        }
+                        self._on_unresolved_hook(cmd, dict(params or {}), latch_probe)
+                        res["bus_latched_unresolved"] = bool(latch_probe.get("bus_latched_unresolved"))
+                        if latch_probe.get("bus_latch_persist_failed"):
+                            res["bus_latch_persist_failed"] = True
+                            if latch_probe.get("bus_latch_error"):
+                                res["bus_latch_error"] = latch_probe["bus_latch_error"]
+                        if "unresolved_operation" in latch_probe:
+                            res["unresolved_operation"] = latch_probe["unresolved_operation"]
+                    res["execution_state"] = str(res.get("execution_state") or "UNKNOWN")
+                    res["ok"] = False
+                elif self._is_unresolved_result(res):
+                    if self._on_unresolved_hook is not None:
+                        self._on_unresolved_hook(cmd, dict(params or {}), res)
             return res
+
+    # #18: Explicitly allowlisted pure read-only offline commands that are safe to auto-retry on IPC loss.
+    # NEVER auto-retry local write commands (patch_ncd, patch_fdl, generate_ncd, sign_ncd, fwl_to_ncd, etc.).
+    _READONLY_RETRYABLE_COMMANDS: frozenset[str] = frozenset({
+        "ping",
+        "version",
+        "info",
+        "list_targets",
+        "list_projects",
+        "list_cafs",
+        "inspect_caf",
+        "decrypt_caf",
+        "decode_blocks",
+        "decode_fa_fp",
+        "diff_ncd",
+        "diff_fa_coding",
+        "diff_svt",
+        "inspect_tal",
+        "ncd_to_fdl",
+        "verify_ncd",
+        "detect_caf_for_swe",
+        "parse_fa_stream",
+        "read_ncd",
+        "inspect_ncd",
+        "decode_ncd",
+    })
 
     def _call_unlocked(
         self,
@@ -317,11 +398,22 @@ class EsysJavaWorkerClient(BusGuardMixin):
         *,
         timeout_s: float = 120.0,
         mutating: bool = False,
+        assert_fresh: Callable[[], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             mutating = self._infer_mutating(cmd, params, mutating)
             is_live_cmd = mutating or cmd.startswith("live_") or (
                 cmd == "idr_tal" and str((params or {}).get("mode", "")).strip().lower().endswith("_live")
+            )
+            has_local_write_output = any(
+                bool(str((params or {}).get(k) or "").strip())
+                for k in ("out_ncd_file", "out_tal_file", "out_file", "out_dir")
+            )
+            can_auto_retry = (
+                (not is_live_cmd)
+                and (not mutating)
+                and (not has_local_write_output)
+                and (cmd in self._READONLY_RETRYABLE_COMMANDS)
             )
             last_err: Exception | None = None
             total_deadline = time.monotonic() + max(5.0, float(timeout_s))
@@ -370,6 +462,15 @@ class EsysJavaWorkerClient(BusGuardMixin):
                 # Construct with `cmd` and `_req_id` last so params cannot overwrite them
                 payload = {**norm_params, "cmd": cmd, "_req_id": req_id}
                 line_out = json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
+                # #05: Re-check original telemetry freshness AFTER lock acquisition, JVM start/restart,
+                # and payload prep — immediately BEFORE writing to stdin!
+                if assert_fresh is not None:
+                    stale_pre_write = assert_fresh()
+                    if stale_pre_write is not None:
+                        out_stale = dict(stale_pre_write)
+                        out_stale.setdefault("execution_outcome", "NOT_SENT")
+                        out_stale.setdefault("completed_steps", [])
+                        return out_stale
                 write_err: list[BaseException] = []
 
                 def _write_stdin() -> None:
@@ -444,7 +545,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                 pid=worker_pid,
                                 process_left_running=True,
                             )
-                        if attempt == 0 and not is_live_cmd:
+                        if attempt == 0 and can_auto_retry:
                             continue
                         raise RuntimeError(f"EsysPsdzWorker pipe failed during '{cmd}': {e}") from e
 
@@ -546,7 +647,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                         }
                                     if unmatched_err is not None:
                                         return unmatched_err
-                                    if attempt == 0 and not is_live_cmd:
+                                    if attempt == 0 and can_auto_retry:
                                         last_err = RuntimeError(f"EsysPsdzWorker exited ({rc}) during '{cmd}'. stderr={err_tail[-800:]}")
                                         break
                                     raise RuntimeError(f"EsysPsdzWorker exited ({rc}) during '{cmd}'. stderr={err_tail[-1000:]}")
@@ -581,9 +682,9 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                 )
                             if unmatched_err is not None:
                                 return unmatched_err
-                            if attempt == 0 and not is_live_cmd:
+                            if attempt == 0 and can_auto_retry:
                                 last_err = RuntimeError(f"EsysPsdzWorker EOF during '{cmd}'. stderr={err_tail[-800:]}")
-                                break  # retry once for offline commands
+                                break  # retry once for allowlisted read-only commands
                             raise RuntimeError(f"EsysPsdzWorker exited during '{cmd}'. stderr={err_tail[-1000:]}")
 
                         s = line.strip()
@@ -598,6 +699,10 @@ class EsysJavaWorkerClient(BusGuardMixin):
                         resp_id = msg.get("_req_id")
                         if resp_id == req_id:
                             msg.pop("_req_id", None)
+                            if self._has_unresolved_connection_close(msg):
+                                if isinstance(worker_pid, int) and worker_pid > 0:
+                                    msg.setdefault("pid", worker_pid)
+                                msg.setdefault("process_name", "java.exe")
                             return msg
                         if resp_id is None and msg.get("ok") is False:
                             # Record unmatched protocol/process error and allow a brief grace window

@@ -17,11 +17,20 @@ except ImportError:  # pragma: no cover
 def _ann(*, read_only: bool, destructive: bool = False, idempotent: bool = True, open_world: bool = False) -> Any:
     if ToolAnnotations is None:
         return None
-    return ToolAnnotations(
-        read_only_hint=read_only,
-        destructive_hint=destructive,
-        idempotent_hint=idempotent,
-        open_world_hint=open_world,
+    ann_cls: Any = ToolAnnotations
+    fields = getattr(ann_cls, "model_fields", None) or {}
+    if "read_only_hint" in fields:
+        return ann_cls(
+            read_only_hint=read_only,
+            destructive_hint=destructive,
+            idempotent_hint=idempotent,
+            open_world_hint=open_world,
+        )
+    return ann_cls(
+        readOnlyHint=read_only,
+        destructiveHint=destructive,
+        idempotentHint=idempotent,
+        openWorldHint=open_world,
     )
 
 
@@ -81,10 +90,18 @@ def parse_dtc_hex(row: dict[str, Any]) -> str | None:
     # Normalize row keys case-insensitively (#474)
     row_u = {str(k).upper(): v for k, v in row.items()}
 
-    # 1. Explicit hex binary/string fields (`F_HEX_CODE`, `F_ORT_HEX`) (#733)
+    # 1. Explicit hex binary/string fields (`F_HEX_CODE`, `F_ORT_HEX`) (#733, #40)
     for hkey in ("F_HEX_CODE", "F_ORT_HEX"):
         if hkey in row_u and row_u[hkey] not in (None, ""):
-            raw = str(row_u[hkey]).strip().upper().removeprefix("0X").replace(" ", "")
+            val = row_u[hkey]
+            if isinstance(val, bool):
+                continue
+            if isinstance(val, int):
+                res = _fmt_int(val)
+                if res:
+                    return res
+                continue
+            raw = str(val).strip().upper().removeprefix("0X").replace(" ", "")
             if raw and re.fullmatch(r"[0-9A-F]+", raw):
                 res = _fmt_hex(raw)
                 if res:
@@ -95,7 +112,9 @@ def parse_dtc_hex(row: dict[str, Any]) -> str | None:
         if key not in row_u or row_u[key] in (None, ""):
             continue
         val = row_u[key]
-        if isinstance(val, int) and not isinstance(val, bool):
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, int):
             res = _fmt_int(val)
             if res:
                 return res
@@ -134,6 +153,130 @@ def parse_all_dtc_hex_candidates(row: dict[str, Any]) -> list[tuple[str, str]]:
             if c:
                 found.append((k, c))
     return found
+
+
+_VIN_EXTRACT_KEYS_ORDERED: tuple[str, ...] = (
+    "AIF_FG_NR_LANG",
+    "CPS_VIN17",
+    "FGNUMMER",
+    "STAT_FGNR17_WERT",
+    "FGNR17",
+    "VIN17",
+    "FAHRGESTELLNUMMER_LANG",
+    "FAHRGESTELLNUMMER",
+    "FGNR",
+    "FG_NR",
+    "VIN",
+    "FAHRGESTELL",
+    "CPS_VIN7",
+    "AIF_FG_NR",
+    "ID_FGN",
+)
+
+_VIN17_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
+_VIN7_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{7}$")
+
+
+def _is_valid_vin17_local(vin: str) -> bool:
+    return bool(_VIN17_RE.fullmatch(vin)) and len(set(vin)) > 1
+
+
+def normalize_ecu_vin(raw: Any) -> str:
+    """Normalizes a VIN read from an ECU (handling 18-char CAS FGNR and 10-byte padded 7-char short VINs)."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    s = str(raw).strip().upper()
+    if len(s) == 18 and _is_valid_vin17_local(s[:17]):
+        s = s[:17]
+    if len(s) == 17 and len(set(s[:10])) == 1 and s[0] in ("0", "F", "X", "Y", "Z"):
+        tail7 = s[10:]
+        if _VIN7_RE.fullmatch(tail7) and len(set(tail7)) > 1:
+            return tail7
+    return s
+
+
+def collect_ediabas_vin_candidates(res: Any) -> dict[str, Any]:
+    """Collects ALL valid 17-char and 7-char VIN candidates across all EDIABAS result sets/rows (#41).
+
+    Never stops on the first placeholder or first valid full VIN: inspects every matching row/key,
+    surfaces `vin_conflict=True` when two distinct valid 17-char VINs appear, and refuses to assign
+    an ambiguous `best_vin` when a conflict exists.
+    """
+    empty_out: dict[str, Any] = {
+        "best_vin": "",
+        "full_vins": [],
+        "short_vins": [],
+        "vin_conflict": False,
+        "candidates": [],
+    }
+    if not isinstance(res, dict) or res.get("ok") is False or (res.get("ok") is None and res.get("error")):
+        return empty_out
+    sets = res.get("sets")
+    rows = sets if isinstance(sets, list) else []
+    full_vins: list[str] = []
+    short_vins: list[str] = []
+    candidates: list[dict[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def _record_raw(rk: str, raw_val: Any) -> None:
+        cand = normalize_ecu_vin(raw_val)
+        if not cand or len(set(cand)) <= 1:
+            return
+        if _is_valid_vin17_local(cand):
+            if cand not in full_vins:
+                full_vins.append(cand)
+            pair = (rk, cand)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                candidates.append({"key": rk, "value": cand, "kind": "full_17"})
+        elif _VIN7_RE.fullmatch(cand) and not (set(cand) <= set("0FXY")):
+            if cand not in short_vins:
+                short_vins.append(cand)
+            pair = (rk, cand)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                candidates.append({"key": rk, "value": cand, "kind": "short_7"})
+
+    # Pass 1: exact key matches in priority order across ALL sets/rows
+    for vk in _VIN_EXTRACT_KEYS_ORDERED:
+        vku = vk.upper()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for rk, rv in row.items():
+                if str(rk).upper() == vku and rv not in (None, ""):
+                    _record_raw(str(rk), rv)
+
+    # Pass 2: safe substring matches across ALL sets/rows (excluding metadata noise)
+    for vk in _VIN_EXTRACT_KEYS_ORDERED:
+        vku = vk.upper()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for rk, rv in row.items():
+                rku = str(rk).upper()
+                if rku == vku or rku.startswith("_") or rku.endswith(("_STATUS", "_TEXT", "_EINH", "_INFO", "_UNIT", "_BEZ", "_NAME")):
+                    continue
+                if vku in rku and rv not in (None, ""):
+                    _record_raw(str(rk), rv)
+
+    vin_conflict = len(full_vins) > 1
+    if vin_conflict:
+        best_vin = ""
+    elif len(full_vins) == 1:
+        best_vin = full_vins[0]
+    elif len(short_vins) == 1:
+        best_vin = short_vins[0]
+    else:
+        best_vin = ""
+
+    return {
+        "best_vin": best_vin,
+        "full_vins": full_vins,
+        "short_vins": short_vins,
+        "vin_conflict": vin_conflict,
+        "candidates": candidates,
+    }
 
 
 def extract_first_value(
@@ -272,7 +415,7 @@ def extract_max_numeric_value(
     """
     if not isinstance(job_res, dict):
         return None
-    from ..server_helpers.vin_telemetry import assess_ediabas_telemetry_completeness
+    from ..telemetry_completeness import assess_ediabas_telemetry_completeness
 
     assessment = assess_ediabas_telemetry_completeness(job_res)
     hints_u = tuple(h.upper() for h in key_hints)
@@ -330,14 +473,57 @@ def json_bounded(
     spill_prefix: str = "mcp_output",
     write_overflow_file: bool = True,
     existing_export_path: str = "",
+    data_export_path: str = "",
+    data_export_field: str = "",
+    export_scope: str = "",
 ) -> str:
-    """Serializes to JSON and spills oversized payloads (> max_bytes) cleanly to exports_dir."""
+    """Serializes to JSON and enforces UTF-8 max_bytes (spilling to exports_dir only when enabled) (#46, #47).
+
+    - Always enforces `max_bytes` even when `exports_dir is None` (`exports_dir=None` disables spill writes, NOT size limiting).
+    - Reserves UTF-8 budget for critical operation/session-close/bus-latch flags BEFORE paths or previews, and raises
+      `ValueError` if `max_bytes` is too small to preserve them.
+    - Distinguishes data export files (`data_export_path` / `report_json_path` / `samples_export_path` + `export_scope`)
+      from complete MCP response copies (`full_output_path`).
+    """
     if int(max_bytes) < 64:
         raise ValueError(f"max_bytes must be >= 64 to fit minimal JSON envelope, got {max_bytes}")
     txt = json_dumps(data)
-    if len(txt.encode("utf-8")) <= max_bytes or (exports_dir is None and write_overflow_file and not existing_export_path):
+    txt_bytes = len(txt.encode("utf-8"))
+    if txt_bytes <= max_bytes:
         return txt
-    spill_path_str = existing_export_path or ""
+
+    # Reserve UTF-8 budget for critical operation / session-close / bus-latch flags BEFORE paths & previews (#46)
+    critical_state_keys = (
+        "session_close_unresolved",
+        "bus_latch_persist_failed",
+        "do_not_retry_vehicle_operation",
+        "bus_latched_unresolved",
+        "execution_state",
+        "error_code",
+    )
+    ok_val = data.get("ok", True) if isinstance(data, dict) else True
+    reserved_core: dict[str, Any] = {"ok": ok_val, "truncated": True}
+    if isinstance(data, dict):
+        for ck in critical_state_keys:
+            if ck in data and data[ck] is not None:
+                reserved_core[ck] = data[ck]
+    core_json = json.dumps(
+        _sanitize_json_strict(reserved_core),
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+        default=str,
+    )
+    core_bytes = len(core_json.encode("utf-8"))
+    if core_bytes > max_bytes:
+        raise ValueError(
+            f"max_bytes ({max_bytes}) is too small to preserve critical response state "
+            f"({core_bytes} UTF-8 bytes required for {sorted(reserved_core.keys())})"
+        )
+
+    eff_data_export_path = str(data_export_path or "").strip()
+    eff_data_export_field = str(data_export_field or "data_export_path").strip() or "data_export_path"
+    spill_path_str = str(existing_export_path or "").strip()
     export_err = ""
     if not spill_path_str and write_overflow_file and exports_dir is not None:
         from ..file_io import atomic_write_text
@@ -351,6 +537,7 @@ def json_bounded(
             spill_path_str = str(spill_path)
         except OSError as exc:
             export_err = f"{type(exc).__name__}: {exc}"
+
     existing_files: list[str] = []
     if isinstance(data, dict):
         raw_lfw = data.get("local_files_written")
@@ -362,49 +549,105 @@ def json_bounded(
     local_files_written = list(existing_files)
     if spill_path_str and spill_path_str not in local_files_written:
         local_files_written.append(spill_path_str)
-    spilled_now = bool(spill_path_str and spill_path_str != (existing_export_path or ""))
-    export_scope = (
+    if eff_data_export_path and eff_data_export_path not in local_files_written:
+        local_files_written.append(eff_data_export_path)
+
+    spilled_now = bool(spill_path_str and spill_path_str != str(existing_export_path or "").strip())
+    eff_export_scope = (
         "overflow_response_json"
         if spilled_now
         else (
-            str(data.get("export_scope"))
-            if isinstance(data, dict) and data.get("export_scope")
-            else ("existing_export" if spill_path_str else "none")
+            str(export_scope).strip()
+            if str(export_scope or "").strip()
+            else (
+                str(data.get("export_scope")).strip()
+                if isinstance(data, dict) and str(data.get("export_scope") or "").strip()
+                else (
+                    "full_response_json"
+                    if spill_path_str
+                    else ("data_export_json" if eff_data_export_path else "none")
+                )
+            )
         )
     )
+    if spill_path_str:
+        note_text = f"Response exceeded {max_bytes} bytes; full MCP response JSON saved to disk."
+    elif eff_data_export_path:
+        note_text = (
+            f"Response exceeded {max_bytes} bytes; data export ({eff_export_scope}) is at '{eff_data_export_field}' "
+            "(not a full MCP response copy); final warnings and status are preserved in this bounded summary."
+        )
+    elif export_err:
+        note_text = f"Response exceeded {max_bytes} bytes; full export failed ({export_err}), returning bounded summary."
+    else:
+        note_text = f"Response exceeded {max_bytes} bytes; overflow file export disabled, returning bounded summary."
+
     summary: dict[str, Any] = {
-        "ok": data.get("ok", True) if isinstance(data, dict) else True,
-        "truncated": True,
-        "full_output_bytes": len(txt.encode("utf-8")),
+        **reserved_core,
+        "full_output_bytes": txt_bytes,
         "full_output_path": spill_path_str,
+        **({eff_data_export_field: eff_data_export_path} if eff_data_export_path else {}),
         "local_files_written": local_files_written,
-        "export_scope": export_scope,
-        "note": (
-            f"Response exceeded {max_bytes} bytes; full JSON saved to disk."
-            if spill_path_str
-            else (
-                f"Response exceeded {max_bytes} bytes; full export failed ({export_err}), returning bounded summary."
-                if export_err
-                else f"Response exceeded {max_bytes} bytes; overflow file export disabled, returning bounded summary."
-            )
-        ),
+        "export_scope": eff_export_scope,
+        "note": note_text,
     }
     if export_err:
         summary["export_error"] = export_err
-    # Always preserve critical error & unresolved-bus metadata BEFORE data preview keys even under tight max_bytes (#585)
+    # Always preserve critical error, unresolved-bus, session_close, and final warning metadata BEFORE data preview keys (#585, #39, #46, #47)
     priority_err_keys = (
+        "session_close_unresolved",
+        "bus_latch_persist_failed",
+        "do_not_retry_vehicle_operation",
+        "bus_latched_unresolved",
+        "execution_state",
         "error_code",
+        "session_close_warning",
+        "bus_latch_error",
         "error",
         "remediation",
         "blocked_by_safety",
-        "execution_state",
-        "bus_latched_unresolved",
         "unresolved_operation",
+        "session_close",
+        "export_md_error",
+        "audit_warning",
+        "warnings",
     )
     if isinstance(data, dict):
         for ek in priority_err_keys:
             if ek in data and ek not in summary:
                 ev = data[ek]
+                if ek == "session_close" and isinstance(ev, dict):
+                    ev_compact: dict[str, Any] = {}
+                    for sc_k in ("ok", "released", "not_running", "skipped", "reason", "execution_state", "bus_latched_unresolved", "error_code", "error"):
+                        if sc_k in ev:
+                            sc_v = ev[sc_k]
+                            if isinstance(sc_v, str) and len(sc_v) > 220:
+                                sc_v = sc_v[:220] + "..."
+                            ev_compact[sc_k] = sc_v
+                    summary[ek] = ev
+                    if len(json_dumps(summary).encode("utf-8")) > max_bytes:
+                        summary[ek] = ev_compact
+                        if len(json_dumps(summary).encode("utf-8")) > max_bytes:
+                            if isinstance(ev_compact.get("error"), str) and len(ev_compact["error"]) > 64:
+                                ev_compact["error"] = ev_compact["error"][:64] + "..."
+                            summary[ek] = ev_compact
+                            if len(json_dumps(summary).encode("utf-8")) > max_bytes:
+                                del summary[ek]
+                    continue
+                if ek == "warnings" and isinstance(ev, list):
+                    trimmed_w = [
+                        (str(w)[:220] + "...") if len(str(w)) > 220 else w
+                        for w in ev[:10]
+                    ]
+                    summary[ek] = trimmed_w
+                    if len(json_dumps(summary).encode("utf-8")) > max_bytes:
+                        summary[ek] = [
+                            (str(w)[:80] + "...") if len(str(w)) > 80 else w
+                            for w in ev[:3]
+                        ]
+                        if len(json_dumps(summary).encode("utf-8")) > max_bytes:
+                            del summary[ek]
+                    continue
                 if isinstance(ev, str) and len(ev) > 220:
                     ev = ev[:220] + "..."
                 summary[ek] = ev
@@ -489,46 +732,40 @@ def json_bounded(
     out = json_dumps(summary)
     if len(out.encode("utf-8")) <= max_bytes:
         return out
-    # Pull error metadata from original `data` (not trimmed `summary`) so compact fallbacks never lose error_code/error/latch
-    src_err: dict[str, Any] = {}
+
+    # Compact fallback cascade: ALWAYS starts from `reserved_core` so critical flags are NEVER dropped (#46)
+    def _try_add(base: dict[str, Any], key: str, val: Any) -> None:
+        if key in base or val in (None, ""):
+            return
+        cand = {**base, key: val}
+        s = json.dumps(_sanitize_json_strict(cand), separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str)
+        if len(s.encode("utf-8")) <= max_bytes:
+            base[key] = val
+
+    compact_obj: dict[str, Any] = dict(reserved_core)
     if isinstance(data, dict):
-        for ek in ("error_code", "error", "export_error", "execution_state", "bus_latched_unresolved"):
-            if ek in data and data[ek] is not None:
-                src_err[ek] = data[ek]
-    if export_err and "export_error" not in src_err:
-        src_err["export_error"] = export_err
-    minimal: dict[str, Any] = {
-        "ok": summary.get("ok", True),
-        "truncated": True,
-        "full_output_bytes": summary["full_output_bytes"],
-        "full_output_path": summary["full_output_path"],
-    }
-    for ek in ("error_code", "error", "export_error", "execution_state", "bus_latched_unresolved"):
-        if ek in src_err:
-            ev = src_err[ek]
-            if isinstance(ev, str) and len(ev) > 120:
-                ev = ev[:120] + "..."
-            minimal[ek] = ev
-    compact = json.dumps(_sanitize_json_strict(minimal), separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str)
-    if len(compact.encode("utf-8")) <= max_bytes:
-        return compact
-    tiny_obj: dict[str, Any] = {"ok": summary.get("ok", True), "truncated": True}
-    for ek in ("error_code", "execution_state", "bus_latched_unresolved"):
-        if ek in src_err:
-            tiny_obj[ek] = src_err[ek]
-    if "error" in src_err:
-        ev_s = str(src_err["error"])
-        tiny_obj["error"] = ev_s[:64] + ("..." if len(ev_s) > 64 else "")
-    if summary.get("full_output_path"):
-        tiny_obj["full_output_name"] = Path(str(summary["full_output_path"])).name
-    tiny = json.dumps(_sanitize_json_strict(tiny_obj), separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str)
-    if len(tiny.encode("utf-8")) <= max_bytes:
-        return tiny
-    if "error_code" in src_err:
-        min_err = json.dumps(_sanitize_json_strict({"ok": summary.get("ok", True), "truncated": True, "error_code": src_err["error_code"]}), separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str)
-        if len(min_err.encode("utf-8")) <= max_bytes:
-            return min_err
-    return json.dumps(_sanitize_json_strict({"ok": summary.get("ok", True), "truncated": True}), separators=(",", ":"), allow_nan=False, default=str)
+        for ek in ("session_close_warning", "bus_latch_error", "error", "export_md_error", "audit_warning"):
+            if ek in data and data[ek] not in (None, ""):
+                sv = str(data[ek])
+                _try_add(compact_obj, ek, sv[:120] + "..." if len(sv) > 120 else sv)
+                if ek not in compact_obj:
+                    _try_add(compact_obj, ek, sv[:48] + "..." if len(sv) > 48 else sv)
+        if isinstance(data.get("warnings"), list) and data["warnings"]:
+            w_first = [str(w)[:80] + ("..." if len(str(w)) > 80 else "") for w in data["warnings"][:3]]
+            _try_add(compact_obj, "warnings", w_first)
+    if export_err:
+        _try_add(compact_obj, "export_error", export_err[:120] + ("..." if len(export_err) > 120 else ""))
+    _try_add(compact_obj, "full_output_bytes", txt_bytes)
+    _try_add(compact_obj, "export_scope", eff_export_scope)
+    if spill_path_str:
+        _try_add(compact_obj, "full_output_path", spill_path_str)
+        if "full_output_path" not in compact_obj:
+            _try_add(compact_obj, "full_output_name", Path(spill_path_str).name)
+    if eff_data_export_path:
+        _try_add(compact_obj, eff_data_export_field, eff_data_export_path)
+        if eff_data_export_field not in compact_obj:
+            _try_add(compact_obj, f"{eff_data_export_field}_name", Path(eff_data_export_path).name)
+    return json.dumps(_sanitize_json_strict(compact_obj), separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str)
 
 
 def err_response(code: str, message: str, *, remediation: str = "", extra: dict[str, Any] | None = None) -> str:

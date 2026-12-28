@@ -195,6 +195,39 @@ def _stage_ncd_files_for_esys(
     staged: list[dict[str, str]] = []
     warnings: list[str] = []
     used_names: set[str] = set()
+    seen_logical_targets: dict[tuple[str, str], tuple[str, bytes | None]] = {}
+
+    def _check_logical_target_unique(
+        bound_ecu_hex: str,
+        cafd_hex8: str,
+        src_path: Path,
+    ) -> tuple[bool, str | None]:
+        """Returns `(is_duplicate_identical, err_msg)` for logical `(ecu_hex, cafd_id)` uniqueness (#12)."""
+        e_k = normalize_ecu_hex(bound_ecu_hex)
+        c_k = (cafd_hex8 or "").strip().lower()
+        if not e_k or not c_k:
+            return False, None
+        cur_bytes: bytes | None = None
+        if src_path.is_file():
+            try:
+                cur_bytes = src_path.read_bytes()
+            except OSError:
+                cur_bytes = None
+        key = (e_k, c_k)
+        if key in seen_logical_targets:
+            prev_name, prev_bytes = seen_logical_targets[key]
+            if prev_bytes is None or cur_bytes is None or prev_bytes != cur_bytes:
+                return (
+                    False,
+                    f"ERR_NCD_TARGET_COLLISION: Conflicting NCD files target the same logical ECU/CAFD "
+                    f"(0x{e_k.upper()}, CAFD {c_k.upper()}): '{prev_name}' vs '{src_path.name}' have different contents.",
+                )
+            warnings.append(
+                f"Deduplicated identical NCD '{src_path.name}' for logical target (0x{e_k.upper()}, CAFD {c_k.upper()})."
+            )
+            return True, None
+        seen_logical_targets[key] = (src_path.name, cur_bytes)
+        return False, None
 
     for idx, raw_np in enumerate(ncd_paths):
         p = Path(raw_np)
@@ -233,6 +266,13 @@ def _stage_ncd_files_for_esys(
                             f"ERR_NCD_BTLD_MISMATCH: Canonical NCD file '{p.name}' specifies BTLD {can_btld.upper()}, "
                             f"which does NOT match any BTLD in SVT for candidate ECU(s): {desc}.",
                         )
+            can_cafd = m_can.group(2).lower() if m_can else ""
+            can_ecu = binding.ecu_hex if binding is not None else single_ecu_norm
+            is_dup_can, coll_err_can = _check_logical_target_unique(can_ecu, can_cafd, p)
+            if coll_err_can is not None:
+                return effective, staged, warnings, coll_err_can
+            if is_dup_can:
+                continue
             effective.append(raw_np)
             continue
 
@@ -313,6 +353,13 @@ def _stage_ncd_files_for_esys(
                 "`<BTLD8>_<CAFD8>.caf.<MMM>_<SSS>_<PPP>.ncd` and no CAFD SGBMID was found in filename, "
                 "NCD header, or SVT XML (real E-Sys 25.10 -talexecution will reject it with C256)."
             )
+            can_cafd = m_can.group(2).lower() if m_can else ""
+            can_ecu = binding.ecu_hex if binding is not None else single_ecu_norm
+            is_dup_can, coll_err_can = _check_logical_target_unique(can_ecu, can_cafd, p)
+            if coll_err_can is not None:
+                return effective, staged, warnings, coll_err_can
+            if is_dup_can:
+                continue
             effective.append(raw_np)
             continue
 
@@ -360,6 +407,12 @@ def _stage_ncd_files_for_esys(
                     eff_btld = single_btlds[0] if single_btlds else ""
 
         cafd8, ma, su, pa = resolved
+        bound_ecu = binding.ecu_hex if binding is not None else (explicit_ecu or single_ecu_norm)
+        is_dup_st, coll_err_st = _check_logical_target_unique(bound_ecu, cafd8, p)
+        if coll_err_st is not None:
+            return effective, staged, warnings, coll_err_st
+        if is_dup_st:
+            continue
         canon_name = format_esys_ncd_filename(f"cafd_{cafd8}.caf.{ma:03d}_{su:03d}_{pa:03d}", btld=eff_btld)
         assert canon_name is not None
         if inside_snapshot_dir:
@@ -371,7 +424,6 @@ def _stage_ncd_files_for_esys(
         dst = dst_dir / canon_name
         shutil.copyfile(p, dst, follow_symlinks=False)
         effective.append(str(dst))
-        bound_ecu = binding.ecu_hex if binding is not None else (explicit_ecu or single_ecu_norm)
         full_sgbmid_str = f"cafd_{cafd8}.caf.{ma:03d}_{su:03d}_{pa:03d}"
         staged.append(
             {

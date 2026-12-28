@@ -16,6 +16,8 @@ from ..config import (
     MIN_VOLTAGE_CLEAR_FAULTS_V,
     MIN_VOLTAGE_CODING_V,
     MIN_VOLTAGE_FLASH_V,
+    effective_min_voltage_v,
+    resolve_voltage_bounds,
 )
 from .backups import (
     BackupVerifier,
@@ -194,7 +196,10 @@ class SafetyGate:
         risk: OperationRisk,
         vin: str,
         voltage_v: float | None = None,
+        voltage_min_v: float | None = None,
+        voltage_max_v: float | None = None,
         rpm: float | None = None,
+        rpm_conflict: str | None = None,
         target_ecus_hex: list[str] | None = None,
         target_cafd_ids: list[str] | None = None,
         target_sgbd: str = "",
@@ -318,9 +323,14 @@ class SafetyGate:
                     "require_measured": bool(s.require_measured_telemetry_for_live_writes),
                 })
 
-        # Voltage threshold + realistic upper/lower bounds (rejects bool/NaN/Inf/mV bugs)
+        # Voltage threshold + realistic upper/lower bounds (rejects bool/NaN/Inf/mV bugs; evaluates min and max independently #06)
+        rpm_conflict_clean = str(rpm_conflict or "").strip()
+        eff_v_min, eff_v_max, v_invalid_reason = resolve_voltage_bounds(voltage_v, voltage_min_v, voltage_max_v)
         if risk == "clear_faults":
-            if voltage_v is None:
+            if v_invalid_reason is not None:
+                blockers.append(f"Invalid battery voltage '{v_invalid_reason}'.")
+                checks.append({"name": "battery_voltage", "ok": False, "actual_v": v_invalid_reason})
+            elif eff_v_min is None or eff_v_max is None:
                 blockers.append(
                     f"Battery voltage unknown; required {MIN_VOLTAGE_CLEAR_FAULTS_V:.1f}-{MAX_SAFE_VOLTAGE_V:.1f} V "
                     "before clearing ECU fault memory."
@@ -332,33 +342,38 @@ class SafetyGate:
                     "max_v": MAX_SAFE_VOLTAGE_V,
                     "actual_v": None,
                 })
-            elif not _is_finite_number(voltage_v):
-                blockers.append(f"Invalid battery voltage '{voltage_v}'.")
-                checks.append({"name": "battery_voltage", "ok": False, "actual_v": str(voltage_v)})
             else:
-                vf = float(voltage_v)
-                if vf < MIN_VOLTAGE_CLEAR_FAULTS_V or vf > MAX_SAFE_VOLTAGE_V:
+                low_fail = eff_v_min < MIN_VOLTAGE_CLEAR_FAULTS_V
+                high_fail = eff_v_max > MAX_SAFE_VOLTAGE_V
+                if low_fail:
                     blockers.append(
-                        f"Unsafe battery voltage {format_voltage_v(vf)} V for clearing faults "
+                        f"Unsafe battery voltage {format_voltage_v(eff_v_min)} V for clearing faults "
                         f"(safe window: {MIN_VOLTAGE_CLEAR_FAULTS_V:.1f}-{MAX_SAFE_VOLTAGE_V:.1f} V)."
                     )
-                    checks.append({
-                        "name": "battery_voltage",
-                        "ok": False,
-                        "min_v": MIN_VOLTAGE_CLEAR_FAULTS_V,
-                        "max_v": MAX_SAFE_VOLTAGE_V,
-                        "actual_v": vf,
-                    })
-                else:
-                    checks.append({
-                        "name": "battery_voltage",
-                        "ok": True,
-                        "min_v": MIN_VOLTAGE_CLEAR_FAULTS_V,
-                        "max_v": MAX_SAFE_VOLTAGE_V,
-                        "actual_v": vf,
-                    })
+                if high_fail:
+                    blockers.append(
+                        f"Unsafe battery overvoltage {format_voltage_v(eff_v_max)} V for clearing faults "
+                        f"(safe window: {MIN_VOLTAGE_CLEAR_FAULTS_V:.1f}-{MAX_SAFE_VOLTAGE_V:.1f} V)."
+                    )
+                v_chk_cf: dict[str, Any] = {
+                    "name": "battery_voltage",
+                    "ok": not (low_fail or high_fail),
+                    "min_v": MIN_VOLTAGE_CLEAR_FAULTS_V,
+                    "max_v": MAX_SAFE_VOLTAGE_V,
+                    "actual_v": float(voltage_v) if (voltage_v is not None and _is_finite_number(voltage_v)) else eff_v_min,
+                }
+                if eff_v_min != eff_v_max or voltage_min_v is not None or voltage_max_v is not None:
+                    v_chk_cf["actual_min_v"] = eff_v_min
+                    v_chk_cf["actual_max_v"] = eff_v_max
+                checks.append(v_chk_cf)
             if s.require_engine_off:
-                if rpm is None:
+                if rpm_conflict_clean:
+                    blockers.append(
+                        f"Conflicting engine RPM readings detected ({rpm_conflict_clean}); "
+                        "refusing to clear ECU fault memory until a fresh consistent 0 RPM reading is obtained."
+                    )
+                    checks.append({"name": "engine_off", "ok": False, "actual_rpm": None, "rpm_conflict": rpm_conflict_clean})
+                elif rpm is None:
                     blockers.append("Engine RPM unknown; engine MUST be OFF (RPM == 0, KL15) before clearing ECU fault memory.")
                     checks.append({"name": "engine_off", "ok": False, "actual_rpm": None})
                 elif not _is_finite_number(rpm) or float(rpm) != 0.0:
@@ -367,45 +382,54 @@ class SafetyGate:
                 else:
                     checks.append({"name": "engine_off", "ok": True, "actual_rpm": rpm})
         elif risk in ("coding", "flash", "fsc", "security_lifecycle", "service_actuation"):
-            # Enforce immutable AGENTS.md §8 hard floors even if SafetyConfig attributes are mutated after __post_init__
+            # Enforce immutable AGENTS.md §8 hard floors via shared SSOT helper (#34) and independent min/max bounds (#06)
             hard_floor_v = MIN_VOLTAGE_FLASH_V if risk in ("flash", "security_lifecycle") else MIN_VOLTAGE_CODING_V
-            cfg_min_v = s.min_voltage_flash_v if risk in ("flash", "security_lifecycle") else s.min_voltage_coding_v
-            min_v = max(float(cfg_min_v), hard_floor_v) if _is_finite_number(cfg_min_v) else hard_floor_v
-            if voltage_v is None:
+            min_v = effective_min_voltage_v(s, risk)
+            if v_invalid_reason is not None:
+                blockers.append(f"Invalid battery voltage '{v_invalid_reason}'.")
+                checks.append({"name": "battery_voltage", "ok": False, "required_v": min_v, "actual_v": v_invalid_reason})
+            elif eff_v_min is None or eff_v_max is None:
                 blockers.append(
                     f"Battery voltage unknown; required >= {min_v:.1f} V for '{risk}'."
                 )
                 checks.append({"name": "battery_voltage", "ok": False, "required_v": min_v, "actual_v": None})
-            elif not _is_finite_number(voltage_v):
-                blockers.append(f"Invalid battery voltage '{voltage_v}'.")
-                checks.append({"name": "battery_voltage", "ok": False, "required_v": min_v, "actual_v": str(voltage_v)})
             else:
-                vf = float(voltage_v)
-                if vf > MAX_SAFE_VOLTAGE_V or vf < hard_floor_v:
+                low_hard_fail = eff_v_min < hard_floor_v
+                low_cfg_fail = eff_v_min < min_v
+                high_fail = eff_v_max > MAX_SAFE_VOLTAGE_V
+                if low_hard_fail:
                     blockers.append(
-                        f"Unsafe battery voltage {format_voltage_v(vf)} V for '{risk}' "
+                        f"Unsafe battery voltage {format_voltage_v(eff_v_min)} V for '{risk}' "
                         f"(required >= {min_v:.1f} V, safe operating window {hard_floor_v:.1f}-{MAX_SAFE_VOLTAGE_V:.1f} V). "
                         "Connect a stabilized power supply (40-50A+ for flashing)."
                     )
-                    checks.append({
-                        "name": "battery_voltage",
-                        "ok": False,
-                        "required_v": min_v,
-                        "max_v": MAX_SAFE_VOLTAGE_V,
-                        "actual_v": vf,
-                    })
-                else:
-                    ok_v = vf >= min_v
-                    if not ok_v:
-                        blockers.append(
-                            f"Battery voltage {format_voltage_v(vf)} V is below required {min_v:.1f} V for '{risk}'. "
-                            "Connect a stabilized power supply (40-50A+ for flashing)."
-                        )
-                    elif vf > ELEVATED_VOLTAGE_WARN_V:
-                        warnings.append(
-                            f"Battery voltage {format_voltage_v(vf)} V is elevated (> {ELEVATED_VOLTAGE_WARN_V:.1f} V); verify power supply setpoint."
-                        )
-                    checks.append({"name": "battery_voltage", "ok": ok_v, "required_v": min_v, "actual_v": vf})
+                elif low_cfg_fail:
+                    blockers.append(
+                        f"Battery voltage {format_voltage_v(eff_v_min)} V is below required {min_v:.1f} V for '{risk}'. "
+                        "Connect a stabilized power supply (40-50A+ for flashing)."
+                    )
+                if high_fail:
+                    blockers.append(
+                        f"Unsafe battery overvoltage {format_voltage_v(eff_v_max)} V for '{risk}' "
+                        f"(safe operating window {hard_floor_v:.1f}-{MAX_SAFE_VOLTAGE_V:.1f} V). "
+                        "Verify power supply setpoint."
+                    )
+                elif eff_v_max > ELEVATED_VOLTAGE_WARN_V:
+                    warnings.append(
+                        f"Battery voltage {format_voltage_v(eff_v_max)} V is elevated (> {ELEVATED_VOLTAGE_WARN_V:.1f} V); verify power supply setpoint."
+                    )
+                ok_v = not (low_hard_fail or low_cfg_fail or high_fail)
+                v_chk: dict[str, Any] = {
+                    "name": "battery_voltage",
+                    "ok": ok_v,
+                    "required_v": min_v,
+                    "max_v": MAX_SAFE_VOLTAGE_V,
+                    "actual_v": float(voltage_v) if (voltage_v is not None and _is_finite_number(voltage_v)) else eff_v_min,
+                }
+                if eff_v_min != eff_v_max or voltage_min_v is not None or voltage_max_v is not None:
+                    v_chk["actual_min_v"] = eff_v_min
+                    v_chk["actual_max_v"] = eff_v_max
+                checks.append(v_chk)
 
         # Engine OFF / BEV standstill check (allow_engine_running ONLY permitted for service_actuation!)
         gear_conflict_clean = normalize_gear_conflict(gear_conflict)
@@ -428,7 +452,13 @@ class SafetyGate:
                 checks.append({"name": "engine_running_window", "ok": False, "window": win or None})
             else:
                 lo, hi = float(win[0]), float(win[1])
-                if rpm is None or not _is_finite_number(rpm):
+                if rpm_conflict_clean:
+                    blockers.append(
+                        f"Conflicting engine RPM readings detected ({rpm_conflict_clean}); "
+                        f"engine-running procedure requires a fresh consistent reading within {lo:.0f}-{hi:.0f} RPM."
+                    )
+                    checks.append({"name": "engine_running_window", "ok": False, "window": [lo, hi], "actual_rpm": None, "rpm_conflict": rpm_conflict_clean})
+                elif rpm is None or not _is_finite_number(rpm):
                     blockers.append(
                         f"Engine-running procedure requires a fresh measured engine speed within {lo:.0f}-{hi:.0f} RPM; RPM unknown."
                     )
@@ -462,7 +492,19 @@ class SafetyGate:
             blockers.extend(st_running.blockers)
             warnings.extend(st_running.warnings)
         if s.require_engine_off and risk in ("coding", "flash", "fsc", "security_lifecycle", "service_actuation") and not eff_allow_running:
-            if rpm is None:
+            if rpm_conflict_clean:
+                blockers.append(
+                    f"Conflicting engine RPM readings detected ({rpm_conflict_clean}); "
+                    f"refusing '{risk}' until a fresh consistent 0 RPM reading is obtained."
+                )
+                checks.append({
+                    "name": "engine_off",
+                    "ok": False,
+                    "actual_rpm": None,
+                    "rpm_conflict": rpm_conflict_clean,
+                    "drivetrain": drivetrain or "unknown",
+                })
+            elif rpm is None:
                 if is_bev:
                     blockers.append(f"BEV motor speed/standstill unknown; vehicle MUST be stationary (0 RPM / P) for '{risk}'.")
                 else:
@@ -613,6 +655,12 @@ class SafetyGate:
                 f"Invalid target_cafd_ids entry/entries {invalid_cafds}: expected 8-hex CAFD identifier(s)."
             )
             checks.append({"name": "target_cafds_syntax", "ok": False, "invalid_cafds": invalid_cafds})
+        elif risk == "coding" and s.require_golden_backup and target_cafd_ids is not None and not req_cafd_specs:
+            # #13: Explicit empty target_cafd_ids must not bypass pre-change CAFD version backup verification
+            blockers.append(
+                "Empty target_cafd_ids for coding operation: pre-change CAFD version(s) from SVT_ist are required for backup verification."
+            )
+            checks.append({"name": "target_cafds_syntax", "ok": False, "empty_target_cafds": True})
 
         # Golden backup requirement (enforce BOTH FA.xml & SVT_ist.xml for coding/flash/security_lifecycle!)
         if s.require_golden_backup and risk in ("coding", "flash", "fsc", "security_lifecycle"):

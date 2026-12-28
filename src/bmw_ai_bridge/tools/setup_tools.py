@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -34,14 +35,15 @@ from ..mcp_helpers import (
 )
 from ..presets import resolve_bmw_platform
 from ..safety import is_valid_vin
+from ..safety.standstill import is_auto_transmission_sa
 from ..server_helpers import (
     _extract_ecu_vin_from_result,
-    _extract_engine_rpm,
     _normalize_ecu_vin,
     _select_discovered_enet_vehicle,
 )
 from ..server_helpers.vin_telemetry import (
-    _extract_voltage_candidates,
+    _extract_engine_rpm_detail,
+    _extract_voltage_bounds,
     assess_ediabas_telemetry_completeness,
 )
 from .context import (
@@ -79,6 +81,8 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
         bus = arbiter.status(check_external=True)
         kb_h = ista_kb.health()
         merge_ista_kb_health(report, kb_h)
+        raw_reasons = bus.get("bus_unavailable_reasons")
+        bus_reasons = [str(r) for r in raw_reasons] if isinstance(raw_reasons, list) else []
         if compact:
             checks_map = {str(c.get("name")): bool(c.get("ok")) for c in report.get("checks") or []}
             failing = [c for c in (report.get("checks") or []) if not c.get("ok") and c.get("severity") in ("error", "warning")]
@@ -93,8 +97,18 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 "checks_ok": checks_map,
                 "failing_checks": failing,
                 "bus_locked": bool(bus.get("locked")),
+                "bus_available": bus.get("bus_available"),
+                "bus_unavailable_reasons": bus_reasons,
+                "state_corrupt_error": bus.get("state_corrupt_error"),
+                "esys_server_connection_open": bool(bus.get("esys_server_connection_open")),
                 "unresolved_operation": bus.get("unresolved_operation"),
                 "external_bmw_processes": bus.get("external_bmw_processes") or [],
+                "external_process_detection_status": bus.get("external_process_detection_status"),
+                **(
+                    {"external_process_detection_error": bus["external_process_detection_error"]}
+                    if bus.get("external_process_detection_error")
+                    else {}
+                ),
                 "ista_kb_ok": isinstance(kb_h, dict) and (kb_h.get("ok") is True),
                 "opencafdmap": {
                     "available": bool(ocm_det.get("available")),
@@ -106,6 +120,9 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 },
             })
         report["bus_arbiter"] = bus
+        report["bus_locked"] = bool(bus.get("locked"))
+        report["bus_available"] = bus.get("bus_available")
+        report["bus_unavailable_reasons"] = bus_reasons
         return _json(report)
 
     @mcp.tool(annotations=WRITE_LOCAL_ANN)
@@ -369,6 +386,8 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     ]
                 zero_volt_probe: dict[str, Any] | None = None
                 voltage_measured_mono: float | None = None
+                voltage_min_v: float | None = None
+                voltage_max_v: float | None = None
                 voltage_conflict: list[float] | None = None
                 for v_sgbd, v_job, v_args in volt_attempts:
                     vp = _vc_job(f"volt_{v_sgbd}", {"sgbd": v_sgbd, "job": v_job, "args": v_args, "interface": interface, "remote_host": eff_ip})
@@ -378,12 +397,14 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                         continue
                     if not vp_assess.trusted:
                         continue
-                    v_volts, v_cands = _extract_voltage_candidates(vp)
+                    v_volts, v_min, v_max, v_cands = _extract_voltage_bounds(vp)
                     if v_volts is not None:
                         telemetry_read_loss.pop("voltage", None)
                         if v_volts > 0.0:
                             volt_probe = vp
                             voltage_v = v_volts
+                            voltage_min_v = v_min
+                            voltage_max_v = v_max
                             if len(v_cands) > 1 and (max(v_cands) - min(v_cands)) >= 0.5:
                                 voltage_conflict = sorted(set(v_cands))
                             voltage_measured_mono = time.monotonic()
@@ -394,12 +415,37 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 if voltage_v is None and zero_volt_probe is not None:
                     volt_probe = zero_volt_probe
                     voltage_v = 0.0
+                    voltage_min_v = 0.0
+                    voltage_max_v = 0.0
 
                 # 5. Universal Engine RPM / BEV standstill detection (g_motor -> d_motor -> EV g_eme/g_sme)
                 rpm_probe: dict[str, Any] = {"ok": False}
                 rpm: float | None = None
+                rpm_conflict: str | None = None
                 rpm_measured_mono: float | None = None
+                rpm1_measured_mono: float | None = None
+                rpm2_measured_mono: float | None = None
                 drivetrain = "unknown"
+                connect_dual_dme: bool | None = None
+                prev_vc_same_vin = (
+                    prev_vc_snapshot
+                    if (verified_vin and isinstance(prev_vc_snapshot, dict) and prev_vc_snapshot.get("vin") == verified_vin)
+                    else None
+                )
+                prev_known_dual_dme = bool(
+                    verified_vin
+                    and (
+                        (hasattr(arbiter, "is_known_dual_dme") and arbiter.is_known_dual_dme(verified_vin))
+                        or (
+                            prev_vc_same_vin
+                            and (
+                                prev_vc_same_vin.get("dual_dme") is True
+                                or prev_vc_same_vin.get("drivetrain") == "dual_dme"
+                                or any(k in (prev_vc_same_vin.get("discovered_ecus") or {}) for k in ("g_motor2", "d_motor2"))
+                            )
+                        )
+                    )
+                )
                 connect_discovered_ecus: dict[str, str] = {}
                 if gw_sgbd and gw_prg:
                     connect_discovered_ecus[gw_sgbd.lower()] = gw_prg
@@ -421,22 +467,33 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                             telemetry_read_loss["rpm"] = f"{motor_grp}.{r_job}: {rp_assess.reason}"
                             continue
                         if rp_assess.trusted:
-                            rv = _extract_engine_rpm(rp)
+                            rv, r_conf, _r_vals = _extract_engine_rpm_detail(rp)
+                            if r_conf is not None:
+                                telemetry_read_loss.pop("rpm", None)
+                                rpm_probe = rp
+                                rpm = None
+                                rpm_conflict = f"{motor_grp}.{r_job}: {r_conf}"
+                                rpm1_measured_mono = time.monotonic()
+                                rpm_measured_mono = None
+                                break
                             if rv is not None:
                                 telemetry_read_loss.pop("rpm", None)
                                 rpm_probe = rp
                                 rpm = rv
-                                rpm_measured_mono = time.monotonic()
+                                rpm1_measured_mono = time.monotonic()
+                                rpm_measured_mono = rpm1_measured_mono
                                 break
-                    # Check for V8/V12 Bank 2 DME2 (0x13) and cross-check RPM across both DMEs (#499 [P1])
+                    # Check for V8/V12 Bank 2 DME2 (0x13) and cross-check RPM across both DMEs (#499 [P1], #26 [P2], #09 [P1])
                     motor2_grp = "d_motor2" if detected_arch == "BN2000_E_SERIES" else "g_motor2"
                     m2_ident = _vc_job(f"motor2_{motor2_grp}", {"sgbd": motor2_grp, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
                     if m2_ident.get("ok"):
                         drivetrain = "dual_dme"
+                        connect_dual_dme = True
                         m2_prg = str(extract_first_value(m2_ident, ("VARIANTE", "ECU_SGBD")) or "").lower()
                         if m2_prg:
                             connect_discovered_ecus[motor2_grp.lower()] = m2_prg
                         rpm2: float | None = None
+                        rpm2_conflict: str | None = None
                         rpm2_probe: dict[str, Any] = {"ok": False}
                         for r_job, r_args in (
                             ("STATUS_LESEN", "ARG;INMOT"),
@@ -450,27 +507,44 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                 telemetry_read_loss["rpm_bank2"] = f"{motor2_grp}.{r_job}: {rp2_assess.reason}"
                                 continue
                             if rp2_assess.trusted:
-                                rv2 = _extract_engine_rpm(rp2)
+                                rv2, r2_conf, _r2_vals = _extract_engine_rpm_detail(rp2)
+                                if r2_conf is not None:
+                                    telemetry_read_loss.pop("rpm_bank2", None)
+                                    rpm2_probe = rp2
+                                    rpm2 = None
+                                    rpm2_conflict = f"{motor2_grp}.{r_job}: {r2_conf}"
+                                    rpm2_measured_mono = time.monotonic()
+                                    break
                                 if rv2 is not None:
                                     telemetry_read_loss.pop("rpm_bank2", None)
                                     rpm2_probe = rp2
                                     rpm2 = rv2
+                                    rpm2_measured_mono = time.monotonic()
                                     break
-                        if rpm is not None and rpm2 is not None:
+                        if rpm_conflict or rpm2_conflict:
+                            # Never allow a single-bank 0 RPM to clear a conflict on the other bank (#07)
+                            parts_rc = [c for c in (rpm_conflict, rpm2_conflict) if c]
+                            rpm_conflict = "; ".join(parts_rc)
+                            rpm = None
+                            rpm_measured_mono = None
+                        elif rpm is not None and rpm2 is not None:
                             if (rpm <= 0.0 < rpm2) or (rpm2 <= 0.0 < rpm):
-                                # Contradictory 0 vs running RPM across Bank 1 & Bank 2 -> fail closed (unknown)
+                                # Contradictory 0 vs running RPM across Bank 1 & Bank 2 -> explicit rpm_conflict (#07)
+                                rpm_conflict = f"dual_dme_mismatch(bank1={rpm},bank2={rpm2})"
                                 rpm = None
                                 rpm_measured_mono = None
                             else:
                                 if rpm2 > rpm:
                                     rpm_probe = rpm2_probe
                                 rpm = max(rpm, rpm2)
-                                rpm_measured_mono = time.monotonic()
+                                # #26: Use OLDEST required measurement timestamp across both banks
+                                ts_both = [t for t in (rpm1_measured_mono, rpm2_measured_mono) if t is not None]
+                                rpm_measured_mono = min(ts_both) if ts_both else time.monotonic()
                         elif rpm is None and rpm2 is not None:
                             if rpm2 > 0.0:
                                 rpm = rpm2
                                 rpm_probe = rpm2_probe
-                                rpm_measured_mono = time.monotonic()
+                                rpm_measured_mono = rpm2_measured_mono
                             else:
                                 # Bank 1 RPM unavailable while Bank 2 reads 0 -> cannot confirm both banks stopped
                                 rpm = None
@@ -479,6 +553,17 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                             # Bank 1 reads 0 while Bank 2 RPM unavailable -> fail closed (unknown)
                             rpm = None
                             rpm_measured_mono = None
+                    elif prev_known_dual_dme:
+                        # Previously confirmed dual-DME VIN (#09): Bank 2 comm failure/timeout invalidates zero-only Bank 1 RPM!
+                        drivetrain = "dual_dme"
+                        connect_dual_dme = True
+                        m2_err_txt = str(m2_ident.get("error_text") or m2_ident.get("error") or "unreachable").strip()
+                        telemetry_read_loss["rpm_bank2"] = f"{motor2_grp}.IDENT: known_dual_dme_bank2_unreachable({m2_err_txt})"
+                        if rpm is not None and rpm <= 0.0:
+                            rpm = None
+                            rpm_measured_mono = None
+                    elif _is_ecu_not_fitted_response(m2_ident):
+                        connect_dual_dme = False
                 elif detected_arch != "BN2000_E_SERIES":
                     # EV / PHEV check (#007 [P1]): IFH-0009 on g_motor does NOT prove pure BEV or 0 RPM
                     # (a PHEV with an unresponsive DME can still have a running ICE while wheels are stationary).
@@ -672,28 +757,77 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
             fa_known_auto_egs = False
             fa_svt_confirmed_manual = False
             if verified_vin and not prev_known_egs and not gear_probe.get("ok") and not egs_ident_probe.get("ok"):
-                # Cross-check verified Golden Backup FA.xml & SVT.xml for automatic vs confirmed manual transmission (P1-01)
-                _auto_sa_codes = {"205", "206", "2TB", "2TC", "2TE", "2TF", "2MK"}
+                # Cross-check verified Golden Backup FA.xml & SVT_ist.xml for automatic vs confirmed manual transmission (#10)
                 try:
-                    bkp_fa_dir = safety.find_latest_backup(verified_vin)
+                    flb_sig = inspect.signature(safety.find_latest_backup)
+                    flb_params = flb_sig.parameters
+                    if "max_age_hours" in flb_params and "require_valid_created_utc" in flb_params:
+                        bkp_fa_dir = safety.find_latest_backup(
+                            verified_vin,
+                            require_both_fa_svt=True,
+                            max_age_hours=float(cfg.safety.backup_max_age_hours),
+                            require_valid_created_utc=True,
+                        )
+                    else:
+                        bkp_fa_dir = safety.find_latest_backup(verified_vin)
                     if bkp_fa_dir is not None:
                         bkp_info = safety.verify_backup_dir(bkp_fa_dir, expected_vin=verified_vin)
                         vpaths = bkp_info.get("verified_file_paths") or {}
                         fa_p_str = vpaths.get("fa_xml")
-                        svt_p_str = vpaths.get("svt_ist_xml") or vpaths.get("svt_vcm_xml")
+                        # Strictly require direct-ECU SVT_ist (NEVER svt_vcm_xml / vcm_fallback / offline_import / stale) (#10)
+                        svt_ist_p_str = vpaths.get("svt_ist_xml")
+                        man_data: dict[str, Any] = {}
+                        man_path = Path(bkp_fa_dir) / "golden_manifest.json"
+                        if man_path.is_file():
+                            try:
+                                raw_man = json.loads(man_path.read_text(encoding="utf-8"))
+                                if isinstance(raw_man, dict):
+                                    man_data = raw_man
+                            except Exception:
+                                man_data = {}
+                        prov_src = str(bkp_info.get("provenance_source") or man_data.get("provenance_source") or "").strip().lower()
+                        svt_src = str(bkp_info.get("svt_ist_source") or man_data.get("svt_ist_source") or "").strip().lower()
+                        is_offline_import = bool(
+                            bkp_info.get("imported_offline")
+                            or man_data.get("imported_offline")
+                            or "offline" in prov_src
+                            or "import" in prov_src
+                            or "offline" in svt_src
+                            or "import" in svt_src
+                        )
+                        is_vcm_or_unconfirmed = bool(
+                            not bkp_info.get("svt_topology_confirmed")
+                            or bkp_info.get("svt_direct_read_failed")
+                            or svt_src in ("vcm_fallback", "vcm", "unknown_legacy")
+                            or (svt_src and svt_src not in ("ecu_direct", "psdz_ecu_direct", "live_ecu"))
+                        )
+                        age_h = bkp_info.get("age_hours_exact")
+                        is_fresh_backup = bool(
+                            bkp_info.get("created_utc_valid")
+                            and isinstance(age_h, (int, float))
+                            and float(age_h) <= float(cfg.safety.backup_max_age_hours)
+                        )
                         if bkp_info.get("ok") and fa_p_str and Path(fa_p_str).is_file():
                             fa_r = ET.parse(fa_p_str).getroot()
                             fa_sa_count = 0
                             for el_sa in fa_r.iter():
                                 if el_sa.tag.split("}")[-1].lower() in ("sacode", "sa", "salapa"):
-                                    tok_sa = (el_sa.text or "").strip().upper()
+                                    tok_sa = (el_sa.text or "").strip()
                                     if tok_sa:
                                         fa_sa_count += 1
-                                    if tok_sa in _auto_sa_codes:
+                                    if is_auto_transmission_sa(tok_sa):
                                         fa_known_auto_egs = True
                                         break
-                            if not fa_known_auto_egs and fa_sa_count >= 1 and svt_p_str and Path(svt_p_str).is_file():
-                                svt_r = ET.parse(svt_p_str).getroot()
+                            if (
+                                not fa_known_auto_egs
+                                and fa_sa_count >= 1
+                                and is_fresh_backup
+                                and not is_offline_import
+                                and not is_vcm_or_unconfirmed
+                                and svt_ist_p_str
+                                and Path(svt_ist_p_str).is_file()
+                            ):
+                                svt_r = ET.parse(svt_ist_p_str).getroot()
                                 ecu_els = [el for el in svt_r.iter() if el.tag.split("}")[-1].lower() == "ecu"]
                                 distinct_svt_addrs: set[str] = set()
                                 svt_has_egs = False
@@ -786,10 +920,19 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     rvc_params = dict(inspect.signature(arbiter.record_vehicle_context).parameters)
                 except (TypeError, ValueError):
                     rvc_params = {}
-                if "gear_conflict" in rvc_params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in rvc_params.values()
-                ):
+                has_rvc_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in rvc_params.values())
+                if "gear_conflict" in rvc_params or has_rvc_var_kw:
                     record_kwargs["gear_conflict"] = gear_conflict_ctx
+                if "rpm_bank1_measured_mono" in rvc_params or has_rvc_var_kw:
+                    record_kwargs["rpm_bank1_measured_mono"] = rpm1_measured_mono
+                    record_kwargs["rpm_bank2_measured_mono"] = rpm2_measured_mono
+                if "voltage_min_v" in rvc_params or has_rvc_var_kw:
+                    record_kwargs["voltage_min_v"] = voltage_min_v
+                    record_kwargs["voltage_max_v"] = voltage_max_v
+                if "rpm_conflict" in rvc_params or has_rvc_var_kw:
+                    record_kwargs["rpm_conflict"] = rpm_conflict
+                if "dual_dme" in rvc_params or has_rvc_var_kw:
+                    record_kwargs["dual_dme"] = connect_dual_dme
                 arbiter.record_vehicle_context(**record_kwargs)
 
             res = {
@@ -805,10 +948,14 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 "mainseries": plat.get("mainseries", ""),
                 "architecture": detected_arch,
                 "drivetrain": drivetrain,
+                "dual_dme": connect_dual_dme,
                 "gateway_prg": gw_prg,
                 "voltage_v": voltage_v,
+                "voltage_min_v": voltage_min_v,
+                "voltage_max_v": voltage_max_v,
                 "voltage_conflict": voltage_conflict,
                 "rpm": rpm,
+                "rpm_conflict": rpm_conflict,
                 "vehicle_speed_kmh": vehicle_speed_kmh,
                 "gear_position": gear_position,
                 "gear_conflict": gear_conflict or None,

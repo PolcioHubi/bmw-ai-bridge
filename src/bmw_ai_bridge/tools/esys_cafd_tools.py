@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Annotated, Any
@@ -60,6 +61,8 @@ from ..server_helpers.cafd_tool_helpers import (
     _paginate_coding_plan_diff,
     _validate_cheatsheet_patches_with_psdz,
     _validate_ocm_save_entries_with_psdz,
+    normalize_fa_e_ho_word_lists,
+    normalize_fa_sa_code_lists,
 )
 from .context import (
     ServerContext,
@@ -95,6 +98,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
     ocm_store = ctx.ocm_store
     wrap_tool_errors = ctx.wrap_tool_errors
     _bounded = ctx._bounded
+    _bounded_ro = ctx._bounded_ro
     _normalize_versioned_caf_id = ctx._normalize_versioned_caf_id
     _resolve_short_caf_id = ctx._resolve_short_caf_id
     _get_ocm_caf_struct = ctx._get_ocm_caf_struct
@@ -335,14 +339,19 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             p = {"fa_file": fa_xml_path, "caf": caf_id, "out_ncd_file": str(out_ncd)}
             if val_vin:
                 p["vin"] = val_vin
-            if add_sa:
-                p["add_sa"] = add_sa
-            if remove_sa:
-                p["remove_sa"] = remove_sa
-            if add_e_words:
-                p["add_e_words"] = add_e_words
-            if remove_e_words:
-                p["remove_e_words"] = remove_e_words
+            try:
+                norm_gen_add_sa, norm_gen_rem_sa = normalize_fa_sa_code_lists(add_sa, remove_sa, label="SA/SALAPA")
+                norm_gen_add_e, norm_gen_rem_e = normalize_fa_e_ho_word_lists(add_e_words, remove_e_words, label="E-word")
+            except ValueError as exc:
+                return err_response("ERR_INVALID_INPUT", str(exc))
+            if norm_gen_add_sa:
+                p["add_sa"] = norm_gen_add_sa
+            if norm_gen_rem_sa:
+                p["remove_sa"] = norm_gen_rem_sa
+            if norm_gen_add_e:
+                p["add_e_words"] = norm_gen_add_e
+            if norm_gen_rem_e:
+                p["remove_e_words"] = norm_gen_rem_e
             gen_res = esys_java.call("generate_ncd", p)
             _canonicalize_generated_ncd_file(gen_res, out_ncd, caf_id_fallback=caf_id, btld=btld)
             if not include_blocks:
@@ -730,6 +739,18 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                     caf_struct_for_ocm = psdz_caf_struct
                 if psdz_val_err is not None:
                     return psdz_val_err
+                if caf_struct_for_ocm is not None:
+                    # #11: Enforce simultaneous selector constraints on cheatsheet save too
+                    save_sel_errs: list[str] = []
+                    eff_save_patches = resolve_patches_against_caf_struct(
+                        eff_save_patches, caf_struct_for_ocm, errors=save_sel_errs
+                    )
+                    if save_sel_errs:
+                        return err_response(
+                            "ERR_INVALID_INPUT",
+                            "; ".join(save_sel_errs),
+                            extra={"validation_errors": save_sel_errs, "caf_id": eff_psdz_caf},
+                        )
                 psdz_validated = True
 
             # Optional: derive [UNDO] before-values for manual patches if a baseline NCD or FA was provided
@@ -759,11 +780,12 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 if undo_probe_err is not None:
                     return undo_probe_err
 
-            # A16 + P1-09: Verify coordinate-complete initial values AND full block restoration without conflicts for UNDO
+            # A16 + P1-09 + #16: Verify coordinate-complete initial values AND full block restoration without conflicts for UNDO
             undo_complete = False
             missing_undo_coords: list[str] = []
             undo_restore_errs: list[str] = []
             undo_restore_conflicts: list[dict[str, Any]] = []
+            undo_verify_details: dict[str, Any] = {}
             if want_undo:
                 undo_complete, missing_undo_coords = verify_undo_patches_complete(eff_save_patches, undo_patches)
                 if not undo_complete:
@@ -776,7 +798,10 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                     auto_undo_partial_reason = auto_undo_partial_reason or "incomplete_missing_initial_values"
                 else:
                     restore_ok, undo_restore_errs, undo_restore_conflicts = verify_undo_restores_block(
-                        eff_save_patches, undo_patches, caf_struct=caf_struct_for_ocm
+                        eff_save_patches,
+                        undo_patches,
+                        caf_struct=caf_struct_for_ocm,
+                        details_out=undo_verify_details,
                     )
                     if not restore_ok:
                         undo_complete = False
@@ -788,6 +813,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                                 extra={
                                     "undo_errors": undo_restore_errs,
                                     "undo_conflicts": undo_restore_conflicts,
+                                    "undo_verification": undo_verify_details,
                                 },
                             )
                         auto_undo_partial_reason = "undo_conflict_or_restore_failed"
@@ -877,9 +903,18 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 saved["undo_entry"] = undo_saved["entry"]
                 saved["undo_generated"] = True
                 saved["undo_status"] = undo_saved["action"]
+                saved["undo_verified_against_baseline"] = bool(
+                    undo_verify_details.get("undo_verified_against_baseline", False)
+                )
+                saved["undo_verification_status"] = str(
+                    undo_verify_details.get("verification_status") or "structural_consistency_only"
+                )
                 saved["partial"] = False
             elif want_undo:
                 saved["undo_generated"] = False
+                saved["undo_verified_against_baseline"] = False
+                if undo_verify_details.get("verification_status"):
+                    saved["undo_verification_status"] = str(undo_verify_details["verification_status"])
                 saved["partial"] = True
                 saved["undo_status"] = auto_undo_partial_reason or "not_generated"
                 if missing_undo_coords:
@@ -1163,6 +1198,21 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 cfg.paths.exports_dir
                 / (esys_out_name or f"patched_{safe_filename_slug(caf_id)}_{unique_tag()}.ncd")
             )
+        # #18: Reject out_ncd_file resolving to the same path as input ncd_file_path (case-insensitive on Windows)
+        if not preview_only and ncd_file_path:
+            try:
+                in_norm_p = os.path.normcase(str(Path(ncd_file_path).resolve()))
+                out_norm_p = os.path.normcase(str(Path(out_path).resolve()))
+            except OSError:
+                in_norm_p = os.path.normcase(str(Path(ncd_file_path)))
+                out_norm_p = os.path.normcase(str(Path(out_path)))
+            if in_norm_p == out_norm_p:
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    f"out_ncd_file ('{out_path}') resolves to the same path as input ncd_file_path ('{ncd_file_path}'); "
+                    "refusing in-place NCD overwrite.",
+                    extra={"caf_id": caf_id},
+                )
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
         req: dict[str, Any] = {
             "caf": caf_id,
@@ -1311,7 +1361,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             if ocm_store.available and diff_res.get("ok") and diff_res.get("diffs"):
                 _enrich_diff_with_ocm(esys_java, ocm_store, eff_caf_d, diff_res, did_filter=did_filter)
             _annotate_diff_equality_metadata(diff_res, did_filter=did_filter)
-            return _bounded(diff_res, prefix="diff_ncd")
+            return _bounded_ro(diff_res, prefix="diff_ncd")
 
         if m == "fa_vs_fa":
             if not (fa_file_a or "").strip() or not (fa_file_b or "").strip():
@@ -1326,17 +1376,17 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 fa_res["error"] = str(fa_res.get("fp_error_b") or fa_res.get("fp_error"))
             if ocm_store.available and isinstance(fa_res, dict):
                 ocm_store.enrich_fa_decode(fa_res)
-            return _bounded(fa_res, prefix="diff_fa")
+            return _bounded_ro(fa_res, prefix="diff_fa")
 
         if m == "svt_vs_svt":
             if not svt_file_a or not svt_file_b:
                 return err_response("ERR_INVALID_INPUT", "svt_file_a and svt_file_b are required for mode='svt_vs_svt'")
-            return _bounded(esys_java.call("diff_svt", {"svt_file_a": svt_file_a, "svt_file_b": svt_file_b}), prefix="diff_svt")
+            return _bounded_ro(esys_java.call("diff_svt", {"svt_file_a": svt_file_a, "svt_file_b": svt_file_b}), prefix="diff_svt")
 
         if m == "inspect_tal":
             if not tal_file:
                 return err_response("ERR_INVALID_INPUT", "tal_file is required for mode='inspect_tal'")
-            return _bounded(esys_java.call("inspect_tal", {"tal_file": tal_file}), prefix="inspect_tal")
+            return _bounded_ro(esys_java.call("inspect_tal", {"tal_file": tal_file}), prefix="inspect_tal")
 
         return err_response("ERR_INVALID_INPUT", f"Unknown mode '{mode}'. Valid: ncd_vs_ncd, ncd_vs_fa, fa_vs_fa, svt_vs_svt, inspect_tal.")
 
@@ -1371,18 +1421,24 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             p["override_series"] = override_series
         if override_time_criteria:
             p["override_time_criteria"] = override_time_criteria
-        if add_sa:
-            p["add_sa"] = add_sa
-        if remove_sa:
-            p["remove_sa"] = remove_sa
-        if add_e_words:
-            p["add_e_words"] = add_e_words
-        if remove_e_words:
-            p["remove_e_words"] = remove_e_words
-        if add_ho_words:
-            p["add_ho_words"] = add_ho_words
-        if remove_ho_words:
-            p["remove_ho_words"] = remove_ho_words
+        try:
+            norm_add_sa, norm_rem_sa = normalize_fa_sa_code_lists(add_sa, remove_sa, label="SA/SALAPA")
+            norm_add_e, norm_rem_e = normalize_fa_e_ho_word_lists(add_e_words, remove_e_words, label="E-word")
+            norm_add_ho, norm_rem_ho = normalize_fa_e_ho_word_lists(add_ho_words, remove_ho_words, label="HO-word")
+        except ValueError as exc:
+            return err_response("ERR_INVALID_INPUT", str(exc))
+        if norm_add_sa:
+            p["add_sa"] = norm_add_sa
+        if norm_rem_sa:
+            p["remove_sa"] = norm_rem_sa
+        if norm_add_e:
+            p["add_e_words"] = norm_add_e
+        if norm_rem_e:
+            p["remove_e_words"] = norm_rem_e
+        if norm_add_ho:
+            p["add_ho_words"] = norm_add_ho
+        if norm_rem_ho:
+            p["remove_ho_words"] = norm_rem_ho
         if did_filter:
             p["did_filter"] = did_filter
         res = esys_java.call("diff_fa_coding", p)
@@ -1398,4 +1454,4 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 _annotate_diff_equality_metadata(res, did_filter=did_filter)
         elif isinstance(res, dict) and res.get("filter_matched") is False:
             _annotate_diff_equality_metadata(res, did_filter=did_filter)
-        return _bounded(res, prefix="coding_diff")
+        return _bounded_ro(res, prefix="coding_diff")

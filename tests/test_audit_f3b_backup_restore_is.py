@@ -102,6 +102,7 @@ def _create_signed_backup(
         "ok": True,
         "vin": vin,
         "created_utc": datetime.fromtimestamp(created_ts, tz=timezone.utc).isoformat(),
+        "svt_ist_source": "ecu_direct",
         "ncd_count": ncd_count,
         "files": files,
         "sha256": shas,

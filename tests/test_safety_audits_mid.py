@@ -524,8 +524,8 @@ def test_wave11_security_audit_ten_findings(cfg, tmp_path, monkeypatch):
 
     # --- Finding #9: Verify C# EdiabasBridge.Jobs.cs enforces missing JOB_STATUS failure on mutating broadcast sets ---
     ed_src = (Path(__file__).resolve().parents[1] / "workers" / "ista-dotnet" / "Ediabas" / "EdiabasBridge.Jobs.cs").read_text(encoding="utf-8")
-    assert "ecuSetsWithoutJobStatus" in ed_src
-    assert "broadcastMutatingMissingStatus = isBroadcast && isMutatingJob && ecuSetsWithoutJobStatus > 0" in ed_src
+    assert "broadcastMissingJobStatusSets" in ed_src
+    assert "broadcastMutatingMissingStatus = isBroadcast && isMutatingJob && broadcastMissingJobStatusSets > 0" in ed_src
     assert "!broadcastMutatingMissingStatus" in ed_src
     wsg_src = (Path(__file__).resolve().parents[1] / "workers" / "ista-dotnet" / "Safety" / "WorkerSafetyGuard.cs").read_text(encoding="utf-8")
     assert "expectedConfigSha256" in wsg_src
@@ -1651,12 +1651,13 @@ def test_wave17_unified_scanner_verdict_and_readonly_orchestrator(cfg, tmp_path,
                 return {"ok": sg == "f01", "sets": [{"VARIANTE": "f01"}]}
             if jb == "IDENT":
                 vmap = {
-                    "g_cas": "bdc_g05", "g_motor": "mevd172", "g_kombi": "komb25",
-                    "g_dsc": "dsc_25", "g_egs": "gsb231", "g_airbag": "acsm4i",
-                    "g_mmi": "hu_nbt2", "g_motor2": "mevd172_2", "g_eme": "eme_01", "g_sme": "sme_01",
+                    "g_cas": ("bdc_g05", "0x40"), "g_motor": ("mevd172", "0x12"), "g_kombi": ("komb25", "0x60"),
+                    "g_dsc": ("dsc_25", "0x29"), "g_egs": ("gsb231", "0x18"), "g_airbag": ("acsm4i", "0x01"),
+                    "g_mmi": ("hu_nbt2", "0x63"), "g_motor2": ("mevd172_2", "0x13"), "g_eme": ("eme_01", "0x15"), "g_sme": ("sme_01", "0x07"),
                 }
                 if sg in vmap:
-                    return {"ok": True, "sets": [{"VARIANTE": vmap[sg], "FGNR": vin}]}
+                    var_name, sg_adr = vmap[sg]
+                    return {"ok": True, "sets": [{"VARIANTE": var_name, "ID_SG_ADR": sg_adr, "FGNR": vin}]}
                 return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
             if jb == "STATUS_LESEN" and "KILOMETERSTAND" in ar:
                 return {"ok": True, "sets": [{"STAT_KILOMETERSTAND_WERT": 54000}]}
@@ -2240,7 +2241,14 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
                 '<processClass>CAFD</processClass><id>00001EF6</id>'
                 '<mainVersion>1</mainVersion><subVersion>0</subVersion><patchVersion>1</patchVersion>'
                 '</standardSGBMID></ecu>'
-                '<ecu><diagAddr>0x12</diagAddr></ecu><ecu><diagAddr>0x13</diagAddr></ecu>'
+                '<ecu><diagAddr>0x12</diagAddr><standardSGBMID>'
+                '<processClass>CAFD</processClass><id>00000120</id>'
+                '<mainVersion>1</mainVersion><subVersion>0</subVersion><patchVersion>1</patchVersion>'
+                '</standardSGBMID></ecu>'
+                '<ecu><diagAddr>0x13</diagAddr><standardSGBMID>'
+                '<processClass>CAFD</processClass><id>00000130</id>'
+                '<mainVersion>1</mainVersion><subVersion>0</subVersion><patchVersion>1</patchVersion>'
+                '</standardSGBMID></ecu>'
                 '</ecuList></svt>',
                 encoding="utf-8",
             )
@@ -2501,6 +2509,7 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
             interface="ENET",
             enet_ip="169.254.1.10",
             target_ecus_hex=["0x40"],
+            target_cafd_ids=["000017be.062_010_112"],
             confirm_vehicle_stationary_pn_brake=True,
             extra_plan_fields={"nonce": "race_v1"},
         )

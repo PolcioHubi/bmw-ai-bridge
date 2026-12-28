@@ -122,7 +122,7 @@ class GuardedPlanSpec:
     fa_xml_for_target: str = ""
     use_server: bool = False
     target_ecus_hex: list[str] = field(default_factory=list)
-    target_cafd_ids: list[str] = field(default_factory=list)
+    target_cafd_ids: list[str] | None = None
     target_sgbd: str = ""
     fallback_sgbd: str = ""
     target_sgbds: list[str] = field(default_factory=list)

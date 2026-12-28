@@ -890,7 +890,7 @@ namespace BmwIstaBridge
                     if (hitCapInFile) truncated = true;
                     succeededFiles++;
                 }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
                 {
                     failedFiles++;
                     if (readErrors.Count < 50)
@@ -939,7 +939,7 @@ namespace BmwIstaBridge
                             TryScanPrg(prgPath, allowCache: false);
                         }
                     }
-                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
                     {
                         failedFiles++;
                         if (readErrors.Count < 50)

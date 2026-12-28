@@ -341,7 +341,13 @@ def _is_pid_alive(
             return False
         first_line = out.splitlines()[0].strip()
         actual_image = first_line.split('","', 1)[0].strip('"').lower() if first_line.startswith('"') else ""
-        return _image_matches_expected(actual_image, expected_process)
+        if not _image_matches_expected(actual_image, expected_process):
+            return False
+        if expected_creation_time is not None:
+            # OpenProcess failed (e.g. ACCESS_DENIED) and tasklist cannot verify creation time to distinguish PID reuse:
+            # fail-closed as None (UNKNOWN) rather than falsely claiming exited or exact match.
+            return None
+        return True
     try:  # pragma: no cover
         os.kill(pid, 0)
         return True

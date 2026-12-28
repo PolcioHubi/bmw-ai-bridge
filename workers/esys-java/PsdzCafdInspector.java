@@ -239,8 +239,23 @@ final class PsdzCafdInspector {
     }
 
     static void writeNcdToFile(NCD ncd, String outPath) throws Exception {
+        writeNcdToFile(ncd, outPath, false, null);
+    }
+
+    static void writeNcdToFileExclusive(NCD ncd, String outPath) throws Exception {
+        writeNcdToFile(ncd, outPath, true, null);
+    }
+
+    static void writeNcdToFile(NCD ncd, String outPath, boolean failIfExists) throws Exception {
+        writeNcdToFile(ncd, outPath, failIfExists, null);
+    }
+
+    static void writeNcdToFile(NCD ncd, String outPath, boolean failIfExists, String sourceInputPath) throws Exception {
         if (ncd == null) {
             throw new IllegalArgumentException("Cannot write null NCD to file");
+        }
+        if (sourceInputPath != null && !sourceInputPath.isBlank()) {
+            PsdzPathXmlUtils.assertDistinctInputOutputPaths(sourceInputPath, outPath, "ncd_file", "out_ncd_file");
         }
         if (PsdzSessionManager.secureCoding == null) {
             throw new IllegalStateException("PSdZ SecureCoding service is not available for NCD serialization");
@@ -249,11 +264,19 @@ final class PsdzCafdInspector {
         if (serialized == null) {
             throw new IllegalStateException("SecureCoding.serializeNcd returned null");
         }
-        PsdzPathXmlUtils.writeStringAtomically(new File(outPath), serialized);
+        PsdzPathXmlUtils.writeStringAtomically(new File(outPath), serialized, failIfExists);
     }
 
     static boolean isWordMemoryLayout(String ml) {
         return ml != null && ml.trim().toUpperCase(Locale.ROOT).contains("WORD");
+    }
+
+    static Integer resolveMemoryLayoutUnitBytes(String ml) {
+        if (ml == null || ml.isBlank()) return null;
+        String u = ml.trim().toUpperCase(Locale.ROOT);
+        if (u.contains("WORD")) return 2;
+        if (u.contains("BYTE")) return 1;
+        return null;
     }
 
     static NCD loadNcdFromFile(String ncdFile) throws Exception {
@@ -419,7 +442,12 @@ final class PsdzCafdInspector {
             dg.put("did_hex", didHex);
             dg.put("group_name", g.get("name"));
             dg.put("expected_units", g.get("units"));
-            dg.put("actual_len", raw.length);
+            Integer declaredByteLen = (g.get("byte_length") instanceof Number) ? ((Number) g.get("byte_length")).intValue() : null;
+            int actualByteLen = raw.length;
+            boolean truncatedByLen = (declaredByteLen != null && actualByteLen < declaredByteLen);
+            dg.put("declared_byte_length", declaredByteLen);
+            dg.put("actual_byte_length", actualByteLen);
+            dg.put("actual_len", actualByteLen);
 
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> fns = (List<Map<String, Object>>) g.get("functions");
@@ -469,10 +497,14 @@ final class PsdzCafdInspector {
                 decodedFns.add(df);
                 totalDecodedFunctions++;
             }
-            if (blockSkippedFns > 0) {
+            boolean isTruncatedBlock = truncatedByLen || blockSkippedFns > 0;
+            dg.put("truncated_block", isTruncatedBlock);
+            if (isTruncatedBlock) {
                 truncatedBlocks.add(didHex);
                 dg.put("truncated", true);
-                dg.put("skipped_functions", blockSkippedFns);
+                if (blockSkippedFns > 0) {
+                    dg.put("skipped_functions", blockSkippedFns);
+                }
             }
             dg.put("decoded_functions", decodedFns);
             decodedGroups.add(dg);
@@ -662,28 +694,39 @@ final class PsdzCafdInspector {
             factoryDiffError = PsdzPathXmlUtils.compactErrorMessage(t);
         }
 
-        boolean verifyOk = verified && factoryDiffError == null;
-        boolean configEqual = (factoryDiffError == null) && (configBlocksChecked > 0) && factoryDiffs.isEmpty();
+        boolean factoryReferenceOk = (factoryDiffError == null);
+        boolean ncdValidFlag = ncd.isValid();
+        boolean verifyOk = verified && ncdValidFlag && factoryReferenceOk;
+        boolean configEqual = factoryReferenceOk && (configBlocksChecked > 0) && factoryDiffs.isEmpty();
         boolean metadataOnlyDiffs = configEqual && !metadataDiffBlocks.isEmpty();
-        String integrityStatus = verified
-            ? (ncd.isValid() ? "verified" : "psdz_verified_flag_invalid")
-            : "unverified_or_rejected";
+        String integrityStatus;
+        if (!verified) {
+            integrityStatus = "rejected";
+        } else if (!ncdValidFlag) {
+            integrityStatus = "invalid";
+        } else if (!factoryReferenceOk) {
+            integrityStatus = "unverified";
+        } else {
+            integrityStatus = "verified";
+        }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", verifyOk);
         out.put("caf", sgbmId.toString());
         out.put("verified_against_caf_and_fp", verified);
-        out.put("ncd_valid_flag", ncd.isValid());
+        out.put("ncd_valid_flag", ncdValidFlag);
+        out.put("factory_reference_ok", factoryReferenceOk);
+        out.put("signature_verified", null);
         out.put("obd_crc32", ncd.getOBDCRC32());
         out.put("integrity_status", integrityStatus);
         out.put("blocks_checked", blocks.size());
         out.put("config_blocks_checked", configBlocksChecked);
         out.put("metadata_blocks_checked", metadataBlocksChecked);
-        out.put("config_equal", factoryDiffError == null ? configEqual : null);
-        out.put("functional_diffs_count", factoryDiffError == null ? factoryDiffs.size() : null);
-        out.put("metadata_only_diffs", factoryDiffError == null ? metadataOnlyDiffs : null);
-        out.put("metadata_diff_count", factoryDiffError == null ? metadataDiffBlocks.size() : null);
+        out.put("config_equal", factoryReferenceOk ? configEqual : null);
+        out.put("functional_diffs_count", factoryReferenceOk ? factoryDiffs.size() : null);
+        out.put("metadata_only_diffs", factoryReferenceOk ? metadataOnlyDiffs : null);
+        out.put("metadata_diff_count", factoryReferenceOk ? metadataDiffBlocks.size() : null);
         out.put("metadata_diff_blocks", metadataDiffBlocks);
-        out.put("factory_diff_count", factoryDiffError == null ? factoryDiffs.size() : null);
+        out.put("factory_diff_count", factoryReferenceOk ? factoryDiffs.size() : null);
         out.put("factory_diffs", factoryDiffs);
         if (factoryDiffError != null) {
             out.put("factory_diff_error", factoryDiffError);
@@ -691,7 +734,9 @@ final class PsdzCafdInspector {
         if (!verifyOk) {
             out.put("error", !verified
                 ? "PSdZ verifyNcdAgainstCafAndFp rejected NCD against CAF/FP"
-                : ("Factory NCD comparison failed: " + factoryDiffError));
+                : (!ncdValidFlag
+                    ? "NCD isValid() flag is false despite CAF/FP verification"
+                    : ("Factory NCD comparison failed: " + factoryDiffError)));
         }
         return out;
     }
@@ -779,15 +824,20 @@ final class PsdzCafdInspector {
                 gm.put("memory_layout", topMemLayout);
             }
             String unitsStr = dg.getAttribute("units");
+            Integer parsedUnits = null;
             if (unitsStr != null && !unitsStr.isEmpty()) {
                 String cleanUnits = unitsStr.trim().replace("0x", "").replace("0X", "");
                 try {
-                    gm.put("units", Integer.parseInt(cleanUnits, 16));
+                    parsedUnits = Integer.parseInt(cleanUnits, 16);
+                    gm.put("units", parsedUnits);
                     gm.put("units_hex", cleanUnits.toUpperCase(Locale.ROOT));
                 } catch (NumberFormatException ignored) {
                     gm.put("units_raw", unitsStr);
                 }
             }
+            Integer unitBytesForLen = resolveMemoryLayoutUnitBytes(topMemLayout);
+            gm.put("byte_length", (parsedUnits != null && parsedUnits >= 0 && unitBytesForLen != null)
+                ? (parsedUnits * unitBytesForLen) : null);
 
             List<Map<String, Object>> fns = new ArrayList<>();
             NodeList children = dg.getChildNodes();
@@ -880,15 +930,14 @@ final class PsdzCafdInspector {
                 fm.put("start", start);
                 fm.put("end", end);
                 fm.put("mask", mask);
-                int unitBits = isWordCaf ? 16 : 8;
-                int unitHex = isWordCaf ? 4 : 2;
-                int effMaskBits = (end > start && maskStr != null && !maskStr.isBlank() && PsdzNcdDiffService.isExplicitMultiByteMask(maskStr, mask, isWordCaf ? 2 : 1))
-                    ? (end - start + 1) * unitBits
-                    : unitBits;
-                int effMaskHex = effMaskBits / 4;
-                fm.put("mask_hex", maskBi != null ? PsdzNcdDiffService.formatMaskHexBig(maskBi, Math.max(unitHex, effMaskHex)) : PsdzNcdDiffService.formatMaskHex(null, mask));
+                PsdzPathXmlUtils.MaskLayoutInfo mlInfo = PsdzPathXmlUtils.resolveCafMaskLayout(
+                    start, end, isWordCaf ? 2 : 1, maskStr, maskBi, false
+                );
+                fm.put("mask_width_bytes", mlInfo.widthBytes);
+                fm.put("mask_repeat_mode", mlInfo.repeatMode);
+                fm.put("mask_hex", maskBi != null ? PsdzNcdDiffService.formatMaskHexBig(maskBi, mlInfo.widthHexChars) : PsdzNcdDiffService.formatMaskHex(maskStr, mask));
                 if (maskBi != null && !maskInvalid) {
-                    fm.put("mask_bin", PsdzNcdDiffService.formatMaskBin(maskBi, effMaskBits));
+                    fm.put("mask_bin", PsdzNcdDiffService.formatMaskBin(maskBi, mlInfo.widthBits));
                 }
                 if (maskInvalid) fm.put("mask_invalid", true);
                 if (sizeKind != null) fm.put("size", sizeKind);
@@ -1008,10 +1057,15 @@ final class PsdzCafdInspector {
                 if (ms23 != null && !ms23.isBlank()) {
                     try {
                         BigInteger bi23 = PsdzNcdDiffService.parseCoding23MaskStrict(ms23);
+                        PsdzPathXmlUtils.MaskLayoutInfo ml23 = PsdzPathXmlUtils.resolveCafMaskLayout(
+                            0, 0, 1, ms23, bi23, true
+                        );
                         fm.put("mask", bi23.intValue());
-                        fm.put("mask_hex", PsdzNcdDiffService.formatMaskHexBig(bi23, 2));
+                        fm.put("mask_width_bytes", ml23.widthBytes);
+                        fm.put("mask_repeat_mode", ml23.repeatMode);
+                        fm.put("mask_hex", PsdzNcdDiffService.formatMaskHexBig(bi23, ml23.widthHexChars));
                         if (bi23.signum() > 0) {
-                            fm.put("mask_bin", PsdzNcdDiffService.formatMaskBin(bi23, 8));
+                            fm.put("mask_bin", PsdzNcdDiffService.formatMaskBin(bi23, ml23.widthBits));
                         } else {
                             fm.put("mask_invalid", true);
                         }
@@ -1030,6 +1084,7 @@ final class PsdzCafdInspector {
             gm.put("address", ent.getKey());
             gm.put("name", coding23Groups.getOrDefault(ent.getKey(), ent.getKey()));
             gm.put("datagroup_class", "CODING23_GROUP");
+            gm.put("byte_length", null);
             gm.put("function_count", ent.getValue().size());
             gm.put("functions", ent.getValue());
             datagroups.add(gm);

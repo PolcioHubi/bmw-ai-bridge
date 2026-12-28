@@ -389,6 +389,7 @@ def test_doctor_runs_cleanly(cfg):
 
 def test_unified_orchestrator_and_complete_plan_authorization(cfg, tmp_path):
     from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
+    from bmw_ai_bridge.safety import sha256_file
 
     cfg.safety.require_measured_telemetry_for_live_writes = False
     vin = "WBA5R1C07LFH99999"
@@ -459,13 +460,32 @@ def test_unified_orchestrator_and_complete_plan_authorization(cfg, tmp_path):
         assert tal_toctou["ok"] is False and tal_toctou["error_code"] == "ERR_PLAN_HASH_MISMATCH"
 
         # 3c. esys_coding_execute transport drift (ENET -> ICOM) MUST invalidate plan_hash!
+        # Provide an SVT_ist + matching versioned backup NCD for ECU 0x40 (#13).
+        ncd_ver = bdir / "ncds" / "0x40_cafd_000017be.caf.085_010_028.ncd"
+        ncd_ver.write_text("S00A0000000017BE550A1CA5\nS804000000FB\n", encoding="utf-8")
+        gman = json.loads((bdir / "golden_manifest.json").read_text(encoding="utf-8"))
+        gman["files"]["ncd_0x40_cafd_000017be.caf.085_010_028"] = str(ncd_ver)
+        gman["sha256"]["ncd_0x40_cafd_000017be.caf.085_010_028"] = sha256_file(ncd_ver)
+        gman["ncd_count"] = len([k for k in gman["files"] if k.startswith("ncd_")])
+        orch.safety.sign_backup_manifest(gman)
+        (bdir / "golden_manifest.json").write_text(json.dumps(gman), encoding="utf-8")
+
+        svt_code = tmp_path / "SVT_ist_code.xml"
+        svt_code.write_text(
+            f'<?xml version="1.0" encoding="UTF-8"?><svt><vin>{vin}</vin>'
+            '<ecu><diagnosticAddress physicalOffsetAsHex="40"/>'
+            '<standardSGBMID><processClass>CAFD</processClass><id>000017BE</id>'
+            '<mainVersion>85</mainVersion><subVersion>10</subVersion><patchVersion>28</patchVersion>'
+            '</standardSGBMID></ecu></svt>',
+            encoding="utf-8",
+        )
         code_dry = json.loads(tools["esys_coding_execute"].fn(
-            vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(bdir / "SVT_ist.xml"),
+            vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(svt_code),
             ecu_diag_hex="0x40", interface="ENET", voltage_v=13.5, rpm=0, dry_run=True,
         ))
-        assert code_dry["ok"] is True
+        assert code_dry["ok"] is True, code_dry
         code_drift = json.loads(tools["esys_coding_execute"].fn(
-            vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(bdir / "SVT_ist.xml"),
+            vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(svt_code),
             ecu_diag_hex="0x40", interface="ICOM", voltage_v=13.5, rpm=0,
             dry_run=False, confirm_plan_hash=code_dry["plan_hash"],
         ))
@@ -482,7 +502,7 @@ def test_unified_orchestrator_and_complete_plan_authorization(cfg, tmp_path):
         rev = json.loads(tools["vehicle_safety_preflight"].fn(action="revoke_plan", plan_hash=code_dry["plan_hash"]))
         assert rev["ok"] is True and rev["revoked"] is True
         code_revoked = json.loads(tools["esys_coding_execute"].fn(
-            vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(bdir / "SVT_ist.xml"),
+            vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(svt_code),
             ecu_diag_hex="0x40", interface="ENET", voltage_v=13.5, rpm=0,
             dry_run=False, confirm_plan_hash=code_dry["plan_hash"],
         ))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
@@ -59,6 +60,71 @@ def telemetry_freshness_limits(cfg_or_safety: Any) -> dict[str, float]:
         "flash_max_age_seconds": effective_telemetry_max_age_seconds(safety_obj, "flash"),
         "security_lifecycle_max_age_seconds": effective_telemetry_max_age_seconds(safety_obj, "security_lifecycle"),
     }
+
+
+def effective_min_voltage_v(cfg_or_safety: Any, risk: str = "coding") -> float:
+    """Single source of truth for effective SafetyGate minimum voltage thresholds (#34).
+
+    Enforces immutable hard floors (`MIN_VOLTAGE_CLEAR_FAULTS_V`, `MIN_VOLTAGE_CODING_V`,
+    `MIN_VOLTAGE_FLASH_V`) even if config attributes were modified after validation.
+    """
+    safety_obj = getattr(cfg_or_safety, "safety", cfg_or_safety)
+    risk_l = str(risk or "coding").strip().lower()
+    if risk_l == "clear_faults":
+        return MIN_VOLTAGE_CLEAR_FAULTS_V
+    is_high_risk = risk_l in ("flash", "security_lifecycle")
+    hard_floor_v = MIN_VOLTAGE_FLASH_V if is_high_risk else MIN_VOLTAGE_CODING_V
+    raw_cfg = (
+        getattr(safety_obj, "min_voltage_flash_v", hard_floor_v)
+        if is_high_risk
+        else getattr(safety_obj, "min_voltage_coding_v", hard_floor_v)
+    )
+    if isinstance(raw_cfg, (int, float)) and not isinstance(raw_cfg, bool) and math.isfinite(float(raw_cfg)):
+        return max(float(raw_cfg), hard_floor_v)
+    return hard_floor_v
+
+
+def effective_voltage_limits(cfg_or_safety: Any) -> dict[str, float]:
+    """Returns effective SafetyGate voltage thresholds across all risk tiers from one shared helper (#34)."""
+    coding_v = effective_min_voltage_v(cfg_or_safety, "coding")
+    flash_v = effective_min_voltage_v(cfg_or_safety, "flash")
+    return {
+        "clear_faults_min_v": MIN_VOLTAGE_CLEAR_FAULTS_V,
+        "coding_min_v": coding_v,
+        "service_actuation_min_v": coding_v,
+        "fsc_min_v": coding_v,
+        "flash_min_v": flash_v,
+        "security_lifecycle_min_v": flash_v,
+        "max_safe_v": MAX_SAFE_VOLTAGE_V,
+    }
+
+
+def resolve_voltage_bounds(
+    voltage_v: Any,
+    voltage_min_v: Any = None,
+    voltage_max_v: Any = None,
+) -> tuple[float | None, float | None, str | None]:
+    """Resolves exact unrounded `(eff_min_v, eff_max_v, invalid_reason)` across scalar and min/max readings (#06).
+
+    Never averages or rounds before threshold comparison. Returns `(None, None, None)` when all
+    inputs are absent, or `(None, None, reason)` when any provided value is non-numeric/non-finite/bool.
+    """
+    vals: list[float] = []
+    for label, raw in (("voltage_v", voltage_v), ("voltage_min_v", voltage_min_v), ("voltage_max_v", voltage_max_v)):
+        if raw is None:
+            continue
+        if isinstance(raw, bool):
+            return None, None, f"{label}={raw!r}"
+        try:
+            fv = float(raw)
+        except (TypeError, ValueError):
+            return None, None, f"{label}={raw!r}"
+        if not math.isfinite(fv):
+            return None, None, f"{label}={raw!r}"
+        vals.append(fv)
+    if not vals:
+        return None, None, None
+    return min(vals), max(vals), None
 
 
 @dataclass

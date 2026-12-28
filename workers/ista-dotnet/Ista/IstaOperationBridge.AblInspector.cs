@@ -112,17 +112,136 @@ namespace BmwIstaBridge
             return ordered.Count > 0;
         }
 
-        public Dictionary<string, object> SearchAblModules(string query = "", int limit = 50)
+        private static readonly Regex AblTokenSplitRegex = new Regex(@"[^A-Za-z0-9]+", RegexOptions.Compiled);
+        private static readonly Regex AblChassisCodeRegex = new Regex(@"^([EFGIUKRJ])0?(\d{2})$|^(RR)0?(\d{2})$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex AblChassisFamilyRegex = new Regex(@"^((?:[EFGIUKRJ]\d|RR\d))X$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex AblEngineCodeRegex = new Regex(
+            @"^(?!S1[58][AC]$)((?:B[3456]\d|N[1-7]\d|M(?:20|21|30|40|42|43|44|47|50|51|52|54|57|60|62|67|70|73|88)|S[1-8]\d)(?:[A-Z]\d{2}[A-Z]\d?|[A-Z]\d{0,2})?|W\d{2}|P\d{2})$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static string NormalizeChassisToken(Match m)
+        {
+            if (m.Groups[1].Success)
+                return m.Groups[1].Value.ToUpperInvariant() + m.Groups[2].Value;
+            return m.Groups[3].Value.ToUpperInvariant() + m.Groups[4].Value;
+        }
+
+        private static void ExtractModelTokens(
+            string text,
+            HashSet<string> excludedDtcTokens,
+            HashSet<string> chassisOut,
+            HashSet<string> familyPrefixesOut,
+            HashSet<string> enginesOut)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            foreach (var rawTok in AblTokenSplitRegex.Split(text.ToUpperInvariant()))
+            {
+                if (string.IsNullOrEmpty(rawTok)) continue;
+                // Never treat a 0x-prefixed hex literal or an active bare DTC query token as a vehicle model/engine code (#35)
+                if (rawTok.StartsWith("0X", StringComparison.Ordinal))
+                    continue;
+                if (excludedDtcTokens != null && excludedDtcTokens.Contains(rawTok))
+                    continue;
+
+                var mc = AblChassisCodeRegex.Match(rawTok);
+                if (mc.Success)
+                {
+                    chassisOut.Add(NormalizeChassisToken(mc));
+                    continue;
+                }
+                var mf = AblChassisFamilyRegex.Match(rawTok);
+                if (mf.Success)
+                {
+                    familyPrefixesOut.Add(mf.Groups[1].Value.ToUpperInvariant());
+                    continue;
+                }
+                if (AblEngineCodeRegex.IsMatch(rawTok))
+                {
+                    enginesOut.Add(rawTok);
+                }
+            }
+        }
+
+        private static bool IsAblModuleModelMismatch(
+            string ablName,
+            HashSet<string> reqChassis,
+            HashSet<string> reqFamilies,
+            HashSet<string> reqEngines,
+            HashSet<string> dtcTokens)
+        {
+            if (reqChassis.Count == 0 && reqFamilies.Count == 0 && reqEngines.Count == 0)
+                return false;
+
+            var ablChassis = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var ablFamilies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var ablEngines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            ExtractModelTokens(ablName, dtcTokens, ablChassis, ablFamilies, ablEngines);
+
+            if ((reqChassis.Count > 0 || reqFamilies.Count > 0) && (ablChassis.Count > 0 || ablFamilies.Count > 0))
+            {
+                bool chassisMatch = false;
+                foreach (var ac in ablChassis)
+                {
+                    if (reqChassis.Contains(ac)) { chassisMatch = true; break; }
+                    foreach (var rf in reqFamilies)
+                    {
+                        if (ac.StartsWith(rf, StringComparison.OrdinalIgnoreCase)) { chassisMatch = true; break; }
+                    }
+                    if (chassisMatch) break;
+                }
+                if (!chassisMatch)
+                {
+                    foreach (var af in ablFamilies)
+                    {
+                        if (reqFamilies.Contains(af)) { chassisMatch = true; break; }
+                        foreach (var rc in reqChassis)
+                        {
+                            if (rc.StartsWith(af, StringComparison.OrdinalIgnoreCase)) { chassisMatch = true; break; }
+                        }
+                        if (chassisMatch) break;
+                    }
+                }
+                if (!chassisMatch)
+                    return true;
+            }
+
+            if (reqEngines.Count > 0 && ablEngines.Count > 0)
+            {
+                bool engineMatch = false;
+                foreach (var ae in ablEngines)
+                {
+                    foreach (var re in reqEngines)
+                    {
+                        if (ae.Equals(re, StringComparison.OrdinalIgnoreCase) ||
+                            ae.StartsWith(re, StringComparison.OrdinalIgnoreCase) ||
+                            re.StartsWith(ae, StringComparison.OrdinalIgnoreCase))
+                        {
+                            engineMatch = true;
+                            break;
+                        }
+                    }
+                    if (engineMatch) break;
+                }
+                if (!engineMatch)
+                    return true;
+            }
+
+            return false;
+        }
+
+        public Dictionary<string, object> SearchAblModules(string query = "", int limit = 50, string modelFilter = "")
         {
             if (!Directory.Exists(_testModuleDir))
                 return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Testmodule dir not found: {_testModuleDir}" };
 
             string cleanQuery = (query ?? "").Trim();
+            string cleanModelFilter = (modelFilter ?? "").Trim();
             var all = GetCachedAblModules();
             int cap = Math.Max(1, Math.Min(limit, 200));
 
             List<string> allMatched;
             List<string> matchedVariants = null;
+            HashSet<string> dtcTokens = null;
             if (string.IsNullOrWhiteSpace(cleanQuery))
             {
                 allMatched = all;
@@ -130,6 +249,7 @@ namespace BmwIstaBridge
             else if (TryBuildDtcAblVariants(cleanQuery, out var variants, out string exactNorm))
             {
                 matchedVariants = variants;
+                dtcTokens = new HashSet<string>(variants, StringComparer.OrdinalIgnoreCase);
                 string exactPat = $@"(?<![A-Za-z0-9])(?:0x)?{Regex.Escape(exactNorm)}(?![A-Za-z0-9])";
                 string anyPat = $@"(?<![A-Za-z0-9])(?:0x)?(?:{string.Join("|", variants.Select(Regex.Escape))})(?![A-Za-z0-9])";
                 var exactRx = new Regex(exactPat, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -153,6 +273,20 @@ namespace BmwIstaBridge
                     .ToList();
             }
 
+            if (!string.IsNullOrWhiteSpace(cleanModelFilter))
+            {
+                var reqChassis = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var reqFamilies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var reqEngines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                ExtractModelTokens(cleanModelFilter, null, reqChassis, reqFamilies, reqEngines);
+                if (reqChassis.Count > 0 || reqFamilies.Count > 0 || reqEngines.Count > 0)
+                {
+                    allMatched = allMatched
+                        .Where(n => !IsAblModuleModelMismatch(n, reqChassis, reqFamilies, reqEngines, dtcTokens))
+                        .ToList();
+                }
+            }
+
             var matches = allMatched.Take(cap).ToList();
 
             var res = new Dictionary<string, object>
@@ -165,8 +299,13 @@ namespace BmwIstaBridge
                 ["query"] = cleanQuery,
                 ["matches"] = matches
             };
+            if (!string.IsNullOrWhiteSpace(cleanModelFilter))
+                res["model_filter"] = cleanModelFilter;
             if (matchedVariants != null)
+            {
                 res["matched_variants"] = matchedVariants;
+                res["variants_searched"] = true;
+            }
             return res;
         }
 

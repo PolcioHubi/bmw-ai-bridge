@@ -8,15 +8,14 @@ Reads upstream gzip-compressed TSV tables under ``<data_dir>/dtc/``:
 from __future__ import annotations
 
 import gzip
-import re
 import sys
 import threading
 import zlib
 from pathlib import Path
 from typing import Any
 
-_DTC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{1,8}$")
-_ECU_ADDR_RE = re.compile(r"^[0-9A-Fa-f]{1,2}$")
+from ..cafd_norm import normalize_dtc_code, normalize_ecu_addr
+
 _MIN_LIMIT = 1
 _MAX_LIMIT = 100
 
@@ -25,43 +24,6 @@ __all__ = [
     "normalize_dtc_code",
     "normalize_ecu_addr",
 ]
-
-
-def normalize_dtc_code(raw: str) -> str:
-    """Normalize a BMW hex DTC code to an uppercase lookup key.
-
-    Strips surrounding whitespace and an optional ``0x``/``0X`` prefix, validates
-    1 to 8 hexadecimal digits, and zero-pads to 6 hex characters (collapsing
-    leading zeros on 7-8 digit 32-bit formatted representations when the value
-    fits in 24 bits). Returns ``""`` if invalid.
-    """
-    cleaned = raw.strip()
-    if cleaned.startswith(("0x", "0X")):
-        cleaned = cleaned[2:]
-    if not cleaned or not _DTC_HEX_RE.fullmatch(cleaned):
-        return ""
-    upper = cleaned.upper()
-    if len(upper) <= 6:
-        return upper.zfill(6)
-    stripped = upper.lstrip("0")
-    if len(stripped) <= 6:
-        return stripped.zfill(6)
-    return upper
-
-
-def normalize_ecu_addr(raw: str) -> str:
-    """Normalize a BMW ECU diagnostic address to a 2-char uppercase hex string.
-
-    Strips surrounding whitespace and an optional ``0x``/``0X`` prefix, validates
-    1 to 2 hexadecimal digits, and zero-pads to 2 hex characters. Returns ``""``
-    if invalid.
-    """
-    cleaned = raw.strip()
-    if cleaned.startswith(("0x", "0X")):
-        cleaned = cleaned[2:]
-    if not cleaned or not _ECU_ADDR_RE.fullmatch(cleaned):
-        return ""
-    return cleaned.upper().zfill(2)
 
 
 def _split_bilingual(raw_text: str) -> tuple[str, str]:

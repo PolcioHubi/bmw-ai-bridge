@@ -32,6 +32,34 @@ _TRAILING_H_HEX_MASK_RE = re.compile(r"^[0-9A-Fa-f]+[hH]$")
 _DECIMAL_MASK_RE = re.compile(r"^[0-9]+$")
 _HEX_LETTERS_MASK_RE = re.compile(r"^[0-9A-Fa-f]+$")
 _CODING23_GROUP_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+_DTC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{1,8}$")
+_ECU_ADDR_RE = re.compile(r"^[0-9A-Fa-f]{1,2}$")
+
+
+def normalize_dtc_code(raw: str) -> str:
+    """Normalize a BMW hex DTC code to an uppercase 6-char (or 7-8 char >24-bit) lookup key."""
+    cleaned = raw.strip()
+    if cleaned.startswith(("0x", "0X")):
+        cleaned = cleaned[2:]
+    if not cleaned or not _DTC_HEX_RE.fullmatch(cleaned):
+        return ""
+    upper = cleaned.upper()
+    if len(upper) <= 6:
+        return upper.zfill(6)
+    stripped = upper.lstrip("0")
+    if len(stripped) <= 6:
+        return stripped.zfill(6)
+    return upper
+
+
+def normalize_ecu_addr(raw: str) -> str:
+    """Normalize a BMW ECU diagnostic address to a 2-char uppercase hex string."""
+    cleaned = raw.strip()
+    if cleaned.startswith(("0x", "0X")):
+        cleaned = cleaned[2:]
+    if not cleaned or not _ECU_ADDR_RE.fullmatch(cleaned):
+        return ""
+    return cleaned.upper().zfill(2)
 
 # P1-05 / P1-06 safety limits (configurable constants; monkeypatchable in tests)
 INT32_MAX: int = 2_147_483_647
@@ -39,8 +67,14 @@ MAX_PATCH_SPAN_BYTES: int = 4096
 MAX_PATCHSET_BIT_OPS: int = 65536
 
 
+_ATTEMPTED_DOT_CAF_VER_RE = re.compile(r"\.caf\.\d+", re.IGNORECASE)
+
+
 def extract_cafd_id(raw: str) -> str:
-    """Extracts the canonical 8-character uppercase CAFD ID (e.g. 'cafd_000017be.caf.062_010_112' -> '000017BE')."""
+    """Extracts the canonical 8-character uppercase CAFD ID (e.g. 'cafd_000017be.caf.062_010_112' -> '000017BE').
+
+    Never rescues a malformed/out-of-range full version (e.g. '.caf.001_002_256' or '1234') by falling back to bare ID (#19).
+    """
     s = (raw or "").strip()
     if not s:
         return ""
@@ -52,6 +86,8 @@ def extract_cafd_id(raw: str) -> str:
     m = _HEX8_OPT_0X_RE.fullmatch(base)
     if m:
         return m.group(1).upper()
+    if _ATTEMPTED_DOT_CAF_VER_RE.search(base) and extract_cafd_version(base) is None:
+        return ""
     for pat in (_CAFD_DOT_CAF_RE, _CAFD_EXPLICIT_RE, _CAFD_FALLBACK_RE):
         m = pat.search(base)
         if m:
@@ -240,7 +276,7 @@ def normalize_hex_bytes(raw: Any, *, strict_even: bool = True) -> str:
         if not hx or not re.fullmatch(r"[0-9a-f]+", hx):
             return ""
         if len(hx) % 2 == 1:
-            if not strict_even or len(toks) > 1 or t.lower().startswith("0x"):
+            if not strict_even or t.lower().startswith("0x"):
                 hx = "0" + hx
             else:
                 return ""
@@ -409,7 +445,7 @@ def extract_canonical_patch_mask(
 ) -> tuple[str, int | None]:
     """Parses ALL present mask fields (`mask`, `mask_bin`, `mask_hex`), rejects conflicts, and returns `(bits, int_val)`."""
     prefix = f"{context}: " if context else ""
-    parsed: list[tuple[str, str, int]] = []
+    parsed: list[tuple[str, str, int, bool]] = []
     for mk_k in ("mask", "mask_bin", "mask_hex"):
         if mk_k not in patch:
             continue
@@ -419,19 +455,62 @@ def extract_canonical_patch_mask(
         bits, iv = parse_mask_field(raw_v, field_name=mk_k, context=context, max_bits=max_bits)
         if iv is None:
             continue
-        parsed.append((mk_k, bits, iv))
+        parsed.append((mk_k, bits, iv, not isinstance(raw_v, int)))
     if not parsed:
         return "", None
-    first_k, first_bits, first_iv = parsed[0]
+    first_k, first_bits, first_iv, first_explicit_w = parsed[0]
     best_bits = first_bits
-    for cur_k, cur_bits, cur_iv in parsed[1:]:
+    best_explicit_w = first_explicit_w
+    best_k = first_k
+    for cur_k, cur_bits, cur_iv, cur_explicit_w in parsed[1:]:
         if cur_iv != first_iv:
             raise ValueError(
                 f"{prefix}conflicting bitmask fields: {first_k}=0x{first_iv:X} vs {cur_k}=0x{cur_iv:X}."
             )
-        if len(cur_bits) > len(best_bits):
+        if best_explicit_w and cur_explicit_w and len(cur_bits) != len(best_bits):
+            raise ValueError(
+                f"{prefix}conflicting bitmask widths: {best_k} ({len(best_bits)}-bit) vs {cur_k} ({len(cur_bits)}-bit)."
+            )
+        if (not best_explicit_w and cur_explicit_w) or (len(cur_bits) > len(best_bits)):
             best_bits = cur_bits
+            best_explicit_w = cur_explicit_w
+            best_k = cur_k
     return best_bits, first_iv
+
+
+def validate_mask_width_against_caf(
+    req_mask_bin: str,
+    caf_mask_bin: str,
+    *,
+    span_units: int,
+    unit_bytes: int = 1,
+    context: str = "",
+) -> None:
+    """Rejects conflicting mask bit values OR widths against CAF function mask (e.g. 01 vs 02, or 8-bit FF vs 16-bit 00FF on bytes 0..1) (#11)."""
+    if not req_mask_bin or not caf_mask_bin:
+        return
+    prefix = f"{context}: " if context else ""
+    req_iv = int(req_mask_bin, 2)
+    caf_iv = int(caf_mask_bin, 2)
+    if req_iv != caf_iv:
+        raise ValueError(
+            f"{prefix}requested mask '{req_mask_bin}b' (0x{req_iv:X}) conflicts with CAF function mask "
+            f"'{caf_mask_bin}b' (0x{caf_iv:X})."
+        )
+    req_w = len(req_mask_bin)
+    caf_w = len(caf_mask_bin)
+    if span_units > 1 and req_w != caf_w:
+        unit_lbl = "word" if unit_bytes == 2 else "byte"
+        raise ValueError(
+            f"{prefix}requested mask '{req_mask_bin}b' ({req_w}-bit) conflicts with CAF function mask "
+            f"'{caf_mask_bin}b' ({caf_w}-bit) on multi-{unit_lbl} span ({span_units} {unit_lbl}s); "
+            "pass exact CAF mask width or omit mask."
+        )
+    max_allowed_bits = max(caf_w, span_units * unit_bytes * 8)
+    if req_w > max_allowed_bits:
+        raise ValueError(
+            f"{prefix}requested mask '{req_mask_bin}b' ({req_w}-bit) exceeds CAF function span/mask width ({max_allowed_bits}-bit)."
+        )
 
 
 def validate_patch_span_limits(

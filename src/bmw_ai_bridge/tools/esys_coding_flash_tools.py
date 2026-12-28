@@ -43,10 +43,10 @@ from ..server_helpers.coding_validation import (
     NcdEcuBinding,
     extract_tal_allowed_categories,
     parse_svt_all_ecus,
-    parse_svt_ecu_cafds,
     resolve_coding_backup_cafds,
     resolve_ncd_ecu_bindings,
     resolve_ncd_paths_once,
+    resolve_svt_ecu_required_cafds,
     validate_tal_xml_content,
 )
 from ..server_helpers.ncd_staging import (
@@ -144,8 +144,14 @@ def _finalize_tal_idr_backup(
             {
                 "idr_backup_created": False,
                 "status": "rejected",
+                "local_idr_error": True,
+                "do_not_rerun_tal": True,
                 "error_code": scan_err.get("error_code"),
                 "error": scan_err.get("error"),
+                "note": (
+                    "TAL execution already succeeded on the vehicle; this is a LOCAL IDR backup directory "
+                    "inventory/verification error — inspect local files/permissions instead of re-running TAL."
+                ),
                 "tal_has_id_backup": True,
                 "id_backup_ecus": id_backup_ecus,
                 "backup_dir": eff_idr_dir,
@@ -187,7 +193,13 @@ def _finalize_tal_idr_backup(
             {
                 "idr_backup_created": False,
                 "status": "manifest_write_failed",
+                "local_idr_error": True,
+                "do_not_rerun_tal": True,
                 "error": str(exc),
+                "note": (
+                    "TAL execution already succeeded on the vehicle; local idr_manifest.json write failed — "
+                    "inspect local disk/permissions instead of re-running TAL."
+                ),
                 "tal_has_id_backup": True,
                 "id_backup_ecus": id_backup_ecus,
                 "backup_dir": eff_idr_dir,
@@ -196,7 +208,7 @@ def _finalize_tal_idr_backup(
                 "file_sizes": file_sizes,
             },
             None,
-            f"Failed to write idr_manifest.json: {exc}",
+            f"Local IDR manifest write failed after TAL succeeded (do NOT re-run TAL): {exc}",
         )
     return (
         {
@@ -398,9 +410,11 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 if b_err_c is not None:
                     prefix = f"{b_code_c}: " if b_code_c and b_code_c not in b_err_c else ""
                     return Path(), Path(), Path(), "", staged_ncds, ncd_stage_warnings, [], f"{prefix}{b_err_c}"
+                # #12: Use the exact deduplicated binding order for BOTH staging/NCD_LIST and readback handoff
+                unique_raw_ncds_c = [p for p in raw_ncds_c if p in coding_bindings]
                 # Strictly stage against target SVT_soll (or SVT_ist when SVT_soll was not supplied); NEVER union IST+SOLL (A03)!
                 eff_ncds_c, staged_ncds, ncd_stage_warnings, stage_err = _stage_ncd_files_for_esys(
-                    list(raw_ncds_c),
+                    unique_raw_ncds_c,
                     ecu_norm,
                     [Path(eff_svt_soll_c)],
                     stage_root=cfg.paths.exports_dir / f"esys_ncd_stage_{unique_tag()}",
@@ -411,7 +425,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 if stage_err:
                     return Path(), Path(), Path(), "", staged_ncds, ncd_stage_warnings, [], stage_err
                 verified_handoff, ho_err = build_verified_ncd_handoff(
-                    raw_ncds=list(raw_ncds_c),
+                    raw_ncds=unique_raw_ncds_c,
                     effective_ncds=list(eff_ncds_c),
                     ecu_norm=ecu_norm,
                     ncd_bindings=coding_bindings,
@@ -498,9 +512,13 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 }
             if stage_err is not None:
                 err_code_st = (
-                    "ERR_NCD_BTLD_MISMATCH"
-                    if "ERR_NCD_BTLD_MISMATCH" in stage_err
-                    else ("ERR_AMBIGUOUS_NCD_ECU" if "ERR_AMBIGUOUS_NCD_ECU" in stage_err else "ERR_INVALID_NCD_FILENAME")
+                    "ERR_NCD_TARGET_COLLISION"
+                    if "ERR_NCD_TARGET_COLLISION" in stage_err
+                    else (
+                        "ERR_NCD_BTLD_MISMATCH"
+                        if "ERR_NCD_BTLD_MISMATCH" in stage_err
+                        else ("ERR_AMBIGUOUS_NCD_ECU" if "ERR_AMBIGUOUS_NCD_ECU" in stage_err else "ERR_INVALID_NCD_FILENAME")
+                    )
                 )
                 return {
                     "ok": False,
@@ -557,9 +575,29 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             if fa_err is not None:
                 return fa_err
             snap_svt_ist = Path(snaps.get("svt_xml") or svt_xml_path)
-            ist_snap_parsed = parse_svt_ecu_cafds(snap_svt_ist, ecu_norm)
-            if ist_snap_parsed.parse_error is not None:
-                return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_INPUT", "error": ist_snap_parsed.parse_error}
+            # #13: Distinguish ecu_absent, parse_error, and present-without-CAFD on verified SVT_ist snapshot too
+            ist_snap_req = resolve_svt_ecu_required_cafds(snap_svt_ist, ecu_norm)
+            if ist_snap_req.status == "parse_error":
+                return {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_INVALID_INPUT",
+                    "error": ist_snap_req.parse_error or f"Failed to parse verified SVT_ist snapshot '{snap_svt_ist.name}'.",
+                }
+            if ist_snap_req.status == "ecu_absent":
+                return {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_INVALID_INPUT",
+                    "error": f"Target ECU {ecu_diag_hex} is absent from verified SVT_ist snapshot '{snap_svt_ist.name}' (ecu_absent).",
+                }
+            if ist_snap_req.status == "empty":
+                return {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_INVALID_INPUT",
+                    "error": f"Target ECU {ecu_diag_hex} is present in verified SVT_ist snapshot '{snap_svt_ist.name}' without any CAFD entries.",
+                }
             snap_ncds_live = grant.verified_snapshot_lists.get("ncds") or list(resolved_ncd_paths)
             if snap_ncds_live:
                 snap_svt_soll_raw = (
@@ -612,9 +650,13 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 }
             if stage_err is not None:
                 err_code_st = (
-                    "ERR_NCD_BTLD_MISMATCH"
-                    if "ERR_NCD_BTLD_MISMATCH" in stage_err
-                    else ("ERR_AMBIGUOUS_NCD_ECU" if "ERR_AMBIGUOUS_NCD_ECU" in stage_err else "ERR_INVALID_NCD_FILENAME")
+                    "ERR_NCD_TARGET_COLLISION"
+                    if "ERR_NCD_TARGET_COLLISION" in stage_err
+                    else (
+                        "ERR_NCD_BTLD_MISMATCH"
+                        if "ERR_NCD_BTLD_MISMATCH" in stage_err
+                        else ("ERR_AMBIGUOUS_NCD_ECU" if "ERR_AMBIGUOUS_NCD_ECU" in stage_err else "ERR_INVALID_NCD_FILENAME")
+                    )
                 )
                 return {
                     "ok": False,
@@ -720,8 +762,9 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                         "tal_exec_config": str(ex_cfg),
                         "tal_calculation": calc_res,
                     }
-            # A01: Final telemetry freshness check right AFTER -talcalculation and right BEFORE -talexecution!
-            stale_pre_exec = orch.assert_telemetry_fresh_before_mutation(spec, ctx)
+            # A01 + #05: Final telemetry freshness check right AFTER -talcalculation AND inside esys_cli.run_batch right BEFORE Popen!
+            fresh_chk = orch.make_freshness_checker(spec, ctx)
+            stale_pre_exec = fresh_chk()
             if stale_pre_exec is not None:
                 if precreated_readback_dir is not None:
                     try:
@@ -730,12 +773,36 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                         pass
                 return {
                     **stale_pre_exec,
+                    "execution_outcome": "NOT_SENT",
+                    "completed_steps": [],
                     "tal_filter_xml": str(f_xml),
                     "tal_calc_config": str(tc_cfg),
                     "tal_exec_config": str(ex_cfg),
                     "tal_calculation": calc_res,
                 }
-            exec_res = esys_cli.run_batch(["-talexecution", str(ex_cfg)], use_server=use_server, dry_run=False, log_prefix=f"coding_{ecu_diag_hex}")
+            exec_res = orch.dispatch_with_freshness(
+                esys_cli.run_batch,
+                ["-talexecution", str(ex_cfg)],
+                use_server=use_server,
+                dry_run=False,
+                log_prefix=f"coding_{ecu_diag_hex}",
+                assert_fresh=fresh_chk,
+            )
+            if exec_res.get("error_code") == "ERR_TELEMETRY_STALE":
+                if precreated_readback_dir is not None:
+                    try:
+                        precreated_readback_dir.rmdir()
+                    except OSError:
+                        pass
+                return {
+                    **exec_res,
+                    "execution_outcome": "NOT_SENT",
+                    "completed_steps": [],
+                    "tal_filter_xml": str(f_xml),
+                    "tal_calc_config": str(tc_cfg),
+                    "tal_exec_config": str(ex_cfg),
+                    "tal_calculation": calc_res,
+                }
             out_live: dict[str, Any] = {
                 "ok": bool(exec_res.get("ok")),
                 "tal_filter_xml": str(f_xml),
@@ -953,8 +1020,9 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 e_norm for e_norm in sorted(all_ecus_map.keys())
                 if (not inc_norm or e_norm in inc_norm) and (e_norm not in excl_norm)
             ]
-            # P1-13: Align NCD bindings strictly with real cdDeploy lines in the TAL XML!
-            if tal_inspection is not None and not tal_inspection.get("has_implicit_action_lines"):
+            # P1-13 & #14: Align NCD bindings STRICTLY with confirmed cdDeploy lines per-ECU in TAL XML!
+            # NEVER let an implicit/unknown action on ECU B bypass the cdDeploy requirement for ECU C.
+            if tal_inspection is not None:
                 tal_cd_ecus = {
                     normalize_ecu_hex(a)
                     for a in (tal_inspection.get("cd_deploy_ecus_hex") or [])
@@ -965,7 +1033,8 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                         [],
                         {},
                         "ERR_INVALID_NCD",
-                        "coding_type='ncd' requires at least one active cdDeploy TAL line, but TAL contains none for scoped ECUs.",
+                        "coding_type='ncd' requires at least one active confirmed cdDeploy TAL line, "
+                        "but TAL contains none for scoped ECUs.",
                     )
                 scoped_ecus = [e_norm for e_norm in scoped_ecus if e_norm in tal_cd_ecus]
             if not scoped_ecus:
@@ -1117,8 +1186,13 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             eff_tal_ncds = raw_tal_ncds if eff_tal_coding_type == "ncd" else None
             if eff_tal_coding_type == "ncd" and raw_tal_ncds:
                 ecu_hint_tal = normalize_ecu_hex(include_ecus_hex[0]) if (include_ecus_hex and len(include_ecus_hex) == 1) else ""
+                unique_tal_ncds = (
+                    [p for p in raw_tal_ncds if p in ncd_bindings]
+                    if ncd_bindings is not None
+                    else list(raw_tal_ncds)
+                )
                 eff_tal_ncds, staged_tal_ncds, tal_ncd_warnings, tal_stage_err = _stage_ncd_files_for_esys(
-                    list(raw_tal_ncds),
+                    unique_tal_ncds,
                     ecu_hint_tal,
                     [Path(eff_svt)],
                     stage_root=cfg.paths.exports_dir / f"esys_tal_ncd_stage_{unique_tag()}",
@@ -1243,10 +1317,15 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                     "excluded_ecus_hex": excl,
                 }
             if stage_err is not None:
+                err_code_tal_st = (
+                    "ERR_NCD_TARGET_COLLISION"
+                    if "ERR_NCD_TARGET_COLLISION" in stage_err
+                    else ("ERR_AMBIGUOUS_NCD_ECU" if "ERR_AMBIGUOUS_NCD_ECU" in stage_err else "ERR_INVALID_NCD_FILENAME")
+                )
                 return {
                     "ok": False,
                     "blocked_by_safety": True,
-                    "error_code": "ERR_AMBIGUOUS_NCD_ECU" if "ERR_AMBIGUOUS_NCD_ECU" in stage_err else "ERR_INVALID_NCD_FILENAME",
+                    "error_code": err_code_tal_st,
                     "error": stage_err,
                 }
             exec_res = esys_cli.run_batch(b_args, use_server=use_server, dry_run=True, timeout_s=7200, log_prefix="tal_exec")
@@ -1254,7 +1333,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             out_tal_dry: dict[str, Any] = {
                 "ok": ok_dry,
                 "next_step": (
-                    f"Verify preflight & TAL filter, then re-call with dry_run=False, confirm_plan_hash='{pf.plan_hash}'."
+                    f"Verify preflight & TAL filter, then re-call 'esys_tal_execute' with dry_run=False, confirm_plan_hash='{pf.plan_hash}'."
                     if ok_dry
                     else "Dry-run failed; inspect 'execution' error before retrying."
                 ),
@@ -1385,16 +1464,36 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                     "error_code": "ERR_AMBIGUOUS_NCD_ECU" if "ERR_AMBIGUOUS_NCD_ECU" in stage_err else "ERR_INVALID_NCD_FILENAME",
                     "error": stage_err,
                 }
-            # A01: Final telemetry freshness check right before invoking -talexecution!
-            stale_pre_tal = orch.assert_telemetry_fresh_before_mutation(spec, ctx)
+            # A01 + #05: Final telemetry freshness check right before invoking -talexecution AND inside run_batch right before Popen!
+            fresh_chk_tal = orch.make_freshness_checker(spec, ctx)
+            stale_pre_tal = fresh_chk_tal()
             if stale_pre_tal is not None:
                 return {
                     **stale_pre_tal,
+                    "execution_outcome": "NOT_SENT",
+                    "completed_steps": [],
                     "tal_filter_xml": str(f_xml),
                     "tal_exec_config": str(ex_cfg),
                     "excluded_ecus_hex": excl,
                 }
-            exec_res = esys_cli.run_batch(b_args, use_server=use_server, dry_run=False, timeout_s=7200, log_prefix="tal_exec")
+            exec_res = orch.dispatch_with_freshness(
+                esys_cli.run_batch,
+                b_args,
+                use_server=use_server,
+                dry_run=False,
+                timeout_s=7200,
+                log_prefix="tal_exec",
+                assert_fresh=fresh_chk_tal,
+            )
+            if exec_res.get("error_code") == "ERR_TELEMETRY_STALE":
+                return {
+                    **exec_res,
+                    "execution_outcome": "NOT_SENT",
+                    "completed_steps": [],
+                    "tal_filter_xml": str(f_xml),
+                    "tal_exec_config": str(ex_cfg),
+                    "excluded_ecus_hex": excl,
+                }
             out_tal_live: dict[str, Any] = {
                 "ok": bool(exec_res.get("ok")),
                 "tal_filter_xml": str(f_xml),
@@ -1423,15 +1522,24 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                     out_tal_live["idr_manifest_warning"] = idr_man_warn
                 out_tal_live["idr_backup_result"] = idr_backup_result
                 out_tal_live["idr_backup_created"] = bool(idr_backup_result.get("idr_backup_created"))
-                # P1-17: If an expected idBackup was not produced after execution succeeded, report partial result alongside execution outcome.
+                # P1-17 / #25: If an expected idBackup was not produced or failed locally after execution succeeded,
+                # report partial result alongside execution_ok=True and NEVER suggest re-running TAL for a local IDR error.
                 if bool(exec_res.get("ok")) and tal_has_idb_live and not idr_backup_result.get("idr_backup_created"):
                     out_tal_live["partial"] = True
-                    out_tal_live["idr_backup_warning"] = (
+                    if idr_backup_result.get("local_idr_error"):
+                        out_tal_live["idr_local_error"] = True
+                        out_tal_live["do_not_rerun_tal"] = True
+                    base_idr_warn = (
                         idr_man_warn
                         or str(idr_backup_result.get("error") or "")
                         or str(idr_backup_result.get("reason") or "")
                         or "TAL execution succeeded, but expected IDR backup was not created."
                     )
+                    if idr_backup_result.get("local_idr_error") and "do not re-run tal" not in base_idr_warn.lower():
+                        base_idr_warn = (
+                            f"{base_idr_warn} (TAL already succeeded on the vehicle; this is a local IDR error — do NOT re-run TAL.)"
+                        )
+                    out_tal_live["idr_backup_warning"] = base_idr_warn
             return out_tal_live
 
         spec = GuardedPlanSpec(

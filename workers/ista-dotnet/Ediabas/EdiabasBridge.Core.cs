@@ -544,11 +544,17 @@ namespace BmwIstaBridge
             // Per BMW RheingoldVehicleCommunication.dll!ECUKom & EdiabasLib.config:
             //  - ENET / ETHERNET: __apiInitExt(ref handle, "ENET", "_", "BMW-AI-BRIDGE", "RemoteHost=...;DiagnosticPort=6801;...")
             //  - ICOM / ICOM_ENET / ICOM_DIRECT / ICOM_P: RPLUS:ICOM_P[:Remotehost=<ip>;Port=<50160|explicit>]
-            //  - ICOM_DCAN / ICOM_D: RPLUS:ICOM_D[:Remotehost=<ip>;Port=<52410|explicit>]
+            //  - ICOM_DCAN / ICOM_D: RPLUS:ICOM_P:Remotehost=<ip>;Port=<52410|explicit>
             //  - DCAN / STD:OBD (dedicated EdiabasLib worker mode): key is `ObdComPort` (verified in EdiabasLib\Api64.dll & EdiabasLib.config!)
             //  - DCAN / STD:OBD (x86 native EDIABAS 7.3.0 OBD32.dll): do NOT pass EdiabasLib-only `ObdComPort=`; COM port is configured in OBD.INI ([OBD] Port=ComX)
             bool isEdiabasLibMode = IsEdiabasLibDirectory(_ediabasBinDir);
             bool usingNativeObd32 = iface == "STD:OBD" && HasNativeObd32(_ediabasBinDir);
+            string requestedComPort = iface == "STD:OBD" ? host : "";
+            string effectiveComPort = "";
+            string comPortSource = "";
+            bool comPortVerified = false;
+            bool comPortMismatch = false;
+            string obdIniPathUsed = "";
             string obdIniNote = "";
             string ifh;
             string unit = "_";
@@ -560,16 +566,96 @@ namespace BmwIstaBridge
                 if (usingNativeObd32)
                 {
                     reserved = "";
-                    string obdIniPath = Path.Combine(Path.GetFullPath(_ediabasBinDir), "OBD.INI");
-                    bool obdIniExists = File.Exists(obdIniPath);
-                    if (!string.IsNullOrWhiteSpace(host) || !obdIniExists)
+                    string binObdIniPath = Path.Combine(Path.GetFullPath(_ediabasBinDir), "OBD.INI");
+                    effectiveComPort = ReadNativeObdIniPort(_ediabasBinDir, out obdIniPathUsed);
+                    if (!string.IsNullOrWhiteSpace(effectiveComPort))
                     {
-                        string portHint = string.IsNullOrWhiteSpace(host) ? "Com1" : host;
-                        obdIniNote = $"Native 32-bit OBD32.dll configures its COM port via OBD.INI ([OBD] Port={portHint} in '{obdIniPath}' or C:\\Windows\\OBD.INI) rather than EdiabasLib's ObdComPort= parameter.";
+                        comPortSource = "obd_ini";
+                        if (!string.IsNullOrWhiteSpace(requestedComPort))
+                        {
+                            if (effectiveComPort.Equals(requestedComPort, StringComparison.OrdinalIgnoreCase))
+                            {
+                                comPortVerified = true;
+                            }
+                            else
+                            {
+                                comPortMismatch = true;
+                                comPortVerified = false;
+                                string mismatchErr =
+                                    $"Native OBD32 COM port mismatch: requested '{requestedComPort}' but active OBD.INI ('{obdIniPathUsed}') configures '{effectiveComPort}'. " +
+                                    "Refusing to silently connect on a different COM port (system OBD.INI is never modified automatically).";
+                                return new Dictionary<string, object>
+                                {
+                                    ["ok"] = false,
+                                    ["handle"] = (uint)0,
+                                    ["interface"] = iface,
+                                    ["ifh"] = ifh,
+                                    ["remote_host"] = effectiveComPort,
+                                    ["requested_com_port"] = requestedComPort,
+                                    ["effective_com_port"] = effectiveComPort,
+                                    ["com_port_verified"] = false,
+                                    ["com_port_mismatch"] = true,
+                                    ["com_port_source"] = comPortSource,
+                                    ["obd_ini_path"] = obdIniPathUsed,
+                                    ["config_verified"] = false,
+                                    ["unverified_settings"] = new List<string>(),
+                                    ["ecu_dir"] = _ecuDir,
+                                    ["worker_arch"] = IntPtr.Size == 4 ? "x86" : "x64",
+                                    ["ediabas_dll"] = _loadedDllName,
+                                    ["ediabas_error_code"] = -1,
+                                    ["error_code"] = "ERR_COM_PORT_MISMATCH",
+                                    ["error_text"] = mismatchErr,
+                                    ["error"] = mismatchErr
+                                };
+                            }
+                        }
+                        else
+                        {
+                            comPortVerified = true;
+                        }
+                    }
+                    else
+                    {
+                        comPortSource = "obd_ini_unconfirmed";
+                        comPortVerified = false;
+                        string portHint = string.IsNullOrWhiteSpace(requestedComPort) ? "Com1" : requestedComPort;
+                        obdIniNote = $"Native 32-bit OBD32.dll configures its COM port via OBD.INI ([OBD] Port={portHint} in '{binObdIniPath}' or C:\\Windows\\OBD.INI) rather than EdiabasLib's ObdComPort= parameter.";
+                        if (!string.IsNullOrWhiteSpace(requestedComPort))
+                        {
+                            comPortMismatch = true;
+                            string unconfErr =
+                                $"Native OBD32 cannot confirm requested COM port '{requestedComPort}' because no active OBD.INI with [OBD] Port= was found in '{Path.GetFullPath(_ediabasBinDir)}' or Windows directory. " +
+                                "Refusing to assume the requested COM port is active (OBD.INI is never rewritten automatically).";
+                            return new Dictionary<string, object>
+                            {
+                                ["ok"] = false,
+                                ["handle"] = (uint)0,
+                                ["interface"] = iface,
+                                ["ifh"] = ifh,
+                                ["remote_host"] = "",
+                                ["requested_com_port"] = requestedComPort,
+                                ["effective_com_port"] = "",
+                                ["com_port_verified"] = false,
+                                ["com_port_mismatch"] = true,
+                                ["com_port_source"] = comPortSource,
+                                ["obd_ini_path"] = obdIniPathUsed,
+                                ["obd_ini_note"] = obdIniNote,
+                                ["config_verified"] = false,
+                                ["unverified_settings"] = new List<string> { "ObdComPort" },
+                                ["ecu_dir"] = _ecuDir,
+                                ["worker_arch"] = IntPtr.Size == 4 ? "x86" : "x64",
+                                ["ediabas_dll"] = _loadedDllName,
+                                ["ediabas_error_code"] = -1,
+                                ["error_code"] = "ERR_COM_PORT_UNCONFIRMED",
+                                ["error_text"] = unconfErr,
+                                ["error"] = unconfErr
+                            };
+                        }
                     }
                 }
                 else
                 {
+                    comPortSource = "ediabaslib_config";
                     reserved = !string.IsNullOrWhiteSpace(host) ? $"ObdComPort={host}" : "";
                 }
             }
@@ -637,53 +723,207 @@ namespace BmwIstaBridge
                     ok = _apiInitExt(ref handle, ifh, unit, app, reserved);
                 }
             }
-            _handle = handle;
-            _initialized = ok != 0 && _handle != 0;
+            bool handleOpened = ok != 0 && handle != 0;
 
             string actualEcuPath = "";
+            string actualSimulation = "";
             int setEcuOk = 0;
+            int setSimOk = 0;
+            int setComOk = 0;
             bool ecuPathMismatch = false;
-            if (_initialized)
+            bool simulationMismatch = false;
+            bool configVerified = false;
+            var unverifiedSettings = new List<string>();
+            var configErrors = new List<string>();
+
+            if (handleOpened)
             {
-                setEcuOk = _apiSetConfig(_handle, "EcuPath", _ecuDir);
-                _apiSetConfig(_handle, "Simulation", "0");
-                if (iface == "STD:OBD" && isEdiabasLibMode && !string.IsNullOrWhiteSpace(host))
+                setEcuOk = _apiSetConfig(handle, "EcuPath", _ecuDir);
+                setSimOk = _apiSetConfig(handle, "Simulation", "0");
+                if (iface == "STD:OBD" && isEdiabasLibMode && !string.IsNullOrWhiteSpace(requestedComPort))
                 {
-                    try { _apiSetConfig(_handle, "ObdComPort", host); } catch { }
+                    try { setComOk = _apiSetConfig(handle, "ObdComPort", requestedComPort); }
+                    catch { setComOk = 0; }
                 }
+
+                bool ecuPathReadOk = false;
+                bool simulationReadOk = false;
+                bool obdComReadOk = false;
                 if (_apiGetConfig != null)
                 {
                     var cfgBuf = new byte[512];
-                    if (_apiGetConfig(_handle, "EcuPath", cfgBuf) != 0)
+                    if (_apiGetConfig(handle, "EcuPath", cfgBuf) != 0)
+                    {
                         actualEcuPath = DecodeSystemAcpZ(cfgBuf);
+                        ecuPathReadOk = !string.IsNullOrWhiteSpace(actualEcuPath);
+                    }
+                    var simBuf = new byte[128];
+                    if (_apiGetConfig(handle, "Simulation", simBuf) != 0)
+                    {
+                        actualSimulation = DecodeSystemAcpZ(simBuf);
+                        simulationReadOk = !string.IsNullOrWhiteSpace(actualSimulation);
+                    }
+                    if (iface == "STD:OBD" && isEdiabasLibMode)
+                    {
+                        var comBuf = new byte[128];
+                        if (_apiGetConfig(handle, "ObdComPort", comBuf) != 0)
+                        {
+                            string rawCom = DecodeSystemAcpZ(comBuf);
+                            string normCom = NormalizeComPortOrEmpty(rawCom);
+                            if (!string.IsNullOrWhiteSpace(normCom))
+                            {
+                                effectiveComPort = normCom;
+                                obdComReadOk = true;
+                            }
+                            else if (!string.IsNullOrWhiteSpace(rawCom))
+                            {
+                                effectiveComPort = rawCom.Trim();
+                                obdComReadOk = true;
+                            }
+                        }
+                    }
                 }
-                if (setEcuOk == 0 && !string.IsNullOrWhiteSpace(_ecuDir) && Directory.Exists(_ecuDir) &&
-                    !string.IsNullOrWhiteSpace(actualEcuPath) &&
-                    !actualEcuPath.TrimEnd('\\', '/').Equals(_ecuDir.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+
+                // #33: Verify effective EcuPath (normalized Windows path comparison, even when setter returned success!)
+                if (!string.IsNullOrWhiteSpace(_ecuDir))
                 {
-                    ecuPathMismatch = true;
+                    if (ecuPathReadOk)
+                    {
+                        string normReqEcu = NormalizeWindowsPathForCompare(_ecuDir);
+                        string normEffEcu = NormalizeWindowsPathForCompare(actualEcuPath);
+                        if (!string.Equals(normReqEcu, normEffEcu, StringComparison.OrdinalIgnoreCase))
+                        {
+                            ecuPathMismatch = true;
+                            configErrors.Add(
+                                $"EDIABAS EcuPath mismatch: requested '{_ecuDir}' but effective '{actualEcuPath}' (set_ecu_path_ok={setEcuOk != 0}).");
+                        }
+                    }
+                    else
+                    {
+                        unverifiedSettings.Add("EcuPath");
+                        if (setEcuOk == 0)
+                        {
+                            ecuPathMismatch = true;
+                            configErrors.Add(
+                                $"EDIABAS __apiSetConfig(EcuPath, '{_ecuDir}') failed and effective EcuPath could not be read back.");
+                        }
+                    }
                 }
-                _activeInterface = iface;
-                _activeRemoteHost = host;
-                _activeExplicitPort = ResolveEffectivePort(iface, explicitPort);
+
+                // #33: Verify effective Simulation=0
+                if (simulationReadOk)
+                {
+                    if (!IsSimulationOffValue(actualSimulation))
+                    {
+                        simulationMismatch = true;
+                        configErrors.Add(
+                            $"EDIABAS Simulation conflict: requested '0' but effective '{actualSimulation}' (set_simulation_ok={setSimOk != 0}).");
+                    }
+                }
+                else
+                {
+                    unverifiedSettings.Add("Simulation");
+                    if (setSimOk == 0)
+                    {
+                        simulationMismatch = true;
+                        configErrors.Add(
+                            "EDIABAS __apiSetConfig(Simulation, '0') failed and effective Simulation mode could not be read back.");
+                    }
+                }
+
+                // #34: Verify STD:OBD COM port in EdiabasLib mode (and track native unconfirmed state)
+                if (iface == "STD:OBD")
+                {
+                    if (isEdiabasLibMode)
+                    {
+                        if (obdComReadOk)
+                        {
+                            if (!string.IsNullOrWhiteSpace(requestedComPort))
+                            {
+                                if (effectiveComPort.Equals(requestedComPort, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    comPortVerified = true;
+                                }
+                                else
+                                {
+                                    comPortMismatch = true;
+                                    comPortVerified = false;
+                                    configErrors.Add(
+                                        $"EdiabasLib ObdComPort mismatch: requested '{requestedComPort}' but effective '{effectiveComPort}' (set_com_ok={setComOk != 0}).");
+                                }
+                            }
+                            else
+                            {
+                                comPortVerified = !string.IsNullOrWhiteSpace(effectiveComPort);
+                            }
+                        }
+                        else
+                        {
+                            comPortVerified = false;
+                            unverifiedSettings.Add("ObdComPort");
+                            if (!string.IsNullOrWhiteSpace(requestedComPort) && setComOk == 0)
+                            {
+                                comPortMismatch = true;
+                                configErrors.Add(
+                                    $"EdiabasLib __apiSetConfig(ObdComPort, '{requestedComPort}') failed and effective ObdComPort could not be read back.");
+                            }
+                        }
+                    }
+                    else if (usingNativeObd32 && !comPortVerified)
+                    {
+                        unverifiedSettings.Add("ObdComPort");
+                    }
+                }
+
+                if (configErrors.Count == 0)
+                {
+                    configVerified = unverifiedSettings.Count == 0;
+                    _handle = handle;
+                    _initialized = true;
+                    _activeInterface = iface;
+                    _activeRemoteHost = iface == "STD:OBD" ? effectiveComPort : host;
+                    _activeExplicitPort = ResolveEffectivePort(iface, explicitPort);
+                }
+                else
+                {
+                    // #33 / #34: Config conflict — NEVER publish _initialized=true; safely close idle handle and block dispatch!
+                    SafeCloseIdleHandleLocked(handle);
+                    _handle = 0;
+                    _initialized = false;
+                    _activeInterface = "";
+                    _activeRemoteHost = "";
+                    _activeExplicitPort = 0;
+                    configVerified = false;
+                }
             }
             else
             {
+                _handle = handle;
+                _initialized = false;
                 _activeInterface = "";
                 _activeRemoteHost = "";
                 _activeExplicitPort = 0;
             }
 
             int errCode = 0;
+            string errCodeStr = "";
             string errText = "";
             if (!_initialized)
             {
-                if (_handle != 0)
+                if (configErrors.Count > 0)
+                {
+                    errCode = -1;
+                    errCodeStr = comPortMismatch && !ecuPathMismatch && !simulationMismatch
+                        ? "ERR_COM_PORT_MISMATCH"
+                        : "ERR_EDIABAS_CONFIG_MISMATCH";
+                    errText = string.Join(" ", configErrors);
+                }
+                else if (_handle != 0)
                 {
                     errCode = _apiErrorCode(_handle);
                     errText = GetErrorText();
                     // Prevent native EDIABAS handle/port leak when __apiInitExt fails but returns a non-zero diagnostic handle
-                    try { _apiEnd(_handle); } catch { }
+                    SafeCloseIdleHandleLocked(_handle);
                     _handle = 0;
                 }
                 else
@@ -693,7 +933,7 @@ namespace BmwIstaBridge
                 }
             }
 
-            if (!_initialized && !string.IsNullOrEmpty(obdIniNote))
+            if (!_initialized && !string.IsNullOrEmpty(obdIniNote) && configErrors.Count == 0)
             {
                 errText = string.IsNullOrEmpty(errText) ? obdIniNote : (errText + " " + obdIniNote);
             }
@@ -704,20 +944,139 @@ namespace BmwIstaBridge
                 ["handle"] = _handle,
                 ["interface"] = iface,
                 ["ifh"] = ifh,
-                ["remote_host"] = host,
+                ["remote_host"] = iface == "STD:OBD" ? effectiveComPort : host,
                 ["ecu_dir"] = _ecuDir,
                 ["worker_arch"] = IntPtr.Size == 4 ? "x86" : "x64",
                 ["ediabas_dll"] = _loadedDllName,
                 ["set_ecu_path_ok"] = setEcuOk != 0,
+                ["set_simulation_ok"] = setSimOk != 0,
                 ["ecu_path_mismatch"] = ecuPathMismatch,
+                ["simulation_mismatch"] = simulationMismatch,
                 ["verified_ecu_path"] = actualEcuPath,
-                ["error_code"] = errCode,
+                ["verified_simulation"] = actualSimulation,
+                ["config_verified"] = configVerified,
+                ["unverified_settings"] = unverifiedSettings,
+                ["ediabas_error_code"] = errCode,
+                ["error_code"] = string.IsNullOrEmpty(errCodeStr) ? (object)errCode : errCodeStr,
                 ["error_text"] = errText,
                 ["error"] = _initialized ? "" : errText
             };
+            if (iface == "STD:OBD")
+            {
+                initRes["requested_com_port"] = requestedComPort;
+                initRes["effective_com_port"] = effectiveComPort;
+                initRes["com_port_verified"] = comPortVerified;
+                initRes["com_port_mismatch"] = comPortMismatch;
+                initRes["com_port_source"] = comPortSource;
+                if (!string.IsNullOrEmpty(obdIniPathUsed))
+                    initRes["obd_ini_path"] = obdIniPathUsed;
+            }
             if (!string.IsNullOrEmpty(obdIniNote))
                 initRes["obd_ini_note"] = obdIniNote;
             return initRes;
+        }
+
+        private void SafeCloseIdleHandleLocked(uint h)
+        {
+            if (h == 0 || _apiEnd == null) return;
+            bool isIdle = true;
+            if (_apiState != null)
+            {
+                try { isIdle = _apiState(h) != 0; }
+                catch { isIdle = false; }
+            }
+            if (isIdle)
+            {
+                try { _apiEnd(h); } catch { }
+            }
+            else
+            {
+                _detachedBusyHandle = h;
+                _hasDetachedBusyHandle = true;
+            }
+        }
+
+        private static string NormalizeWindowsPathForCompare(string rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath)) return "";
+            string p = rawPath.Trim().Replace('/', '\\');
+            try { p = Path.GetFullPath(p); }
+            catch { }
+            return p.TrimEnd('\\');
+        }
+
+        private static bool IsSimulationOffValue(string rawValue)
+        {
+            if (string.IsNullOrWhiteSpace(rawValue)) return false;
+            string v = rawValue.Trim();
+            return v.Equals("0", StringComparison.OrdinalIgnoreCase)
+                || v.Equals("false", StringComparison.OrdinalIgnoreCase)
+                || v.Equals("off", StringComparison.OrdinalIgnoreCase)
+                || v.Equals("no", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string NormalizeComPortOrEmpty(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            var m = ValidComPortRegex.Match(raw.Trim());
+            if (!m.Success || !int.TryParse(m.Groups[1].Value, out int num) || num < 1 || num > 256)
+                return "";
+            return $"COM{num}";
+        }
+
+        private static string ReadNativeObdIniPort(string ediabasBinDir, out string obdIniPathUsed)
+        {
+            obdIniPathUsed = "";
+            var candidates = new List<string>();
+            if (!string.IsNullOrWhiteSpace(ediabasBinDir))
+            {
+                try { candidates.Add(Path.Combine(Path.GetFullPath(ediabasBinDir), "OBD.INI")); }
+                catch { }
+            }
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (!string.IsNullOrWhiteSpace(winDir))
+            {
+                string winObd = Path.Combine(winDir, "OBD.INI");
+                if (candidates.Count == 0 || !candidates[0].Equals(winObd, StringComparison.OrdinalIgnoreCase))
+                    candidates.Add(winObd);
+            }
+            foreach (var path in candidates)
+            {
+                if (!File.Exists(path)) continue;
+                obdIniPathUsed = path;
+                try
+                {
+                    bool inObdSection = false;
+                    foreach (var rawLine in File.ReadAllLines(path))
+                    {
+                        string line = (rawLine ?? "").Trim();
+                        int semi = line.IndexOf(';');
+                        if (semi >= 0) line = line.Substring(0, semi).Trim();
+                        int hash = line.IndexOf('#');
+                        if (hash >= 0) line = line.Substring(0, hash).Trim();
+                        if (string.IsNullOrEmpty(line)) continue;
+                        if (line.StartsWith("[", StringComparison.Ordinal) && line.EndsWith("]", StringComparison.Ordinal))
+                        {
+                            string sec = line.Substring(1, line.Length - 2).Trim();
+                            inObdSection = sec.Equals("OBD", StringComparison.OrdinalIgnoreCase);
+                            continue;
+                        }
+                        if (!inObdSection) continue;
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string key = line.Substring(0, eq).Trim();
+                        if (!key.Equals("Port", StringComparison.OrdinalIgnoreCase)) continue;
+                        string val = line.Substring(eq + 1).Trim();
+                        string norm = NormalizeComPortOrEmpty(val);
+                        if (!string.IsNullOrEmpty(norm))
+                            return norm;
+                    }
+                }
+                catch { }
+                // Active OBD.INI file existed at higher-priority path; do not silently fall back to Windows\OBD.INI
+                return "";
+            }
+            return "";
         }
 
         private static int ResolveEffectivePort(string iface, int explicitPort)

@@ -227,17 +227,18 @@ final class PsdzLiveVehicleService {
 
         PsdzSessionManager.LiveConnContext ctx = PsdzSessionManager.openPsdzConnection(req);
         Connection conn = ctx.conn;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("read_only", true);
+        out.put("gateway_uri", ctx.gatewayUri);
+        out.put("interface", ctx.iface);
+        Exception primaryErr = null;
         try {
             String reqVin = PsdzPathXmlUtils.optString(req, "vin");
             String verifiedLiveVin = null;
             if (reqVin != null && !reqVin.isBlank()) {
                 verifiedLiveVin = PsdzSessionManager.verifyLiveVinMatches(conn, reqVin, true);
             }
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("ok", true);
-            out.put("read_only", true);
-            out.put("gateway_uri", ctx.gatewayUri);
-            out.put("interface", ctx.iface);
             TargetSelector activeTs = conn.getTargetSelector();
             if (activeTs != null) {
                 out.put("project", activeTs.getProject());
@@ -427,15 +428,83 @@ final class PsdzLiveVehicleService {
             if (!anySuccess) {
                 out.put("error", "All VCM/ECU read requests failed or returned empty data");
             }
-            return out;
+        } catch (Exception ex) {
+            primaryErr = ex;
         } finally {
-            if (conn != null) {
-                try {
-                    conn.close();
-                } catch (Throwable ignored) {
-                }
+            CloseResult closeRes = closeOwnedConnection(conn, true);
+            if (primaryErr != null) {
+                out = buildOwnedConnectionErrorResponse(out, primaryErr, closeRes);
+            } else {
+                closeRes.applyTo(out);
             }
         }
+        return out;
+    }
+
+    static final class CloseResult {
+        final boolean attempted;
+        final boolean ok;
+        final String state;
+        final String error;
+
+        CloseResult(boolean attempted, boolean ok, String state, String error) {
+            this.attempted = attempted;
+            this.ok = ok;
+            this.state = state;
+            this.error = error;
+        }
+
+        void applyTo(Map<String, Object> out) {
+            if (out == null || !attempted) {
+                return;
+            }
+            out.put("connection_close_ok", ok);
+            out.put("connection_close_state", state);
+            if (error != null && !error.isEmpty()) {
+                out.put("connection_close_error", error);
+            }
+        }
+    }
+
+    /**
+     * Unified close helper for worker-owned PSdZ connections (#05).
+     * NEVER closes a borrowed/reused session ({@code owned == false}).
+     * Never swallows {@code conn.close()} exceptions: returns structured status so callers
+     * preserve the primary operation result/error while surfacing close failure/unknown state.
+     */
+    static CloseResult closeOwnedConnection(Connection conn, boolean owned) {
+        if (!owned) {
+            return new CloseResult(false, true, "not_owned", null);
+        }
+        if (conn == null) {
+            return new CloseResult(false, true, "closed", null);
+        }
+        try {
+            conn.close();
+            return new CloseResult(true, true, "closed", null);
+        } catch (Throwable t) {
+            String msg = PsdzPathXmlUtils.compactErrorMessage(t);
+            if (msg == null || msg.isBlank()) {
+                msg = t.getClass().getSimpleName();
+            }
+            return new CloseResult(true, false, "unknown", msg);
+        }
+    }
+
+    static Map<String, Object> buildOwnedConnectionErrorResponse(
+            Map<String, Object> baseOut,
+            Throwable primaryError,
+            CloseResult closeResult) {
+        Map<String, Object> out = (baseOut != null) ? baseOut : new LinkedHashMap<>();
+        out.put("ok", false);
+        String msg = primaryError != null
+            ? (primaryError.getClass().getSimpleName() + ": " + primaryError.getMessage())
+            : "Unknown PSdZ operation error";
+        out.put("error", msg);
+        if (closeResult != null) {
+            closeResult.applyTo(out);
+        }
+        return out;
     }
 
     private static final Object LIVE_CHANNEL_LOCK = new Object();
@@ -555,27 +624,46 @@ final class PsdzLiveVehicleService {
         }
 
         if (reusedConn != null) {
+            // Borrowed/reused session: NEVER close reusedConn (#05).
             return readNcdsOnConnection(reusedConn, reusedUri, reusedIface, req, outDir, true);
         }
 
         Connection conn = null;
+        Map<String, Object> out = null;
+        Exception primaryErr = null;
         try {
             PsdzSessionManager.LiveConnContext ctx = PsdzSessionManager.openPsdzConnection(req);
             conn = ctx.conn;
-            return readNcdsOnConnection(conn, ctx.gatewayUri, ctx.iface, req, outDir, false);
+            out = readNcdsOnConnection(conn, ctx.gatewayUri, ctx.iface, req, outDir, false);
+        } catch (Exception ex) {
+            primaryErr = ex;
         } finally {
-            if (conn != null) {
-                try {
-                    conn.close();
-                } catch (Throwable ignored) {
-                }
-            }
-            if (acquiredNewSlot) {
+            CloseResult closeRes = closeOwnedConnection(conn, true);
+            boolean closeFailed = closeRes.attempted && !closeRes.ok;
+            // NEVER clear liveChannelActive if conn.close() threw an exception (#05).
+            if (acquiredNewSlot && !closeFailed) {
                 synchronized (LIVE_CHANNEL_LOCK) {
                     liveChannelActive = (activeReusableConn != null);
                 }
             }
+            if (primaryErr != null) {
+                if (conn != null || closeRes.attempted) {
+                    out = buildOwnedConnectionErrorResponse(out, primaryErr, closeRes);
+                    if (closeFailed) {
+                        out.put("single_channel_active", true);
+                    }
+                }
+            } else if (out != null) {
+                closeRes.applyTo(out);
+                if (closeFailed) {
+                    out.put("single_channel_active", true);
+                }
+            }
         }
+        if (primaryErr != null && out == null) {
+            throw primaryErr;
+        }
+        return out;
     }
 
     static Map<String, Object> readNcdsOnConnection(
@@ -603,6 +691,9 @@ final class PsdzLiveVehicleService {
 
         List<Map<String, Object>> savedNcds = new ArrayList<>();
         List<Map<String, Object>> errors = new ArrayList<>();
+        Set<String> seenIdentities = new java.util.HashSet<>();
+        Set<String> seenNamesLower = new java.util.HashSet<>();
+        Set<String> seenPathsLower = new java.util.HashSet<>();
 
         for (ECU ecu : PsdzSvtTalKisService.getSvtEcuList(svt)) {
             ECUIdentifier ecuId = ecu.getPrimaryKey();
@@ -614,26 +705,54 @@ final class PsdzLiveVehicleService {
 
             for (SGBMID s : PsdzSvtTalKisService.getEcuSgbms(svt, ecu)) {
                 if (s == null || s.getProcessClass() != ProcessClass.PC_CAFD) continue;
+                String cafdStr = s.toString();
+                String identityKey = daHex.toLowerCase(Locale.ROOT) + "|" + cafdStr.toLowerCase(Locale.ROOT);
+                String fileName = String.format("ECU_%02X_%s_%s.ncd",
+                    ecuId.getDiagAddress().getOffsetAsInt(), safeBv, s.toFileName("caf"));
+                File outFile = new File(outDir, fileName);
+                String nameKey = fileName.toLowerCase(Locale.ROOT);
+                String pathKey = outFile.getAbsolutePath().replace('\\', '/').toLowerCase(Locale.ROOT);
+
+                if (seenIdentities.contains(identityKey)) {
+                    Map<String, Object> err = new LinkedHashMap<>();
+                    err.put("diag_addr", daHex);
+                    err.put("base_variant", baseVariant);
+                    err.put("cafd", cafdStr);
+                    err.put("error_code", "ERR_NCD_IDENTITY_DUPLICATE");
+                    err.put("error", "Duplicate NCD identity (" + daHex + ", " + cafdStr + "); refusing to overwrite existing backup file '" + fileName + "'");
+                    errors.add(err);
+                    continue;
+                }
+                if (seenNamesLower.contains(nameKey) || seenPathsLower.contains(pathKey) || outFile.exists()) {
+                    Map<String, Object> err = new LinkedHashMap<>();
+                    err.put("diag_addr", daHex);
+                    err.put("base_variant", baseVariant);
+                    err.put("cafd", cafdStr);
+                    err.put("error_code", "ERR_NCD_PATH_COLLISION");
+                    err.put("error", "Case-insensitive NCD filename/path collision for '" + fileName + "'; refusing to overwrite existing backup file");
+                    errors.add(err);
+                    continue;
+                }
                 try {
                     NCD ncd = ecuSvc.requestNCD(conn, ecuId, s);
                     if (ncd == null) {
                         Map<String, Object> err = new LinkedHashMap<>();
                         err.put("diag_addr", daHex);
                         err.put("base_variant", baseVariant);
-                        err.put("cafd", s.toString());
+                        err.put("cafd", cafdStr);
                         err.put("error", "ecuSvc.requestNCD returned null");
                         errors.add(err);
                         continue;
                     }
-                    String fileName = String.format("ECU_%02X_%s_%s.ncd",
-                        ecuId.getDiagAddress().getOffsetAsInt(), safeBv, s.toFileName("caf"));
-                    File outFile = new File(outDir, fileName);
-                    PsdzCafdInspector.writeNcdToFile(ncd, outFile.getAbsolutePath());
+                    PsdzCafdInspector.writeNcdToFileExclusive(ncd, outFile.getAbsolutePath());
+                    seenIdentities.add(identityKey);
+                    seenNamesLower.add(nameKey);
+                    seenPathsLower.add(pathKey);
 
                     Map<String, Object> saved = new LinkedHashMap<>();
                     saved.put("diag_addr", daHex);
                     saved.put("base_variant", baseVariant);
-                    saved.put("cafd", s.toString());
+                    saved.put("cafd", cafdStr);
                     saved.put("path", outFile.getAbsolutePath());
                     saved.put("size_bytes", outFile.length());
                     savedNcds.add(saved);
@@ -641,7 +760,7 @@ final class PsdzLiveVehicleService {
                     Map<String, Object> err = new LinkedHashMap<>();
                     err.put("diag_addr", daHex);
                     err.put("base_variant", baseVariant);
-                    err.put("cafd", s.toString());
+                    err.put("cafd", cafdStr);
                     err.put("error", t.getClass().getSimpleName() + ": " + t.getMessage());
                     errors.add(err);
                 }
@@ -675,17 +794,18 @@ final class PsdzLiveVehicleService {
     static Map<String, Object> handleLiveEcuHealth(JsonObject req) throws Exception {
         PsdzSessionManager.LiveConnContext ctx = PsdzSessionManager.openPsdzConnection(req);
         Connection conn = ctx.conn;
+        Map<String, Object> out = new LinkedHashMap<>();
+        Map<String, String> errors = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("read_only", true);
+        out.put("gateway_uri", ctx.gatewayUri);
+        out.put("interface", ctx.iface);
+        Exception primaryErr = null;
         try {
             String reqVin = PsdzPathXmlUtils.optString(req, "vin");
             if (reqVin != null && !reqVin.isBlank()) {
                 PsdzSessionManager.verifyLiveVinMatches(conn, reqVin, true);
             }
-            Map<String, Object> out = new LinkedHashMap<>();
-            Map<String, String> errors = new LinkedHashMap<>();
-            out.put("ok", true);
-            out.put("read_only", true);
-            out.put("gateway_uri", ctx.gatewayUri);
-            out.put("interface", ctx.iface);
             TargetSelector activeTs = conn.getTargetSelector();
             if (activeTs != null) {
                 out.put("project", activeTs.getProject());
@@ -1094,15 +1214,17 @@ final class PsdzLiveVehicleService {
                     : "All live ECU health queries failed or returned empty data");
             }
             out.put("errors", errors);
-            return out;
+        } catch (Exception ex) {
+            primaryErr = ex;
         } finally {
-            if (conn != null) {
-                try {
-                    conn.close();
-                } catch (Throwable ignored) {
-                }
+            CloseResult closeRes = closeOwnedConnection(conn, true);
+            if (primaryErr != null) {
+                out = buildOwnedConnectionErrorResponse(out, primaryErr, closeRes);
+            } else {
+                closeRes.applyTo(out);
             }
         }
+        return out;
     }
 
     private static final String[] IDR_MANIFEST_NAMES = new String[] {
@@ -1463,13 +1585,15 @@ final class PsdzLiveVehicleService {
         TALFilter filter = PsdzSvtTalKisService.buildTalFilter(req);
         Idr idr = ServiceLocator.locate(Idr.class);
 
-        TAL outTal;
+        TAL outTal = null;
         String verifiedVinOut = null;
+        CloseResult liveCloseRes = null;
         if ("restore_offline".equals(m)) {
             outTal = idr.generateIDRestoreTAL(backupDir, baseTal, filter);
         } else {
             PsdzSessionManager.LiveConnContext ctx = PsdzSessionManager.openPsdzConnection(req);
             Connection conn = ctx.conn;
+            Exception primaryErr = null;
             try {
                 String verifiedLiveVin = PsdzSessionManager.verifyLiveVinMatches(conn, PsdzPathXmlUtils.optString(req, "vin"), true);
                 if (verifiedLiveVin == null || !StandardFA.isValidVin(verifiedLiveVin) || verifiedLiveVin.matches("^(.)\\1{16}$")) {
@@ -1504,34 +1628,57 @@ final class PsdzLiveVehicleService {
                 outTal = "backup_live".equals(m)
                     ? idr.generateIDBackupTAL(conn, backupDir, baseTal, filter)
                     : idr.generateIDRestoreTAL(conn, backupDir, baseTal, filter);
+            } catch (Exception ex) {
+                primaryErr = ex;
             } finally {
-                try { conn.close(); } catch (Throwable ignored) {}
+                liveCloseRes = closeOwnedConnection(conn, true);
+            }
+            if (primaryErr != null) {
+                Map<String, Object> errOut = new LinkedHashMap<>();
+                errOut.put("mode", m);
+                errOut.put("backup_dir", backupDir.getAbsolutePath());
+                if (verifiedVinOut != null) errOut.put("verified_vin", verifiedVinOut);
+                return buildOwnedConnectionErrorResponse(errOut, primaryErr, liveCloseRes);
             }
         }
 
-        if (outTal == null) {
-            throw new IllegalStateException("PSdZ Idr returned null TAL for mode=" + m);
-        }
-        String xml = outTal.getAsXML();
-        if (xml == null || xml.isBlank()) {
-            throw new IllegalStateException("PSdZ Idr produced TAL with null/empty XML for mode=" + m);
-        }
-        // NOTE: Python (single atomic manifest owner) publishes idr_manifest.json with exact status ('tal_planned' vs 'completed') and SHA-256 file inventory.
-        String outTalFile = PsdzPathXmlUtils.optString(req, "out_tal_file");
-        if (outTalFile != null && !outTalFile.isBlank()) {
-            PsdzPathXmlUtils.writeStringAtomically(new File(outTalFile), xml);
-        }
+        try {
+            if (outTal == null) {
+                throw new IllegalStateException("PSdZ Idr returned null TAL for mode=" + m);
+            }
+            String xml = outTal.getAsXML();
+            if (xml == null || xml.isBlank()) {
+                throw new IllegalStateException("PSdZ Idr produced TAL with null/empty XML for mode=" + m);
+            }
+            // NOTE: Python (single atomic manifest owner) publishes idr_manifest.json with exact status ('tal_planned' vs 'completed') and SHA-256 file inventory.
+            String outTalFile = PsdzPathXmlUtils.optString(req, "out_tal_file");
+            if (outTalFile != null && !outTalFile.isBlank()) {
+                PsdzPathXmlUtils.writeStringAtomically(new File(outTalFile), xml);
+            }
 
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("ok", true);
-        out.put("mode", m);
-        out.put("backup_dir", backupDir.getAbsolutePath());
-        if (verifiedVinOut != null) out.put("verified_vin", verifiedVinOut);
-        if (outTalFile != null && !outTalFile.isBlank()) out.put("out_tal_file", outTalFile);
-        out.putAll(PsdzSvtTalKisService.inspectTalObject(outTal));
-        if (PsdzPathXmlUtils.optBool(req, "include_xml", false) && xml != null) {
-            out.put("tal_xml", xml);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("mode", m);
+            out.put("backup_dir", backupDir.getAbsolutePath());
+            if (verifiedVinOut != null) out.put("verified_vin", verifiedVinOut);
+            if (outTalFile != null && !outTalFile.isBlank()) out.put("out_tal_file", outTalFile);
+            out.putAll(PsdzSvtTalKisService.inspectTalObject(outTal));
+            if (PsdzPathXmlUtils.optBool(req, "include_xml", false) && xml != null) {
+                out.put("tal_xml", xml);
+            }
+            if (liveCloseRes != null) {
+                liveCloseRes.applyTo(out);
+            }
+            return out;
+        } catch (Exception ex) {
+            if (liveCloseRes != null) {
+                Map<String, Object> errOut = new LinkedHashMap<>();
+                errOut.put("mode", m);
+                errOut.put("backup_dir", backupDir.getAbsolutePath());
+                if (verifiedVinOut != null) errOut.put("verified_vin", verifiedVinOut);
+                return buildOwnedConnectionErrorResponse(errOut, ex, liveCloseRes);
+            }
+            throw ex;
         }
-        return out;
     }
 }

@@ -208,15 +208,16 @@ _HEX_RE = re.compile(r"^(?:0[xX])?[0-9A-Fa-f]{1,8}$")
 #   <8-hex BTLD or 00000000>_<8-hex CAFD>.caf.<main>_<sub>_<patch>[suffix].ncd
 # Non-matching NCD names in NCD_LIST throw EsysException("C256") before any vehicle I/O.
 ESYS_NCD_FILENAME_RE = re.compile(
-    r"^([A-Fa-f0-9]{8})_([A-Fa-f0-9]{8})\.(?:CAF|caf)\.(\d{1,3})_(\d{1,3})_(\d{1,3}).*$"
+    r"^([A-Fa-f0-9]{8})_([A-Fa-f0-9]{8})\.(?:CAF|caf)\.(\d{1,3})_(\d{1,3})_(\d{1,3})(?![0-9A-Za-z]).*$"
 )
 _CAFD_SGBMID_PREFIXED_RE = re.compile(
-    r"(?:^|[^0-9A-Fa-f])cafd[_-]?([0-9A-Fa-f]{8})(?:\.(?:caf|CAF)\.|[-_])(\d{1,3})_(\d{1,3})_(\d{1,3})(?:$|[^0-9])",
+    r"(?:^|[^0-9A-Fa-f])cafd[_-]?([0-9A-Fa-f]{8})(?:\.(?:caf|CAF)\.|[-_])(\d{1,3})_(\d{1,3})_(\d{1,3})(?![0-9A-Za-z])",
     re.IGNORECASE,
 )
 _CAFD_SGBMID_BARE_RE = re.compile(
-    r"(?:^|[^0-9A-Fa-f])([0-9A-Fa-f]{8})\.(?:caf|CAF)\.(\d{1,3})_(\d{1,3})_(\d{1,3})(?:$|[^0-9])"
+    r"(?:^|[^0-9A-Fa-f])([0-9A-Fa-f]{8})\.(?:caf|CAF)\.(\d{1,3})_(\d{1,3})_(\d{1,3})(?![0-9A-Za-z])"
 )
+_ATTEMPTED_DOT_CAF_VER_RE = re.compile(r"\.(?:caf|CAF)\.\d+", re.IGNORECASE)
 _BTLD_HEX8_RE = re.compile(r"(?:btld[_-]?)?([0-9A-Fa-f]{8})", re.IGNORECASE)
 
 
@@ -239,6 +240,7 @@ def parse_cafd_sgbmid(text: str) -> tuple[str, int, int, int] | None:
         cafd8, ma, su, pa = m.group(2).lower(), int(m.group(3)), int(m.group(4)), int(m.group(5))
         if 0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255:
             return cafd8, ma, su, pa
+        return None
     for pat in (_CAFD_SGBMID_PREFIXED_RE, _CAFD_SGBMID_BARE_RE):
         m = pat.search(s)
         if m:
@@ -249,14 +251,21 @@ def parse_cafd_sgbmid(text: str) -> tuple[str, int, int, int] | None:
 
 
 def extract_cafd_id_from_name(text: str) -> str | None:
-    """Extracts lowercase 8-hex CAFD ID from either E-Sys canonical NCD names or 'cafd_XXXXXXXX' forms."""
+    """Extracts lowercase 8-hex CAFD ID from either E-Sys canonical NCD names or 'cafd_XXXXXXXX' forms.
+
+    Never rescues a malformed/out-of-range full version (e.g. '.caf.001_002_256' or '1234') by falling back to bare ID (#19).
+    """
     s = str(text or "").strip()
     if not s:
         return None
     base = Path(s).name
+    if _ATTEMPTED_DOT_CAF_VER_RE.search(base):
+        parsed = parse_cafd_sgbmid(base)
+        return parsed[0] if parsed is not None else None
     m_esys = ESYS_NCD_FILENAME_RE.match(base)
     if m_esys:
-        return m_esys.group(2).lower()
+        ma, su, pa = int(m_esys.group(3)), int(m_esys.group(4)), int(m_esys.group(5))
+        return m_esys.group(2).lower() if (0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255) else None
     m_cafd = re.search(r"cafd[_-]?([0-9A-Fa-f]{8})", s, re.IGNORECASE)
     if m_cafd:
         return m_cafd.group(1).lower()
@@ -264,6 +273,32 @@ def extract_cafd_id_from_name(text: str) -> str | None:
     if m_bare:
         return m_bare.group(1).lower()
     return None
+
+
+def extract_esys_ncd_btld(name_or_path: str | Path) -> str | None:
+    """Extracts lowercase 8-hex BTLD prefix from a canonical E-Sys NCD filename, or None if not matching."""
+    m = ESYS_NCD_FILENAME_RE.match(Path(str(name_or_path or "")).name)
+    if not m:
+        return None
+    ma, su, pa = int(m.group(3)), int(m.group(4)), int(m.group(5))
+    if not (0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255):
+        return None
+    return m.group(1).lower()
+
+
+def replace_placeholder_btld_in_ncd_filename(filename: str, resolved_btld: str) -> str | None:
+    """Replaces confirmed `00000000` BTLD placeholder in an automatic E-Sys NCD filename with a non-zero 8-hex BTLD (#27)."""
+    base = Path(str(filename or "")).name
+    m = ESYS_NCD_FILENAME_RE.match(base)
+    if not m or m.group(1) != "00000000":
+        return None
+    mb = _BTLD_HEX8_RE.search(str(resolved_btld or "").strip())
+    if not mb:
+        return None
+    btld8 = mb.group(1).lower()
+    if btld8 == "00000000":
+        return None
+    return f"{btld8}_{base[9:]}"
 
 
 def format_esys_ncd_filename(caf_id_or_name: str, *, btld: str = "", tag: str = "") -> str | None:

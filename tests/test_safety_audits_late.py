@@ -1305,9 +1305,18 @@ def test_wave28_6_agent_adversarial_audit_regressions(tmp_path, monkeypatch):
                 if jb == "IDENT_FUNKTIONAL":
                     return {"ok": sg == "f01"}
                 if jb == "IDENT":
-                    vmap = {"g_cas": "bdc_g05", "g_motor": "dme_bx8", "g_kombi": "kombi_i01", "g_egs": "gsb231", "g_dsc": "dsc_25", "g_airbag": "acsm5", "g_mmi": "hu_nbt2"}
+                    vmap = {
+                        "g_cas": ("bdc_g05", "0x40"),
+                        "g_motor": ("dme_bx8", "0x12"),
+                        "g_kombi": ("kombi_i01", "0x60"),
+                        "g_egs": ("gsb231", "0x18"),
+                        "g_dsc": ("dsc_25", "0x29"),
+                        "g_airbag": ("acsm5", "0x01"),
+                        "g_mmi": ("hu_nbt2", "0x63"),
+                    }
                     if sg in vmap:
-                        return {"ok": True, "sets": [{"VARIANTE": vmap[sg], "FGNR": vin}]}
+                        var_name, sg_adr = vmap[sg]
+                        return {"ok": True, "sets": [{"VARIANTE": var_name, "ID_SG_ADR": sg_adr, "FGNR": vin}]}
                     return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
                 if jb == "FS_LESEN":
                     return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "F_VERSION": 3, "_REQUEST": "19 02", "_RESPONSE": "59 02"}]}
@@ -1608,17 +1617,18 @@ def test_wave29_6_agent_adversarial_audit_regressions(cfg, tmp_path, monkeypatch
                 return {"ok": sg == "f01", "sets": [{"VARIANTE": "f01"}]}
             if jb == "IDENT":
                 vmap = {
-                    "g_zgw": "bcp_sp21",
-                    "g_kombi": "kombsp18",
-                    "g_dsc": "dsc_sp21",
-                    "g_airbag": "acsm6",
-                    "g_mmi": "hu_mgu",
-                    "g_eme": "eme_05",
-                    "g_sme": "hvs_02",
+                    "g_zgw": ("bcp_sp21", "0x10"),
+                    "g_kombi": ("kombsp18", "0x60"),
+                    "g_dsc": ("dsc_sp21", "0x29"),
+                    "g_airbag": ("acsm6", "0x01"),
+                    "g_mmi": ("hu_mgu", "0x63"),
+                    "g_eme": ("eme_05", "0x12"),
+                    "g_sme": ("hvs_02", "0x07"),
                 }
                 if sg in vmap:
                     # Non-gateway BN2020 ECUs omit VIN in IDENT (only via CPS_LESEN!)
-                    return {"ok": True, "sets": [{"VARIANTE": vmap[sg]}]}
+                    var_name, sg_adr = vmap[sg]
+                    return {"ok": True, "sets": [{"VARIANTE": var_name, "ID_SG_ADR": sg_adr}]}
                 return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
             if jb == "CPS_LESEN":
                 return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "CPS_VIN17": vin, "CPS_VIN7": vin[-7:]}]}

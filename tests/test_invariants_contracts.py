@@ -403,7 +403,7 @@ def test_matrix_08_static_source_and_java11_bytecode_invariants():
                 f"GuardedPlanSpec at {rel_name}:{line} is missing confirm_vehicle_stationary_pn_brake!"
             )
         if "artifact_paths" in kw_names:
-            start_l = max(0, line - 90)
+            start_l = max(0, line - 160)
             end_l = min(len(src_lines), line + 20)
             window = "\n".join(src_lines[start_l:end_l])
             assert (
@@ -718,12 +718,26 @@ def test_matrix_11_findings_67_to_72_invariants(tmp_path, monkeypatch):
         assert r69["ok"] is False and r69["error_code"] == "ERR_VIN_MISMATCH", r69
 
         # #70: Golden Backup has NCD for 0x40 CAFD 000017BE, NOT 000017BF -> coding 000017BF MUST be blocked!
+        # Per #13, pre-change backup CAFD requirements are derived strictly from SVT_ist (not target NCD filenames).
+        svt_with_17bf = tmp_path / "SVT_ist_17bf.xml"
+        svt_with_17bf.write_text(
+            (
+                f'<?xml version="1.0"?><svt><vin>{VIN_A}</vin><ecu diagAddress="12"/>'
+                '<ecu diagAddress="40"><standardSVK>'
+                '<partIdentification><processClass>CAFD</processClass><id>000017be</id>'
+                '<mainVersion>0</mainVersion><subVersion>0</subVersion><patchVersion>1</patchVersion></partIdentification>'
+                '<partIdentification><processClass>CAFD</processClass><id>000017bf</id>'
+                '<mainVersion>0</mainVersion><subVersion>0</subVersion><patchVersion>1</patchVersion></partIdentification>'
+                '</standardSVK></ecu></svt>'
+            ),
+            encoding="utf-8",
+        )
         other_cafd_ncd = tmp_path / "CAFD_000017BF_000_000_001.ncd"
         other_cafd_ncd.write_bytes(b"\xaa\xbb\xcc\xdd")
         r70 = json.loads(tools["esys_coding_execute"].fn(
             ecu_diag_hex="0x40",
             fa_xml_path=str(files["fa"]),
-            svt_xml_path=str(files["svt"]),
+            svt_xml_path=str(svt_with_17bf),
             ncd_paths=[str(other_cafd_ncd)],
             coding_type="fdl",
             vin=VIN_A, interface="ENET", enet_ip=IP_A, project="S15A", vehicle_info="S15A",

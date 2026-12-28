@@ -320,7 +320,26 @@ final class PsdzPathXmlUtils {
         }
     }
 
+    static void moveFileAtomicallyExclusive(File src, File dst) throws IOException {
+        if (Files.exists(dst.toPath())) {
+            throw new java.nio.file.FileAlreadyExistsException(dst.getAbsolutePath());
+        }
+        try {
+            Files.move(src.toPath(), dst.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException amnse) {
+            Files.move(src.toPath(), dst.toPath());
+        }
+    }
+
     static void writeStringAtomically(File target, String content) throws Exception {
+        writeStringAtomically(target, content, false);
+    }
+
+    static void writeStringAtomicallyExclusive(File target, String content) throws Exception {
+        writeStringAtomically(target, content, true);
+    }
+
+    static void writeStringAtomically(File target, String content, boolean failIfExists) throws Exception {
         String safePath = validateSafePath(target.getPath(), true);
         assertPathUnderAllowedWriteRoots(safePath, true); // file writes must stay strictly INSIDE an allowed write root!
         File abs = new File(safePath).getAbsoluteFile();
@@ -328,10 +347,17 @@ final class PsdzPathXmlUtils {
         if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
             throw new IOException("Failed to create parent directory: " + parent.getAbsolutePath());
         }
+        if (failIfExists && Files.exists(abs.toPath())) {
+            throw new java.nio.file.FileAlreadyExistsException(abs.getAbsolutePath());
+        }
         File tmp = new File(parent, "." + abs.getName() + "." + UUID.randomUUID().toString().replace("-", "").substring(0, 8) + ".tmp");
         try {
             Files.writeString(tmp.toPath(), content, StandardCharsets.UTF_8);
-            moveFileAtomically(tmp, abs);
+            if (failIfExists) {
+                moveFileAtomicallyExclusive(tmp, abs);
+            } else {
+                moveFileAtomically(tmp, abs);
+            }
         } catch (Throwable t) {
             try { Files.deleteIfExists(tmp.toPath()); } catch (Throwable ignored) {}
             throw t;
@@ -560,14 +586,42 @@ final class PsdzPathXmlUtils {
         if (hex == null || hex.isBlank()) {
             throw new IllegalArgumentException(contextLabel + " hex value is empty");
         }
-        String clean = hex.trim().replaceFirst("(?i)^0x", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
-        if (clean.isEmpty() || !clean.matches("^[0-9A-F]+$")) {
-            throw new IllegalArgumentException(contextLabel + " invalid hex value: '" + hex + "'");
+        String s = hex.trim();
+        if (s.startsWith("-")) {
+            throw new IllegalArgumentException(contextLabel + " invalid negative hex value: '" + hex + "'");
         }
-        if ((clean.length() & 1) != 0) {
-            clean = "0" + clean;
+        if (s.startsWith(",") || s.endsWith(",") || s.startsWith(";") || s.endsWith(";") || s.matches(".*[,;]\\s*[,;].*")) {
+            throw new IllegalArgumentException(contextLabel + " malformed separated hex value: '" + hex + "'");
         }
-        return clean;
+        String[] rawToks = s.split("[\\s,;]+");
+        List<String> toks = new ArrayList<>();
+        for (String t : rawToks) {
+            if (!t.isEmpty()) toks.add(t);
+        }
+        if (toks.isEmpty()) {
+            throw new IllegalArgumentException(contextLabel + " hex value is empty");
+        }
+        if (toks.size() == 1) {
+            String clean = toks.get(0).replaceFirst("(?i)^0x", "").toUpperCase(Locale.ROOT);
+            if (clean.isEmpty() || !clean.matches("^[0-9A-F]+$")) {
+                throw new IllegalArgumentException(contextLabel + " invalid hex value: '" + hex + "'");
+            }
+            if ((clean.length() & 1) != 0) {
+                clean = "0" + clean;
+            }
+            return clean;
+        }
+        StringBuilder sb = new StringBuilder(toks.size() * 2);
+        for (String t : toks) {
+            String clean = t.replaceFirst("(?i)^0x", "").toUpperCase(Locale.ROOT);
+            if (clean.length() != 2 || !clean.matches("^[0-9A-F]{2}$")) {
+                throw new IllegalArgumentException(
+                    contextLabel + " ambiguous multi-token hex value (each separated token must be a 2-digit hex byte): '" + hex + "'"
+                );
+            }
+            sb.append(clean);
+        }
+        return sb.toString();
     }
 
     static void verifyExpectedCafdPrefix(com.bmw.psdz.api.data.SGBMID sgbmId, JsonObject obj, String contextLabel) {
@@ -778,6 +832,268 @@ final class PsdzPathXmlUtils {
             }
         }
         return preferred != null ? preferred : agreed;
+    }
+
+    private static Integer parseExplicitMaskWidthBytes(JsonElement el, String fieldName) {
+        if (el == null || el.isJsonNull() || !el.isJsonPrimitive()) return null;
+        com.google.gson.JsonPrimitive prim = el.getAsJsonPrimitive();
+        if (!prim.isString()) return null;
+        String s = prim.getAsString().trim().replaceAll("\\s+", "");
+        if (s.isEmpty()) return null;
+        if ("mask_bin".equals(fieldName)) {
+            String bits = (s.startsWith("0b") || s.startsWith("0B")) ? s.substring(2)
+                : ((s.endsWith("b") || s.endsWith("B")) ? s.substring(0, s.length() - 1) : s);
+            return bits.isEmpty() ? null : Math.max(1, (bits.length() + 7) / 8);
+        }
+        if ("mask_hex".equals(fieldName) || "mask_canonical_hex".equals(fieldName)) {
+            String hx = (s.startsWith("0x") || s.startsWith("0X")) ? s.substring(2)
+                : ((s.endsWith("h") || s.endsWith("H")) ? s.substring(0, s.length() - 1) : s);
+            return hx.isEmpty() ? null : Math.max(1, (hx.length() + 1) / 2);
+        }
+        if ("mask".equals(fieldName)) {
+            if (s.startsWith("0x") || s.startsWith("0X")) {
+                String hx = s.substring(2);
+                return hx.isEmpty() ? null : Math.max(1, (hx.length() + 1) / 2);
+            }
+            if (s.endsWith("h") || s.endsWith("H")) {
+                String hx = s.substring(0, s.length() - 1);
+                return hx.isEmpty() ? null : Math.max(1, (hx.length() + 1) / 2);
+            }
+            if (s.startsWith("0b") || s.startsWith("0B")) {
+                String bits = s.substring(2);
+                return bits.isEmpty() ? null : Math.max(1, (bits.length() + 7) / 8);
+            }
+            if (s.matches("^[01]{2,}[bB]$")) {
+                return Math.max(1, (s.length() - 1 + 7) / 8);
+            }
+            if (s.matches("^[01]{4,}$")) {
+                return Math.max(1, (s.length() + 7) / 8);
+            }
+            if (!s.matches("^[0-9]+$") && s.matches("^[0-9A-Fa-f]+$")) {
+                return Math.max(1, (s.length() + 1) / 2);
+            }
+        }
+        return null;
+    }
+
+    static Integer extractPatchMaskExplicitBytes(JsonObject po) {
+        if (po == null) return null;
+        Integer agreed = null;
+        String agreedField = null;
+        Integer explicitField = optNonNegativeInt(po, "mask_width_bytes");
+        if (explicitField != null) {
+            if (explicitField <= 0) {
+                throw new IllegalArgumentException("mask_width_bytes must be strictly positive, got " + explicitField);
+            }
+            agreed = explicitField;
+            agreedField = "mask_width_bytes";
+        }
+        String[] fields = new String[]{"mask_canonical_hex", "mask_hex", "mask_bin", "mask"};
+        for (String f : fields) {
+            if (!po.has(f) || po.get(f).isJsonNull()) continue;
+            Integer w = parseExplicitMaskWidthBytes(po.get(f), f);
+            if (w == null) continue;
+            if (agreed == null) {
+                agreed = w;
+                agreedField = f;
+            } else if (!agreed.equals(w)) {
+                throw new IllegalArgumentException(
+                    "Conflicting explicit mask widths on patch: " + agreedField + "=" + agreed
+                    + " byte(s) vs " + f + "=" + w + " byte(s)"
+                );
+            }
+        }
+        return agreed;
+    }
+
+    static String checkPatchMaskWidthAgainstCaf(
+            int start, int end, int unitBytes, String cafMaskStr, Integer reqExplicitBytes, String contextLabel) {
+        if (reqExplicitBytes == null || start < 0 || end < start) return null;
+        int uBytes = unitBytes >= 2 ? 2 : 1;
+        int spanBytes = (end - start + 1) * uBytes;
+        if (end == start) {
+            if (reqExplicitBytes > uBytes) {
+                return contextLabel + ": conflicting mask byte width — patch specifies " + reqExplicitBytes
+                    + " byte(s) but single-unit CAF function [" + start + ".." + end + "] has unit width "
+                    + uBytes + " byte(s) (caf_mask=" + cafMaskStr + ")";
+            }
+            return null;
+        }
+        int cafMaskInt = 0;
+        if (cafMaskStr != null && !cafMaskStr.isBlank()) {
+            try {
+                cafMaskInt = parseMaskBigIntStrict(cafMaskStr).intValue();
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        boolean cafExplicitMulti = PsdzNcdDiffService.isExplicitMultiByteMask(cafMaskStr, cafMaskInt, uBytes);
+        int cafWidthBytes = cafExplicitMulti ? spanBytes : uBytes;
+        boolean reqExplicitMulti = reqExplicitBytes > uBytes;
+        if (reqExplicitMulti != cafExplicitMulti || (reqExplicitMulti && reqExplicitBytes != spanBytes)) {
+            return contextLabel + ": conflicting mask byte width — patch specifies " + reqExplicitBytes
+                + " byte(s) but CAF function [" + start + ".." + end + "] has mask width "
+                + cafWidthBytes + " byte(s) (caf_mask=" + cafMaskStr + ")";
+        }
+        return null;
+    }
+
+    static String checkPatchCoordinateConstraints(
+            Integer reqIndex, int cafIndex,
+            Integer reqStart, int cafStart,
+            Integer reqEnd, int cafEnd,
+            java.math.BigInteger reqMask, java.math.BigInteger cafMask,
+            Integer reqMaskWidthBytes, String cafMaskStr,
+            int unitBytes, boolean isCoding23, String contextLabel) {
+        if (reqIndex != null && cafIndex != reqIndex) {
+            return contextLabel + " selector contradiction: function_index=" + reqIndex + " vs CAF index=" + cafIndex;
+        }
+        if (reqStart != null && cafStart != reqStart) {
+            return contextLabel + " selector contradiction: start=" + reqStart + " vs CAF start=" + cafStart;
+        }
+        if (reqEnd != null && cafEnd != reqEnd) {
+            return contextLabel + " selector contradiction: end=" + reqEnd + " vs CAF end=" + cafEnd;
+        }
+        if (reqMask != null && (cafMask == null || !cafMask.equals(reqMask))) {
+            return contextLabel + " selector contradiction: mask=0x" + reqMask.toString(16).toUpperCase(Locale.ROOT)
+                + (cafMask != null ? (" vs CAF mask=0x" + cafMask.toString(16).toUpperCase(Locale.ROOT)) : " vs invalid CAF mask");
+        }
+        if (reqMaskWidthBytes != null) {
+            if (isCoding23) {
+                return reqMaskWidthBytes > 1
+                    ? (contextLabel + ": Coding 2/3 mask width must be 1 byte, got " + reqMaskWidthBytes)
+                    : null;
+            }
+            return checkPatchMaskWidthAgainstCaf(cafStart, cafEnd, unitBytes, cafMaskStr, reqMaskWidthBytes, contextLabel);
+        }
+        return null;
+    }
+
+    static final class MaskLayoutInfo {
+        final int widthBytes;
+        final int widthBits;
+        final int widthHexChars;
+        final String repeatMode;
+
+        MaskLayoutInfo(int widthBytes, String repeatMode) {
+            this.widthBytes = Math.max(1, widthBytes);
+            this.widthBits = this.widthBytes * 8;
+            this.widthHexChars = this.widthBytes * 2;
+            this.repeatMode = repeatMode;
+        }
+    }
+
+    static int explicitMaskWidthBytes(String maskStr) {
+        if (maskStr == null || maskStr.isBlank()) return 0;
+        String t = maskStr.trim().replaceAll("\\s+", "");
+        if (t.startsWith("0x") || t.startsWith("0X")) {
+            String hx = t.substring(2);
+            return hx.isEmpty() ? 0 : Math.max(1, (hx.length() + 1) / 2);
+        }
+        if (t.endsWith("h") || t.endsWith("H")) {
+            String hx = t.substring(0, t.length() - 1);
+            return hx.isEmpty() ? 0 : Math.max(1, (hx.length() + 1) / 2);
+        }
+        if (t.startsWith("0b") || t.startsWith("0B")) {
+            String bits = t.substring(2);
+            return bits.isEmpty() ? 0 : Math.max(1, (bits.length() + 7) / 8);
+        }
+        if (t.matches("^[01]{2,}[bB]$")) {
+            return Math.max(1, (t.length() - 1 + 7) / 8);
+        }
+        if (t.matches("^[0-9A-Fa-f]+$")) {
+            return Math.max(1, (t.length() + 1) / 2);
+        }
+        return 0;
+    }
+
+    static MaskLayoutInfo resolveCafMaskLayout(
+            int start, int end, int unitBytes, String rawMaskStr, java.math.BigInteger maskBi, boolean isCoding23) {
+        if (isCoding23) {
+            int biBytes = (maskBi != null && maskBi.signum() > 0) ? Math.max(1, (maskBi.bitLength() + 7) / 8) : 1;
+            int rawBytes = explicitMaskWidthBytes(rawMaskStr);
+            int eff = Math.max(1, Math.max(biBytes, rawBytes));
+            return new MaskLayoutInfo(eff, "per_byte_unshifted");
+        }
+        int uBytes = unitBytes >= 2 ? 2 : 1;
+        int spanUnits = (start >= 0 && end >= start) ? (end - start + 1) : 1;
+        int spanBytes = spanUnits * uBytes;
+        int maskInt = maskBi != null ? maskBi.intValue() : 0;
+        boolean explicitMulti = (spanUnits > 1)
+            && rawMaskStr != null && !rawMaskStr.isBlank()
+            && PsdzNcdDiffService.isExplicitMultiByteMask(rawMaskStr, maskInt, uBytes);
+        int rawBytes = explicitMaskWidthBytes(rawMaskStr);
+        int biBytes = (maskBi != null && maskBi.signum() > 0) ? ((maskBi.bitLength() + 7) / 8) : 0;
+        if (explicitMulti) {
+            int effBytes = Math.max(spanBytes, Math.max(rawBytes, biBytes));
+            return new MaskLayoutInfo(effBytes, "span");
+        }
+        int effBytes = Math.max(uBytes, Math.max(rawBytes > uBytes ? rawBytes : uBytes, biBytes));
+        String mode = (effBytes > uBytes) ? "span" : (spanUnits > 1 ? "per_unit" : "single_unit");
+        return new MaskLayoutInfo(effBytes, mode);
+    }
+
+    static void copyMaskMetadata(Map<String, Object> src, Map<String, Object> dst) {
+        if (src == null || dst == null) return;
+        if (src.get("mask_width_bytes") != null) dst.put("mask_width_bytes", src.get("mask_width_bytes"));
+        if (src.get("mask_bin") != null) dst.put("mask_bin", src.get("mask_bin"));
+        if (src.get("mask_repeat_mode") != null) dst.put("mask_repeat_mode", src.get("mask_repeat_mode"));
+    }
+
+    static void assertDistinctInputOutputPaths(String inputPath, String outputPath, String inputLabel, String outputLabel) {
+        if (inputPath == null || inputPath.isBlank() || outputPath == null || outputPath.isBlank()) {
+            return;
+        }
+        java.nio.file.Path pIn;
+        java.nio.file.Path pOut;
+        try {
+            pIn = java.nio.file.Paths.get(inputPath.trim()).toAbsolutePath().normalize();
+            pOut = java.nio.file.Paths.get(outputPath.trim()).toAbsolutePath().normalize();
+        } catch (Throwable t) {
+            return;
+        }
+        String normIn = pIn.toString().replace('/', '\\');
+        String normOut = pOut.toString().replace('/', '\\');
+        boolean same = normIn.equalsIgnoreCase(normOut);
+        if (!same) {
+            java.nio.file.Path cIn = resolveBestEffortRealPath(pIn);
+            java.nio.file.Path cOut = resolveBestEffortRealPath(pOut);
+            if (cIn != null && cOut != null) {
+                same = cIn.toString().replace('/', '\\').equalsIgnoreCase(cOut.toString().replace('/', '\\'));
+            }
+        }
+        if (!same) {
+            try {
+                if (Files.exists(pIn) && Files.exists(pOut) && Files.isSameFile(pIn, pOut)) {
+                    same = true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (same) {
+            throw new IllegalArgumentException(
+                "Refusing in-place overwrite: " + outputLabel + " ('" + outputPath
+                + "') resolves to the same path as " + inputLabel + " ('" + inputPath + "')"
+            );
+        }
+    }
+
+    private static java.nio.file.Path resolveBestEffortRealPath(java.nio.file.Path p) {
+        if (p == null) return null;
+        try {
+            if (Files.exists(p)) {
+                return p.toRealPath();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.nio.file.Path parent = p.getParent();
+            java.nio.file.Path fileName = p.getFileName();
+            if (parent != null && fileName != null && Files.exists(parent)) {
+                return parent.toRealPath().resolve(fileName).normalize();
+            }
+        } catch (Throwable ignored) {
+        }
+        return canonicalizeNonReparsePath(p);
     }
 
     static boolean optBool(JsonObject obj, String key, boolean fallback) {

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any
 
+from ..cafd_norm import extract_canonical_patch_mask, validate_mask_width_against_caf
 from .fa_options import _norm_opt_code
 from .versions import (
     _parse_int_pair,
@@ -371,6 +372,45 @@ def resolve_symbolic_patches(
         matched_rec: dict[str, Any] | None = None
 
         # 1. Resolve symbolic function_name -> coordinates when coords are missing
+        # #11: Treat ALL explicit selectors (function_name, function_index/index, start, end, mask/mask_bin/mask_hex)
+        # as simultaneous constraints; ONLY fill missing fields and fail on any conflict.
+        req_start_v = _parse_int_coord(p.get("start")) if has_start_val else None
+        req_end_v = _parse_int_coord(p.get("end")) if has_end_val else None
+        raw_req_idx = p.get("function_index") if p.get("function_index") is not None else p.get("index")
+        req_idx_v = _parse_int_coord(raw_req_idx) if (raw_req_idx is not None and str(raw_req_idx).strip() != "") else None
+        try:
+            req_mask_bits, req_mask_int = extract_canonical_patch_mask(p, context=f"Patch #{idx_p}")
+        except ValueError as exc_mk:
+            errors.append(str(exc_mk))
+            resolved_out.append(p)
+            continue
+
+        def _rec_selector_conflict(rec: dict[str, Any]) -> str | None:
+            if req_start_v is not None and rec["start"] != req_start_v:
+                return f"start={req_start_v} conflicts with CAF function start={rec['start']}"
+            if req_end_v is not None and rec["end"] != req_end_v:
+                return f"end={req_end_v} conflicts with CAF function end={rec['end']}"
+            if req_idx_v is not None and rec.get("index") is not None:
+                try:
+                    if int(rec["index"]) != req_idx_v:
+                        return f"function_index={req_idx_v} conflicts with CAF function index={rec['index']}"
+                except (TypeError, ValueError):
+                    pass
+            if req_mask_int is not None:
+                rec_mb = str(rec.get("mask_bin") or "").removesuffix("b").removesuffix("B")
+                if rec_mb:
+                    span_u = max(1, int(rec["end"]) - int(rec["start"]) + 1)
+                    try:
+                        validate_mask_width_against_caf(
+                            req_mask_bits,
+                            rec_mb,
+                            span_units=span_u,
+                            context=f"Patch #{idx_p}",
+                        )
+                    except ValueError as exc_w:
+                        return str(exc_w)
+            return None
+
         if not has_coords and req_fname:
             cands = list(by_name.get(req_fname.lower(), []))
             if req_did:
@@ -380,6 +420,23 @@ def resolve_symbolic_patches(
             for c in cands:
                 uniq[(c["addr"], c["start"], c["end"], c["mask_bin"])] = c
             cands = list(uniq.values())
+            if cands:
+                compatible: list[dict[str, Any]] = []
+                cand_conflicts: list[str] = []
+                for c in cands:
+                    c_err = _rec_selector_conflict(c)
+                    if c_err is None:
+                        compatible.append(c)
+                    else:
+                        cand_conflicts.append(c_err)
+                if not compatible:
+                    errors.append(
+                        f"Patch #{idx_p} function_name '{req_fname}' conflicts with explicit selector(s): "
+                        + "; ".join(cand_conflicts[:3])
+                    )
+                    resolved_out.append(p)
+                    continue
+                cands = compatible
             if len(cands) == 1:
                 matched_rec = cands[0]
                 if not matched_rec["verified"] and not allow_unverified:
@@ -390,11 +447,16 @@ def resolve_symbolic_patches(
                     )
                     resolved_out.append(p)
                     continue
-                p["did_hex"] = matched_rec["did_hex"]
-                p["start"] = matched_rec["start"]
-                p["end"] = matched_rec["end"]
-                p["mask"] = matched_rec["mask_bin"]
-                if matched_rec["index"] is not None:
+                # Fill ONLY missing fields (never overwrite explicit selectors)
+                if not p.get("did_hex"):
+                    p["did_hex"] = matched_rec["did_hex"]
+                if req_start_v is None:
+                    p["start"] = matched_rec["start"]
+                if req_end_v is None:
+                    p["end"] = matched_rec["end"]
+                if req_mask_int is None:
+                    p["mask"] = matched_rec["mask_bin"]
+                if req_idx_v is None and matched_rec["index"] is not None:
                     p["function_index"] = matched_rec["index"]
                 # Remove symbolic function_name so Java PSdZ patches by exact resolved coordinates/index on trimmed CAFDs
                 # (unless caller explicitly wants to preserve symbolic names, e.g. save_cheatsheet=True).
@@ -423,8 +485,8 @@ def resolve_symbolic_patches(
                 resolved_out.append(p)
                 continue
         elif has_coords:
-            st_v = _parse_int_coord(p.get("start"))
-            en_v = _parse_int_coord(p.get("end")) if has_end_val else st_v
+            st_v = req_start_v
+            en_v = req_end_v if has_end_val else st_v
             if st_v is None or en_v is None or st_v < 0 or en_v < st_v:
                 errors.append(
                     f"Patch #{idx_p} has invalid byte coordinates start={p.get('start')!r}, end={p.get('end')!r}."
@@ -454,6 +516,19 @@ def resolve_symbolic_patches(
                 else:
                     mk_v = norm_mask_bin(p_mask_arg, p.get("mask_bin"))
                     matched_rec = by_coord.get((req_did, st_v, en_v, mk_v))
+            if matched_rec is not None:
+                coord_conf = _rec_selector_conflict(matched_rec)
+                if coord_conf is not None:
+                    errors.append(f"Patch #{idx_p} coordinate match conflicts with explicit selector(s): {coord_conf}")
+                    resolved_out.append(p)
+                    continue
+                if req_fname and matched_rec.get("name") and matched_rec.get("verified") and matched_rec["name"].lower() != req_fname.lower():
+                    errors.append(
+                        f"Patch #{idx_p} function_name '{req_fname}' conflicts with verified CAF function '{matched_rec['name']}' "
+                        f"at {matched_rec['did_hex']}[{matched_rec['start']}..{matched_rec['end']}]."
+                    )
+                    resolved_out.append(p)
+                    continue
 
         # 2. Resolve symbolic option_name -> value_hex when value_hex is missing
         if req_opt and not has_val_hex:

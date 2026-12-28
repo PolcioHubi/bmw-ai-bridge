@@ -127,18 +127,36 @@ def build_prepurchase_dtc_observations(
         }
 
     budget_exceeded = bool(getattr(aud_scan, "budget_exceeded", False))
-    has_gaps = bool(partial_ecus or missing_ecus or budget_exceeded)
+    probed_ecus = int(getattr(aud_scan, "probed_ecus", 0) or 0)
+    responding_ecus = int(getattr(aud_scan, "responding_ecus", 0) or 0)
+    scan_status = str(getattr(aud_scan, "scan_status", "complete") or "complete")
+    partial_scan_flag = bool(getattr(aud_scan, "partial_scan", False))
+    dtc_scan_complete_flag = getattr(aud_scan, "dtc_scan_complete", True)
+    has_scanned_read_gaps = bool(partial_ecus or missing_ecus or budget_exceeded)
+    ident_incomplete = (
+        partial_scan_flag
+        or (scan_status != "complete")
+        or (probed_ecus > 0 and responding_ecus < probed_ecus)
+        or (dtc_scan_complete_flag is False)
+    )
+    exact_total_scanned_ecus: int | None = None if has_scanned_read_gaps else observed_total
+    vehicle_is_lower_bound = bool(has_scanned_read_gaps or ident_incomplete)
     dtc_summary: dict[str, Any] = {
         "observed_total": observed_total,
-        "exact_total": None if has_gaps else observed_total,
+        "exact_total": None if vehicle_is_lower_bound else observed_total,
+        "exact_total_scanned_ecus": exact_total_scanned_ecus,
+        "vehicle_lower_bound": observed_total,
+        "vehicle_is_lower_bound": vehicle_is_lower_bound,
+        "ident_incomplete": ident_incomplete,
+        "unresponsive_required_ecus": max(0, probed_ecus - responding_ecus),
         "min_total": observed_total,
-        "is_lower_bound": has_gaps,
-        "display_total": f">= {observed_total}" if has_gaps else str(observed_total),
+        "is_lower_bound": vehicle_is_lower_bound,
+        "display_total": f">= {observed_total}" if vehicle_is_lower_bound else str(observed_total),
         "unparsed_total": unparsed_total,
         "complete_ecus": complete_ecus,
         "partial_ecus": partial_ecus,
         "missing_ecus": missing_ecus,
-        "has_read_gaps": has_gaps,
+        "has_read_gaps": has_scanned_read_gaps,
     }
 
     return {
@@ -213,6 +231,92 @@ def evaluate_cross_ecu_vins(
     return unique_vin17, unique_vin7, short_vin_ecus, invalid_vin_ecus
 
 
+def count_independent_vin17_sources(
+    ecu_vins: dict[str, str],
+    ecu_identities: dict[str, tuple[str, str] | None] | None = None,
+) -> tuple[int, list[str], list[str]]:
+    """Counts unique physical ECU identities that supplied a valid 17-char VIN (audit #23).
+
+    Deduplicates aliases sharing `(real_prg, ecu_addr)` so one physical ECU cannot satisfy the
+    >=2 independent VIN-source threshold. Never assumes independence when physical identity is unknown.
+    Returns `(independent_count, verified_physical_ids, unknown_identity_labels)`.
+    """
+    verified_phys: list[str] = []
+    seen_phys: set[str] = set()
+    unknown_labels: list[str] = []
+    for ecu_lbl, v_val in (ecu_vins or {}).items():
+        vc = (v_val or "").strip().upper()
+        if not vc or len(set(vc)) <= 1 or set(vc) <= set("0FXY* ") or not is_valid_vin(vc):
+            continue
+        if ecu_identities is None:
+            if ecu_lbl not in unknown_labels:
+                unknown_labels.append(ecu_lbl)
+            continue
+        phys = ecu_identities.get(ecu_lbl)
+        if (
+            isinstance(phys, tuple)
+            and len(phys) == 2
+            and str(phys[0] or "").strip()
+            and str(phys[1] or "").strip()
+        ):
+            pid_str = f"{str(phys[0]).strip().lower()}@{str(phys[1]).strip().lower()}"
+            if pid_str not in seen_phys:
+                seen_phys.add(pid_str)
+                verified_phys.append(pid_str)
+        elif ecu_lbl not in unknown_labels:
+            unknown_labels.append(ecu_lbl)
+    independent_count = len(verified_phys) if verified_phys else (1 if unknown_labels else 0)
+    return independent_count, verified_phys, unknown_labels
+
+
+def build_partial_ediabas_snapshot(
+    data: dict[str, Any],
+    *,
+    kind: str,
+    missing_stages: list[str],
+) -> dict[str, Any]:
+    """Builds a bounded partial EDIABAS snapshot when a later optional PSdZ stage fails/returns UNKNOWN (#38)."""
+    if kind == "health_report":
+        faults = data.get("faults_summary")
+        faults_list = list(faults)[:50] if isinstance(faults, list) else []
+        return {
+            "vin": data.get("vin", ""),
+            "vin_verified": bool(data.get("vin_verified")),
+            "voltage_v": data.get("voltage_v"),
+            "rpm": data.get("rpm"),
+            "architecture": data.get("architecture", ""),
+            "scan_status": data.get("scan_status", "unknown"),
+            "probed_ecus": data.get("probed_ecus", 0),
+            "responding_ecus": data.get("responding_ecus", 0),
+            "coverage_ratio": data.get("coverage_ratio", 0.0),
+            "dtc_reads_ok": data.get("dtc_reads_ok", 0),
+            "dtc_reads_failed": data.get("dtc_reads_failed", 0),
+            "dtc_scan_complete": bool(data.get("dtc_scan_complete")),
+            "fault_count": len(faults) if isinstance(faults, list) else 0,
+            "faults_summary": faults_list,
+            "warnings": list(data.get("warnings") or [])[:25],
+            "missing_stages": list(missing_stages),
+        }
+    return {
+        "vin": data.get("vin", ""),
+        "vin_verified": bool(data.get("vin_verified")),
+        "architecture": data.get("architecture", ""),
+        "scan_status": data.get("scan_status", "unknown"),
+        "probed_ecus": data.get("probed_ecus", 0),
+        "responding_ecus": data.get("responding_ecus", 0),
+        "coverage_ratio": data.get("coverage_ratio", 0.0),
+        "dtc_reads_ok": data.get("dtc_reads_ok", 0),
+        "dtc_reads_failed": data.get("dtc_reads_failed", 0),
+        "dtc_summary": data.get("dtc_summary") or {},
+        "dtc_counts_by_ecu": dict(data.get("dtc_counts_by_ecu") or {}),
+        "ecu_vins": dict(data.get("ecu_vins") or {}),
+        "odometer_sources": dict(data.get("odometer_sources") or {}),
+        "operating_hours": data.get("operating_hours"),
+        "warnings": list(data.get("warnings") or [])[:25],
+        "missing_stages": list(missing_stages),
+    }
+
+
 def render_prepurchase_markdown(audit: dict[str, Any], vin_slug: str) -> str:
     """Render Markdown pre-purchase forensic report from the unified DTC observation set (P1-44)."""
     dtc_summary = audit.get("dtc_summary") or {}
@@ -227,6 +331,10 @@ def render_prepurchase_markdown(audit: dict[str, Any], vin_slug: str) -> str:
     if dtc_summary.get("has_read_gaps"):
         gap_cnt = len(dtc_summary.get("partial_ecus") or []) + len(dtc_summary.get("missing_ecus") or [])
         total_note += f" (lower bound — {gap_cnt} ECU(s) partial/missing)"
+    elif dtc_summary.get("ident_incomplete"):
+        scanned_ex = dtc_summary.get("exact_total_scanned_ecus")
+        unresp = int(dtc_summary.get("unresponsive_required_ecus") or 0)
+        total_note += f" (vehicle lower bound — {unresp} required ECU(s) unresponsive; scanned ECUs exact: {scanned_ex})"
     if unparsed_total > 0:
         total_note += f" [incl. {unparsed_total} unparsed]"
 

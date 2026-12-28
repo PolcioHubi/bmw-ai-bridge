@@ -353,7 +353,7 @@ class FpCriteriaDecoder:
                 target["opencafdmap_fp_summary"] = summary_a
 
         criteria_b = target.get("criteria_by_category_b")
-        if isinstance(criteria_b, dict):
+        if isinstance(criteria_b, dict) and not target.get("fp_error_b"):
             summary_b = self._enrich_criteria_map_locked(criteria_b)
             if summary_b is not None:
                 target["opencafdmap_fp_summary_b"] = summary_b

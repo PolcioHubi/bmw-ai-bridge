@@ -348,8 +348,27 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path, request)
     assert any("NOT freshly measured" in b for b in spoof_res["preflight"]["blockers"])
 
     # Same telemetry interlock blocks spoofed voltage on esys_coding_execute, esys_fsc_swt, and mutating ediabas_run_job!
+    # Provide an SVT_ist + versioned backup NCD for 0x40 so #13 validation passes and SafetyGate / plan-hash checks run.
+    ncd_w4 = bdir / "ncds" / "0x40_cafd_000017be.caf.085_010_028.ncd"
+    ncd_w4.write_text("S00A0000000017BE550A1CA5\nS804000000FB\n", encoding="utf-8")
+    gman_w4 = json.loads((bdir / "golden_manifest.json").read_text(encoding="utf-8"))
+    gman_w4["files"]["ncd_0x40_cafd_000017be.caf.085_010_028"] = str(ncd_w4)
+    gman_w4["sha256"]["ncd_0x40_cafd_000017be.caf.085_010_028"] = sha256_file(ncd_w4)
+    gman_w4["ncd_count"] = len([k for k in gman_w4["files"] if k.startswith("ncd_")])
+    orch_strict.safety.sign_backup_manifest(gman_w4)
+    (bdir / "golden_manifest.json").write_text(json.dumps(gman_w4), encoding="utf-8")
+
+    svt_w4 = tmp_path / "SVT_w4_cafd.xml"
+    svt_w4.write_text(
+        f'<?xml version="1.0" encoding="UTF-8"?><svt><vin>{vin}</vin>'
+        '<ecu><diagnosticAddress physicalOffsetAsHex="40"/>'
+        '<standardSGBMID><processClass>CAFD</processClass><id>000017BE</id>'
+        '<mainVersion>85</mainVersion><subVersion>10</subVersion><patchVersion>28</patchVersion>'
+        '</standardSGBMID></ecu></svt>',
+        encoding="utf-8",
+    )
     spoof_code = json.loads(tools_s["esys_coding_execute"].fn(
-        vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(bdir / "SVT_ist.xml"),
+        vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(svt_w4),
         ecu_diag_hex="0x40", voltage_v=13.5, rpm=0, dry_run=False,
     ))
     assert spoof_code["ok"] is False and spoof_code["error_code"] == "ERR_SAFETY_BLOCKED"
@@ -368,7 +387,7 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path, request)
 
     # 3a. esys_coding_execute empty confirm_plan_hash -> ERR_PLAN_HASH_MISMATCH
     code_no_hash = json.loads(tp["esys_coding_execute"].fn(
-        vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(bdir / "SVT_ist.xml"),
+        vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(svt_w4),
         ecu_diag_hex="0x40", voltage_v=13.5, rpm=0, dry_run=False, confirm_plan_hash="",
     ))
     assert code_no_hash["ok"] is False and code_no_hash["error_code"] == "ERR_PLAN_HASH_MISMATCH"
@@ -1154,7 +1173,7 @@ def test_external_audit_findings_regressions(cfg, tmp_path, monkeypatch):
     # 8. Live mutating TestAutomation timeout never hard-kills a possibly active ECU procedure (KillProcessTree is strictly read-only!)
     root = Path(__file__).resolve().parents[1]
     ta_src = (root / "workers" / "ista-dotnet" / "Ista" / "IstaOperationBridge.TaRunner.cs").read_text(encoding="utf-8")
-    run_ta = ta_src[ta_src.index("public Dictionary<string, object> RunTestAutomation"):ta_src.index("private static Dictionary<string, FileSnapshotEntry> SnapshotDirectoryFiles")]
+    run_ta = ta_src[ta_src.index("public Dictionary<string, object> RunTestAutomation"):ta_src.index("private static DirectorySnapshotResult SnapshotDirectoryFiles")]
     assert "if (isReadOnlyConfig)" in run_ta and "ERR_EXECUTION_STATE_UNKNOWN" in run_ta and '["detach_worker"] = true' in run_ta
 
 
@@ -1234,9 +1253,18 @@ def test_second_audit_critical_regressions(cfg, tmp_path, monkeypatch):
             encoding="utf-8",
         )
 
-        # (a) esys_coding_execute (_coding_dry)
+        # (a) esys_coding_execute (_coding_dry) — use SVT_ist with explicit CAFD entry (#13) so execution reaches _coding_dry
+        svt_cod = tmp_path / "SVT_audit2_cafd.xml"
+        svt_cod.write_text(
+            f'<?xml version="1.0" encoding="UTF-8"?><svt><vin>{vin}</vin>'
+            '<ecu><diagnosticAddress physicalOffsetAsHex="40"/>'
+            '<standardSGBMID><processClass>CAFD</processClass><id>000017BE</id>'
+            '<mainVersion>85</mainVersion><subVersion>10</subVersion><patchVersion>28</patchVersion>'
+            '</standardSGBMID></ecu></svt>',
+            encoding="utf-8",
+        )
         r_cod = json.loads(tools["esys_coding_execute"].fn(
-            vin=vin, fa_xml_path=str(fa_file), svt_xml_path=str(svt_file), ecu_diag_hex="0x40",
+            vin=vin, fa_xml_path=str(fa_file), svt_xml_path=str(svt_cod), ecu_diag_hex="0x40",
             voltage_v=13.5, rpm=0, dry_run=True,
         ))
         assert r_cod["ok"] is False and r_cod.get("plan_registered") is False and "plan_hash" not in r_cod, r_cod
@@ -1631,6 +1659,8 @@ def test_grok_and_chatgpt_combined_hardening_regressions(cfg, tmp_path, monkeypa
         last_kwargs: dict = {}
         def __init__(self, *a, **kw):
             _TimeoutPopen.last_kwargs = dict(kw)
+        def poll(self):
+            return self.returncode
         def wait(self, timeout=None):
             raise subprocess.TimeoutExpired(cmd="esys", timeout=timeout or 1)
         def communicate(self, timeout=None):
@@ -1761,7 +1791,11 @@ def test_grok_followup_regressions(cfg, tmp_path, monkeypatch):
         def __init__(self, *a, **kw): pass
         def poll(self): return None
     monkeypatch.setattr(subprocess, "Popen", _FakeStartPopen)
-    monkeypatch.setattr(esys, "run_batch", lambda *a, **kw: {"ok": False, "exit_code": 2})
+    monkeypatch.setattr(
+        esys,
+        "run_batch",
+        lambda *a, **kw: {"ok": False, "exit_code": 3} if kw.get("log_prefix") == "esys_prestart_check" else {"ok": False, "exit_code": 2},
+    )
     st_bad = esys.start_batch_server(dry_run=False, wait_ready_s=0.1)
     assert st_bad["ok"] is False and st_bad["error_code"] == "ERR_ESYS_START_TIMEOUT"
 
@@ -2441,7 +2475,7 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
             '<text class="cunit" x="40" y="20">Z7</text>'
             '</g></svg>'
         )
-        monkeypatch.setattr(kb, "_fetch_raw_document", lambda doc_id, source_db="": (sample_svg, "test_db"))
+        monkeypatch.setattr(kb, "_fetch_raw_document_with_meta", lambda doc_id, source_db="": (sample_svg, "test_db", 1, []))
         svg_res = kb.inspect_svg_diagram("SSP_TEST", highlight_ids="A258", export_highlighted=True)
         assert svg_res["ok"] is True and svg_res["matched_highlights"] == ["A258"]
         assert "Z7" in svg_res["control_units"] and "Z7" not in svg_res["splices"]
@@ -3207,8 +3241,17 @@ def test_wave7_p1_p2_audit_regressions(cfg, tmp_path, monkeypatch):
             vin=vin_a, interface="ENET", target_ip="169.254.1.20",
             voltage_v=13.8, rpm=0.0, telemetry_source="live_ediabas",
         )
+        svt_w7 = tmp_path / "SVT_w7_cafd.xml"
+        svt_w7.write_text(
+            f'<?xml version="1.0" encoding="UTF-8"?><svt><vin>{vin_a}</vin>'
+            '<ecu><diagnosticAddress physicalOffsetAsHex="40"/>'
+            '<standardSGBMID><processClass>CAFD</processClass><id>000017BE</id>'
+            '<mainVersion>85</mainVersion><subVersion>10</subVersion><patchVersion>28</patchVersion>'
+            '</standardSGBMID></ecu></svt>',
+            encoding="utf-8",
+        )
         code_bypass = json.loads(tools["esys_coding_execute"].fn(
-            vin="", fa_xml_path=str(fa_foreign), svt_xml_path=str(bdir / "SVT_ist.xml"),
+            vin="", fa_xml_path=str(fa_foreign), svt_xml_path=str(svt_w7),
             ecu_diag_hex="0x40", voltage_v=13.5, rpm=0, dry_run=True,
         ))
         assert code_bypass["ok"] is False and code_bypass["error_code"] == "ERR_VIN_MISMATCH", code_bypass

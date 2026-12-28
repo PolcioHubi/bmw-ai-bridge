@@ -21,6 +21,10 @@ from ..cheatsheets import (
     validate_and_enrich_patches_with_caf,
 )
 from ..cheatsheets.models import _is_word_memory_layout
+from ..clients.esys.constants import (
+    extract_esys_ncd_btld,
+    replace_placeholder_btld_in_ncd_filename,
+)
 from ..clients.esys_client import (
     format_esys_ncd_filename,
     is_valid_esys_ncd_filename,
@@ -176,6 +180,98 @@ def _validate_ocm_save_entries_with_psdz(
     return True, {"caf_id": eff_caf_target, "datagroups": list(caf_by_did.values())}, None
 
 
+def normalize_fa_e_ho_word_lists(
+    add_list: list[str] | None,
+    remove_list: list[str] | None,
+    *,
+    label: str = "E/HO-word",
+) -> tuple[list[str], list[str]]:
+    """Normalizes FA E-Wort / HO-Wort add/remove lists consistently across FA editor and FA simulation (#13)."""
+
+    def _clean_one(raw: Any, side: str) -> str:
+        if not isinstance(raw, str):
+            raise ValueError(f"{label} {side} list contains non-string code: {raw!r}.")
+        s = raw.strip().upper().lstrip("+-").strip()
+        if not s or any(ch.isspace() for ch in s):
+            raise ValueError(f"{label} {side} list contains empty or invalid code: {raw!r}.")
+        return s
+
+    norm_add: list[str] = []
+    seen_add: set[str] = set()
+    for item in add_list or []:
+        c = _clean_one(item, "add")
+        if c not in seen_add:
+            seen_add.add(c)
+            norm_add.append(c)
+
+    norm_rem: list[str] = []
+    seen_rem: set[str] = set()
+    for item in remove_list or []:
+        c = _clean_one(item, "remove")
+        if c not in seen_rem:
+            seen_rem.add(c)
+            norm_rem.append(c)
+
+    overlap = sorted(seen_add & seen_rem)
+    if overlap:
+        raise ValueError(
+            f"Contradictory {label} request: code(s) {overlap} appear in both add and remove lists."
+        )
+    return norm_add, norm_rem
+
+
+def normalize_fa_sa_code_lists(
+    add_list: list[str] | None,
+    remove_list: list[str] | None,
+    *,
+    label: str = "SA/SALAPA",
+) -> tuple[list[str], list[str]]:
+    """Normalizes FA SA/SALAPA add/remove lists (`6CP` == `S06CPA` == `06CP`) and rejects contradictory overlap (#21)."""
+    from ..safety.standstill import normalize_sa_code
+
+    def _clean_one(raw: Any, side: str) -> str:
+        if not isinstance(raw, str):
+            raise ValueError(f"{label} {side} list contains non-string code: {raw!r}.")
+        s = normalize_sa_code(raw)
+        if not s or any(ch.isspace() for ch in s):
+            raise ValueError(f"{label} {side} list contains empty or invalid code: {raw!r}.")
+        return s
+
+    norm_add: list[str] = []
+    seen_add: set[str] = set()
+    for item in add_list or []:
+        c = _clean_one(item, "add")
+        if c not in seen_add:
+            seen_add.add(c)
+            norm_add.append(c)
+
+    norm_rem: list[str] = []
+    seen_rem: set[str] = set()
+    for item in remove_list or []:
+        c = _clean_one(item, "remove")
+        if c not in seen_rem:
+            seen_rem.add(c)
+            norm_rem.append(c)
+
+    overlap = sorted(seen_add & seen_rem)
+    if overlap:
+        raise ValueError(
+            f"Contradictory {label} request: code(s) {overlap} appear in both add and remove lists after normalization."
+        )
+    return norm_add, norm_rem
+
+
+def _extract_nonzero_worker_btld(res: dict[str, Any]) -> str:
+    for k in ("resolved_btld", "btld_id", "btld"):
+        raw = str(res.get(k) or "").strip()
+        if not raw:
+            continue
+        m = re.search(r"(?:btld[_-]?)?([0-9A-Fa-f]{8})", raw, re.IGNORECASE)
+        if m and m.group(1) != "00000000":
+            return m.group(1).lower()
+    return ""
+
+
 def _canonicalize_generated_ncd_file(
     res: Any,
     fallback_path: Path,
@@ -184,26 +280,75 @@ def _canonicalize_generated_ncd_file(
     btld: str = "",
     src_filename_hint: str = "",
     prefer_res_btld: bool = False,
+    is_auto_filename: bool = True,
 ) -> str | None:
-    """Rename a generated/signed/patched .ncd output to canonical E-Sys naming if needed."""
+    """Rename a generated/signed/patched .ncd output to canonical E-Sys naming, replacing placeholder 00000000 BTLD (#27)."""
     if not isinstance(res, dict) or not res.get("ok"):
         return None
     cur_f = Path(str(res.get("out_ncd_file") or fallback_path))
-    if not cur_f.is_file() or is_valid_esys_ncd_filename(cur_f.name):
+    if not cur_f.is_file():
+        return None
+
+    worker_btld = _extract_nonzero_worker_btld(res) if prefer_res_btld else ""
+    explicit_btld_m = re.search(r"(?:btld[_-]?)?([0-9A-Fa-f]{8})", str(btld or "").strip(), re.IGNORECASE)
+    explicit_nonzero_btld = (
+        explicit_btld_m.group(1).lower()
+        if (explicit_btld_m and explicit_btld_m.group(1) != "00000000")
+        else ""
+    )
+
+    if is_valid_esys_ncd_filename(cur_f.name):
+        if (
+            is_auto_filename
+            and prefer_res_btld
+            and not explicit_nonzero_btld
+            and worker_btld
+            and extract_esys_ncd_btld(cur_f.name) == "00000000"
+        ):
+            updated_name = replace_placeholder_btld_in_ncd_filename(cur_f.name, worker_btld)
+            if updated_name and updated_name != cur_f.name:
+                new_f = cur_f.parent / updated_name
+                if new_f.exists():
+                    warn = (
+                        f"Resolved BTLD '{worker_btld}' could not replace placeholder filename '{cur_f.name}' "
+                        f"because target '{new_f.name}' already exists; keeping '{cur_f.name}'."
+                    )
+                    res.setdefault("warnings", []).append(warn)
+                    res["filename_warning"] = warn
+                    res["out_ncd_file"] = str(cur_f)
+                    return str(cur_f)
+                try:
+                    cur_f.rename(new_f)
+                    res["out_ncd_file"] = str(new_f)
+                    return str(new_f)
+                except OSError as exc:
+                    warn = f"Failed to rename placeholder BTLD filename '{cur_f.name}' to '{new_f.name}': {exc}"
+                    res.setdefault("warnings", []).append(warn)
+                    res["filename_warning"] = warn
+                    return str(cur_f)
+        return None
+
+    if not is_auto_filename:
         return None
     ncds = res.get("ncds")
     first_ncd_caf = ""
     if isinstance(ncds, list) and ncds and isinstance(ncds[0], dict):
         first_ncd_caf = str(ncds[0].get("caf_id") or ncds[0].get("caf") or ncds[0].get("sgbmid") or "")
     caf_hint = str(res.get("caf_id") or res.get("caf") or res.get("sgbmid") or first_ncd_caf or caf_id_fallback)
-    eff_btld = str(res.get("btld") or btld or "") if prefer_res_btld else btld
+    eff_btld = explicit_nonzero_btld or worker_btld or btld
     canon = format_esys_ncd_filename(caf_hint, btld=eff_btld, tag=unique_tag())
     if not canon and src_filename_hint:
         canon = format_esys_ncd_filename(Path(src_filename_hint).name, btld=eff_btld, tag=unique_tag())
     if canon:
         new_f = cur_f.parent / canon
+        if new_f.exists():
+            warn = f"Canonical NCD target '{new_f.name}' already exists; keeping '{cur_f.name}'."
+            res.setdefault("warnings", []).append(warn)
+            res["filename_warning"] = warn
+            res["out_ncd_file"] = str(cur_f)
+            return str(cur_f)
         try:
-            cur_f.replace(new_f)
+            cur_f.rename(new_f)
             res["out_ncd_file"] = str(new_f)
             return str(new_f)
         except OSError:
@@ -639,6 +784,21 @@ def _derive_undo_patches_via_probe(
                     m_bits, m_int = extract_canonical_patch_mask(mask_probe)
                 except ValueError:
                     m_bits, m_int = "", None
+
+                # #17: Preserve full multi-unit mask width (e.g. 00FF / 0000FFFF) from source patch
+                # if Java probe returned a narrower hex representation with the same bit value.
+                try:
+                    src_m_bits, src_m_int = extract_canonical_patch_mask(src_p) if isinstance(src_p, dict) else ("", None)
+                except ValueError:
+                    src_m_bits, src_m_int = "", None
+                if src_m_bits and src_m_int is not None:
+                    if m_int is None:
+                        m_bits, m_int = src_m_bits, src_m_int
+                    elif m_int == src_m_int and len(src_m_bits) > len(m_bits):
+                        m_bits = src_m_bits
+                raw_mbw = ap.get("mask_bit_width")
+                if isinstance(raw_mbw, int) and not isinstance(raw_mbw, bool) and raw_mbw > len(m_bits) and m_int is not None:
+                    m_bits = format(m_int, f"0{raw_mbw}b")
 
                 if eff_st is not None:
                     st_i = int(eff_st)

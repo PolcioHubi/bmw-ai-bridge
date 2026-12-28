@@ -47,13 +47,17 @@ def is_ecu_transport_error(res: Any) -> bool:
 
 
 def is_ecu_not_fitted_response(res: Any) -> bool:
-    """True when EDIABAS reports a clean IFH-0009 / ECU-not-fitted response without transport/timeout failure (#686, #687)."""
+    """True when EDIABAS reports a clean IFH-0009 / ECU_NOT_RESPONDING / ECU-not-fitted response without transport/timeout failure (#686, #687, #39)."""
     if not isinstance(res, dict) or res.get("ok"):
         return False
     if is_ecu_transport_error(res):
         return False
     err = f"{res.get('error_text') or ''} {res.get('error') or ''}".upper()
-    return bool(re.search(r"\bIFH-0009\b", err)) or ("NO RESPONSE FROM CONTROLUNIT" in err)
+    return (
+        bool(re.search(r"\bIFH-0009\b", err))
+        or ("NO RESPONSE FROM CONTROLUNIT" in err)
+        or ("ECU_NOT_RESPONDING" in err)
+    )
 
 
 def is_unresolved_response(res: Any) -> bool:

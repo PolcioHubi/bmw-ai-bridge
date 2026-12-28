@@ -117,13 +117,28 @@ class TestC01DurablePreClearSnapshot:
 
                 monkeypatch.setattr(ed_mod, "atomic_write_text_durable", _fail_write)
             elif fail_mode == "fsync":
+                import bmw_ai_bridge.tools.ediabas_tools as ed_mod
+
                 real_fsync = os.fsync
+                real_durable = ed_mod.atomic_write_text_durable
+                in_snapshot = [False]
 
                 def _fail_fsync(fd: int) -> None:
-                    raise OSError("EIO: fsync failed")
+                    if in_snapshot[0]:
+                        raise OSError("EIO: fsync failed")
+                    real_fsync(fd)
+
+                def _scoped_durable(path: Any, *a: Any, **kw: Any) -> Any:
+                    if "pre_clear_dtc_" in str(path):
+                        in_snapshot[0] = True
+                        try:
+                            return real_durable(path, *a, **kw)
+                        finally:
+                            in_snapshot[0] = False
+                    return real_durable(path, *a, **kw)
 
                 monkeypatch.setattr(os, "fsync", _fail_fsync)
-                assert real_fsync is not None
+                monkeypatch.setattr(ed_mod, "atomic_write_text_durable", _scoped_durable)
             else:
                 real_replace = os.replace
 

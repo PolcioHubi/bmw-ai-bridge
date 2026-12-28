@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import re
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Annotated, Any
@@ -31,6 +33,8 @@ from ..safety import (
     normalize_ecu_hex,
     sha256_file,
 )
+from ..safety.standstill import normalize_sa_code as _norm_sa
+from ..safety.validators import FA_VIN_XML_NAMES
 from ..server_helpers import (
     _build_psdz_live_params,
     _fresh_vehicle_ctx,
@@ -38,6 +42,7 @@ from ..server_helpers import (
     _resolve_live_ctx,
     _stage_nhtsa_safe_fa_for_vcm_write,
 )
+from ..server_helpers.cafd_tool_helpers import normalize_fa_e_ho_word_lists, normalize_fa_sa_code_lists
 from .context import ServerContext
 from .param_types import (
     ConfirmPlanHashParam,
@@ -57,6 +62,138 @@ from .param_types import (
     VinParam,
     VoltageParam,
 )
+
+
+_ET_NS_LOCK = threading.Lock()
+
+
+def _scan_xml_ns_and_qnames(
+    source: Path | io.BytesIO,
+) -> tuple[dict[str, set[str]], dict[str, list[str]], list[tuple[str, str, str, str]]]:
+    """Scans XML namespace declarations and xsi:type QName URI bindings using an active scope stack (#14)."""
+    prefix_to_uris: dict[str, set[str]] = {}
+    uri_to_prefixes: dict[str, list[str]] = {}
+    xsi_type_bindings: list[tuple[str, str, str, str]] = []  # (elem_tag, q_pfx, q_local, resolved_uri)
+    ns_stack: list[list[tuple[str, str]]] = [[]]
+    pending_ns: list[tuple[str, str]] = []
+
+    for event, obj in ET.iterparse(source, events=("start-ns", "start", "end")):
+        if event == "start-ns":
+            pfx, uri = obj
+            prefix_to_uris.setdefault(pfx, set()).add(uri)
+            pfxs = uri_to_prefixes.setdefault(uri, [])
+            if pfx not in pfxs:
+                pfxs.append(pfx)
+            pending_ns.append((pfx, uri))
+        elif event == "start":
+            ns_stack.append(pending_ns)
+            pending_ns = []
+            active_ns: dict[str, str] = {}
+            for frame in ns_stack:
+                for fp, fu in frame:
+                    active_ns[fp] = fu
+            for ak, av in obj.attrib.items():
+                if (ak.endswith("}type") or ak.lower() == "xsi:type") and isinstance(av, str):
+                    raw_av = av.strip()
+                    if not raw_av:
+                        continue
+                    if ":" in raw_av:
+                        qp, ql = raw_av.split(":", 1)
+                        qp, ql = qp.strip(), ql.strip()
+                    else:
+                        qp, ql = "", raw_av
+                    xsi_type_bindings.append((obj.tag, qp, ql, active_ns.get(qp, "")))
+        elif event == "end":
+            if len(ns_stack) > 1:
+                ns_stack.pop()
+    return prefix_to_uris, uri_to_prefixes, xsi_type_bindings
+
+
+def _serialize_and_verify_fa_xml(
+    src: Path,
+    root: ET.Element,
+    tree: ET.ElementTree[Any],
+    *,
+    fa_ns: str,
+    src_prefix_to_uris: dict[str, set[str]],
+    src_uri_to_prefixes: dict[str, list[str]],
+    src_xsi_bindings: list[tuple[str, str, str, str]],
+) -> tuple[bytes | None, str | None]:
+    """Serializes FA XML without global ET namespace clobbering, then re-parses and verifies all QName URI bindings (#14)."""
+    src_prefix_to_uri: dict[str, str] = {
+        pfx: next(iter(uris))
+        for pfx, uris in src_prefix_to_uris.items()
+        if len(uris) == 1 and not re.fullmatch(r"ns\d+", pfx or "")
+    }
+    used_uris: set[str] = set()
+    xsi_prefixes: set[str] = set()
+    for el_ns in root.iter():
+        if el_ns.tag.startswith("{") and "}" in el_ns.tag:
+            used_uris.add(el_ns.tag[1 : el_ns.tag.index("}")])
+        for ak, av in el_ns.attrib.items():
+            if ak.startswith("{") and "}" in ak:
+                used_uris.add(ak[1 : ak.index("}")])
+            if (ak.endswith("}type") or ak.lower() == "xsi:type") and isinstance(av, str):
+                raw_av = av.strip()
+                if ":" in raw_av:
+                    xsi_prefixes.add(raw_av.split(":", 1)[0].strip())
+                elif raw_av:
+                    xsi_prefixes.add("")
+
+    # Choose ONE canonical serialization prefix per URI so ElementTree never emits duplicate xmlns declarations
+    uri_to_emitted_pfx: dict[str, str] = {}
+    for uri, pfxs in src_uri_to_prefixes.items():
+        clean_pfxs = [p for p in pfxs if not re.fullmatch(r"ns\d+", p or "")]
+        if clean_pfxs:
+            uri_to_emitted_pfx[uri] = clean_pfxs[0]
+    if fa_ns not in uri_to_emitted_pfx:
+        uri_to_emitted_pfx[fa_ns] = "fa"
+
+    # Re-attach xmlns:<prefix> ONLY for xsi:type prefixes that ElementTree will not emit automatically
+    for xp in sorted(xsi_prefixes):
+        if xp not in src_prefix_to_uri:
+            continue
+        uri = src_prefix_to_uri[xp]
+        will_et_emit = (uri in used_uris) and (uri_to_emitted_pfx.get(uri) == xp)
+        if not will_et_emit:
+            attr_name = f"xmlns:{xp}" if xp else "xmlns"
+            if attr_name not in root.attrib:
+                root.set(attr_name, uri)
+
+    with _ET_NS_LOCK:
+        et_ns_map: dict[str, str] = getattr(ET, "_namespace_map")
+        saved_ns_map = dict(et_ns_map)
+        try:
+            for uri, pfx in uri_to_emitted_pfx.items():
+                ET.register_namespace(pfx, uri)
+            ET.indent(tree, space="  ")
+            fa_xml_bytes = b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="utf-8")
+        finally:
+            et_ns_map.clear()
+            et_ns_map.update(saved_ns_map)
+
+    # Re-parse and verify well-formedness + every xsi:type QName URI binding BEFORE publishing to disk
+    try:
+        _, _, reparsed_xsi = _scan_xml_ns_and_qnames(io.BytesIO(fa_xml_bytes))
+    except ET.ParseError as exc:
+        return None, f"Serialized FA XML failed well-formedness check: {exc}"
+
+    expected_by_key: dict[tuple[str, str, str], str] = {
+        (tag, qp, ql): uri for tag, qp, ql, uri in src_xsi_bindings if uri
+    }
+    for tag, qp, ql, resolved_uri in reparsed_xsi:
+        if not resolved_uri:
+            qname_str = f"{qp}:{ql}" if qp else ql
+            return None, f"Serialized FA XML has unbound QName prefix in xsi:type='{qname_str}'."
+        exp_uri = expected_by_key.get((tag, qp, ql))
+        if exp_uri and resolved_uri != exp_uri:
+            qname_str = f"{qp}:{ql}" if qp else ql
+            return (
+                None,
+                f"Serialized FA XML QName URI mismatch for xsi:type='{qname_str}': "
+                f"got '{resolved_uri}', expected '{exp_uri}'.",
+            )
+    return fa_xml_bytes, None
 
 
 def _validate_input_file_path(raw: str, label: str) -> tuple[str, str] | None:
@@ -95,6 +232,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
     ocm_store = ctx.ocm_store
     wrap_tool_errors = ctx.wrap_tool_errors
     _bounded = ctx._bounded
+    _bounded_ro = ctx._bounded_ro
 
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
@@ -140,23 +278,18 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
         src = Path(fa_xml_path)
 
         fa_ns = "http://bmw.com/2005/psdz.data.fa"
-        ET.register_namespace("fa", fa_ns)
-        # Preserve source XML namespace prefixes (including prefixes used only in xsi:type values, #565)
-        fa_ns_map: dict[str, str] = {}
-        fa_uri_to_prefix: dict[str, str] = {}
-        fa_prefix_uris: dict[str, set[str]] = {}
-        for _, elem_ns in ET.iterparse(src, events=("start-ns",)):
-            pfx, uri = elem_ns
-            if re.fullmatch(r"ns\d+", pfx or ""):
-                continue
-            fa_prefix_uris.setdefault(pfx, set()).add(uri)
-            if pfx not in fa_ns_map:
-                fa_ns_map[pfx] = uri
-            if uri not in fa_uri_to_prefix:
-                fa_uri_to_prefix[uri] = pfx
-        for pfx, uris in fa_prefix_uris.items():
-            if len(uris) == 1:
-                ET.register_namespace(pfx, next(iter(uris)))
+        # #14: Scan namespace declarations & QName bindings without mutating global ET._namespace_map
+        try:
+            fa_prefix_uris, fa_uri_to_prefixes, src_xsi_bindings = _scan_xml_ns_and_qnames(src)
+        except ET.ParseError as exc:
+            return err_response("ERR_INVALID_XML", f"Malformed FA XML '{src.name}': {exc}")
+        redefined_pfxs = {p: sorted(u) for p, u in fa_prefix_uris.items() if len(u) > 1}
+        if redefined_pfxs:
+            return err_response(
+                "ERR_INVALID_XML",
+                f"Unsupported local XML namespace prefix redefinition in '{src.name}': {redefined_pfxs}",
+                extra={"redefined_prefixes": redefined_pfxs},
+            )
         tree = ET.parse(src)
         root = tree.getroot()
         root_local_fa = root.tag.split("}")[-1].lower()
@@ -174,21 +307,46 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             return err_response("ERR_INVALID_XML", f"Ambiguous FA XML contains {len(std_fa_els)} <standardFA> blocks; provide a single <standardFA>.")
         std_fa = std_fa_els[0]
 
+        # #15: Check ALL existing VIN fields (vinLong, vin, vin17 — attrs & elements, namespace-aware)
+        # BEFORE the first XML mutation so conflicting/foreign VINs never write output or register a plan.
+        existing_vins_pre = extract_fa_xml_vins(root)
+        if is_valid_vin(vin):
+            new_vin_pre = vin.strip().upper()
+            foreign_vins_pre = [ev for ev in existing_vins_pre if ev != new_vin_pre]
+            if foreign_vins_pre and not allow_vin_change:
+                return err_response(
+                    "ERR_VIN_MISMATCH",
+                    f"Source FA '{src.name}' already belongs to VIN '{foreign_vins_pre[0]}', which differs from requested vin='{new_vin_pre}'. "
+                    "Refusing to silently overwrite a foreign vehicle's FA header (pass allow_vin_change=True only if intentionally migrating an FA template).",
+                    extra={
+                        "blocked_by_safety": True,
+                        "source_fa_vin": foreign_vins_pre[0],
+                        "source_fa_vins": existing_vins_pre,
+                        "requested_vin": new_vin_pre,
+                    },
+                )
+        elif len(existing_vins_pre) > 1 and not allow_vin_change:
+            return err_response(
+                "ERR_VIN_MISMATCH",
+                f"Source FA '{src.name}' contains conflicting VIN values {existing_vins_pre}; "
+                "refusing to edit without explicit allow_vin_change=True.",
+                extra={"blocked_by_safety": True, "source_fa_vins": existing_vins_pre},
+            )
+
+        # #21: Validate & normalize SA/E/HO code lists BEFORE any XML mutation
+        try:
+            norm_add_sa, norm_rem_sa = normalize_fa_sa_code_lists(add_salapa, remove_salapa, label="SA/SALAPA")
+            norm_add_e, norm_rem_e = normalize_fa_e_ho_word_lists(add_e_codes, remove_e_codes, label="E-code")
+            norm_add_ho, norm_rem_ho = normalize_fa_e_ho_word_lists(add_ho_codes, remove_ho_codes, label="HO-code")
+        except ValueError as exc:
+            return err_response("ERR_INVALID_INPUT", str(exc))
+
         # Update <header vinLong="..."> (creating <header> if missing, #412, and syncing all VIN elements consistently, #413)
         eff_vin, eff_v, eff_rpm, eff_ip = _resolve_live_ctx(arbiter, vin=vin, voltage_v=voltage_v, rpm=rpm, enet_ip=enet_ip)
         header_el = next((e for e in root.iter() if e.tag.split("}")[-1] == "header"), None)
         ns_prefix = std_fa.tag[: std_fa.tag.rfind("}") + 1] if "}" in std_fa.tag else ""
         if is_valid_vin(vin):
             new_vin = vin.strip().upper()
-            existing_vins = extract_fa_xml_vins(root)
-            foreign_vins = [ev for ev in existing_vins if ev != new_vin]
-            if foreign_vins and not allow_vin_change:
-                return err_response(
-                    "ERR_VIN_MISMATCH",
-                    f"Source FA '{src.name}' already belongs to VIN '{foreign_vins[0]}', which differs from requested vin='{new_vin}'. "
-                    "Refusing to silently overwrite a foreign vehicle's FA header (pass allow_vin_change=True only if intentionally migrating an FA template).",
-                    extra={"blocked_by_safety": True, "source_fa_vin": foreign_vins[0], "requested_vin": new_vin},
-                )
             if header_el is None:
                 header_el = ET.Element(f"{ns_prefix}header", {"vinLong": new_vin})
                 if root_local_fa == "standardfa":
@@ -207,29 +365,15 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 if old_vin != new_vin:
                     header_el.set("vinLong", new_vin)
                     changes.append(f"vinLong: {old_vin} -> {new_vin}")
-            # Synchronize any additional <vin>/<vinLong> elements/attributes (including namespaced attributes, #561)
+            # Synchronize any additional <vin>/<vinLong>/<vin17> elements/attributes (including namespaced attributes, #15/#561)
             for el_v in root.iter():
                 loc_v = el_v.tag.split("}")[-1].lower()
-                if loc_v in ("vin", "vinlong", "vin17") and el_v.text and el_v.text.strip().upper() != new_vin:
+                if loc_v in FA_VIN_XML_NAMES and el_v.text and el_v.text.strip().upper() != new_vin:
                     el_v.text = new_vin
                 for ak in list(el_v.attrib.keys()):
                     al = ak.split("}")[-1].lower()
-                    if al in ("vinlong", "vin", "vin17") and el_v.attrib[ak].strip().upper() != new_vin:
+                    if al in FA_VIN_XML_NAMES and el_v.attrib[ak].strip().upper() != new_vin:
                         el_v.attrib[ak] = new_vin
-
-        def _norm_sa(code: str) -> str:
-            c = code.strip().upper().lstrip("$+-")
-            if len(c) == 6 and c.startswith("S0") and c.endswith("A"):
-                c = c[2:-1]
-            elif len(c) == 6 and c.startswith("SA0"):
-                c = c[3:]
-            elif len(c) == 5 and c.startswith("S0"):
-                c = c[2:]
-            elif len(c) == 5 and c.startswith("SA"):
-                c = c[2:]
-            elif len(c) == 4 and c[0] in ("S", "0"):
-                c = c[1:]
-            return c
 
         for attr, val in (
             ("typeKey", set_type_key),
@@ -288,30 +432,40 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                     existing[c] = [(primary_container, el)]
                     changes.append(f"add {item_local} {c}")
 
-        _edit_code_list("eCodes", "eCode", add_e_codes, remove_e_codes)
-        _edit_code_list("saCodes", "saCode", add_salapa, remove_salapa, norm_fn=_norm_sa)
-        _edit_code_list("hoCodes", "hoCode", add_ho_codes, remove_ho_codes)
+        _edit_code_list("eCodes", "eCode", norm_add_e or None, norm_rem_e or None)
+        _edit_code_list("saCodes", "saCode", norm_add_sa or None, norm_rem_sa or None, norm_fn=_norm_sa)
+        _edit_code_list("hoCodes", "hoCode", norm_add_ho or None, norm_rem_ho or None)
 
-        # Re-attach xmlns:<prefix> declarations needed by xsi:type QName values (#565)
-        used_fa_uris: set[str] = set()
-        xsi_fa_prefixes: set[str] = set()
-        for el_ns in root.iter():
-            if el_ns.tag.startswith("{") and "}" in el_ns.tag:
-                used_fa_uris.add(el_ns.tag[1 : el_ns.tag.index("}")])
-            for ak, av in el_ns.attrib.items():
-                if ak.startswith("{") and "}" in ak:
-                    used_fa_uris.add(ak[1 : ak.index("}")])
-                if ak.endswith("}type") or ak.lower() == "xsi:type":
-                    if isinstance(av, str) and ":" in av:
-                        xsi_fa_prefixes.add(av.split(":", 1)[0].strip())
-        for xp in sorted(xsi_fa_prefixes):
-            if xp and xp in fa_ns_map and f"xmlns:{xp}" not in root.attrib:
-                uri = fa_ns_map[xp]
-                if uri not in used_fa_uris or fa_uri_to_prefix.get(uri) != xp:
-                    root.set(f"xmlns:{xp}", uri)
-
-        ET.indent(tree, space="  ")
-        fa_xml_bytes = b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(tree.getroot(), encoding="utf-8")
+        fa_xml_bytes, ser_err = _serialize_and_verify_fa_xml(
+            src,
+            root,
+            tree,
+            fa_ns=fa_ns,
+            src_prefix_to_uris=fa_prefix_uris,
+            src_uri_to_prefixes=fa_uri_to_prefixes,
+            src_xsi_bindings=src_xsi_bindings,
+        )
+        if ser_err is not None or fa_xml_bytes is None:
+            return err_response("ERR_INVALID_XML", ser_err or "FA XML serialization verification failed")
+        # #15: Post-serialization VIN consistency check across unified FA_VIN_XML_NAMES before writing to disk
+        try:
+            post_vins = extract_fa_xml_vins(ET.fromstring(fa_xml_bytes))
+        except ET.ParseError as exc:
+            return err_response("ERR_INVALID_XML", f"Serialized FA XML failed post-serialization VIN parse: {exc}")
+        if is_valid_vin(vin):
+            exp_vin = vin.strip().upper()
+            if post_vins != [exp_vin]:
+                return err_response(
+                    "ERR_VIN_MISMATCH",
+                    f"Post-serialization FA XML VINs {post_vins} do not match requested VIN '{exp_vin}'.",
+                    extra={"blocked_by_safety": True, "post_serialization_vins": post_vins, "requested_vin": exp_vin},
+                )
+        elif len(post_vins) > 1 and not allow_vin_change:
+            return err_response(
+                "ERR_VIN_MISMATCH",
+                f"Post-serialization FA XML contains conflicting VINs {post_vins}.",
+                extra={"blocked_by_safety": True, "post_serialization_vins": post_vins},
+            )
         if write_to_vcm:
             # Deterministic content-addressed filename so dry_run=True and dry_run=False bind identical edited_fa path in plan_hash!
             fa_det_hash = hashlib.sha256(fa_xml_bytes).hexdigest()[:12]
@@ -329,16 +483,19 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             except Exception as e:
                 psdz_validation = {"ok": False, "warning": f"PSdZ FA validation failed: {e}"}
             if isinstance(psdz_validation, dict):
-                if not include_fp_criteria:
-                    if ocm_store.available:
-                        try:
-                            ocm_store.enrich_fp_payload(psdz_validation)
-                        except Exception:  # noqa: BLE001
-                            pass
-                    if isinstance(psdz_validation.get("criteria_by_category"), dict):
-                        psdz_validation["criteria_category_count"] = len(psdz_validation.pop("criteria_by_category"))
-                    if isinstance(psdz_validation.get("criteria_by_category_b"), dict):
-                        psdz_validation["criteria_category_b_count"] = len(psdz_validation.pop("criteria_by_category_b"))
+                if ocm_store.available:
+                    try:
+                        ocm_store.enrich_fp_payload(psdz_validation)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if isinstance(psdz_validation.get("criteria_by_category"), dict):
+                    psdz_validation["criteria_category_count"] = len(psdz_validation["criteria_by_category"])
+                    if not include_fp_criteria:
+                        psdz_validation.pop("criteria_by_category")
+                if isinstance(psdz_validation.get("criteria_by_category_b"), dict):
+                    psdz_validation["criteria_category_b_count"] = len(psdz_validation["criteria_by_category_b"])
+                    if not include_fp_criteria:
+                        psdz_validation.pop("criteria_by_category_b")
                 if "standard_fa" in psdz_validation:
                     psdz_validation["source_vs_edited_note"] = (
                         "standard_fa reflects source_fa (BEFORE edit); final post-edit FA is in edited_standard_fa (and psdz_validation.standard_fa_b)."
@@ -377,6 +534,8 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             "write_to_vcm": write_to_vcm,
             "dry_run": dry_run,
         }
+        if isinstance(psdz_validation, dict) and psdz_validation.get("fp_error_b"):
+            res["fp_error_b"] = psdz_validation["fp_error_b"]
         if validate_with_psdz and psdz_validation is not None:
             v_ok_chk = bool(psdz_validation.get("ok"))
             # Require explicit valid_b (edited FA result); never treat source-only valid=True as edited validation (#418)
@@ -489,6 +648,17 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 out_d["ok"] = bool(m_res.get("ok")) and b_ok and val_ok
                 return out_d
 
+            spec = GuardedPlanSpec(
+                audit_event="esys_fa_edit", op="write_fa", risk="security_lifecycle",
+                bus_owner="esys", bus_operation="esys_fa_write_vcm",
+                vin=vin, interface=interface, enet_ip=enet_ip, project=project, vehicle_info=vehicle_info,
+                fa_xml_for_target=str(out_fa), use_server=use_server,
+                confirm_vehicle_stationary_pn_brake=bool(confirm_vehicle_stationary_pn_brake),
+                artifact_paths={"source_fa": str(src), "edited_fa": str(out_fa)},
+                extra_plan_fields={"edited_fa_sha256": sha256_file(out_fa), "changes": changes, "write_backup_too": write_backup_too},
+                blocked_message="SafetyGate blocked FA VCM write.",
+            )
+
             def _fa_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
                 snap_fa = grant.verified_snapshots.get("edited_fa", str(out_fa))
                 fa_vin_err = _check_edited_fa_vin_against_ctx(ctx, Path(snap_fa))
@@ -511,72 +681,169 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
                 if vcm_ece_staged_live:
                     out_l["vcm_staged_ece_fa"] = vcm_fa_live
-                # P0-03: Re-check original telemetry freshness right before -writeVcmMaster
-                stale_before_master = orch.assert_telemetry_fresh_before_mutation(spec, ctx)
+                # P0-03 + #05: Re-check original telemetry freshness right before -writeVcmMaster AND at Popen dispatch
+                fresh_chk_vcm = orch.make_freshness_checker(spec, ctx)
+                stale_before_master = fresh_chk_vcm()
                 if stale_before_master is not None:
                     return {
                         **out_l,
                         **stale_before_master,
                         "ok": False,
+                        "execution_outcome": "NOT_SENT",
                         "partial_ok": False,
                         "completed_steps": [],
                     }
                 args_m = ["-writeVcmMaster", "FA", *conn_args, "-in", vcm_fa_live]
-                m_res = esys_cli.run_batch(args_m, use_server=use_server, dry_run=False, log_prefix="vcm_write")
+                m_res = orch.dispatch_with_freshness(
+                    esys_cli.run_batch,
+                    args_m,
+                    use_server=use_server,
+                    dry_run=False,
+                    log_prefix="vcm_write",
+                    assert_fresh=fresh_chk_vcm,
+                )
                 out_l["vcm_write_master"] = m_res
+                if m_res.get("error_code") == "ERR_TELEMETRY_STALE":
+                    out_l.update({
+                        **m_res,
+                        "ok": False,
+                        "execution_outcome": "NOT_SENT",
+                        "partial_ok": False,
+                        "completed_steps": [],
+                        "failed_step": "vcm_write_master",
+                    })
+                    out_l["vcm_write_master"] = m_res
+                    if write_backup_too:
+                        out_l["vcm_write_backup"] = {
+                            "ok": False,
+                            "skipped": True,
+                            "execution_outcome": "NOT_SENT",
+                            "reason": "Aborted backup write because Master VCM write was aborted before dispatch (stale telemetry).",
+                        }
+                    return out_l
                 if not m_res.get("ok"):
                     out_l["ok"] = False
+                    out_l["partial_ok"] = False
+                    out_l["completed_steps"] = []
+                    out_l["failed_step"] = "vcm_write_master"
                     if write_backup_too:
                         out_l["vcm_write_backup"] = {"ok": False, "skipped": True, "reason": "Aborted backup write because Master VCM write failed."}
-                elif write_backup_too:
-                    # P0-03: Re-check original telemetry freshness after Master VCM write and right before Backup VCM write!
-                    stale_before_backup = orch.assert_telemetry_fresh_before_mutation(spec, ctx)
-                    if stale_before_backup is not None:
-                        out_l["vcm_write_backup"] = {
-                            **stale_before_backup,
-                            "skipped": True,
-                            "reason": "Aborted VCM Backup write because live telemetry expired after VCM Master write.",
-                        }
-                        out_l["ok"] = False
-                        out_l["partial_ok"] = True
-                        out_l["completed_steps"] = ["vcm_write_master"]
-                        out_l["blocked_by_safety"] = True
-                        out_l["error_code"] = stale_before_backup["error_code"]
-                        out_l["error"] = (
-                            f"VCM Master FA write succeeded, but live telemetry expired before VCM Backup write "
-                            f"({stale_before_backup.get('telemetry_failure_reason', 'stale')}). "
-                            "VCM Backup was NOT started; refresh telemetry via vehicle_connect before writing VCM Backup."
-                        )
-                        out_l["telemetry_failure_reason"] = stale_before_backup.get("telemetry_failure_reason", "")
-                        return out_l
-                    args_b = ["-writeVcmBackup", "FA", *conn_args, "-in", vcm_fa_live]
-                    b_res = esys_cli.run_batch(args_b, use_server=use_server, dry_run=False, log_prefix="vcm_write_bkp")
-                    out_l["vcm_write_backup"] = b_res
-                    out_l["ok"] = bool(b_res.get("ok"))
+                    return out_l
+                if not write_backup_too:
+                    out_l["ok"] = True
+                    out_l["partial_ok"] = False
+                    out_l["completed_steps"] = ["vcm_write_master"]
+                    return out_l
+                # P0-03 / #15 / #05: Re-check original telemetry freshness after Master VCM write AND right before Backup VCM Popen!
+                stale_before_backup = fresh_chk_vcm()
+                if stale_before_backup is not None:
+                    out_l["vcm_write_backup"] = {
+                        **stale_before_backup,
+                        "execution_outcome": "NOT_SENT",
+                        "skipped": True,
+                        "reason": "Aborted VCM Backup write because live telemetry expired after VCM Master write.",
+                    }
+                    out_l["ok"] = False
+                    out_l["partial_ok"] = True
+                    out_l["completed_steps"] = ["vcm_write_master"]
+                    out_l["failed_step"] = "vcm_write_backup"
+                    out_l["blocked_by_safety"] = True
+                    out_l["error_code"] = stale_before_backup["error_code"]
+                    out_l["error"] = (
+                        f"VCM Master FA write succeeded, but live telemetry expired before VCM Backup write "
+                        f"({stale_before_backup.get('telemetry_failure_reason', 'stale')}). "
+                        "Do NOT repeat VCM Master write; refresh telemetry via vehicle_connect and write ONLY VCM Backup."
+                    )
+                    out_l["telemetry_failure_reason"] = stale_before_backup.get("telemetry_failure_reason", "")
+                    return out_l
+                args_b = ["-writeVcmBackup", "FA", *conn_args, "-in", vcm_fa_live]
+                try:
+                    b_res = orch.dispatch_with_freshness(
+                        esys_cli.run_batch,
+                        args_b,
+                        use_server=use_server,
+                        dry_run=False,
+                        log_prefix="vcm_write_bkp",
+                        assert_fresh=fresh_chk_vcm,
+                    )
+                except Exception as b_exc:  # noqa: BLE001
+                    b_err_msg = f"{type(b_exc).__name__}: {b_exc}"
+                    out_l["vcm_write_backup"] = {
+                        "ok": False,
+                        "execution_state": "UNKNOWN",
+                        "execution_outcome": "UNKNOWN",
+                        "unresolved": True,
+                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                        "error": b_err_msg,
+                    }
+                    out_l["ok"] = False
+                    out_l["partial_ok"] = True
+                    out_l["completed_steps"] = ["vcm_write_master"]
+                    out_l["failed_step"] = "vcm_write_backup"
+                    out_l["execution_state"] = "UNKNOWN"
+                    out_l["execution_outcome"] = "UNKNOWN"
+                    out_l["unresolved"] = True
+                    out_l["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+                    out_l["error"] = (
+                        f"VCM Master FA write succeeded, but VCM Backup write raised {b_err_msg}. "
+                        "Do NOT repeat VCM Master write; verify VCM Backup state before any recovery."
+                    )
+                    return out_l
+                except BaseException as b_base_exc:
+                    try:
+                        setattr(b_base_exc, "_bmw_completed_steps", ["vcm_write_master"])
+                        setattr(b_base_exc, "_bmw_partial_results", {"vcm_write_master": m_res})
+                    except Exception:
+                        pass
+                    raise
+                out_l["vcm_write_backup"] = b_res
+                if b_res.get("ok"):
+                    out_l["ok"] = True
+                    out_l["partial_ok"] = False
+                    out_l["completed_steps"] = ["vcm_write_master", "vcm_write_backup"]
+                elif b_res.get("error_code") == "ERR_TELEMETRY_STALE":
+                    out_l["vcm_write_backup"] = {
+                        **b_res,
+                        "execution_outcome": "NOT_SENT",
+                        "skipped": True,
+                        "reason": "Aborted VCM Backup write before dispatch because live telemetry expired after VCM Master write.",
+                    }
+                    out_l["ok"] = False
+                    out_l["partial_ok"] = True
+                    out_l["completed_steps"] = ["vcm_write_master"]
+                    out_l["failed_step"] = "vcm_write_backup"
+                    out_l["blocked_by_safety"] = True
+                    out_l["error_code"] = str(b_res["error_code"])
+                    out_l["telemetry_failure_reason"] = str(b_res.get("telemetry_failure_reason") or "")
+                    out_l["error"] = (
+                        f"VCM Master FA write succeeded, but live telemetry expired before VCM Backup dispatch "
+                        f"({b_res.get('telemetry_failure_reason', 'stale')}). "
+                        "Do NOT repeat VCM Master write; refresh telemetry via vehicle_connect and write ONLY VCM Backup."
+                    )
+                else:
+                    out_l["ok"] = False
+                    out_l["partial_ok"] = True
+                    out_l["completed_steps"] = ["vcm_write_master"]
+                    out_l["failed_step"] = "vcm_write_backup"
+                    b_unres = (
+                        b_res.get("unresolved") is True
+                        or str(b_res.get("execution_state") or "").strip().upper() == "UNKNOWN"
+                        or str(b_res.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
+                    )
+                    if b_unres:
+                        out_l["execution_state"] = "UNKNOWN"
+                        out_l["execution_outcome"] = "UNKNOWN"
+                        out_l["unresolved"] = True
+                        out_l["error_code"] = str(b_res.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN")
+                    elif b_res.get("error_code"):
+                        out_l["error_code"] = str(b_res["error_code"])
+                    b_err_detail = str(b_res.get("error") or "VCM Backup write failed")
+                    out_l["error"] = (
+                        f"VCM Master FA write succeeded, but VCM Backup write failed ({b_err_detail}). "
+                        "Do NOT repeat VCM Master write; verify or write ONLY VCM Backup."
+                    )
                 return out_l
 
-            spec = GuardedPlanSpec(
-                audit_event="esys_fa_edit",
-                op="write_fa",
-                risk="security_lifecycle",
-                bus_owner="esys",
-                bus_operation="esys_fa_write_vcm",
-                vin=vin,
-                interface=interface,
-                enet_ip=enet_ip,
-                project=project,
-                vehicle_info=vehicle_info,
-                fa_xml_for_target=str(out_fa),
-                use_server=use_server,
-                confirm_vehicle_stationary_pn_brake=bool(confirm_vehicle_stationary_pn_brake),
-                artifact_paths={"source_fa": str(src), "edited_fa": str(out_fa)},
-                extra_plan_fields={
-                    "edited_fa_sha256": sha256_file(out_fa),
-                    "changes": changes,
-                    "write_backup_too": write_backup_too,
-                },
-                blocked_message="SafetyGate blocked FA VCM write.",
-            )
             g_res = orch.execute_guarded(
                 spec,
                 dry_run=dry_run,
@@ -644,7 +911,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 odx_p["istep_hint"] = istep or istep_shipment
             if svt_xml_path:
                 odx_p["svt_file"] = svt_xml_path
-            return _bounded(esys_java.call("odx_inspect", odx_p, timeout_s=60.0), prefix="odx_inspect")
+            return _bounded_ro(esys_java.call("odx_inspect", odx_p, timeout_s=60.0), prefix="odx_inspect")
 
         if act == "decode_fa_fp":
             if not fa_xml_path:
@@ -652,7 +919,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             fa_fp_res = esys_java.call("decode_fa_fp", {"fa_file": fa_xml_path})
             if ocm_store.available and isinstance(fa_fp_res, dict) and fa_fp_res.get("ok"):
                 ocm_store.enrich_fa_decode(fa_fp_res)
-            return _bounded(fa_fp_res, prefix="decode_fa_fp")
+            return _bounded_ro(fa_fp_res, prefix="decode_fa_fp")
 
         if act == "live_ecu_health":
             eff_vin, _, _, eff_ip = _resolve_live_ctx(arbiter, vin=vin, enet_ip=enet_ip, interface=interface)
@@ -677,7 +944,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                     timeout_s=120.0,
                 ),
             )
-            return _bounded(res, prefix="live_ecu_health")
+            return _bounded_ro(res, prefix="live_ecu_health")
 
         valid_kis = {"list_isteps", "update_horizon", "istep_swes", "potential_cafds", "potential_swes", "check_missing_swes"}
         if act not in valid_kis:
@@ -728,7 +995,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             p["diag_addrs"] = norm_diag_addrs
         kis_res = esys_java.call("kis_lookup", p, timeout_s=120.0)
         kis_res = _normalize_kis_pagination(act, kis_res, page_limit=eff_limit)
-        return _bounded(kis_res, prefix=f"kis_{act}")
+        return _bounded_ro(kis_res, prefix=f"kis_{act}")
 
 
 def _normalize_kis_pagination(action: str, res: Any, *, page_limit: int) -> Any:

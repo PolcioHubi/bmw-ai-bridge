@@ -107,6 +107,8 @@ class _DummyCtx:
     def _bounded(self, payload: Any, *, prefix: str = "out") -> str:
         return json.dumps(payload)
 
+    _bounded_ro = _bounded
+
     def _normalize_versioned_caf_id(self, c: str) -> str:
         return c
 

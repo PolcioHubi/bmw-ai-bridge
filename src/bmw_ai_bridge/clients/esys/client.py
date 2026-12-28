@@ -1,19 +1,27 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zipfile
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
+from ...arbiter.state_store import cross_process_file_lock
 from ...config import BridgeConfig
-from .._worker_ipc import BusGuardMixin, terminate_and_reap_process as _terminate_and_reap
+from .._worker_ipc import (
+    BusGuardMixin,
+    close_proc_streams_nonblocking as _close_proc_streams_nonblocking,
+    terminate_and_reap_process as _terminate_and_reap,
+)
 from .constants import (
     ESYS_EXIT_CODES,
     HIGH_RISK_BATCH_COMMANDS,
@@ -128,6 +136,20 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         self._sfa_deploy_filter_cache: dict[str, bool] = {}
         self._read_vcm_vpc_cache: dict[str, bool] = {}
         self._core_caps_cache: dict[str, tuple[frozenset[str] | None, frozenset[str] | None, str]] = {}
+        self._freshness_tls = threading.local()
+
+    @contextmanager
+    def freshness_scope(
+        self,
+        assert_fresh: Callable[[], dict[str, Any] | None] | None,
+    ) -> Iterator[None]:
+        """Thread-local pre-dispatch freshness checker scope for helpers invoking run_batch() (#05)."""
+        prev = getattr(self._freshness_tls, "checker", None)
+        self._freshness_tls.checker = assert_fresh
+        try:
+            yield
+        finally:
+            self._freshness_tls.checker = prev
 
     def supports_sfa_deploy_filter(self) -> bool:
         """Returns True iff installed E-Sys `talfilter.xsd` defines `sfaDeploy` (25.10+; False on 23.10–24.04)."""
@@ -495,6 +517,15 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             exports_dir=self.cfg.paths.exports_dir,
         )
 
+    def _esys_server_lock_path(self) -> Path:
+        """Cross-process lock file keyed by canonical E-Sys.bat path so separate MCP instances serialize start/stop (#32)."""
+        try:
+            canon = os.path.normcase(str(self.cfg.paths.esys_bat.resolve()))
+        except OSError:
+            canon = os.path.normcase(str(self.cfg.paths.esys_bat))
+        digest = hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:16]
+        return Path(tempfile.gettempdir()) / f"bmw_ai_bridge_esys_srv_{digest}.lock"
+
     def start_batch_server(
         self,
         *,
@@ -521,66 +552,244 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         cmd = [str(bat)] + extra_cli
         if dry_run:
             return {"ok": True, "dry_run": True, "command": cmd}
-        # Serialize concurrent start_batch_server calls so two callers cannot race -check and spawn two E-Sys JVMs
+        lock_timeout_s = max(10.0, float(wait_ready_s) + 15.0)
+        # Serialize concurrent start/stop calls across BOTH threads and separate MCP processes (#32)
         with _ESYS_SERVER_START_LOCK:
-            pre_chk = self.run_batch(["-check"], use_server=True, dry_run=False, timeout_s=8, log_prefix="esys_prestart_check", mutating=False)
-            if pre_chk.get("ok"):
-                return {"ok": True, "ready": True, "already_running": True, "dry_run": False, "command": cmd, "check": pre_chk}
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(self.cfg.paths.esys_home),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-            )
-            # Poll -check until Batch Server responds instead of blindly returning ok=True after Popen
-            deadline = time.monotonic() + max(0.0, float(wait_ready_s))
-            last_check: dict[str, Any] | None = None
             try:
-                while True:
-                    rem_s = deadline - time.monotonic()
-                    chk_timeout = max(1, min(10, int(rem_s) if rem_s >= 1.0 else 1))
-                    chk = self.run_batch(["-check"], use_server=True, dry_run=False, timeout_s=chk_timeout, log_prefix="esys_start_check", mutating=False)
-                    last_check = chk
-                    if chk.get("ok"):
+                with cross_process_file_lock(self._esys_server_lock_path(), timeout_s=lock_timeout_s):
+                    return self._start_batch_server_locked(cmd=cmd, wait_ready_s=wait_ready_s)
+            except TimeoutError as exc:
+                return {
+                    "ok": False,
+                    "ready": False,
+                    "process_owned": False,
+                    "ownership_confirmed": False,
+                    "error_code": "ERR_ESYS_SERVER_LOCK_TIMEOUT",
+                    "error": f"Timed out waiting for cross-process E-Sys Batch Server lock: {exc}",
+                    "dry_run": False,
+                    "command": cmd,
+                }
+
+    def _start_batch_server_locked(self, *, cmd: list[str], wait_ready_s: float) -> dict[str, Any]:
+        pre_chk = self.run_batch(["-check"], use_server=True, dry_run=False, timeout_s=8, log_prefix="esys_prestart_check", mutating=False)
+        if pre_chk.get("ok"):
+            return {
+                "ok": True,
+                "ready": True,
+                "already_running": True,
+                "process_owned": False,
+                "ownership_confirmed": False,
+                "dry_run": False,
+                "command": cmd,
+                "check": pre_chk,
+            }
+        # Distinguish confirmed "no server running" (exit_code == 3 without timeout/unresolved state)
+        # from ambiguous -check timeout / error where an existing Batch Server may still be busy (#25).
+        confirmed_no_server = (
+            pre_chk.get("exit_code") == 3
+            and not pre_chk.get("timed_out")
+            and not pre_chk.get("process_left_running")
+            and str(pre_chk.get("execution_state") or "").upper() != "UNKNOWN"
+        )
+        if not confirmed_no_server:
+            return {
+                "ok": False,
+                "ready": False,
+                "process_owned": False,
+                "ownership_confirmed": False,
+                "error_code": "ERR_ESYS_CHECK_AMBIGUOUS",
+                "error": (
+                    "Pre-start E-Sys Batch Server -check did not confirm server absence "
+                    f"(timed_out={bool(pre_chk.get('timed_out'))}, exit_code={pre_chk.get('exit_code')!r}); "
+                    "refusing to spawn a duplicate Batch Server."
+                ),
+                "dry_run": False,
+                "command": cmd,
+                "check": pre_chk,
+            }
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.cfg.paths.esys_home),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+        # Poll -check until Batch Server responds instead of blindly returning ok=True after Popen
+        deadline = time.monotonic() + max(0.0, float(wait_ready_s))
+        last_check: dict[str, Any] | None = None
+        try:
+            while True:
+                rem_s = deadline - time.monotonic()
+                chk_timeout = max(1, min(10, int(rem_s) if rem_s >= 1.0 else 1))
+                chk = self.run_batch(["-check"], use_server=True, dry_run=False, timeout_s=chk_timeout, log_prefix="esys_start_check", mutating=False)
+                last_check = chk
+                # Check proc.poll() BEFORE treating -check success as proof of ownership (#25, #32).
+                rc = proc.poll()
+                if chk.get("ok"):
+                    if rc is None:
                         with self._managed_server_lock:
                             self._prune_managed_servers_locked()
                             self._managed_server_proc = proc
                             self._managed_server_procs.append(proc)
                             if isinstance(proc.pid, int) and proc.pid > 0:
                                 self._managed_server_pids.add(proc.pid)
-                        return {"ok": True, "ready": True, "dry_run": False, "pid": proc.pid, "command": cmd, "check": chk}
-                    rc = proc.poll()
-                    if rc is not None:
                         return {
-                            "ok": False,
-                            "ready": False,
-                            "error_code": "ERR_ESYS_START_FAILED",
-                            "error": f"E-Sys Batch Server process exited early (rc={rc}) before responding to -check.",
+                            "ok": True,
+                            "ready": True,
+                            "process_owned": True,
+                            "ownership_confirmed": True,
+                            "owner_host_pid": os.getpid(),
+                            "parent_exited": False,
                             "dry_run": False,
                             "pid": proc.pid,
                             "command": cmd,
                             "check": chk,
                         }
-                    if time.monotonic() >= deadline:
-                        if proc.poll() is None:
-                            _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
+                    return {
+                        "ok": True,
+                        "ready": True,
+                        "process_owned": False,
+                        "ownership_confirmed": False,
+                        "parent_exited": True,
+                        "launcher_returncode": rc,
+                        "dry_run": False,
+                        "pid": proc.pid,
+                        "command": cmd,
+                        "check": chk,
+                        "warning": (
+                            f"E-Sys Batch Server responded to -check, but launched process PID {proc.pid} already exited (rc={rc}); "
+                            "service readiness is confirmed, but process ownership is NOT confirmed."
+                        ),
+                    }
+                if rc is not None:
+                    return {
+                        "ok": False,
+                        "ready": False,
+                        "process_owned": False,
+                        "ownership_confirmed": False,
+                        "parent_exited": True,
+                        "tree_terminated": False,
+                        "error_code": "ERR_ESYS_START_FAILED",
+                        "error": f"E-Sys Batch Server process exited early (rc={rc}) before responding to -check.",
+                        "dry_run": False,
+                        "pid": proc.pid,
+                        "command": cmd,
+                        "check": chk,
+                    }
+                if time.monotonic() >= deadline:
+                    cleanup_info: dict[str, bool] = {
+                        "tree_terminated": False,
+                        "tree_kill_confirmed": False,
+                        "parent_exited": proc.poll() is not None,
+                    }
+                    if not cleanup_info["parent_exited"]:
+                        cleanup_info = _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
+                    parent_exited = bool(cleanup_info.get("parent_exited"))
+                    tree_terminated = bool(cleanup_info.get("tree_terminated"))
+                    process_left_running = not tree_terminated
+                    term_desc = (
+                        f"terminated PID {proc.pid}"
+                        if tree_terminated
+                        else f"cleanup NOT fully confirmed for PID {proc.pid} (parent_exited={parent_exited}, tree_terminated={tree_terminated})"
+                    )
+                    return {
+                        "ok": False,
+                        "ready": False,
+                        "process_owned": False,
+                        "ownership_confirmed": False,
+                        "parent_exited": parent_exited,
+                        "tree_terminated": tree_terminated,
+                        "process_left_running": process_left_running,
+                        "error_code": "ERR_ESYS_START_TIMEOUT",
+                        "error": f"E-Sys Batch Server did not become ready within {wait_ready_s:.1f}s ({term_desc}).",
+                        "dry_run": False,
+                        "pid": proc.pid,
+                        "command": cmd,
+                        "check": last_check,
+                    }
+                time.sleep(0.5)
+        except BaseException:
+            if proc.poll() is None:
+                _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
+            raise
+
+    def stop_batch_server(
+        self,
+        *,
+        dry_run: bool = True,
+        timeout_s: int = 30,
+        force_foreign: bool = False,
+    ) -> dict[str, Any]:
+        """Stops an owned E-Sys Batch Server under the cross-process lock; never stops a foreign server unless forced (#32)."""
+        if dry_run:
+            return self.run_batch(["-stop"], use_server=True, dry_run=True, timeout_s=timeout_s)
+        lock_timeout_s = max(10.0, float(timeout_s))
+        with _ESYS_SERVER_START_LOCK:
+            try:
+                with cross_process_file_lock(self._esys_server_lock_path(), timeout_s=lock_timeout_s):
+                    owned_pids = self.get_managed_server_pids()
+                    chk = self.run_batch(
+                        ["-check"],
+                        use_server=True,
+                        dry_run=False,
+                        timeout_s=min(10, max(1, int(timeout_s))),
+                        log_prefix="esys_prestop_check",
+                        mutating=False,
+                    )
+                    if (
+                        chk.get("exit_code") == 3
+                        and not chk.get("timed_out")
+                        and not chk.get("process_left_running")
+                    ):
+                        with self._managed_server_lock:
+                            self._prune_managed_servers_locked()
+                        return {
+                            "ok": True,
+                            "already_stopped": True,
+                            "exit_code": 3,
+                            "process_owned": bool(owned_pids),
+                            "ownership_confirmed": bool(owned_pids),
+                            "dry_run": False,
+                            "check": chk,
+                        }
+                    if not owned_pids and not force_foreign:
                         return {
                             "ok": False,
-                            "ready": False,
-                            "error_code": "ERR_ESYS_START_TIMEOUT",
-                            "error": f"E-Sys Batch Server did not become ready within {wait_ready_s:.1f}s (terminated PID {proc.pid}).",
+                            "error_code": "ERR_ESYS_FOREIGN_SERVER",
+                            "foreign_server_detected": True,
+                            "process_owned": False,
+                            "ownership_confirmed": False,
                             "dry_run": False,
-                            "pid": proc.pid,
-                            "command": cmd,
-                            "check": last_check,
+                            "error": (
+                                "Refusing to stop E-Sys Batch Server: the running server is NOT owned by this bridge instance "
+                                "(no live managed server PID confirmed)."
+                            ),
+                            "check": chk,
                         }
-                    time.sleep(0.5)
-            except BaseException:
-                if proc.poll() is None:
-                    _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
-                raise
+                    res = self.run_batch(
+                        ["-stop"],
+                        use_server=True,
+                        dry_run=False,
+                        timeout_s=timeout_s,
+                        log_prefix="esys_stop_server",
+                        mutating=False,
+                    )
+                    with self._managed_server_lock:
+                        self._prune_managed_servers_locked()
+                    if isinstance(res, dict):
+                        res.setdefault("process_owned", bool(owned_pids))
+                        res.setdefault("ownership_confirmed", bool(owned_pids))
+                    return res
+            except TimeoutError as exc:
+                return {
+                    "ok": False,
+                    "error_code": "ERR_ESYS_SERVER_LOCK_TIMEOUT",
+                    "process_owned": False,
+                    "ownership_confirmed": False,
+                    "dry_run": False,
+                    "error": f"Timed out waiting for cross-process E-Sys Batch Server lock before stop: {exc}",
+                }
 
     def run_batch(
         self,
@@ -591,6 +800,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         timeout_s: int = 1800,
         log_prefix: str = "esys_batch",
         mutating: bool | None = None,
+        assert_fresh: Callable[[], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         # Always validate batch arguments FIRST (even if E-Sys.bat is absent on this machine)
         _validate_batch_args(args)
@@ -670,6 +880,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             log_prefix=log_prefix,
             mutating=eff_mutating,
             is_live_batch=is_live_batch,
+            assert_fresh=assert_fresh,
         )
         if is_live_batch and isinstance(res, dict) and self._is_unresolved_result(res):
             if self._on_unresolved_hook is not None:
@@ -686,6 +897,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         log_prefix: str = "esys_batch",
         mutating: bool | None = None,
         is_live_batch: bool | None = None,
+        assert_fresh: Callable[[], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         # Always validate batch arguments FIRST (even if E-Sys.bat is absent on this machine)
         _validate_batch_args(args)
@@ -738,6 +950,16 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         self.cfg.paths.audit_dir.mkdir(parents=True, exist_ok=True)
         tag = _unique_tag()
         log_file = self.cfg.paths.audit_dir / f"{log_prefix}_{tag}.log"
+        # #05: Final pre-dispatch telemetry freshness check AFTER CLI/properties/dir prep
+        # and immediately BEFORE subprocess.Popen!
+        eff_assert_fresh = assert_fresh if assert_fresh is not None else getattr(self._freshness_tls, "checker", None)
+        if eff_assert_fresh is not None:
+            stale_pre_popen = eff_assert_fresh()
+            if stale_pre_popen is not None:
+                out_stale = dict(stale_pre_popen)
+                out_stale.setdefault("execution_outcome", "NOT_SENT")
+                out_stale.setdefault("completed_steps", [])
+                return out_stale
         timed_out = False
         process_left_running = False
         stdout = ""
@@ -831,38 +1053,43 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             tree_terminated = False
+            parent_exited_on_timeout: bool | None = None
             try:
                 stdout, stderr = proc.communicate(timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 cleanup_info = _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
+                second_comm_ok = False
                 try:
                     stdout, stderr = proc.communicate(timeout=2)
+                    second_comm_ok = True
                 except Exception:
                     stdout, stderr = "", ""
                 parent_exited = proc.poll() is not None
+                parent_exited_on_timeout = parent_exited
                 if parent_exited:
-                    for fh in (proc.stdout, proc.stderr):
-                        if fh is not None:
-                            try:
-                                fh.close()
-                            except Exception:
-                                pass
+                    if second_comm_ok:
+                        for fh in (proc.stdout, proc.stderr):
+                            if fh is not None:
+                                try:
+                                    fh.close()
+                                except Exception:
+                                    pass
+                    else:
+                        # Windows handle-inheritance hardening: when a descendant still holds inherited
+                        # stdout/stderr pipe handles, synchronous fh.close() blocks on communicate()'s reader thread.
+                        _close_proc_streams_nonblocking(proc)
                 tree_terminated = bool(
                     isinstance(cleanup_info, dict)
                     and cleanup_info.get("tree_terminated") is True
                     and parent_exited
+                    and second_comm_ok
                 )
                 if not tree_terminated:
                     process_left_running = True
             except BaseException as exc:
                 _terminate_and_reap(proc, kill_tree_fn=_resolve_kill_process_tree())
-                for fh in (proc.stdout, proc.stderr):
-                    if fh is not None:
-                        try:
-                            fh.close()
-                        except Exception:
-                            pass
+                _close_proc_streams_nonblocking(proc)
                 server_still_running = bool(eff_is_live and use_server)
                 if eff_is_live and (proc.poll() is None or use_server) and self._on_unresolved_hook is not None:
                     intr_srv_pid: int | None = None
@@ -956,6 +1183,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                             )
                         )
                     ),
+                    "parent_exited": bool(parent_exited_on_timeout) if not is_mut and parent_exited_on_timeout is not None else (proc.poll() is not None),
                     "tree_terminated": False,
                     "dry_run": False,
                     "use_server": use_server,

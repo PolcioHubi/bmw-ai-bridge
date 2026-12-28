@@ -86,18 +86,19 @@ namespace BmwIstaBridge
             byte[] verifiedConfigBytes = null,
             bool isReadOnlyConfig = false,
             string expectedVin = "",
-            bool hasExpectedVinParam = false)
+            bool hasExpectedVinParam = false,
+            bool preLaunchSnapshotComplete = true)
         {
             var taExe = Path.Combine(_releaseDir, "TestAutomation.exe");
             if (!File.Exists(taExe))
-                return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"TestAutomation.exe not found at {taExe}" };
+                return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = $"TestAutomation.exe not found at {taExe}" };
             if (string.IsNullOrWhiteSpace(configJsonPath) ||
                 configJsonPath.IndexOfAny(new[] { '"', '\n', '\r', '\0' }) >= 0 ||
                 HasUnsafePathSyntax(configJsonPath) ||
                 HasUnsafeConfigReparsePoint(configJsonPath))
-                return new Dictionary<string, object> { ["ok"] = false, ["error"] = "Invalid characters, reparse-point, or unsafe syntax in config_json_path" };
+                return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = "Invalid characters, reparse-point, or unsafe syntax in config_json_path" };
             if (!File.Exists(configJsonPath))
-                return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Config JSON not found: {configJsonPath}" };
+                return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = $"Config JSON not found: {configJsonPath}" };
 
             // Bounded 16 MiB + 1 byte read via FileStream before UTF-8 decoding if WorkerSafetyGuard didn't supply verifiedConfigBytes
             byte[] effCfgBytes = verifiedConfigBytes;
@@ -190,6 +191,8 @@ namespace BmwIstaBridge
                     {
                         ["ok"] = false,
                         ["blocked_by_safety"] = true,
+                        ["ta_process_launched"] = false,
+                        ["execution_outcome"] = "NOT_SENT",
                         ["error_code"] = "ERR_SAFETY_BLOCKED",
                         ["error"] = "Mutating TestAutomation config must specify a non-empty TestAutomationResult directory before execution."
                     };
@@ -200,6 +203,8 @@ namespace BmwIstaBridge
                     {
                         ["ok"] = false,
                         ["blocked_by_safety"] = true,
+                        ["ta_process_launched"] = false,
+                        ["execution_outcome"] = "NOT_SENT",
                         ["error_code"] = "ERR_SAFETY_BLOCKED",
                         ["error"] = vinErr
                     };
@@ -224,14 +229,37 @@ namespace BmwIstaBridge
                     execConfigPath = tempSnapshotPath;
                 }
 
-                // [P1] C10: Snapshot pre-existing files in result directory BEFORE launching TestAutomation.exe
-                // (never subtract 2 seconds from startUtc!).
-                Dictionary<string, FileSnapshotEntry> preRunSnapshot = null;
-                bool preRunSnapshotTruncated = false;
+                // [P1] C10, #20, #28: Snapshot pre-existing files in result directory BEFORE launching TestAutomation.exe
+                // with full completeness tracking (never subtract 2 seconds from startUtc, never ignore directory/stat errors!).
+                DirectorySnapshotResult preRunSnap = null;
                 if (!string.IsNullOrWhiteSpace(configuredResultDir))
                 {
-                    preRunSnapshot = SnapshotDirectoryFiles(configuredResultDir, out preRunSnapshotTruncated);
+                    preRunSnap = SnapshotDirectoryFiles(configuredResultDir);
                 }
+                bool workerPreSnapshotComplete = preRunSnap == null || preRunSnap.Complete;
+                bool preSnapshotComplete = preLaunchSnapshotComplete && workerPreSnapshotComplete;
+                if (isMutating && !preSnapshotComplete)
+                {
+                    var preOmissions = new List<string>();
+                    if (!preLaunchSnapshotComplete)
+                        preOmissions.Add("caller_pre_launch_snapshot_incomplete");
+                    if (preRunSnap != null)
+                        preOmissions.AddRange(preRunSnap.Omissions);
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = false,
+                        ["error_code"] = "ERR_TA_SNAPSHOT_INCOMPLETE",
+                        ["error"] = $"Pre-launch result directory snapshot is incomplete (caller_complete={preLaunchSnapshotComplete}, worker_complete={workerPreSnapshotComplete}); refusing to launch mutating TestAutomation.",
+                        ["ta_process_launched"] = false,
+                        ["execution_outcome"] = "NOT_SENT",
+                        ["execution_confirmed"] = false,
+                        ["result_dir"] = configuredResultDir,
+                        ["pre_snapshot_complete"] = false,
+                        ["snapshot_errors"] = preRunSnap != null ? preRunSnap.Errors : new List<string>(),
+                        ["snapshot_omissions"] = preOmissions
+                    };
+                }
+                bool dedicatedRunDir = preRunSnap != null && (!preRunSnap.DirExisted || (preRunSnap.Complete && preRunSnap.Entries.Count == 0));
                 DateTime runStartedUtc = DateTime.UtcNow;
                 int clampedSec = Math.Max(10, Math.Min(timeoutSec, 7200));
                 int waitMs = clampedSec * 1000;
@@ -260,6 +288,9 @@ namespace BmwIstaBridge
                     var outLock = new object();
                     bool streamedStdoutError = false;
                     bool streamedStderrError = false;
+                    string stdoutReaderErr = null;
+                    string stderrReaderErr = null;
+                    var streamScanReasons = new List<string>();
 
                     using (var outDone = new ManualResetEventSlim(false))
                     using (var errDone = new ManualResetEventSlim(false))
@@ -267,88 +298,157 @@ namespace BmwIstaBridge
                     {
                         proc.OutputDataReceived += (s, e) =>
                         {
-                            if (e.Data == null)
+                            try
                             {
-                                try { outDone.Set(); } catch { }
-                                return;
+                                if (e.Data == null)
+                                {
+                                    try { outDone.Set(); } catch { }
+                                    return;
+                                }
+                                lock (outLock)
+                                {
+                                    if (LineIndicatesConsoleError(e.Data, false))
+                                        streamedStdoutError = true;
+                                    stdoutRing.Enqueue(e.Data);
+                                    while (stdoutRing.Count > 200) stdoutRing.Dequeue();
+                                }
                             }
-                            lock (outLock)
+                            catch (Exception ex)
                             {
-                                if (LineIndicatesConsoleError(e.Data, false))
-                                    streamedStdoutError = true;
-                                stdoutRing.Enqueue(e.Data);
-                                while (stdoutRing.Count > 200) stdoutRing.Dequeue();
+                                lock (outLock)
+                                {
+                                    if (stdoutReaderErr == null)
+                                        stdoutReaderErr = $"{ex.GetType().Name}: {ex.Message}";
+                                }
                             }
                         };
                         proc.ErrorDataReceived += (s, e) =>
                         {
-                            if (e.Data == null)
+                            try
                             {
-                                try { errDone.Set(); } catch { }
-                                return;
+                                if (e.Data == null)
+                                {
+                                    try { errDone.Set(); } catch { }
+                                    return;
+                                }
+                                lock (outLock)
+                                {
+                                    if (LineIndicatesConsoleError(e.Data, true))
+                                        streamedStderrError = true;
+                                    stderrRing.Enqueue(e.Data);
+                                    while (stderrRing.Count > 200) stderrRing.Dequeue();
+                                }
                             }
-                            lock (outLock)
+                            catch (Exception ex)
                             {
-                                if (LineIndicatesConsoleError(e.Data, true))
-                                    streamedStderrError = true;
-                                stderrRing.Enqueue(e.Data);
-                                while (stderrRing.Count > 200) stderrRing.Dequeue();
+                                lock (outLock)
+                                {
+                                    if (stderrReaderErr == null)
+                                        stderrReaderErr = $"{ex.GetType().Name}: {ex.Message}";
+                                }
                             }
                         };
 
                         if (!proc.Start())
-                            return new Dictionary<string, object> { ["ok"] = false, ["error"] = "Failed to start TestAutomation.exe process." };
+                            return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = "Failed to start TestAutomation.exe process." };
 
-                        proc.BeginOutputReadLine();
-                        proc.BeginErrorReadLine();
+                        try { proc.BeginOutputReadLine(); }
+                        catch (Exception ex) { streamScanReasons.Add($"stdout_begin_read_exception:{ex.GetType().Name}:{ex.Message}"); }
+                        try { proc.BeginErrorReadLine(); }
+                        catch (Exception ex) { streamScanReasons.Add($"stderr_begin_read_exception:{ex.GetType().Name}:{ex.Message}"); }
 
                         bool exited = proc.WaitForExit(waitMs);
                         if (!exited)
                         {
                             int pid = -1;
                             try { pid = proc.Id; } catch { }
-                            // Read-only workflow timed out: terminate process tree and VERIFY exit!
-                            bool killedOk = KillProcessTree(proc);
+                            // Read-only workflow timed out: terminate process tree and VERIFY both parent & child tree exit (#30)!
+                            bool killedOk = KillProcessTree(proc, out bool parentExited, out bool treeTerminated);
                             try { proc.CancelOutputRead(); } catch { }
                             try { proc.CancelErrorRead(); } catch { }
-                            if (!killedOk)
+                            if (!killedOk || !treeTerminated)
                             {
                                 leftRunning = true;
                                 return new Dictionary<string, object>
                                 {
                                     ["ok"] = false,
                                     ["timed_out"] = true,
+                                    ["ta_process_launched"] = true,
                                     ["execution_state"] = "UNKNOWN",
+                                    ["execution_outcome"] = "UNKNOWN",
+                                    ["unresolved"] = true,
                                     ["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN",
                                     ["process_left_running"] = true,
+                                    ["parent_exited"] = parentExited,
+                                    ["tree_terminated"] = false,
                                     ["killed_read_only_timeout"] = false,
                                     ["pid"] = pid,
                                     ["process_name"] = "TestAutomation.exe",
-                                    ["error"] = $"Read-only TestAutomation.exe timed out after {clampedSec}s and its process tree could NOT be confirmed terminated."
+                                    ["error"] = $"Read-only TestAutomation.exe timed out after {clampedSec}s and its process tree could NOT be confirmed terminated (parent_exited={parentExited}, tree_terminated=false)."
                                 };
                             }
                             return new Dictionary<string, object>
                             {
                                 ["ok"] = false,
                                 ["timed_out"] = true,
+                                ["ta_process_launched"] = true,
                                 ["process_left_running"] = false,
+                                ["parent_exited"] = true,
+                                ["tree_terminated"] = true,
                                 ["killed_read_only_timeout"] = true,
                                 ["pid"] = pid,
                                 ["error"] = $"Read-only TestAutomation.exe timed out after {clampedSec}s and was terminated."
                             };
                         }
 
-                        // Wait up to 1000ms for async stdout/stderr EOF callbacks to flush final buffered lines
-                        try { outDone.Wait(1000); } catch { }
-                        try { errDone.Wait(1000); } catch { }
+                        // Wait up to 1000ms for async stdout/stderr EOF callbacks to flush final buffered lines (#21: check BOTH booleans & exceptions!)
+                        bool stdoutEof = false;
+                        bool stderrEof = false;
+                        try
+                        {
+                            stdoutEof = outDone.Wait(1000);
+                            if (!stdoutEof)
+                                streamScanReasons.Add("stdout_eof_timeout");
+                        }
+                        catch (Exception ex)
+                        {
+                            streamScanReasons.Add($"stdout_wait_exception:{ex.GetType().Name}:{ex.Message}");
+                        }
+                        try
+                        {
+                            stderrEof = errDone.Wait(1000);
+                            if (!stderrEof)
+                                streamScanReasons.Add("stderr_eof_timeout");
+                        }
+                        catch (Exception ex)
+                        {
+                            streamScanReasons.Add($"stderr_wait_exception:{ex.GetType().Name}:{ex.Message}");
+                        }
+                        if (!stdoutEof) { try { proc.CancelOutputRead(); } catch { } }
+                        if (!stderrEof) { try { proc.CancelErrorRead(); } catch { } }
+
                         string[] outSnap;
                         string[] errSnap;
+                        string capturedOutErr;
+                        string capturedErrErr;
                         lock (outLock)
                         {
                             outSnap = stdoutRing.ToArray();
                             errSnap = stderrRing.ToArray();
                             if (streamedStdoutError || streamedStderrError)
                                 sawStreamedConsoleError = true;
+                            capturedOutErr = stdoutReaderErr;
+                            capturedErrErr = stderrReaderErr;
+                        }
+                        if (capturedOutErr != null)
+                            streamScanReasons.Add($"stdout_reader_exception:{capturedOutErr}");
+                        if (capturedErrErr != null)
+                            streamScanReasons.Add($"stderr_reader_exception:{capturedErrErr}");
+                        if (streamScanReasons.Count > 0)
+                        {
+                            logScanIncomplete = true;
+                            logScanError = string.Join("; ", streamScanReasons);
+                            logScanStatus = "incomplete";
                         }
                         stdoutTail = outSnap.Length <= 50 ? string.Join("\n", outSnap) : string.Join("\n", outSnap.Skip(outSnap.Length - 50));
                         stderrTail = errSnap.Length <= 30 ? string.Join("\n", errSnap) : string.Join("\n", errSnap.Skip(errSnap.Length - 30));
@@ -376,7 +476,7 @@ namespace BmwIstaBridge
                         if (!SetHandleInformation(fs.SafeFileHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
                         {
                             int err = Marshal.GetLastWin32Error();
-                            return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"SetHandleInformation failed for TestAutomation log (Win32={err})." };
+                            return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = $"SetHandleInformation failed for TestAutomation log (Win32={err})." };
                         }
                         IntPtr logHandle = fs.SafeFileHandle.DangerousGetHandle();
                         var si = new STARTUPINFO
@@ -402,7 +502,7 @@ namespace BmwIstaBridge
                         if (!started)
                         {
                             int err = Marshal.GetLastWin32Error();
-                            return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Failed to start TestAutomation.exe process (Win32={err})." };
+                            return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = $"Failed to start TestAutomation.exe process (Win32={err})." };
                         }
                     }
 
@@ -419,7 +519,10 @@ namespace BmwIstaBridge
                             {
                                 ["ok"] = false,
                                 ["timed_out"] = true,
+                                ["ta_process_launched"] = true,
                                 ["execution_state"] = "UNKNOWN",
+                                ["execution_outcome"] = "UNKNOWN",
+                                ["unresolved"] = true,
                                 ["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN",
                                 ["process_left_running"] = true,
                                 ["detach_worker"] = true,
@@ -466,11 +569,13 @@ namespace BmwIstaBridge
                 else if (logScanIncomplete)
                 {
                     runOk = false;
+                    logScanStatus = "incomplete";
                 }
 
                 var result = new Dictionary<string, object>
                 {
                     ["ok"] = runOk,
+                    ["ta_process_launched"] = true,
                     ["exit_code"] = exitCode,
                     ["stdout_tail"] = stdoutTail,
                     ["stderr_tail"] = stderrTail,
@@ -490,33 +595,65 @@ namespace BmwIstaBridge
                     result["error"] = $"Required TestAutomation console log scan was incomplete ({logScanError}); execution cannot be confirmed. Do not auto-retry.";
                 }
 
+                bool confirmedRejectedByReport = false;
                 if (!string.IsNullOrWhiteSpace(configuredResultDir))
                 {
                     result["result_dir"] = configuredResultDir;
+                    result["dedicated_run_dir"] = dedicatedRunDir;
+                    result["pre_snapshot_complete"] = preSnapshotComplete;
                     if (Directory.Exists(configuredResultDir))
                     {
                         var parsed = ParseTestAutomationResult(
                             configuredResultDir,
-                            minModifiedUtc: preRunSnapshotTruncated ? (DateTime?)runStartedUtc : null,
-                            preRunSnapshot: preRunSnapshot,
-                            requirePositiveCompletion: true);
+                            minModifiedUtc: !preSnapshotComplete ? (DateTime?)runStartedUtc : null,
+                            preRunSnapshot: preRunSnap?.Entries,
+                            requirePositiveCompletion: true,
+                            preRunSnapshotComplete: preSnapshotComplete,
+                            preRunSnapshotErrors: preRunSnap?.Errors,
+                            preRunSnapshotOmissions: preRunSnap?.Omissions,
+                            dedicatedRunDir: dedicatedRunDir);
                         result["parsed_results"] = parsed;
+                        bool postSnapshotComplete = !parsed.ContainsKey("post_snapshot_complete") || !(parsed["post_snapshot_complete"] is bool psc) || psc;
+                        result["post_snapshot_complete"] = postSnapshotComplete;
+                        if (parsed.ContainsKey("snapshot_errors"))
+                            result["snapshot_errors"] = parsed["snapshot_errors"];
+                        if (parsed.ContainsKey("snapshot_omissions"))
+                            result["snapshot_omissions"] = parsed["snapshot_omissions"];
+                        if (parsed.ContainsKey("final_report_file"))
+                            result["final_report_file"] = parsed["final_report_file"];
+                        if (parsed.ContainsKey("correlated_report_files"))
+                            result["correlated_report_files"] = parsed["correlated_report_files"];
+
                         string pStatus = parsed.ContainsKey("status") && parsed["status"] != null ? parsed["status"].ToString() : "";
                         bool parsedNotOk = parsed.ContainsKey("ok") && parsed["ok"] is bool pok && !pok;
                         bool parsedPartial = parsed.ContainsKey("partial") && parsed["partial"] is bool pp && pp;
                         int skippedSources = parsed.ContainsKey("skipped_source_files") && parsed["skipped_source_files"] is int sf ? sf : 0;
                         bool positiveCompletion = parsed.ContainsKey("positive_completion") && parsed["positive_completion"] is bool pc && pc;
                         bool execConfirmed = parsed.ContainsKey("execution_confirmed") && parsed["execution_confirmed"] is bool ec && ec;
+                        bool snapshotUncertain = !preSnapshotComplete || !postSnapshotComplete;
+                        int parseErrCount = parsed.TryGetValue("parse_errors", out object peObj) && peObj is ICollection peCol ? peCol.Count : 0;
+                        int correlatedCount = parsed.TryGetValue("correlated_report_files", out object crObj) && crObj is ICollection crCol ? crCol.Count : 0;
 
-                        if (skippedSources > 0 || parsedPartial)
+                        if (skippedSources > 0 || parsedPartial || snapshotUncertain)
                         {
                             result["partial"] = true;
                             result["skipped_source_files"] = skippedSources;
                         }
 
+                        // #27: CONFIRMED_REJECTED only when a verified report from THIS run explicitly documented
+                        // error/cancellation with complete snapshots, complete log scan, and zero skipped/parse errors.
+                        confirmedRejectedByReport =
+                            !logScanIncomplete &&
+                            !snapshotUncertain &&
+                            !parsedPartial &&
+                            skippedSources == 0 &&
+                            parseErrCount == 0 &&
+                            correlatedCount > 0 &&
+                            (pStatus == "error" || pStatus == "cancelled");
+
                         bool missingPositiveProof = !positiveCompletion;
                         if (parsedNotOk || parsedPartial || skippedSources > 0 || !execConfirmed || missingPositiveProof ||
-                            logScanIncomplete || hasConsoleError ||
+                            snapshotUncertain || logScanIncomplete || hasConsoleError ||
                             pStatus == "error" || pStatus == "parse_error" || pStatus == "empty" ||
                             pStatus == "unparsed_files_only" || pStatus == "cancelled" || pStatus == "incomplete" ||
                             pStatus == "not_found" || pStatus == "partial")
@@ -525,12 +662,14 @@ namespace BmwIstaBridge
                             result["execution_confirmed"] = false;
                             if (!result.ContainsKey("error"))
                             {
-                                if (skippedSources > 0 || parsedPartial || pStatus == "partial")
+                                if (snapshotUncertain)
+                                    result["error"] = $"TestAutomation exited with code {exitCode}, but result directory snapshot was incomplete (pre_complete={preSnapshotComplete}, post_complete={postSnapshotComplete}); report correlation cannot be confirmed.";
+                                else if (skippedSources > 0 || parsedPartial || pStatus == "partial")
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but {skippedSources} report source file(s) were skipped/uninspected (partial result; execution NOT confirmed).";
                                 else if (pStatus == "empty")
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but generated no fresh post-start report files in result_dir.";
                                 else if (missingPositiveProof && (pStatus == "ok" || pStatus == "completed_with_faults"))
-                                    result["error"] = $"TestAutomation exited with code {exitCode}, but post-start report lacked run-level final completion proof (step/ECU status alone is insufficient).";
+                                    result["error"] = $"TestAutomation exited with code {exitCode}, but post-start report lacked run-level positive completion proof (step/ECU status alone is insufficient).";
                                 else
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but parsed report status is '{pStatus}'.";
                             }
@@ -546,6 +685,14 @@ namespace BmwIstaBridge
                     }
                     else
                     {
+                        result["post_snapshot_complete"] = false;
+                        result["snapshot_errors"] = preRunSnap != null ? preRunSnap.Errors : new List<string>();
+                        var omissions = new List<string>();
+                        if (preRunSnap != null) omissions.AddRange(preRunSnap.Omissions);
+                        omissions.Add("result_dir_not_created");
+                        result["snapshot_omissions"] = omissions;
+                        result["final_report_file"] = null;
+                        result["correlated_report_files"] = new List<string>();
                         result["ok"] = false;
                         result["execution_confirmed"] = false;
                         if (!result.ContainsKey("error"))
@@ -558,6 +705,30 @@ namespace BmwIstaBridge
                     result["execution_confirmed"] = false;
                     if (!result.ContainsKey("error"))
                         result["error"] = $"Mutating TestAutomation exited with code {exitCode}, but no TestAutomationResult directory was configured to verify completion.";
+                }
+
+                // #27: Classify 4-state execution_outcome after process launch.
+                bool finalOk = result.TryGetValue("ok", out object fOkObj) && fOkObj is bool fOk && fOk;
+                bool finalConfirmed = result.TryGetValue("execution_confirmed", out object fEcObj) && fEcObj is bool fEc && fEc;
+                if (finalOk && (!isMutating || finalConfirmed))
+                {
+                    result["execution_outcome"] = "CONFIRMED_OK";
+                    result["unresolved"] = false;
+                }
+                else if (confirmedRejectedByReport)
+                {
+                    result["execution_outcome"] = "CONFIRMED_REJECTED";
+                    result["unresolved"] = false;
+                }
+                else if (isMutating)
+                {
+                    result["ok"] = false;
+                    result["execution_confirmed"] = false;
+                    result["execution_state"] = "UNKNOWN";
+                    result["execution_outcome"] = "UNKNOWN";
+                    result["unresolved"] = true;
+                    result["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN";
+                    result["process_left_running"] = false;
                 }
 
                 return result;
@@ -575,16 +746,39 @@ namespace BmwIstaBridge
             }
         }
 
-        private static Dictionary<string, FileSnapshotEntry> SnapshotDirectoryFiles(string rootDir, out bool snapshotTruncated)
+        private static DirectorySnapshotResult SnapshotDirectoryFiles(string rootDir)
         {
-            snapshotTruncated = false;
-            var snap = new Dictionary<string, FileSnapshotEntry>(StringComparer.OrdinalIgnoreCase);
-            if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir))
-                return snap;
-            bool depthTrunc = false;
-            bool maxTrunc = false;
-            var existing = SafeWalkFilesWithDepthFlag(rootDir, "*.*", true, out depthTrunc, out maxTrunc);
-            snapshotTruncated = depthTrunc || maxTrunc;
+            var res = new DirectorySnapshotResult();
+            if (string.IsNullOrWhiteSpace(rootDir))
+            {
+                res.DirExisted = false;
+                res.Complete = true;
+                return res;
+            }
+            if (File.Exists(rootDir))
+            {
+                res.DirExisted = false;
+                res.Complete = false;
+                res.ErrorCount = 1;
+                res.Errors.Add($"not_a_directory({rootDir})");
+                res.Omissions.Add("pre_result_dir_not_a_directory");
+                return res;
+            }
+            if (!Directory.Exists(rootDir))
+            {
+                res.DirExisted = false;
+                res.Complete = true;
+                return res;
+            }
+            res.DirExisted = true;
+            var existing = SafeWalkFilesWithDepthFlag(
+                rootDir,
+                "*.*",
+                true,
+                out res.DepthTruncated,
+                out res.MaxFilesReached,
+                out res.ErrorCount,
+                res.Errors);
             foreach (var p in existing)
             {
                 try
@@ -592,15 +786,27 @@ namespace BmwIstaBridge
                     string full = Path.GetFullPath(p);
                     var fi = new FileInfo(full);
                     if (!fi.Exists) continue;
-                    snap[full] = new FileSnapshotEntry
+                    res.Entries[full] = new FileSnapshotEntry
                     {
                         LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks,
                         Length = fi.Length
                     };
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    res.ErrorCount++;
+                    if (res.Errors.Count < 50)
+                        res.Errors.Add($"pre_stat({p}): {ex.GetType().Name}: {ex.Message}");
+                }
             }
-            return snap;
+            if (res.DepthTruncated)
+                res.Omissions.Add("pre_directory_depth_cap");
+            if (res.MaxFilesReached)
+                res.Omissions.Add("pre_walk_max_files_cap");
+            if (res.ErrorCount > 0)
+                res.Omissions.Add($"pre_snapshot_read_errors({res.ErrorCount})");
+            res.Complete = !res.DepthTruncated && !res.MaxFilesReached && res.ErrorCount == 0;
+            return res;
         }
 
         private static bool IsValidFullVin17(string raw, out string normalized)
@@ -874,12 +1080,18 @@ namespace BmwIstaBridge
             return true;
         }
 
-        private static bool KillProcessTree(Process proc)
+        private static bool KillProcessTree(Process proc, out bool parentExited, out bool treeTerminated)
         {
+            parentExited = false;
+            treeTerminated = false;
             try
             {
                 if (proc.HasExited)
+                {
+                    parentExited = true;
+                    treeTerminated = true;
                     return true;
+                }
             }
             catch
             {
@@ -925,7 +1137,6 @@ namespace BmwIstaBridge
                 treeKilled = false;
             }
 
-            bool parentExited = false;
             try
             {
                 if (!proc.HasExited) proc.Kill();
@@ -941,7 +1152,8 @@ namespace BmwIstaBridge
                 parentExited = false;
             }
 
-            return treeKilled && parentExited;
+            treeTerminated = treeKilled && parentExited;
+            return treeTerminated;
         }
     }
 }

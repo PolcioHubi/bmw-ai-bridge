@@ -96,7 +96,13 @@ def _make_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
         encoding="utf-8",
     )
     svt_file.write_text(
-        f'<?xml version="1.0"?><svt><vin>{VIN_A}</vin><ecu diagAddress="12"/><ecu diagAddress="40"/></svt>',
+        (
+            f'<?xml version="1.0"?><svt><vin>{VIN_A}</vin><ecu diagAddress="12"/>'
+            '<ecu diagAddress="40"><standardSVK><partIdentification>'
+            '<processClass>CAFD</processClass><id>000017be</id>'
+            '<mainVersion>0</mainVersion><subVersion>0</subVersion><patchVersion>1</patchVersion>'
+            '</partIdentification></standardSVK></ecu></svt>'
+        ),
         encoding="utf-8",
     )
     ncd_file.write_bytes(b"\x01\x02\x03\x04")
@@ -104,6 +110,7 @@ def _make_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
         "ok": True,
         "vin": VIN_A,
         "created_utc": datetime.now(timezone.utc).isoformat(),
+        "svt_ist_source": "ecu_direct",
         "has_fa": True,
         "has_svt": True,
         "ncd_count": 1,

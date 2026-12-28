@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import re
 import time
 from dataclasses import dataclass, field
@@ -7,6 +8,7 @@ from typing import Any, Callable
 
 from ..arbiter import UnresolvedExecutionError
 from ..mcp_helpers import extract_first_value, parse_all_dtc_hex_candidates, parse_dtc_hex
+from ..mcp_helpers.responses import collect_ediabas_vin_candidates
 from .completeness import OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS, compute_scan_completeness
 from .dtc import (
     extract_unparsed_fault_fields,
@@ -14,6 +16,83 @@ from .dtc import (
     is_ecu_transport_error,
     is_unresolved_response,
 )
+
+
+def project_decoded_dtc(
+    f: dict[str, Any],
+    *,
+    decode_faults: bool = False,
+    include_freeze_frames: bool = False,
+) -> dict[str, Any]:
+    """Single canonical MCP projection for decoded DTC entries (#43).
+
+    Preserves OCM description provenance, `description_suggestions`, `description_uncertain`,
+    and `conflicting_codes` in both compact and full modes without promoting suggestions to
+    confirmed descriptions.
+    """
+    out: dict[str, Any] = {
+        "fault_hex": f.get("fault_hex", ""),
+        "ecu_text": f.get("ecu_text", ""),
+        "status": f.get("status", ""),
+    }
+    if f.get("raw_code") is not None:
+        out["raw_code"] = f["raw_code"]
+    if f.get("unparsed_dtc"):
+        out["unparsed_dtc"] = True
+    if f.get("conflicting_codes"):
+        out["conflicting_codes"] = f["conflicting_codes"]
+    if f.get("description"):
+        out["description"] = f["description"]
+    if f.get("description_source"):
+        out["description_source"] = f["description_source"]
+    if f.get("opencafdmap_dtc_hits"):
+        out["opencafdmap_dtc_hits"] = f["opencafdmap_dtc_hits"]
+    if f.get("description_suggestions"):
+        out["description_suggestions"] = f["description_suggestions"]
+    if f.get("description_uncertain"):
+        out["description_uncertain"] = True
+    if f.get("description_uncertainty_reason"):
+        out["description_uncertainty_reason"] = f["description_uncertainty_reason"]
+    if decode_faults:
+        out["prg_hits"] = f.get("prg_hits", [])
+    if f.get("prg_lookup_error"):
+        out["prg_lookup_error"] = f["prg_lookup_error"]
+    if "ista_kb_top" in f:
+        out["ista_kb_top"] = f["ista_kb_top"]
+    if f.get("ista_kb_error"):
+        out["ista_kb_error"] = f["ista_kb_error"]
+    if include_freeze_frames:
+        out["freeze_frame"] = f.get("freeze_frame")
+        if "detail_partial" in f:
+            out["detail_partial"] = f["detail_partial"]
+    if f.get("freeze_frame_error"):
+        out["freeze_frame_error"] = f["freeze_frame_error"]
+    if f.get("detail_partial_reasons"):
+        out["detail_partial_reasons"] = f["detail_partial_reasons"]
+    return out
+
+
+def extract_ecu_physical_identity(
+    ident_res: dict[str, Any] | None,
+    *,
+    fallback_prg: str = "",
+) -> tuple[str, str] | None:
+    """Extracts canonical physical ECU identity `(real_prg, ecu_addr_hex)` from an IDENT response (audit #23).
+
+    Returns `None` when either `real_prg` or `ecu_addr` is missing so callers never assume
+    independence for unidentified modules.
+    """
+    if not isinstance(ident_res, dict):
+        return None
+    real_prg = str(extract_first_value(ident_res, ("VARIANTE", "ECU_SGBD")) or fallback_prg or "").strip().lower()
+    raw_adr_obj = extract_first_value(ident_res, ("ID_SG_ADR", "ADR", "ECU_ADR"))
+    if isinstance(raw_adr_obj, int) and not isinstance(raw_adr_obj, bool):
+        ecu_addr_raw = f"0x{raw_adr_obj:02x}"
+    else:
+        s_adr = str(raw_adr_obj or "").strip().lower()
+        m_adr = re.fullmatch(r"(?:0x)?([0-9a-f]{1,4})", s_adr)
+        ecu_addr_raw = f"0x{int(m_adr.group(1), 16):02x}" if m_adr else s_adr
+    return (real_prg, ecu_addr_raw) if (real_prg and ecu_addr_raw) else None
 
 
 def evaluate_ediabas_result_completeness(res: dict[str, Any] | None) -> list[str]:
@@ -36,10 +115,26 @@ def evaluate_ediabas_result_completeness(res: dict[str, Any] | None) -> list[str
         reasons.append(f"unread_fields_count={unread_fields}")
     if res.get("binary_truncated"):
         reasons.append("binary_truncated")
-    missing_status_sets = int(res.get("missing_ecu_job_status_sets") or 0)
+    if res.get("data_loss"):
+        reasons.append("data_loss")
+    if res.get("read_incomplete"):
+        reasons.append("read_incomplete")
+    is_broadcast = res.get("is_broadcast")
+    broadcast_missing_status = int(res.get("broadcast_missing_job_status_sets") or 0)
+    legacy_missing_status = int(res.get("missing_ecu_job_status_sets") or 0)
+    # #35: Single-ECU jobs (is_broadcast=False) place JOB_STATUS in Set 0 while data sets 1..N omit it.
+    missing_status_sets = (
+        broadcast_missing_status
+        if is_broadcast is False
+        else max(broadcast_missing_status, legacy_missing_status)
+    )
     if missing_status_sets > 0:
         reasons.append(f"missing_ecu_job_status_sets={missing_status_sets}")
-    if res.get("missing_job_status") or res.get("job_status_missing"):
+    if (
+        res.get("missing_job_status")
+        or res.get("job_status_missing")
+        or str(res.get("job_status") or "").strip().upper() == "MISSING_JOB_STATUS"
+    ):
         reasons.append("missing_job_status")
     if res.get("partial_ecu_errors"):
         reasons.append("partial_ecu_errors")
@@ -99,11 +194,13 @@ class EdiabasScanner:
         *,
         ista_kb: Any | None = None,
         ocm_store: Any | None = None,
+        ocm_store_factory: Callable[[], Any | None] | None = None,
         latch_fn: Callable[[dict[str, Any], str], dict[str, Any] | None] | None = None,
     ) -> None:
         self._ista_net = ista_net
         self._ista_kb = ista_kb
         self._ocm_store = ocm_store
+        self._ocm_store_factory = ocm_store_factory
         self._ocm_store_resolved = ocm_store is not None
         self._latch_fn = latch_fn
 
@@ -111,15 +208,11 @@ class EdiabasScanner:
         if self._ocm_store_resolved:
             return self._ocm_store
         self._ocm_store_resolved = True
-        cfg = getattr(self._ista_kb, "cfg", None) or getattr(self._ista_net, "cfg", None)
-        ocm_dir = getattr(getattr(cfg, "paths", None), "opencafdmap_dir", None)
-        if ocm_dir is None:
+        if self._ocm_store_factory is None:
             return None
         try:
-            from ..opencafdmap import OpenCafdMapStore
-
-            store = OpenCafdMapStore(ocm_dir)
-            if store.available:
+            store = self._ocm_store_factory()
+            if store is not None and getattr(store, "available", False):
                 self._ocm_store = store
         except Exception:  # noqa: BLE001
             self._ocm_store = None
@@ -128,16 +221,22 @@ class EdiabasScanner:
     def _call_checked(self, op_tag: str, cmd: str, params: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
         call_params = dict(params)
         call_kwargs: dict[str, Any] = {}
+        call_fn = self._ista_net.call
         if deadline is not None:
             rem_s = max(1.0, deadline - time.monotonic())
-            call_kwargs["timeout_s"] = min(60.0, rem_s)
             if cmd == "ediabas_job" and "timeout_ms" not in call_params:
                 call_params["timeout_ms"] = int(min(60.0, rem_s) * 1000)
-        try:
-            res = self._ista_net.call(cmd, call_params, **call_kwargs)
-        except TypeError:
-            # Test fakes with signature `(cmd, params)` without `timeout_s`
-            res = self._ista_net.call(cmd, params)
+            accepts_timeout_s = True
+            try:
+                sig = inspect.signature(call_fn)
+                accepts_timeout_s = "timeout_s" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_timeout_s = True
+            if accepts_timeout_s:
+                call_kwargs["timeout_s"] = min(60.0, rem_s)
+        res = call_fn(cmd, call_params, **call_kwargs)
         if is_unresolved_response(res):
             latch: dict[str, Any] | None = None
             if (
@@ -300,60 +399,45 @@ class EdiabasScanner:
                     m_adr = re.fullmatch(r"(?:0x)?([0-9a-f]{1,4})", s_adr)
                     ecu_addr_raw = f"0x{int(m_adr.group(1), 16):02x}" if m_adr else s_adr
                 ecu_id_key = (real_prg, ecu_addr_raw) if (real_prg and ecu_addr_raw) else None
-                raw_ident_vin = ""
-                for _vk in (
-                    "AIF_FG_NR_LANG",
-                    "CPS_VIN17",
-                    "FGNUMMER",
-                    "STAT_FGNR17_WERT",
-                    "FGNR17",
-                    "VIN17",
-                    "FAHRGESTELLNUMMER_LANG",
-                    "FAHRGESTELLNUMMER",
-                    "FGNR",
-                    "FG_NR",
-                    "VIN",
-                    "FAHRGESTELL",
-                    "CPS_VIN7",
-                    "AIF_FG_NR",
-                    "ID_FGN",
-                ):
-                    _cand_v = str(extract_first_value(ident_res, (_vk,)) or "").strip().upper()
-                    if not _cand_v or len(set(_cand_v)) <= 1:
-                        continue
-                    if len(_cand_v) == 18 and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", _cand_v[:17]) and len(set(_cand_v[:17])) > 1:
-                        _cand_v = _cand_v[:17]
-                    # Strip 10-char placeholder padding around 7-char BMW short VINs (e.g. '00000000005E12345')
-                    if len(_cand_v) == 17 and set(_cand_v[:10]) <= set("0FXYZ"):
-                        _tail7 = _cand_v[10:]
-                        if re.fullmatch(r"[A-HJ-NPR-Z0-9]{7}", _tail7) and len(set(_tail7)) > 1:
-                            if not raw_ident_vin:
-                                raw_ident_vin = _tail7
-                            continue
-                    if len(_cand_v) == 17 and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", _cand_v) and len(set(_cand_v)) > 1:
-                        raw_ident_vin = _cand_v
-                        break
-                    if len(_cand_v) == 7 and re.fullmatch(r"[A-HJ-NPR-Z0-9]{7}", _cand_v) and not raw_ident_vin:
-                        raw_ident_vin = _cand_v
-                # Deduplicate alias targets ONLY when an earlier alias already completed cleanly for the exact same physical ECU (#483, #484)
-                # Still forward any newly observed or conflicting IDENT VIN to on_ident_hook so VIN mismatch checks never miss it (#497 [P1]).
-                if ecu_id_key is not None and ecu_id_key in seen_ecu_identities:
-                    discovered[sgbd.lower()] = real_prg
-                    prev_vins = seen_ecu_vins.setdefault(ecu_id_key, set())
-                    if raw_ident_vin and raw_ident_vin not in prev_vins:
-                        prev_vins.add(raw_ident_vin)
-                        if on_ident_hook is not None:
-                            on_ident_hook(sgbd, real_prg, ident_res)
-                    skipped_alias_count += 1
-                    continue
-                if ecu_id_key is not None and raw_ident_vin:
-                    seen_ecu_vins.setdefault(ecu_id_key, set()).add(raw_ident_vin)
+                if ecu_id_key is not None:
+                    hook_extra["physical_ecu_id"] = ecu_id_key
+                    hook_extra["ecu_addr"] = ecu_addr_raw
+                vin_info = collect_ediabas_vin_candidates(ident_res)
+                ident_full_vins: list[str] = list(vin_info["full_vins"])
+                ident_short_vins: list[str] = list(vin_info["short_vins"])
+                ident_all_vins: list[str] = list(dict.fromkeys([*ident_full_vins, *ident_short_vins]))
+                if vin_info["vin_conflict"]:
+                    hook_extra["vin_conflict"] = True
+                    hook_extra["conflicting_vins"] = list(ident_full_vins)
+                    extra_warnings.append(
+                        f"Conflicting full 17-char VINs in IDENT on {real_prg or sgbd}: {ident_full_vins}."
+                    )
                 ident_partial_reasons = evaluate_ediabas_result_completeness(ident_res)
                 if ident_partial_reasons:
                     ident_partial_loss = True
                     extra_warnings.append(
                         f"Partial EDIABAS result loss during IDENT on {real_prg or sgbd} ({', '.join(ident_partial_reasons)})."
                     )
+                # Deduplicate alias targets ONLY AFTER inspecting all VIN candidates and IDENT completeness (#483, #484, #497, #41)
+                if ecu_id_key is not None and ecu_id_key in seen_ecu_identities:
+                    discovered[sgbd.lower()] = real_prg
+                    prev_vins = seen_ecu_vins.setdefault(ecu_id_key, set())
+                    prev_full = {v for v in prev_vins if len(v) == 17}
+                    all_full = prev_full | set(ident_full_vins)
+                    cross_alias_conflict = len(all_full) > 1
+                    if cross_alias_conflict:
+                        extra_warnings.append(
+                            f"Conflicting full 17-char VINs across ECU alias {sgbd} ({real_prg}): {sorted(all_full)}."
+                        )
+                    new_vins = [v for v in ident_all_vins if v not in prev_vins]
+                    if new_vins or vin_info["vin_conflict"] or cross_alias_conflict or ident_partial_reasons:
+                        prev_vins.update(new_vins)
+                        if on_ident_hook is not None:
+                            on_ident_hook(sgbd, real_prg, ident_res)
+                    skipped_alias_count += 1
+                    continue
+                if ecu_id_key is not None and ident_all_vins:
+                    seen_ecu_vins.setdefault(ecu_id_key, set()).update(ident_all_vins)
                 if ecu_id_key is None or ecu_id_key not in failed_ecu_identities:
                     responding += 1
                 if real_prg:
@@ -668,7 +752,7 @@ class EdiabasScanner:
                     ocm_store = self._get_ocm_store()
                     if ocm_store is not None and getattr(ocm_store, "available", False):
                         try:
-                            from bmw_ai_bridge.opencafdmap.dtc_index import normalize_ecu_addr
+                            from ..cafd_norm import normalize_ecu_addr
 
                             norm_ecu_addr = normalize_ecu_addr(ecu_addr_raw) if ecu_addr_raw else ""
                             ecu_addr_hex = f"0x{norm_ecu_addr}" if norm_ecu_addr else ""

@@ -44,6 +44,44 @@ def _is_ocm_dtc_available(ocm_store: Any) -> bool:
     )
 
 
+def _extract_prg_read_errors(r: dict[str, Any]) -> tuple[int, list[str], bool]:
+    """Normalize C# PRG search error counters (`failed_files` int vs `read_errors` list[str] or legacy int) (#22).
+
+    Returns `(error_count, error_messages, count_is_lower_bound)`.
+    Never calls `int(list)` on a non-empty `read_errors` list.
+    """
+    if not isinstance(r, dict):
+        return 0, [], False
+    raw_re = r.get("read_errors")
+    raw_re_msgs = r.get("read_error_messages")
+    msgs: list[str] = []
+    legacy_re_int: int | None = None
+    if isinstance(raw_re, list):
+        for item in raw_re:
+            s = str(item or "").strip()
+            if s and s not in msgs:
+                msgs.append(s)
+    elif isinstance(raw_re, (int, float)) and not isinstance(raw_re, bool):
+        legacy_re_int = max(0, int(raw_re))
+    if isinstance(raw_re_msgs, list):
+        for item in raw_re_msgs:
+            s = str(item or "").strip()
+            if s and s not in msgs:
+                msgs.append(s)
+
+    raw_ff = r.get("failed_files")
+    raw_fs = r.get("failed_sgbds")
+    if isinstance(raw_ff, (int, float)) and not isinstance(raw_ff, bool):
+        return max(max(0, int(raw_ff)), len(msgs)), msgs[:50], False
+    if isinstance(raw_fs, (int, float)) and not isinstance(raw_fs, bool):
+        return max(max(0, int(raw_fs)), len(msgs)), msgs[:50], False
+    if legacy_re_int is not None:
+        return max(legacy_re_int, len(msgs)), msgs[:50], False
+    if msgs:
+        return len(msgs), msgs[:50], True
+    return 0, [], False
+
+
 def _lookup_prg_dtc_with_variants(
     ista_net: Any,
     original_hex: str,
@@ -53,7 +91,7 @@ def _lookup_prg_dtc_with_variants(
     search_all: bool = False,
     limit: int = 15,
 ) -> dict[str, Any]:
-    """Query ediabas_lookup_dtc across agreed DTC hex variants while prioritizing exact hits (P1-45, P1-46)."""
+    """Query ediabas_lookup_dtc across agreed DTC hex variants while prioritizing exact hits (P1-45, P1-46, #22)."""
     cap = max(1, min(int(limit), 200))
     query_order = [v for v in dict.fromkeys([original_hex] + list(variants)) if v]
     merged_hits: list[dict[str, Any]] = []
@@ -62,9 +100,25 @@ def _lookup_prg_dtc_with_variants(
     last_error = ""
     any_partial = False
     total_read_errors = 0
+    read_error_messages: list[str] = []
+    read_errors_lower_bound = False
     searched_all_vals: list[bool] = []
     any_truncated = False
     warnings: list[str] = []
+
+    def _merge_read_errors(resp: dict[str, Any]) -> None:
+        nonlocal total_read_errors, any_partial, read_errors_lower_bound
+        re_cnt, re_msgs, is_lb = _extract_prg_read_errors(resp)
+        for m in re_msgs:
+            if len(read_error_messages) < 50 and m not in read_error_messages:
+                read_error_messages.append(m)
+        if re_cnt > 0:
+            if re_cnt > total_read_errors:
+                total_read_errors = re_cnt
+                read_errors_lower_bound = is_lb
+            elif re_cnt == total_read_errors and not is_lb:
+                read_errors_lower_bound = False
+            any_partial = True
 
     def _call_one(code_q: str) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -84,13 +138,10 @@ def _lookup_prg_dtc_with_variants(
 
     for idx_q, code_q in enumerate(query_order):
         r = _call_one(code_q)
+        _merge_read_errors(r)
         if r.get("ok"):
             any_ok = True
             if r.get("partial") is True:
-                any_partial = True
-            re_cnt = int(r.get("read_errors") or r.get("failed_sgbds") or 0)
-            if re_cnt > 0:
-                total_read_errors = max(total_read_errors, re_cnt)
                 any_partial = True
             if "searched_all" in r:
                 searched_all_vals.append(bool(r.get("searched_all")))
@@ -120,6 +171,10 @@ def _lookup_prg_dtc_with_variants(
             err_s = str(r.get("error") or r.get("error_text") or "")
             if err_s:
                 last_error = err_s
+            for w in r.get("warnings") or []:
+                ws = str(w)
+                if ws and ws not in warnings:
+                    warnings.append(ws)
             # Only continue to fallback canonical variants if worker rejected this width (e.g. 1-digit or 5-digit)
             # or returned a width validation error; abort on hard I/O / missing ECU dir errors.
             if not any(tok in err_s.lower() for tok in ("invalid hex", "expected", "2-8", "length")):
@@ -148,9 +203,16 @@ def _lookup_prg_dtc_with_variants(
         if msg not in warnings:
             warnings.append(msg)
     if total_read_errors > 0:
-        msg = f"PRG fault lookup encountered {total_read_errors} unreadable .prg file(s); results may be incomplete."
+        cnt_lbl = f"at least >= {total_read_errors}" if read_errors_lower_bound else str(total_read_errors)
+        msg = f"PRG fault lookup encountered {cnt_lbl} unreadable .prg file(s); results may be incomplete."
         if msg not in warnings:
             warnings.append(msg)
+
+    err_extra: dict[str, Any] = {}
+    if read_error_messages:
+        err_extra["read_error_messages"] = read_error_messages
+    if read_errors_lower_bound:
+        err_extra["read_errors_is_lower_bound"] = True
 
     if not any_ok:
         return {
@@ -161,7 +223,9 @@ def _lookup_prg_dtc_with_variants(
             "count": 0,
             "partial": True,
             "searched_all": False,
+            "failed_files": total_read_errors,
             "read_errors": total_read_errors,
+            **err_extra,
             "warnings": warnings,
         }
     return {
@@ -172,7 +236,9 @@ def _lookup_prg_dtc_with_variants(
         "partial": any_partial,
         "truncated": any_truncated,
         "searched_all": searched_all_eff,
+        "failed_files": total_read_errors,
         "read_errors": total_read_errors,
+        **err_extra,
         "warnings": warnings,
     }
 
@@ -183,13 +249,15 @@ def _search_abl_modules_for_dtc(
     variants: list[str],
     *,
     eff_model: str,
-    assess_model_fn: Any,
+    assess_model_fn: Any = None,
     max_results: int = 5,
 ) -> dict[str, Any]:
-    """Query abl_catalog across agreed DTC variants, enforce token boundaries before capping, and propagate truncation (P1-30)."""
+    """Query abl_catalog across agreed DTC variants, enforce 0x-aware token boundaries before capping, and propagate truncation (P1-30, #35, #36)."""
+    from ..clients.ista_kb.xml_decode import assess_abl_module_model_validity
+
     query_variants = [v for v in dict.fromkeys([original_hex] + list(variants)) if v]
     tok_alts = "|".join(re.escape(t) for t in query_variants)
-    code_boundary_re = re.compile(rf"(?<![A-Za-z0-9])(?:{tok_alts})(?![A-Za-z0-9])", re.IGNORECASE)
+    code_boundary_re = re.compile(rf"(?<![A-Za-z0-9])(?:0[xX])?(?:{tok_alts})(?![A-Za-z0-9])", re.IGNORECASE)
 
     any_ok = False
     any_truncated = False
@@ -233,24 +301,33 @@ def _search_abl_modules_for_dtc(
     for abl_s in raw_candidates:
         if not code_boundary_re.search(abl_s):
             continue
-        if eff_model and assess_model_fn(abl_s, "", eff_model) == "mismatch":
-            continue
+        if eff_model:
+            if assess_model_fn is None or getattr(assess_model_fn, "__name__", "") == "_assess_model_validity":
+                m_verdict = assess_abl_module_model_validity(abl_s, eff_model, dtc_codes=query_variants)
+            else:
+                m_verdict = assess_model_fn(abl_s, "", eff_model)
+            if m_verdict == "mismatch":
+                continue
         filtered_abls.append(abl_s)
 
-    exact_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(original_hex)}(?![A-Za-z0-9])", re.IGNORECASE)
+    exact_re = re.compile(rf"(?<![A-Za-z0-9])(?:0[xX])?{re.escape(original_hex)}(?![A-Za-z0-9])", re.IGNORECASE)
     filtered_abls.sort(key=lambda s: (0 if exact_re.search(s) else 1))
+    returned = filtered_abls[:max_results]
     filtered_truncated = len(filtered_abls) > max_results
     if any_truncated:
         warnings.append(
-            f"ABL catalog search for DTC {original_hex} was truncated by worker limit; matching ABL list may be incomplete."
+            f"ABL catalog search for DTC {original_hex} was truncated by worker limit; matching ABL list and total_filtered_matches are lower bounds."
         )
 
     return {
         "ok": any_ok,
         "error": "" if any_ok else (last_error or "ABL catalog search failed"),
-        "matches": filtered_abls[:max_results],
+        "matches": returned,
+        "returned_count": len(returned),
         "total_filtered_matches": len(filtered_abls),
+        "total_filtered_matches_is_lower_bound": any_truncated,
         "truncated": any_truncated,
+        "source_truncated": any_truncated,
         "results_capped": filtered_truncated,
         "partial": (not any_ok) or any_truncated,
         "warnings": warnings,
@@ -291,7 +368,8 @@ def _collect_source_completeness(
         )
 
     prg_ok = bool(prg_res.get("ok"))
-    prg_partial = (not prg_ok) or bool(prg_res.get("partial")) or int(prg_res.get("read_errors") or 0) > 0
+    prg_err_cnt, prg_err_msgs, prg_err_lb = _extract_prg_read_errors(prg_res)
+    prg_partial = (not prg_ok) or bool(prg_res.get("partial")) or prg_err_cnt > 0
     for w in prg_res.get("warnings") or []:
         _add_warn(str(w))
 
@@ -317,7 +395,10 @@ def _collect_source_completeness(
             "ok": prg_ok,
             "partial": prg_partial,
             "searched_all": prg_res.get("searched_all"),
-            "read_errors": int(prg_res.get("read_errors") or 0),
+            "failed_files": prg_err_cnt,
+            "read_errors": prg_err_cnt,
+            **({"read_error_messages": prg_err_msgs} if prg_err_msgs else {}),
+            **({"read_errors_is_lower_bound": True} if prg_err_lb else {}),
             "truncated": bool(prg_res.get("truncated")),
             "error": "" if prg_ok else str(prg_res.get("error") or prg_res.get("error_text") or ""),
         },
@@ -334,14 +415,19 @@ def _collect_source_completeness(
 
     if abl_res is not None:
         abl_ok = bool(abl_res.get("ok"))
-        abl_partial = (not abl_ok) or bool(abl_res.get("partial")) or bool(abl_res.get("truncated"))
+        abl_src_trunc = bool(abl_res.get("source_truncated", abl_res.get("truncated")))
+        abl_partial = (not abl_ok) or bool(abl_res.get("partial")) or abl_src_trunc
         for w in abl_res.get("warnings") or []:
             _add_warn(str(w))
         sources_ok["abl_catalog"] = abl_ok
         source_status["abl_catalog"] = {
             "ok": abl_ok,
             "partial": abl_partial,
-            "truncated": bool(abl_res.get("truncated")),
+            "truncated": abl_src_trunc,
+            "source_truncated": abl_src_trunc,
+            "results_capped": bool(abl_res.get("results_capped")),
+            "returned_count": int(abl_res.get("returned_count", len(abl_res.get("matches") or []))),
+            "total_filtered_matches": int(abl_res.get("total_filtered_matches", len(abl_res.get("matches") or []))),
             "error": "" if abl_ok else str(abl_res.get("error") or ""),
         }
         active_ok.append(abl_ok)
@@ -434,6 +520,9 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
                 exp_res = dict(exp_res)
                 exp_res.setdefault("local_files_written", [written_p] if written_p else [])
                 exp_res.setdefault("export_scope", "stream_asset" if written_p else "none")
+                if exp_res.get("stream_db_errors"):
+                    exp_res["partial"] = True
+                    exp_res["latest_revision_verified"] = False
             return _json(exp_res)
         if not query.strip():
             return err_response("ERR_INVALID_INPUT", "Provide `query` to search wiring diagrams or `export_stream_id` to export a stream asset.")
@@ -535,6 +624,7 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
             fault_dec = ocm_res.get("fault_decimal")
         if fault_dec is None and dec_str:
             fault_dec = dec_str
+        prg_err_cnt, prg_err_msgs, prg_err_lb = _extract_prg_read_errors(prg_res)
         out_fl: dict[str, Any] = {
             "ok": ok,
             "partial": ok and is_partial,
@@ -547,7 +637,10 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
             "prg_factory_hits": prg_res.get("hits", []),
             "prg_hit_count": prg_res.get("count", 0),
             "prg_searched_all": prg_res.get("searched_all"),
-            "prg_read_errors": int(prg_res.get("read_errors") or 0),
+            "prg_failed_files": prg_err_cnt,
+            "prg_read_errors": prg_err_cnt,
+            **({"prg_read_error_messages": prg_err_msgs} if prg_err_msgs else {}),
+            **({"prg_read_errors_is_lower_bound": True} if prg_err_lb else {}),
             "ista_kb_hits": kb_res.get("results", []),
             "ista_kb_count": kb_res.get("count", 0),
             "opencafdmap_dtc_hits": ocm_res.get("hits", []),
@@ -662,6 +755,10 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
                 "ista_docs": docs.get("results", []),
                 "opencafdmap_dtc_hits": ocm_dtc.get("hits", []),
                 "matching_abls": abls.get("matches", []),
+                "returned_count": int(abls.get("returned_count", len(abls.get("matches") or []))),
+                "total_filtered_matches": int(abls.get("total_filtered_matches", len(abls.get("matches") or []))),
+                "results_capped": bool(abls.get("results_capped")),
+                "source_truncated": bool(abls.get("source_truncated", abls.get("truncated"))),
                 "abl_truncated": bool(abls.get("truncated")),
             })
         if not any_source_ok:

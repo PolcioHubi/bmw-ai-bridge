@@ -121,8 +121,11 @@ def normalize_tal_diag_address(addr: Any) -> str:
     return normalize_ecu_hex(addr)
 
 
+FA_VIN_XML_NAMES: frozenset[str] = frozenset({"vinlong", "vin", "vin17"})
+
+
 def extract_fa_xml_vins(root_xml: ET.Element | Path | str) -> list[str]:
-    """Extracts ALL distinct non-empty uppercase VINs (`vinLong` / `vin` attribute or tag) from an FA XML tree or file."""
+    """Extracts ALL distinct non-empty uppercase VINs (`vinLong` / `vin` / `vin17` attribute or tag, namespace-aware) from an FA XML tree or file (#15)."""
     if isinstance(root_xml, (str, Path)):
         try:
             root_xml = ET.parse(Path(root_xml)).getroot()
@@ -133,13 +136,13 @@ def extract_fa_xml_vins(root_xml: ET.Element | Path | str) -> list[str]:
     for el in root_xml.iter():
         for ak, av in el.attrib.items():
             al = ak.split("}")[-1].lower()
-            if al in ("vinlong", "vin") and av and av.strip():
+            if al in FA_VIN_XML_NAMES and av and av.strip():
                 v = av.strip().upper()
                 if v not in seen:
                     seen.add(v)
                     found.append(v)
         tag_l = el.tag.split("}")[-1].lower()
-        if tag_l in ("vinlong", "vin") and el.text and el.text.strip():
+        if tag_l in FA_VIN_XML_NAMES and el.text and el.text.strip():
             v = el.text.strip().upper()
             if v not in seen:
                 seen.add(v)
@@ -212,7 +215,8 @@ def validate_svt_xml_restore_content(root_xml: ET.Element) -> str | None:
 def extract_cafd_id_and_version(raw: str) -> tuple[str, str]:
     """Extracts `(cafd_id_8hex_lower, version_maj_sub_pat)` from a CAFD token, filename, or manifest key.
 
-    Version is normalized to `NNN_NNN_NNN` when present, or `""` when unversioned.
+    Version is normalized to `NNN_NNN_NNN` (0..255 each) when present, or `""` when unversioned.
+    Never rescues a malformed/out-of-range full version (e.g. `256` or `1234`) by falling back to bare ID (#19).
     """
     s = str(raw or "").strip()
     if not s:
@@ -221,12 +225,17 @@ def extract_cafd_id_and_version(raw: str) -> tuple[str, str]:
     base = segs[-1] if segs else s
     # Versioned canonical: <btld8>_<cafd8>.caf.085_010_115 or cafd_<cafd8>.caf.085_010_115 or <cafd8>.085_010_115
     m_ver = re.search(
-        r"(?:^|[^0-9a-fA-F])([0-9a-fA-F]{8})(?:\.caf\.|[_.\-])(\d{3})[_.](\d{3})[_.](\d{3})(?:$|[^0-9a-fA-F])",
+        r"(?:^|[^0-9a-fA-F])([0-9a-fA-F]{8})(?:\.caf\.|[_.\-])(\d{1,3})[_.](\d{1,3})[_.](\d{1,3})(?![0-9A-Za-z])",
         base,
         re.IGNORECASE,
     )
     if m_ver:
-        return (m_ver.group(1).lower(), f"{m_ver.group(2)}_{m_ver.group(3)}_{m_ver.group(4)}")
+        ma, su, pa = int(m_ver.group(2)), int(m_ver.group(3)), int(m_ver.group(4))
+        if 0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255:
+            return (m_ver.group(1).lower(), f"{ma:03d}_{su:03d}_{pa:03d}")
+        return ("", "")
+    if re.search(r"\.caf\.\d+", base, re.IGNORECASE):
+        return ("", "")
     m_caf = re.search(r"(?:^|[^0-9a-fA-F])([0-9a-fA-F]{8})\.caf\.", base, re.IGNORECASE)
     if m_caf:
         return (m_caf.group(1).lower(), "")
@@ -260,10 +269,10 @@ def extract_svt_xml_vins(root_xml: ET.Element | Path | str) -> list[str]:
     for el in root_xml.iter():
         for ak, av in el.attrib.items():
             al = ak.split("}")[-1].lower()
-            if al in ("vinlong", "vin", "vin17"):
+            if al in FA_VIN_XML_NAMES:
                 _add(av)
         tag_l = el.tag.split("}")[-1].lower()
-        if tag_l in ("vinlong", "vin", "vin17"):
+        if tag_l in FA_VIN_XML_NAMES:
             _add(el.text)
     return found
 

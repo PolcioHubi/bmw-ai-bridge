@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 import time
 from datetime import (
@@ -14,12 +13,13 @@ from typing import Annotated, Any
 from pydantic import Field
 
 from ..arbiter import UnresolvedExecutionError
-from ..bmw_dictionaries import lookup_ecu_description
 from ..clients.ista_client import _DCAN_INTERFACES
 from ..diagnostics import (
     AuditVerdictBuilder,
     expand_powertrain_groups,
+    is_ecu_not_fitted_response as _is_ecu_not_fitted_response,
 )
+from ..diagnostics.scanner import extract_ecu_physical_identity
 from ..file_io import atomic_write_text
 from ..mcp_helpers import (
     err_response,
@@ -33,20 +33,12 @@ from ..mcp_helpers.responses import SNAPSHOT_WRITE_LOCAL_ANN
 from ..orchestrator import _detect_unresolved_execution
 from ..presets import (
     F48_ECU_MAP,
-    F48_UKL2_GROUPS,
-    F48_UKL2_PRGS,
-    UNIVERSAL_SCAN_GROUPS,
     resolve_bmw_platform,
 )
-from ..safety import (
-    is_valid_vin,
-    normalize_ecu_hex,
-)
+from ..safety import is_valid_vin
 from ..server_helpers import (
     _build_psdz_live_params,
     _extract_ecu_vin_from_result,
-    _extract_engine_rpm,
-    _extract_voltage_v,
     _fresh_vehicle_ctx,
     _interface_family_3way,
     _normalize_ecu_vin,
@@ -54,10 +46,31 @@ from ..server_helpers import (
     _resolve_live_ctx,
     _select_discovered_enet_vehicle,
 )
+from ..server_helpers.vin_telemetry import (
+    _extract_engine_rpm_detail,
+    _extract_voltage_bounds,
+)
+from ..server_helpers.health_audit_helpers import (
+    build_ecu_info_record,
+    build_health_report_ecu_entries,
+    build_health_report_voltage_probes,
+    classify_edr_slot,
+    evaluate_health_report_vin_consistency,
+    evaluate_odometer_and_hours_plausibility,
+    evaluate_psdz_forensics_result,
+    finalize_prepurchase_verdict,
+    has_ediabas_data_payload,
+    is_acsm_edr_supported_prg,
+    merge_dual_dme_rpm_detailed,
+    parse_dde_operating_hours,
+    render_health_report_markdown,
+    resolve_health_report_scan_targets,
+    resolve_hv_battery_probe_args,
+)
 from ..server_helpers.prepurchase_helpers import (
+    build_partial_ediabas_snapshot,
     build_prepurchase_dtc_observations,
     evaluate_cross_ecu_vins,
-    evaluate_prepurchase_dtc_verdict,
     render_prepurchase_markdown,
 )
 from ..server_helpers.vin_telemetry import assess_ediabas_telemetry_completeness
@@ -220,24 +233,8 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 arch = _probe_live_architecture(interface=interface, target=eff_ip)
                 report["architecture"] = arch
 
-            if sm == "f48_prg":
-                targets = list(F48_UKL2_PRGS)
-                arch = "BN2020_F_G_I"
-                report["architecture"] = arch
-            elif sm == "f48_groups":
-                targets = list(F48_UKL2_GROUPS)
-                arch = "BN2020_F_G_I"
-                report["architecture"] = arch
-            elif sm == "eseries":
-                targets = list(UNIVERSAL_SCAN_GROUPS["BN2000_E_SERIES"])
-                arch = "BN2000_E_SERIES"
-                report["architecture"] = arch
-            elif sm == "motorrad":
-                targets = list(UNIVERSAL_SCAN_GROUPS["MOTORRAD"])
-                arch = "MOTORRAD"
-                report["architecture"] = arch
-            else:
-                targets = list(UNIVERSAL_SCAN_GROUPS.get(arch, UNIVERSAL_SCAN_GROUPS["BN2020"]))
+            targets, arch = resolve_health_report_scan_targets(sm, arch)
+            report["architecture"] = arch
 
             # 1. Universal VIN + voltage + RPM via official .grp auto-routing (with gateway fallback candidates)
             is_eseries = arch == "BN2000_E_SERIES"
@@ -274,21 +271,10 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     break
 
             volt_v: float | None = None
+            volt_min_v: float | None = None
+            volt_max_v: float | None = None
             volt_measured_mono: float | None = None
-            volt_probes: list[tuple[str, str, str]] = []
-            for cand_gw in [gw_grp] + [g for g in gw_candidates if g != gw_grp]:
-                volt_probes.append((cand_gw, "STATUS_LESEN", "ARG;SPANNUNG_KLEMME_30L1"))
-                volt_probes.append((cand_gw, "STATUS_LESEN", "ARG;SPANNUNG_KLEMMEN"))
-            volt_probes += [
-                (motor_grp, "STATUS_MESSWERTE_IBS", ""),
-                (motor_grp, "STATUS_UBATT", ""),
-                ("g_sme", "STATUS_LESEN", "ARG;SPANNUNG_KLEMME_30"),
-            ]
-            if is_eseries:
-                volt_probes += [
-                    ("d_kombi", "STATUS_KLEMMENSPANNUNG", ""),
-                    ("d_kombi", "STATUS_BATTERIESPANNUNG", ""),
-                ]
+            volt_probes = build_health_report_voltage_probes(gw_grp, gw_candidates, motor_grp, is_eseries)
             hr_telemetry_read_loss: dict[str, str] = {}
             saw_zero_volt = False
             for v_sgbd, v_job, v_args in volt_probes:
@@ -302,11 +288,13 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     continue
                 if not vp_a.trusted:
                     continue
-                v_volts = _extract_voltage_v(vp)
+                v_volts, v_min, v_max, _v_cands = _extract_voltage_bounds(vp)
                 if v_volts is not None:
                     hr_telemetry_read_loss.pop("voltage", None)
                     if v_volts > 0.0:
                         volt_v = v_volts
+                        volt_min_v = v_min
+                        volt_max_v = v_max
                         volt_measured_mono = time.monotonic()
                         break
                     if not saw_zero_volt:
@@ -314,9 +302,29 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     saw_zero_volt = True
             if volt_v is None and saw_zero_volt:
                 volt_v = 0.0
+                volt_min_v = 0.0
+                volt_max_v = 0.0
 
             rpm: float | None = None
+            rpm_conflict_hr: str | None = None
             rpm_measured_mono: float | None = None
+            rpm1_measured_mono_hr: float | None = None
+            rpm2_measured_mono_hr: float | None = None
+            hr_dual_dme: bool | None = None
+            prev_hr_known_dual_dme = bool(
+                verified_hr_vin
+                and (
+                    (hasattr(arbiter, "is_known_dual_dme") and arbiter.is_known_dual_dme(verified_hr_vin))
+                    or (
+                        str(ctx_prev.get("vin") or "").strip().upper() == verified_hr_vin
+                        and (
+                            ctx_prev.get("dual_dme") is True
+                            or ctx_prev.get("drivetrain") == "dual_dme"
+                            or any(k in (ctx_prev.get("discovered_ecus") or {}) for k in ("g_motor2", "d_motor2"))
+                        )
+                    )
+                )
+            )
             for r_job, r_args in (
                 ("STATUS_LESEN", "ARG;INMOT"),
                 ("STATUS_MOTORDREHZAHL", ""),
@@ -332,13 +340,21 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     hr_telemetry_read_loss["rpm"] = f"{motor_grp}.{r_job}: {rp_a.reason}"
                     continue
                 if rp_a.trusted:
-                    rv = _extract_engine_rpm(rp)
+                    rv, r_conf, _r_vals = _extract_engine_rpm_detail(rp)
+                    if r_conf is not None:
+                        hr_telemetry_read_loss.pop("rpm", None)
+                        rpm = None
+                        rpm_conflict_hr = f"{motor_grp}.{r_job}: {r_conf}"
+                        rpm1_measured_mono_hr = time.monotonic()
+                        rpm_measured_mono = None
+                        break
                     if rv is not None:
                         hr_telemetry_read_loss.pop("rpm", None)
                         rpm = rv
-                        rpm_measured_mono = time.monotonic()
+                        rpm1_measured_mono_hr = time.monotonic()
+                        rpm_measured_mono = rpm1_measured_mono_hr
                         break
-            # Cross-check Bank 2 DME2 (0x13) for dual-DME V8/V12 even when Bank 1 RPM failed or reported 0 RPM
+            # Cross-check Bank 2 DME2 (0x13) for dual-DME V8/V12 even when Bank 1 RPM failed or reported 0 RPM (#26, #09)
             motor2_grp_hr = "d_motor2" if is_eseries else ("g_motor2" if arch != "MOTORRAD" else "")
             if motor2_grp_hr:
                 m2_id_hr = ista_net.call("ediabas_job", {"sgbd": motor2_grp_hr, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
@@ -346,7 +362,9 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 if lt_m2 is not None:
                     return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN {motor2_grp_hr}.IDENT; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_m2})
                 if m2_id_hr.get("ok"):
+                    hr_dual_dme = True
                     rpm2_hr: float | None = None
+                    rpm2_conflict_hr: str | None = None
                     for r_job, r_args in (("STATUS_LESEN", "ARG;INMOT"), ("STATUS_MOTORDREHZAHL", ""), ("STATUS_DREHZAHL", ""), ("STATUS_LESEN", "ARG;MOTORDREHZAHL")):
                         rp2 = ista_net.call("ediabas_job", {"sgbd": motor2_grp_hr, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
                         lt_rp2 = _latch_if_unresolved(rp2, owner="ediabas", operation=f"hr_rpm2_{r_job}", default_proc="BmwIstaBridge.exe")
@@ -357,30 +375,48 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                             hr_telemetry_read_loss["rpm_bank2"] = f"{motor2_grp_hr}.{r_job}: {rp2_a.reason}"
                             continue
                         if rp2_a.trusted:
-                            rv2 = _extract_engine_rpm(rp2)
+                            rv2, r2_conf, _r2_vals = _extract_engine_rpm_detail(rp2)
+                            if r2_conf is not None:
+                                hr_telemetry_read_loss.pop("rpm_bank2", None)
+                                rpm2_hr = None
+                                rpm2_conflict_hr = f"{motor2_grp_hr}.{r_job}: {r2_conf}"
+                                rpm2_measured_mono_hr = time.monotonic()
+                                break
                             if rv2 is not None:
                                 hr_telemetry_read_loss.pop("rpm_bank2", None)
                                 rpm2_hr = rv2
+                                rpm2_measured_mono_hr = time.monotonic()
                                 break
-                    if rpm is None:
-                        if rpm2_hr is not None and rpm2_hr > 0.0:
-                            rpm = rpm2_hr
-                            rpm_measured_mono = time.monotonic()
-                    elif rpm2_hr is None and rpm <= 0.0:
+                    rpm, rpm_measured_mono, rpm_conflict_hr = merge_dual_dme_rpm_detailed(
+                        rpm,
+                        rpm1_measured_mono_hr,
+                        rpm2_hr,
+                        rpm2_measured_mono_hr,
+                        rpm1_conflict=rpm_conflict_hr,
+                        rpm2_conflict=rpm2_conflict_hr,
+                    )
+                elif prev_hr_known_dual_dme:
+                    hr_dual_dme = True
+                    m2_err_hr = str(m2_id_hr.get("error_text") or m2_id_hr.get("error") or "unreachable").strip()
+                    hr_telemetry_read_loss["rpm_bank2"] = f"{motor2_grp_hr}.IDENT: known_dual_dme_bank2_unreachable({m2_err_hr})"
+                    if rpm is not None and rpm <= 0.0:
                         rpm = None
                         rpm_measured_mono = None
-                    elif rpm2_hr is not None:
-                        if (rpm <= 0.0 < rpm2_hr) or (rpm2_hr <= 0.0 < rpm):
-                            rpm = None
-                            rpm_measured_mono = None
-                        else:
-                            rpm = max(rpm, rpm2_hr)
-                            rpm_measured_mono = time.monotonic()
+                elif _is_ecu_not_fitted_response(m2_id_hr):
+                    hr_dual_dme = False
             hr_speed_kmh: float | None = None
             hr_speed_measured_mono: float | None = None
             # Never synthesize rpm=0.0 from IFH-0009 + wheel speed (PHEV with unresponsive DME can have running ICE!)
             report["voltage_v"] = volt_v
+            if volt_min_v is not None:
+                report["voltage_min_v"] = volt_min_v
+            if volt_max_v is not None:
+                report["voltage_max_v"] = volt_max_v
             report["rpm"] = rpm
+            if rpm_conflict_hr:
+                report["rpm_conflict"] = rpm_conflict_hr
+            if hr_dual_dme is not None:
+                report["dual_dme"] = hr_dual_dme
             if hr_telemetry_read_loss:
                 report["telemetry_read_loss"] = hr_telemetry_read_loss
                 report["warnings"].append(f"EDIABAS telemetry read loss ({hr_telemetry_read_loss}); affected metrics invalidated.")
@@ -468,21 +504,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     if aif_r.get("ok"):
                         # Do NOT treat AIF_ZB_NR (assembly part number) as ECU serial number (#480)
                         ser_val = str(extract_first_value(aif_r, ("AIF_SERIEN_NR", "SERIENNUMMER")) or "").strip()
-                ecu_desc_info = lookup_ecu_description(ecu_addr_val, real_prg or sgbd) if ecu_addr_present else None
-                ecu_info_rec = {
-                    "sgbd": real_prg or sgbd,
-                    "group": sgbd,
-                    "diag_hex": ecu_desc_info["diag_hex"] if ecu_desc_info else (str(ecu_addr_val).strip() if ecu_addr_present else None),
-                    "description": ecu_desc_info["name"] if ecu_desc_info else None,
-                    "serial_number": ser_val or None,
-                    "part_number": extract_first_value(ident, ("ID_BMW_NR", "ID_ZB_NR", "BMW_NR", "PART_NUMBER")),
-                    "hw_version": extract_first_value(ident, ("ID_HW_NR", "HW_NR", "HARDWARE_VERSION")),
-                    "sw_version": extract_first_value(ident, ("ID_SW_NR_MCV", "ID_SW_NR_FSV", "SW_NR", "SOFTWARE_VERSION")),
-                    "coding_index": extract_first_value(ident, ("ID_COD_INDEX", "COD_INDEX")),
-                    "diag_index": extract_first_value(ident, ("ID_DIAG_INDEX", "DIAG_INDEX")),
-                    "manufacturing_date": extract_first_value(ident, ("ID_DATUM", "DATUM", "PROD_DATUM")),
-                    "supplier": extract_first_value(ident, ("ID_LIEF_TEXT", "LIEF_TEXT", "ID_LIEF_NR")),
-                }
+                ecu_info_rec = build_ecu_info_record(sgbd, real_prg, ident, ecu_addr_val, ecu_addr_present, ser_val)
                 ecu_serials = report.setdefault("ecu_serials", [])
                 serial_key = (ecu_info_rec.get("sgbd"), ecu_info_rec.get("diag_hex"))
                 if not any((r.get("sgbd"), r.get("diag_hex")) == serial_key for r in ecu_serials):
@@ -505,30 +527,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 on_ident_hook=_hr_on_ident,
             )
             discovered_map.update(hr_scan.discovered_ecus)
-            for e in hr_scan.ecus:
-                if not e.responding:
-                    report["ecus"].append({"sgbd": e.group, "responding": False})
-                elif not e.dtc_read_ok:
-                    ecu_info_rec = e.extra.get("ecu_info")
-                    report["ecus"].append({
-                        "sgbd": e.sgbd,
-                        "group": e.group,
-                        "responding": True,
-                        "dtc_read_ok": False,
-                        "dtc_read_error": e.dtc_read_error or "FS_LESEN failed",
-                        "fault_count": None,
-                        **({"ecu_info": ecu_info_rec} if ecu_info_rec is not None else {}),
-                    })
-                else:
-                    ecu_info_rec = e.extra.get("ecu_info")
-                    report["ecus"].append({
-                        "sgbd": e.sgbd,
-                        "group": e.group,
-                        "responding": True,
-                        "dtc_read_ok": True,
-                        "fault_count": len(e.faults),
-                        **({"ecu_info": ecu_info_rec} if ecu_info_rec is not None else {}),
-                    })
+            report["ecus"].extend(build_health_report_ecu_entries(hr_scan))
             report["faults_summary"].extend(hr_scan.faults_summary)
 
             # 3. Adaptive Battery / IBS + CBS + Powertrain / AWD / EV quick snapshots (with per-call unresolved latching!)
@@ -605,63 +604,18 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             report["ok"] = hr_scan.ok
             report["partial_scan"] = hr_scan.partial_scan
             report["warnings"].extend(hr_scan.warnings)
-            hr_unique_vins: dict[str, list[str]] = {}
-            for ecu_v_k, ecu_v_val in hr_ecu_vins.items():
-                hr_unique_vins.setdefault(ecu_v_val, []).append(ecu_v_k)
-            hr_vin_mismatch = len(hr_unique_vins) > 1
-            if hr_ecu_vins:
-                report["ecu_vins"] = hr_ecu_vins
-            if hr_vin_mismatch:
+            hr_vin_mismatch, clear_arb_ctx, hr_vin_err = evaluate_health_report_vin_consistency(
+                hr_ecu_vins=hr_ecu_vins,
+                req_hr_vin_hint=req_hr_vin_hint,
+                disc_hr_vin=disc_hr_vin,
+                verified_hr_vin=verified_hr_vin,
+                eff_ip=eff_ip,
+                report=report,
+            )
+            if clear_arb_ctx:
                 arbiter.clear_vehicle_context()
-                report["ok"] = False
-                report["vin"] = ""
-                report["vin_verified"] = False
-                report["vin_mismatch"] = True
-                report["conflicting_vins"] = hr_unique_vins
-                report["vin_source"] = "conflicting_ecus"
-                report["warnings"].append(
-                    f"CROSS-ECU VIN MISMATCH detected during health report: {hr_unique_vins}. Vehicle identity is NOT verified."
-                )
-                if req_hr_vin_hint:
-                    hint_matches_any = any(
-                        (len(req_hr_vin_hint) == 17 and uv == req_hr_vin_hint)
-                        or (len(req_hr_vin_hint) == 7 and uv.endswith(req_hr_vin_hint))
-                        or (len(req_hr_vin_hint) not in (7, 17) and uv == req_hr_vin_hint)
-                        for uv in hr_unique_vins
-                    )
-                    if not hint_matches_any:
-                        arbiter.clear_vehicle_context()
-                        return err_response(
-                            "ERR_VIN_MISMATCH",
-                            f"Health report cross-ECU VINs {sorted(hr_unique_vins)} do NOT match requested vin_hint '{req_hr_vin_hint}'.",
-                            extra={"requested_vin_hint": req_hr_vin_hint, "conflicting_vins": hr_unique_vins, "enet_ip": eff_ip},
-                        )
-            if is_valid_vin(disc_hr_vin) and is_valid_vin(verified_hr_vin) and not hr_vin_mismatch and disc_hr_vin != verified_hr_vin:
-                arbiter.clear_vehicle_context()
-                return err_response(
-                    "ERR_VIN_MISMATCH",
-                    f"Health report ENET discovery VIN '{disc_hr_vin}' does NOT match ECU-verified VIN '{verified_hr_vin}'.",
-                    extra={"discovered_vin": disc_hr_vin, "actual_vehicle_vin": verified_hr_vin, "enet_ip": eff_ip},
-                )
-            if req_hr_vin_hint and verified_hr_vin and not hr_vin_mismatch:
-                hr_vin_ok = (
-                    (len(req_hr_vin_hint) == 17 and verified_hr_vin == req_hr_vin_hint)
-                    or (len(req_hr_vin_hint) == 7 and verified_hr_vin.endswith(req_hr_vin_hint))
-                    or (len(req_hr_vin_hint) not in (7, 17) and verified_hr_vin == req_hr_vin_hint)
-                )
-                if not hr_vin_ok:
-                    arbiter.clear_vehicle_context()
-                    return err_response(
-                        "ERR_VIN_MISMATCH",
-                        f"Health report target VIN '{verified_hr_vin}' does NOT match requested vin_hint '{req_hr_vin_hint}'.",
-                        extra={"requested_vin_hint": req_hr_vin_hint, "actual_vehicle_vin": verified_hr_vin, "enet_ip": eff_ip},
-                    )
-            elif req_hr_vin_hint and not verified_hr_vin:
-                report["vin_verified"] = False
-                report["vin_source"] = "unverified_hint"
-                report["warnings"].append(
-                    f"Vehicle VIN was NOT verified by any responding ECU; caller-supplied vin_hint '{req_hr_vin_hint}' is UNVERIFIED and not attributed as vehicle VIN."
-                )
+            if hr_vin_err is not None:
+                return hr_vin_err
             if not hr_vin_mismatch:
                 _clear_stale_arbiter_vin_if_changed(verified_hr_vin, iface=interface, target=eff_ip)
             if report["ok"] and not hr_vin_mismatch:
@@ -697,15 +651,20 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     hr_has_egs = None
                 arbiter.record_vehicle_context(
                     vin=verified_hr_vin, interface=interface, target_ip=eff_ip,
-                    voltage_v=volt_v, rpm=rpm, vehicle_speed_kmh=hr_speed_kmh,
+                    voltage_v=volt_v, voltage_min_v=volt_min_v, voltage_max_v=volt_max_v,
+                    rpm=rpm, rpm_conflict=rpm_conflict_hr,
+                    vehicle_speed_kmh=hr_speed_kmh,
                     voltage_measured_mono=volt_measured_mono,
                     rpm_measured_mono=rpm_measured_mono,
+                    rpm_bank1_measured_mono=rpm1_measured_mono_hr,
+                    rpm_bank2_measured_mono=rpm2_measured_mono_hr,
                     speed_measured_mono=hr_speed_measured_mono,
                     series=str(hr_plat.get("series") or ""),
                     mainseries=str(hr_plat.get("mainseries") or ""),
                     architecture=arch,
                     discovered_ecus=discovered_map,
                     has_egs=hr_has_egs,
+                    dual_dme=hr_dual_dme,
                     telemetry_source="live_ediabas",
                     reset_if_vin_missing=True,
                     # Do NOT wipe fresh vehicle_speed_kmh / gear_position captured by vehicle_connect on the same VIN,
@@ -722,37 +681,48 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
             else:
                 eff_proj, eff_vinfo = _resolve_esys_target(arbiter, project=project, vehicle_info=vehicle_info, vin=report["vin"], psdzdata_dir=cfg.paths.psdzdata_dir, backups_dir=cfg.paths.backups_dir, safety=safety)
-                hr_psdz = orch.execute_readonly(
-                    owner="esys",
-                    operation="health_report_psdz",
-                    interface=interface,
-                    target_ip=eff_ip,
-                    vin=report["vin"],
-                    use_esys_server=False,
-                    fn=lambda: esys_java.call(
-                        "live_ecu_health",
-                        _build_psdz_live_params(
-                            interface=interface,
-                            enet_ip=eff_ip,
-                            project=eff_proj,
-                            vehicle_info=eff_vinfo,
-                            vin=report["vin"] if is_valid_vin(report["vin"]) else "",
-                            omit_empty_vin=True,
+                try:
+                    hr_psdz = orch.execute_readonly(
+                        owner="esys",
+                        operation="health_report_psdz",
+                        interface=interface,
+                        target_ip=eff_ip,
+                        vin=report["vin"],
+                        use_esys_server=False,
+                        fn=lambda: esys_java.call(
+                            "live_ecu_health",
+                            _build_psdz_live_params(
+                                interface=interface,
+                                enet_ip=eff_ip,
+                                project=eff_proj,
+                                vehicle_info=eff_vinfo,
+                                vin=report["vin"] if is_valid_vin(report["vin"]) else "",
+                                omit_empty_vin=True,
+                            ),
+                            timeout_s=120.0,
                         ),
-                        timeout_s=120.0,
-                    ),
-                )
+                    )
+                except Exception as psdz_exc:  # noqa: BLE001
+                    hr_psdz = {"ok": False, "error": f"{type(psdz_exc).__name__}: {psdz_exc}"}
+                    report["warnings"].append(f"Optional PSdZ live ECU health failed ({hr_psdz['error']}); EDIABAS results preserved.")
                 report["psdz_ecu_health"] = hr_psdz
                 if isinstance(hr_psdz, dict) and (hr_psdz.get("bus_latched_unresolved") or _detect_unresolved_execution(hr_psdz) is not None):
-                    return err_response(
-                        "ERR_EXECUTION_STATE_UNKNOWN",
-                        "vehicle_health_report aborted because PSdZ live_ecu_health ended in UNKNOWN/timeout state; bus latched safely.",
-                        extra={
+                    return _bounded(
+                        {
+                            "ok": False,
+                            "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                            "error": "vehicle_health_report aborted because PSdZ live_ecu_health ended in UNKNOWN/timeout state; bus latched safely.",
+                            "partial": True,
                             "execution_state": "UNKNOWN",
                             "bus_latched_unresolved": bool(hr_psdz.get("bus_latched_unresolved", True)),
                             "unresolved_operation": hr_psdz.get("unresolved_operation"),
                             "psdz_ecu_health": hr_psdz,
+                            "partial_ediabas_report": build_partial_ediabas_snapshot(
+                                report, kind="health_report", missing_stages=["psdz_ecu_health"]
+                            ),
                         },
+                        prefix="health_report_unknown",
+                        write_overflow_file=False,
                     )
 
         if is_valid_vin(report["vin"]):
@@ -769,9 +739,12 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
         json_p = cfg.paths.exports_dir / f"health_report_{vin_slug}_{tag}.json"
         md_p = cfg.paths.exports_dir / f"health_report_{vin_slug}_{tag}.md"
         local_files_written: list[str] = []
+        # Attach pending session_close BEFORE exporting JSON so disk file and bounded MCP reply stay consistent (#39)
+        ctx.consume_pending_session_close(report)
         try:
             atomic_write_text(json_p, _json(report), encoding="utf-8")
             report["export_json_path"] = str(json_p)
+            report["report_json_path"] = str(json_p)
             local_files_written.append(str(json_p))
             export_status["json"] = "ok"
         except OSError as j_exc:
@@ -779,60 +752,9 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             report["export_json_error"] = str(j_exc)
             report["warnings"].append(f"JSON health report export failed: {j_exc}")
 
-        vin_display = (
-            report["vin"]
-            if report.get("vin_verified") and report.get("vin")
-            else (f"UNVERIFIED (hint: {report['vin_hint']})" if report.get("vin_hint") else "UNKNOWN_VIN")
-        )
-        md_lines = [
-            f"# BMW Vehicle Health Report — {vin_display}",
-            f"- **Timestamp (UTC):** {report['created_utc']}",
-            f"- **VIN Verified by ECU:** `{report.get('vin_verified', False)}` (`{report.get('vin_source', 'none')}`)",
-            f"- **Interface / IP:** `{interface}` / `{eff_ip or 'auto'}`",
-            f"- **KL30 Voltage:** {report.get('voltage_v')} V | **Engine RPM:** {report.get('rpm')}",
-            f"- **Scan Status:** `{report.get('scan_status', 'unknown')}` (coverage: {float(report.get('coverage_ratio') or 0.0):.1%}, complete: `{report.get('dtc_scan_complete', False)}`)",
-            f"- **Responding ECUs:** {report.get('responding_ecus', 0)} / {report.get('probed_ecus', len(targets))} | **DTC Reads OK / Failed:** {report.get('dtc_reads_ok', 0)} / {report.get('dtc_reads_failed', 0)}",
-            f"- **Total Faults Found:** {len(report['faults_summary'])}",
-            "",
-            "## Active / Stored Faults (DTCs)",
-        ]
-        if not report["faults_summary"]:
-            if report.get("dtc_reads_ok", 0) == 0:
-                md_lines.append("- DTC scan FAILED on all responding ECUs — fault status UNKNOWN (do NOT assume zero faults).")
-            elif report.get("dtc_reads_failed", 0) > 0:
-                md_lines.append(
-                    f"- No faults recorded on {report['dtc_reads_ok']} ECU(s), BUT FS_LESEN failed on {report['dtc_reads_failed']} ECU(s): {report.get('dtc_failed_ecus')} (INCOMPLETE scan)."
-                )
-            elif not report.get("dtc_scan_complete"):
-                md_lines.append(
-                    f"- No faults recorded on {report['dtc_reads_ok']} scanned ECU(s), BUT scan was INCOMPLETE (`scan_status={report.get('scan_status')}`); unprobed ECUs could still hold faults."
-                )
-            else:
-                md_lines.append("- No faults recorded across responding ECUs.")
-        else:
-            for f in report["faults_summary"]:
-                kb_titles = "; ".join(k["title"] for k in (f.get("ista_kb_top") or []) if isinstance(k, dict) and k.get("title"))
-                code_disp = (
-                    f"UNPARSED({f.get('raw_code') or 'unknown'})"
-                    if f.get("unparsed_dtc")
-                    else f"0x{f.get('fault_hex') or ''}"
-                )
-                md_lines.append(f"- **`{f.get('sgbd', '')}` `{code_disp}`**: {f.get('ecu_text', '')} ({f.get('status', '')}) — ISTA KB: {kb_titles or 'n/a'}")
-            if report.get("dtc_reads_failed", 0) > 0:
-                md_lines.append(f"- **WARNING:** FS_LESEN failed on {report['dtc_reads_failed']} additional ECU(s): {report.get('dtc_failed_ecus')}.")
-            # Always disclose partial/incomplete ECU scan in Markdown even when DTCs were found (#579)
-            if report.get("partial_scan") or not report.get("dtc_scan_complete") or report.get("scan_status") != "complete":
-                md_lines.append(
-                    f"- **WARNING (INCOMPLETE SCAN):** `scan_status={report.get('scan_status')}`, "
-                    f"responding={report.get('responding_ecus', 0)}/{report.get('probed_ecus', len(targets))} "
-                    f"(coverage={float(report.get('coverage_ratio') or 0.0):.1%}); non-responding/unprobed ECUs could still hold faults."
-                )
-        if report.get("warnings"):
-            md_lines.extend(["", "## Warnings"])
-            for w_item in report["warnings"]:
-                md_lines.append(f"- **WARNING:** {w_item}")
+        md_text = render_health_report_markdown(report, interface=interface, eff_ip=eff_ip, targets_count=len(targets))
         try:
-            atomic_write_text(md_p, "\n".join(md_lines) + "\n", encoding="utf-8")
+            atomic_write_text(md_p, md_text, encoding="utf-8")
             report["export_md_path"] = str(md_p)
             local_files_written.append(str(md_p))
             export_status["markdown"] = "ok"
@@ -843,7 +765,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
         report["export_status"] = export_status
         report["export_complete"] = export_status.get("json") == "ok" and export_status.get("markdown") == "ok"
         report["local_files_written"] = local_files_written
-        report["export_scope"] = "health_report_json_md" if local_files_written else "none"
+        report["export_scope"] = "health_report_data_json" if export_status.get("json") == "ok" else ("health_report_md" if local_files_written else "none")
         if ui_bus is not None:
             rec_fn = getattr(ui_bus, "record_health_snapshot", None)
             if callable(rec_fn):
@@ -853,7 +775,14 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
         except OSError as audit_exc:
             report["audit_warning"] = f"Audit log write failed (health reports preserved): {audit_exc}"
             report["warnings"].append(report["audit_warning"])
-        return _bounded(report, prefix="health_report")
+        return _bounded(
+            report,
+            prefix="health_report",
+            write_overflow_file=False,
+            data_export_path=str(json_p) if export_status.get("json") == "ok" else "",
+            data_export_field="report_json_path",
+            export_scope=report["export_scope"],
+        )
 
     @mcp.tool(annotations=SNAPSHOT_WRITE_LOCAL_ANN)
     @wrap_tool_errors
@@ -921,61 +850,6 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             "warnings": [],
             "verdict": "INCOMPLETE",
         }
-
-        def _has_ediabas_data_payload(sets_obj: Any) -> bool:
-            """Returns True only if EDIABAS sets contain at least one non-header/non-metadata/non-telegram data field."""
-            if not isinstance(sets_obj, list) or not sets_obj:
-                return False
-            header_only_keys = {
-                "JOB_STATUS", "VARIANTE", "ECU_SGBD", "SGBD_VERSION", "ORIGIN", "ID", "TABELLE", "SAETZE", "SET", "OBJECT",
-            }
-            meta_suffixes = ("_EINH", "_UNIT", "_INFO", "_NAME", "_BEZ", "_VERSION")
-            data_rows = sets_obj[1:] if len(sets_obj) > 1 else sets_obj
-            for row in data_rows:
-                if not isinstance(row, dict):
-                    continue
-                for k, v in row.items():
-                    ku = str(k).upper()
-                    if ku.startswith("_") or ku in header_only_keys or ku.endswith(meta_suffixes):
-                        continue
-                    if v not in (None, ""):
-                        return True
-            return False
-
-        def _is_populated_edr(sets_obj: Any) -> bool:
-            """Returns True when an ACSM EDR slot carries non-zero/non-0xFF crash data (strictly ignoring raw _REQUEST/_RESPONSE telegrams)."""
-            if not isinstance(sets_obj, list):
-                return False
-            data_rows = sets_obj[1:] if len(sets_obj) > 1 else sets_obj
-            for row in data_rows:
-                if not isinstance(row, dict):
-                    continue
-                for k, v in row.items():
-                    ku = str(k).upper()
-                    if (
-                        ku.startswith("_")
-                        or ku in ("JOB_STATUS", "VARIANTE", "ECU_SGBD", "SGBD_VERSION", "ORIGIN", "ID", "TABELLE", "SAETZE", "SET", "OBJECT")
-                        or ku.endswith(("_EINH", "_INFO", "_TEXT", "_UNIT", "_NAME", "_BEZ", "_ID", "_VERSION"))
-                    ):
-                        continue
-                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v not in (0, 255, 65535, 0xFFFFFFFF):
-                        return True
-                    if isinstance(v, str):
-                        s_v = v.strip()
-                        if not s_v:
-                            continue
-                        if not re.fullmatch(r"(?:0[xX])?[0-9A-Fa-f]+(?:[\s:,-]+(?:0[xX])?[0-9A-Fa-f]+)*", s_v):
-                            continue
-                        raw_toks = [t for t in re.split(r"[\s:,-]+", s_v) if t]
-                        for tok in raw_toks:
-                            t_hx = tok[2:] if tok.lower().startswith("0x") else tok
-                            if not t_hx:
-                                continue
-                            if len(t_hx) % 2 == 1:
-                                t_hx = "0" + t_hx
-                            if not all(t_hx[i : i + 2].upper() in ("00", "FF") for i in range(0, len(t_hx), 2)):
-                                return True
-            return False
 
         is_eseries = False
         is_motorrad = False
@@ -1046,6 +920,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     base_groups.append("g_mmi")
             core_groups = expand_powertrain_groups(base_groups, is_eseries=is_eseries, is_motorrad=is_motorrad)
             discovered_prgs: dict[str, str] = {}
+            ecu_vin_identities: dict[str, tuple[str, str] | None] = {}
             verified_audit_vin = ""
 
             def _aud_on_ident(grp: str, real_prg: str, ident: dict[str, Any]) -> dict[str, Any] | None:
@@ -1077,6 +952,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                             sfx += 1
                         aud_vin_key = f"{aud_vin_key}#{sfx}"
                     audit["ecu_vins"][aud_vin_key] = ecu_vin
+                    ecu_vin_identities[aud_vin_key] = extract_ecu_physical_identity(ident, fallback_prg=real_prg)
                     if is_valid_vin(ecu_vin) and not verified_audit_vin:
                         verified_audit_vin = ecu_vin
                         audit["vin"] = ecu_vin
@@ -1164,11 +1040,15 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                                 {"sgbd": eff_gw_grp, "job": "STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE", "interface": interface, "remote_host": eff_ip},
                             )
                             audit["battery_predamage_history"] = bdc_hist
-                            if not bdc_hist.get("ok") or not _has_ediabas_data_payload(bdc_hist.get("sets")):
+                            bdc_assess = assess_ediabas_telemetry_completeness(bdc_hist)
+                            if not bdc_assess.trusted or not has_ediabas_data_payload(bdc_hist.get("sets")):
+                                if bdc_assess.has_data_loss:
+                                    audit.setdefault("incomplete_reads", {})["bdc_battery_predamage_history"] = f"{eff_gw_grp}: {bdc_assess.reason}"
+                                bdc_reason = bdc_assess.reason or bdc_hist.get("error_text") or bdc_hist.get("error") or "empty payload"
                                 vb.unavailable(
                                     "bdc_battery_predamage_history",
-                                    f"Gateway/BDC ({eff_gw_grp}) battery pre-damage history (STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE) read failed or returned empty payload "
-                                    f"({bdc_hist.get('error_text') or bdc_hist.get('error') or 'empty payload'}); battery deep-discharge/abuse history could NOT be verified.",
+                                    f"Gateway/BDC ({eff_gw_grp}) battery pre-damage history (STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE) read failed or was incomplete "
+                                    f"({bdc_reason}); battery deep-discharge/abuse history could NOT be verified.",
                                 )
                             else:
                                 vb.ok("bdc_battery_predamage_history", "Gateway/BDC battery pre-damage history read.")
@@ -1188,9 +1068,14 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     egs_prg = discovered_prgs[egs_grp]
                     if egs_prg.startswith(("gsb", "gsz")):
                         egs_km = _aud_job("egs_km", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": "ARG;KILOMETERSTAND_WERT", "interface": interface, "remote_host": eff_ip})
+                        egs_km_assess = assess_ediabas_telemetry_completeness(egs_km)
                         km_v = extract_numeric_value(egs_km, ("KILOMETER", "KM", "WEGSTRECKE", "WERT"))
-                        if km_v is not None and 0 < km_v < 2_000_000:
+                        if egs_km_assess.trusted and km_v is not None and 0 < km_v < 2_000_000:
                             audit["odometer_sources"]["egs_zf8hp_km"] = km_v
+                        elif egs_km_assess.has_data_loss:
+                            audit.setdefault("incomplete_reads", {})["egs_zf8hp_km"] = f"{egs_prg}: {egs_km_assess.reason}"
+                            if km_v is not None and 0 < km_v < 2_000_000:
+                                audit.setdefault("untrusted_partial_odometer_sources", {})["egs_zf8hp_km"] = km_v
                         audit["powertrain_wear"]["zf8hp_clutch_adapt_1"] = _aud_job("egs_fla1", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": "ARG;ADAPTIONSWERTE_FLA_1", "interface": interface, "remote_host": eff_ip})
                         audit["powertrain_wear"]["zf8hp_clutch_adapt_2"] = _aud_job("egs_fla2", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": "ARG;ADAPTIONSWERTE_FLA_2", "interface": interface, "remote_host": eff_ip})
                 if kombi_grp in discovered_prgs:
@@ -1202,11 +1087,17 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                         ("STATUS_LESEN", "ARG;KILOMETERSTAND"),
                     ):
                         k_km = _aud_job(f"kombi_km_{k_job}", {"sgbd": k_prg, "job": k_job, "args": k_args, "interface": interface, "remote_host": eff_ip})
-                        if k_km.get("ok"):
+                        k_km_assess = assess_ediabas_telemetry_completeness(k_km)
+                        if k_km_assess.trusted:
                             km_k = extract_numeric_value(k_km, ("GWSZ_ANZEIGE_WERT", "GWSZ_WERT", "GWSZ", "KILOMETERSTAND", "KILOMETER", "KM_STAND", "KM"))
                             if km_k is not None and 0 < km_k < 2_000_000:
                                 audit["odometer_sources"]["kombi_km"] = km_k
                                 break
+                        elif k_km_assess.has_data_loss:
+                            audit.setdefault("incomplete_reads", {})["kombi_km"] = f"{k_prg}.{k_job}: {k_km_assess.reason}"
+                            km_k_partial = extract_numeric_value(k_km, ("GWSZ_ANZEIGE_WERT", "GWSZ_WERT", "GWSZ", "KILOMETERSTAND", "KILOMETER", "KM_STAND", "KM"))
+                            if km_k_partial is not None and 0 < km_k_partial < 2_000_000:
+                                audit.setdefault("untrusted_partial_odometer_sources", {})["kombi_km"] = km_k_partial
                 if eff_gw_grp in discovered_prgs:
                     gw_prg_o = discovered_prgs[eff_gw_grp]
                     for gw_job, gw_args in (
@@ -1216,74 +1107,83 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                         ("STATUS_ABSOLUTER_GWSZ", ""),
                     ):
                         gw_km = _aud_job(f"bdc_km_{gw_job}", {"sgbd": gw_prg_o, "job": gw_job, "args": gw_args, "interface": interface, "remote_host": eff_ip})
-                        if gw_km.get("ok"):
+                        gw_km_assess = assess_ediabas_telemetry_completeness(gw_km)
+                        if gw_km_assess.trusted:
                             km_gw = extract_numeric_value(gw_km, ("GWSZ", "KILOMETERSTAND", "KILOMETER", "KM_STAND", "KM"))
                             if km_gw is not None and 0 < km_gw < 2_000_000:
                                 audit["odometer_sources"]["bdc_km"] = km_gw
                                 break
+                        elif gw_km_assess.has_data_loss:
+                            audit.setdefault("incomplete_reads", {})["bdc_km"] = f"{gw_prg_o}.{gw_job}: {gw_km_assess.reason}"
+                            km_gw_partial = extract_numeric_value(gw_km, ("GWSZ", "KILOMETERSTAND", "KILOMETER", "KM_STAND", "KM"))
+                            if km_gw_partial is not None and 0 < km_gw_partial < 2_000_000:
+                                audit.setdefault("untrusted_partial_odometer_sources", {})["bdc_km"] = km_gw_partial
                 if motor_grp in discovered_prgs:
                     m_prg = discovered_prgs[motor_grp]
                     if m_prg.startswith("dde") or bool(re.match(r"^d[4-9]\d", m_prg)):
                         op_h = _aud_job("dde_hours", {"sgbd": m_prg, "job": "STATUS_BETRIEBSSTUNDENZAEHLER", "interface": interface, "remote_host": eff_ip})
-                        hrs_v = extract_numeric_value(op_h, ("BETRIEBSSTUNDEN", "STUNDEN", "ZEIT", "WERT"))
-                        if not op_h.get("ok") or hrs_v is None or hrs_v <= 0:
-                            vb.unavailable(
-                                "dde_operating_hours",
-                                f"Diesel DDE ({m_prg}) operating hours (STATUS_BETRIEBSSTUNDENZAEHLER) could not be read or returned no positive value; "
-                                "mileage-vs-hours plausibility check could NOT be verified.",
-                            )
-                        else:
-                            unit_raw = str(
-                                extract_first_value(op_h, ("BETRIEBSSTUNDENZAEHLER_EINH", "BETRIEBSSTUNDEN_EINH", "EINH", "UNIT"), include_metadata=True) or ""
-                            ).strip().lower()
-                            if unit_raw in ("s", "sec", "sec.", "sek", "sek.", "sekunden", "seconds"):
-                                audit["operating_hours"] = round(hrs_v / 3600.0, 1)
-                                vb.ok("dde_operating_hours", f"DDE operating hours: {audit['operating_hours']} h.")
-                            elif unit_raw in ("min", "min.", "minuten", "minutes"):
-                                audit["operating_hours"] = round(hrs_v / 60.0, 1)
-                                vb.ok("dde_operating_hours", f"DDE operating hours: {audit['operating_hours']} h.")
-                            elif unit_raw in ("h", "std", "std.", "stunden", "hours"):
-                                audit["operating_hours"] = round(hrs_v, 1)
-                                vb.ok("dde_operating_hours", f"DDE operating hours: {audit['operating_hours']} h.")
-                            else:
-                                audit["operating_hours_raw"] = hrs_v
-                                audit["operating_hours_unit"] = unit_raw or "unknown"
-                                vb.unavailable(
-                                    "dde_operating_hours",
-                                    f"DDE ({m_prg}) returned operating time raw={hrs_v} without a recognized unit ('{unit_raw or 'missing'}'); "
-                                    "skipping operating_hours conversion to avoid seconds/hours misinterpretation.",
-                                )
+                        parse_dde_operating_hours(op_h, m_prg, audit, vb)
                         audit["powertrain_wear"]["diesel_dpf_regen"] = _aud_job("dde_dpf", {"sgbd": m_prg, "job": "STATUS_REGENERATION_CSF", "interface": interface, "remote_host": eff_ip})
                         audit["powertrain_wear"]["diesel_scr_stats"] = _aud_job("dde_scr", {"sgbd": m_prg, "job": "FASTA_SCR_STATISTIK_LESEN", "interface": interface, "remote_host": eff_ip})
                 if not is_motorrad:
                     if airbag_grp in discovered_prgs:
                         if not is_eseries:
                             ab_prg = str(discovered_prgs[airbag_grp] or "").lower()
-                            if ab_prg in ("", airbag_grp.lower()) or bool(re.match(r"^acsm(?:4i|[56](?:$|\D))", ab_prg)):
+                            if is_acsm_edr_supported_prg(ab_prg, airbag_grp):
                                 vb.add_required("acsm_edr_crash_check")
                                 edr_errors: list[str] = []
+                                edr_confirmed_empty = 0
+                                edr_slot_states: dict[str, str] = {}
                                 edr_sgbd = ab_prg or airbag_grp
                                 for edr_idx in (1, 2):
                                     edr_r = _aud_job(f"acsm_edr_{edr_idx}", {"sgbd": edr_sgbd, "job": f"STATUS_EDR_READ_PUBLIC_DATA_{edr_idx}", "interface": interface, "remote_host": eff_ip})
-                                    if not edr_r.get("ok"):
-                                        edr_errors.append(f"slot_{edr_idx}: {edr_r.get('error_text') or edr_r.get('error') or 'read failed'}")
-                                    elif not _has_ediabas_data_payload(edr_r.get("sets")):
-                                        edr_errors.append(f"slot_{edr_idx}: empty/header-only EDR payload")
-                                    elif _is_populated_edr(edr_r.get("sets")):
-                                        audit["acsm_edr_crash_records"].append({"record": edr_idx, "sets": edr_r.get("sets")})
-                                if edr_errors:
-                                    audit["acsm_edr_read_errors"] = edr_errors
-                                    vb.unavailable(
-                                        "acsm_edr_crash_check",
-                                        f"ACSM EDR crash recorder read failed on {len(edr_errors)}/2 slot(s) ({ab_prg}: {edr_errors}); crash history could NOT be fully verified.",
-                                    )
-                                elif audit["acsm_edr_crash_records"]:
+                                    edr_assess = assess_ediabas_telemetry_completeness(edr_r)
+                                    # Single 3-state EDR classifier (#38): populated / confirmed_empty / unknown
+                                    edr_cls = classify_edr_slot(edr_r, assess=edr_assess)
+                                    edr_slot_states[f"slot_{edr_idx}"] = edr_cls.state
+                                    if edr_cls.state == "populated":
+                                        audit["acsm_edr_crash_records"].append({
+                                            "record": edr_idx,
+                                            "sets": edr_r.get("sets"),
+                                            **({"partial_read": True, "completeness_reason": edr_assess.reason} if edr_cls.partial_read else {}),
+                                        })
+                                        if edr_cls.partial_read:
+                                            edr_errors.append(f"slot_{edr_idx}: {edr_cls.reason or 'incomplete read'}")
+                                            if edr_assess.has_data_loss:
+                                                audit.setdefault("incomplete_reads", {})[f"acsm_edr_{edr_idx}"] = f"{edr_sgbd}: {edr_assess.reason}"
+                                    elif edr_cls.state == "confirmed_empty":
+                                        edr_confirmed_empty += 1
+                                    else:
+                                        edr_errors.append(f"slot_{edr_idx}: {edr_cls.reason}")
+                                        if edr_assess.has_data_loss:
+                                            audit.setdefault("incomplete_reads", {})[f"acsm_edr_{edr_idx}"] = f"{edr_sgbd}: {edr_assess.reason}"
+                                audit["acsm_edr_slot_states"] = edr_slot_states
+                                # Evaluate detected EDR crash records INDEPENDENTLY of unreadable/unknown slot errors (#37)
+                                if audit["acsm_edr_crash_records"]:
                                     vb.fail(
                                         "acsm_edr_crash_check",
                                         f"ACSM EDR CRASH DATA PRESENT: {len(audit['acsm_edr_crash_records'])} populated Event Data Recorder slot(s) found on {ab_prg}!",
                                     )
-                                else:
-                                    vb.ok("acsm_edr_crash_check", "ACSM EDR crash recorder slots clean.")
+                                if edr_errors:
+                                    audit["acsm_edr_read_errors"] = edr_errors
+                                    if audit["acsm_edr_crash_records"]:
+                                        vb.warn(
+                                            "acsm_edr_completeness",
+                                            f"ACSM EDR crash recorder read was incomplete/unknown on {len(edr_errors)}/2 slot(s) ({ab_prg}: {edr_errors}); populated crash record(s) preserved.",
+                                        )
+                                    else:
+                                        vb.unavailable(
+                                            "acsm_edr_crash_check",
+                                            f"ACSM EDR crash recorder read failed, was incomplete, or returned unrecognized/metadata-only data on {len(edr_errors)}/2 slot(s) ({ab_prg}: {edr_errors}); crash history could NOT be verified clean.",
+                                        )
+                                elif not audit["acsm_edr_crash_records"]:
+                                    if edr_confirmed_empty == 2:
+                                        vb.ok("acsm_edr_crash_check", "ACSM EDR crash recorder slots confirmed empty.")
+                                    else:
+                                        vb.unavailable(
+                                            "acsm_edr_crash_check",
+                                            f"ACSM EDR crash recorder confirmed empty on only {edr_confirmed_empty}/2 slot(s) ({ab_prg}); crash history could NOT be verified clean.",
+                                        )
                             else:
                                 audit["acsm_edr_info"] = {
                                     "supported": False,
@@ -1299,41 +1199,42 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 sme_key = "g_mrsme" if ("g_mrsme" in discovered_prgs and "g_sme" not in discovered_prgs) else "g_sme"
                 if sme_key in discovered_prgs:
                     sme_prg = discovered_prgs[sme_key]
-                    sme_low = sme_prg.lower()
-                    if sme_low == "sme_i1":
-                        soh_args: tuple[str, ...] = ("ARG;ALTERUNG_KAPAZITAET_TS", "ARG;ALTERUNG_KAPAZITAET")
-                        iso_args: tuple[str, ...] = ("ARG;ISOLATION", "ARG;ISOLATIONSWIDERSTAND")
-                    elif sme_low.startswith("hvs"):
-                        soh_args = ("ARG;ALTERUNG_KAPAZITAET_HVS", "ARG;ALTERUNG_EL_KAPAZITAET_HVS", "ARG;ALTERUNG_KAPAZITAET")
-                        iso_args = ("ARG;ISOLATIONSWIDERSTAND_G2X", "ARG;ISOLATIONSWIDERSTAND", "ARG;ISOLATION")
-                    else:
-                        soh_args = ("ARG;ALTERUNG_KAPAZITAET", "ARG;ALTERUNG_KAPAZITAET_HVS", "ARG;ALTERUNG_KAPAZITAET_TS")
-                        iso_args = ("ARG;ISOLATIONSWIDERSTAND", "ARG;ISOLATIONSWIDERSTAND_G2X", "ARG;ISOLATION")
+                    soh_args, iso_args = resolve_hv_battery_probe_args(sme_prg)
                     ev_soh: dict[str, Any] = {"ok": False, "error": "no SoH probe executed"}
+                    ev_soh_assess = assess_ediabas_telemetry_completeness(ev_soh)
                     for s_arg in soh_args:
                         ev_soh = _aud_job("ev_hv_soh", {"sgbd": sme_prg, "job": "STATUS_LESEN", "args": s_arg, "interface": interface, "remote_host": eff_ip})
-                        if ev_soh.get("ok") and _has_ediabas_data_payload(ev_soh.get("sets")):
+                        ev_soh_assess = assess_ediabas_telemetry_completeness(ev_soh)
+                        if ev_soh_assess.trusted and has_ediabas_data_payload(ev_soh.get("sets")):
                             break
                     ev_iso: dict[str, Any] = {"ok": False, "error": "no isolation probe executed"}
+                    ev_iso_assess = assess_ediabas_telemetry_completeness(ev_iso)
                     for i_arg in iso_args:
                         ev_iso = _aud_job("ev_hv_iso", {"sgbd": sme_prg, "job": "STATUS_LESEN", "args": i_arg, "interface": interface, "remote_host": eff_ip})
-                        if ev_iso.get("ok") and _has_ediabas_data_payload(ev_iso.get("sets")):
+                        ev_iso_assess = assess_ediabas_telemetry_completeness(ev_iso)
+                        if ev_iso_assess.trusted and has_ediabas_data_payload(ev_iso.get("sets")):
                             break
                     audit["powertrain_wear"]["ev_hv_soh"] = ev_soh
                     audit["powertrain_wear"]["ev_hv_isolation"] = ev_iso
-                    if not ev_soh.get("ok") or not _has_ediabas_data_payload(ev_soh.get("sets")):
+                    if not ev_soh_assess.trusted or not has_ediabas_data_payload(ev_soh.get("sets")):
+                        if ev_soh_assess.has_data_loss:
+                            audit.setdefault("incomplete_reads", {})["ev_hv_soh"] = f"{sme_prg}: {ev_soh_assess.reason}"
+                        soh_reason = ev_soh_assess.reason or ev_soh.get("error_text") or ev_soh.get("error") or "empty payload"
                         vb.unavailable(
                             "ev_hv_soh",
-                            f"EV/PHEV HV battery ({sme_prg}) State-of-Health (SoH) read failed or returned empty payload "
-                            f"({ev_soh.get('error_text') or ev_soh.get('error') or 'empty payload'}); traction battery degradation could NOT be verified.",
+                            f"EV/PHEV HV battery ({sme_prg}) State-of-Health (SoH) read failed or was incomplete "
+                            f"({soh_reason}); traction battery degradation could NOT be verified.",
                         )
                     else:
                         vb.ok("ev_hv_soh", "EV/PHEV HV battery SoH read.")
-                    if not ev_iso.get("ok") or not _has_ediabas_data_payload(ev_iso.get("sets")):
+                    if not ev_iso_assess.trusted or not has_ediabas_data_payload(ev_iso.get("sets")):
+                        if ev_iso_assess.has_data_loss:
+                            audit.setdefault("incomplete_reads", {})["ev_hv_isolation"] = f"{sme_prg}: {ev_iso_assess.reason}"
+                        iso_reason = ev_iso_assess.reason or ev_iso.get("error_text") or ev_iso.get("error") or "empty payload"
                         vb.unavailable(
                             "ev_hv_isolation",
-                            f"EV/PHEV HV battery ({sme_prg}) isolation resistance read failed or returned empty payload "
-                            f"({ev_iso.get('error_text') or ev_iso.get('error') or 'empty payload'}); HV insulation safety could NOT be verified.",
+                            f"EV/PHEV HV battery ({sme_prg}) isolation resistance read failed or was incomplete "
+                            f"({iso_reason}); HV insulation safety could NOT be verified.",
                         )
                     else:
                         vb.ok("ev_hv_isolation", "EV/PHEV HV battery isolation resistance read.")
@@ -1434,157 +1335,57 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 vb.unavailable("psdz_ecu_flash_counters", "Skipped because gateway IP (enet_ip) could not be resolved.")
             else:
                 eff_proj, eff_vinfo = _resolve_esys_target(arbiter, project=project, vehicle_info=vehicle_info, vin=audit["vin"], psdzdata_dir=cfg.paths.psdzdata_dir, backups_dir=cfg.paths.backups_dir, safety=safety)
-                ph = orch.execute_readonly(
-                    owner="esys",
-                    operation="pre_purchase_psdz_forensics",
-                    interface=interface,
-                    target_ip=eff_ip,
-                    vin=audit["vin"],
-                    use_esys_server=False,
-                    fn=lambda: esys_java.call(
-                        "live_ecu_health",
-                        _build_psdz_live_params(
-                            interface=interface,
-                            enet_ip=eff_ip,
-                            project=eff_proj,
-                            vehicle_info=eff_vinfo,
-                            vin=audit["vin"] if is_valid_vin(audit["vin"]) else "",
-                            omit_empty_vin=True,
+                try:
+                    ph = orch.execute_readonly(
+                        owner="esys",
+                        operation="pre_purchase_psdz_forensics",
+                        interface=interface,
+                        target_ip=eff_ip,
+                        vin=audit["vin"],
+                        use_esys_server=False,
+                        fn=lambda: esys_java.call(
+                            "live_ecu_health",
+                            _build_psdz_live_params(
+                                interface=interface,
+                                enet_ip=eff_ip,
+                                project=eff_proj,
+                                vehicle_info=eff_vinfo,
+                                vin=audit["vin"] if is_valid_vin(audit["vin"]) else "",
+                                omit_empty_vin=True,
+                            ),
+                            timeout_s=120.0,
                         ),
-                        timeout_s=120.0,
-                    ),
-                )
+                    )
+                except Exception as psdz_exc:  # noqa: BLE001
+                    ph = {"ok": False, "error": f"{type(psdz_exc).__name__}: {psdz_exc}"}
                 audit["psdz_forensics"] = ph
                 if isinstance(ph, dict) and (ph.get("bus_latched_unresolved") or _detect_unresolved_execution(ph) is not None):
-                    return err_response(
-                        "ERR_EXECUTION_STATE_UNKNOWN",
-                        "vehicle_pre_purchase_audit aborted because PSdZ live_ecu_health ended in UNKNOWN/timeout state; bus latched safely.",
-                        extra={
+                    return _bounded(
+                        {
+                            "ok": False,
+                            "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                            "error": "vehicle_pre_purchase_audit aborted because PSdZ live_ecu_health ended in UNKNOWN/timeout state; bus latched safely.",
                             "verdict": "INCOMPLETE",
+                            "partial": True,
                             "execution_state": "UNKNOWN",
                             "bus_latched_unresolved": bool(ph.get("bus_latched_unresolved", True)),
                             "unresolved_operation": ph.get("unresolved_operation"),
                             "psdz_forensics": ph,
+                            "partial_ediabas_audit": build_partial_ediabas_snapshot(
+                                audit, kind="pre_purchase_audit", missing_stages=["psdz_forensics"]
+                            ),
                         },
+                        prefix="pre_purchase_unknown",
+                        write_overflow_file=False,
                     )
                 if ph.get("ok"):
-                    ph_errs = ph.get("errors") if isinstance(ph.get("errors"), dict) else {}
-                    if ph.get("partial_errors") or ph_errs:
-                        vb.unavailable(
-                            "psdz_forensics_complete",
-                            f"PSdZ live forensics reported partial_errors={ph.get('partial_errors')} ({ph_errs or 'sub-read failure'}); "
-                            "GWSZ odometer, VCM backup VIN, or ECU programming counters could NOT be completely verified.",
-                        )
-                    else:
-                        vb.ok("psdz_forensics_complete", "PSdZ live forensics completed without partial errors.")
-                    odo = ph.get("odometer") or {}
-                    odo_err = (odo.get("error") if isinstance(odo, dict) else None) or ph_errs.get("odometer")
-                    if odo_err or (isinstance(odo, dict) and odo.get("ok") is False):
-                        vb.unavailable(
-                            "psdz_gwsz_odometer",
-                            f"PSdZ GWSZ odometer read failed ({odo_err or 'read failed'}); odometer cross-check is incomplete.",
-                        )
-                    for k in ("ram_km", "eeprom_km", "kombi_display_km"):
-                        if (
-                            isinstance(odo, dict)
-                            and isinstance(odo.get(k), (int, float))
-                            and not isinstance(odo.get(k), bool)
-                            and math.isfinite(float(odo[k]))
-                            and 0 < odo[k] < 2_000_000
-                        ):
-                            audit["odometer_sources"][f"gwsz_{k}"] = odo[k]
-                    if (
-                        isinstance(odo, dict)
-                        and isinstance(odo.get("eeprom_km"), (int, float))
-                        and not isinstance(odo.get("eeprom_km"), bool)
-                        and isinstance(odo.get("kombi_display_km"), (int, float))
-                        and not isinstance(odo.get("kombi_display_km"), bool)
-                        and math.isfinite(float(odo["eeprom_km"]))
-                        and math.isfinite(float(odo["kombi_display_km"]))
-                        and 0 < odo["eeprom_km"] < 2_000_000
-                        and 0 < odo["kombi_display_km"] < 2_000_000
-                    ):
-                        if abs(odo["eeprom_km"] - odo["kombi_display_km"]) > 500:
-                            vb.fail(
-                                "psdz_gwsz_kombi_match",
-                                f"ODOMETER DISCREPANCY: GWSZ EEPROM ({odo['eeprom_km']} km) vs KOMBI display ({odo['kombi_display_km']} km)!",
-                            )
-                    vcm_bkp_obj = ph.get("vcm_backup")
-                    vcm_bkp_vin = _normalize_ecu_vin(vcm_bkp_obj.get("vin")) if isinstance(vcm_bkp_obj, dict) else ""
-                    vcm_bkp_err = (vcm_bkp_obj.get("error") if isinstance(vcm_bkp_obj, dict) else None) or ph_errs.get("vcm_backup_vin") or ph_errs.get("vcm_backup")
-                    if not isinstance(vcm_bkp_obj, dict) or vcm_bkp_obj.get("ok") is False or vcm_bkp_err or not vcm_bkp_vin:
-                        vb.unavailable(
-                            "psdz_vcm_backup_vin",
-                            f"PSdZ VCM Backup VIN missing or read failed ({vcm_bkp_err or 'empty vcm_backup'}); VCM backup VIN could NOT be verified.",
-                        )
-                    elif audit["vin"]:
-                        bkp_mismatch = (
-                            (len(vcm_bkp_vin) == 17 and len(audit["vin"]) == 17 and vcm_bkp_vin != audit["vin"])
-                            or (vcm_bkp_vin[-7:] != audit["vin"][-7:])
-                        )
-                        if bkp_mismatch:
-                            vb.fail("psdz_vcm_backup_vin", f"VCM BACKUP VIN MISMATCH: Backup={vcm_bkp_vin} vs Vehicle={audit['vin']}")
-                        elif is_valid_vin(audit["vin"]) and not is_valid_vin(vcm_bkp_vin):
-                            vb.unavailable(
-                                "psdz_vcm_backup_vin",
-                                f"PSdZ VCM Backup returned only partial/non-17-char VIN '{vcm_bkp_vin}' instead of full 17-char VIN '{audit['vin']}'; "
-                                "full VCM backup VIN prefix could NOT be verified.",
-                            )
-                        else:
-                            vb.ok("psdz_vcm_backup_vin", f"VCM Backup VIN matches vehicle ({vcm_bkp_vin}).")
-                    else:
-                        vb.unavailable("psdz_vcm_backup_vin", "Vehicle VIN unavailable to cross-check against VCM Backup VIN.")
-
-                    ecu_ctx_raw = ph.get("ecu_context")
-                    ecu_ctx_err = ph.get("ecu_context_error") or ph_errs.get("ecu_context")
-                    if ecu_ctx_err or not isinstance(ecu_ctx_raw, list) or len(ecu_ctx_raw) == 0:
-                        vb.unavailable(
-                            "psdz_ecu_flash_counters",
-                            f"PSdZ ECU programming counter read failed or returned empty ecu_context ({ecu_ctx_err or 'empty ecu_context'}); flash cycle counts could NOT be verified.",
-                        )
-                    else:
-                        expected_dme_addrs: set[str] = set()
-                        if motor_grp in discovered_prgs:
-                            expected_dme_addrs.add("12")
-                        if ("g_motor2" in discovered_prgs) or ("d_motor2" in discovered_prgs):
-                            expected_dme_addrs.add("13")
-                        dme_addrs_seen: set[str] = set()
-                        dme_counter_missing = False
-                        dme_high_flashes = False
-                        for ctx_ecu in ecu_ctx_raw:
-                            if not isinstance(ctx_ecu, dict):
-                                continue
-                            da_norm = normalize_ecu_hex(str(ctx_ecu.get("diag_addr") or "")).upper()
-                            if da_norm in ("12", "13"):
-                                dme_addrs_seen.add(da_norm)
-                                valid_fl_vals = [
-                                    float(fv)
-                                    for fv in (ctx_ecu.get("performed_flash_cycles"), ctx_ecu.get("prog_counter"))
-                                    if isinstance(fv, (int, float)) and not isinstance(fv, bool) and fv >= 0
-                                ]
-                                if not valid_fl_vals:
-                                    dme_counter_missing = True
-                                    vb.unavailable(
-                                        "psdz_ecu_flash_counters",
-                                        f"Engine ECU 0x{da_norm} ({ctx_ecu.get('base_variant')}) returned missing/negative flash counter (performed_flash_cycles/prog_counter); tune/flash history could NOT be verified.",
-                                    )
-                                else:
-                                    max_fl = max(valid_fl_vals)
-                                    if max_fl >= 5:
-                                        dme_high_flashes = True
-                                        vb.warn(
-                                            "psdz_ecu_flash_counters",
-                                            f"Engine ECU 0x{da_norm} ({ctx_ecu.get('base_variant')}) has {int(max_fl) if max_fl.is_integer() else max_fl} flash/programming cycles (last: {ctx_ecu.get('last_programming_date')}) — verify OEM vs aftermarket tune.",
-                                        )
-                        missing_dme_addrs = sorted(expected_dme_addrs - dme_addrs_seen)
-                        if missing_dme_addrs:
-                            miss_lbl = ", ".join(f"0x{a}" for a in missing_dme_addrs)
-                            vb.unavailable(
-                                "psdz_ecu_flash_counters",
-                                f"PSdZ ecu_context is missing Engine ECU counter(s) for {miss_lbl} (seen: {sorted(dme_addrs_seen)}); DME flash/programming counter(s) could NOT be fully verified.",
-                            )
-                        elif not dme_counter_missing and not dme_high_flashes:
-                            vb.ok("psdz_ecu_flash_counters", f"PSdZ ECU programming counters verified ({len(ecu_ctx_raw)} ECU(s), {len(dme_addrs_seen)} DME/DDE).")
+                    evaluate_psdz_forensics_result(
+                        ph,
+                        audit=audit,
+                        vb=vb,
+                        motor_grp=motor_grp,
+                        discovered_prgs=discovered_prgs,
+                    )
                 else:
                     vb.unavailable(
                         "psdz_forensics_complete",
@@ -1593,129 +1394,20 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
 
         # 5. Cross-check EGS vs GWSZ vs KOMBI odometer and Odometer vs Operating Hours plausibility
-        # Count INDEPENDENT ECU identities (gwsz_ram_km + gwsz_eeprom_km belong to the SAME GWSZ ECU -> 1 source!)
-        _odo_ecu_map = {
-            "gwsz_ram_km": "gwsz",
-            "gwsz_eeprom_km": "gwsz",
-            "bdc_km": "gwsz",
-            "gwsz_kombi_display_km": "kombi",
-            "kombi_km": "kombi",
-            "egs_zf8hp_km": "egs",
-        }
-        independent_odo_ecus: set[str] = set()
-        odo_vals: list[float] = []
-        for src_k, src_v in audit["odometer_sources"].items():
-            if (
-                isinstance(src_v, (int, float))
-                and not isinstance(src_v, bool)
-                and math.isfinite(float(src_v))
-                and 0 < src_v < 2_000_000
-            ):
-                odo_vals.append(float(src_v))
-                independent_odo_ecus.add(_odo_ecu_map.get(src_k, src_k))
-        if len(odo_vals) >= 2 and (max(odo_vals) - min(odo_vals)) > 1500:
-            vb.fail("cross_ecu_odometer_match", f"CROSS-ECU ODOMETER MISMATCH (>1500 km spread): {audit['odometer_sources']}")
-        elif len(independent_odo_ecus) >= 2:
-            vb.ok("cross_ecu_odometer_match", f"Cross-ECU odometer sources consistent across {sorted(independent_odo_ecus)} ({audit['odometer_sources']}).")
-        elif len(odo_vals) >= 1 and audit["ok"]:
-            vb.unavailable(
-                "cross_ecu_odometer_match",
-                f"Only 1 independent ECU odometer source read ({sorted(independent_odo_ecus)}: {audit['odometer_sources']}); at least 2 independent ECUs are required to cross-verify mileage for PASS.",
-            )
-        if (
-            odo_vals
-            and isinstance(audit["operating_hours"], (int, float))
-            and not isinstance(audit["operating_hours"], bool)
-            and math.isfinite(float(audit["operating_hours"]))
-            and audit["operating_hours"] > 50
-        ):
-            avg_spd = round(max(odo_vals) / float(audit["operating_hours"]), 1)
-            audit["implied_avg_speed_kmh"] = avg_spd
-            if avg_spd < 18.0 or avg_spd > 115.0:
-                vb.fail(
-                    "odometer_vs_hours_plausibility",
-                    f"ODOMETER vs OPERATING HOURS ANOMALY: {max(odo_vals):.0f} km / {audit['operating_hours']} h = {avg_spd} km/h avg (red-flag thresholds <18 or >115 km/h; typical range 25-85 km/h).",
-                )
-            elif avg_spd < 25.0 or avg_spd > 85.0:
-                vb.warn(
-                    "odometer_vs_hours_plausibility",
-                    f"Implied average speed {avg_spd} km/h ({max(odo_vals):.0f} km / {audit['operating_hours']} h) is outside typical 25-85 km/h range — inspect driving profile and mileage history.",
-                )
-            else:
-                vb.ok("odometer_vs_hours_plausibility", f"Implied avg speed {avg_spd} km/h within plausible range.")
+        odo_vals = evaluate_odometer_and_hours_plausibility(audit, vb)
 
         if is_valid_vin(audit["vin"]):
             audit["vin_decode"] = ista_kb.decode_vin_offline(audit["vin"])
 
-        engine_ecu_responded = (
-            (motor_grp in discovered_prgs)
-            or ("g_eme" in discovered_prgs)
-            or ("g_sme" in discovered_prgs)
-            or ("g_mrsme" in discovered_prgs)
+        finalize_prepurchase_verdict(
+            audit=audit,
+            vb=vb,
+            aud_scan=aud_scan,
+            motor_grp=motor_grp,
+            discovered_prgs=discovered_prgs,
+            odo_vals=odo_vals,
+            ecu_vin_identities=ecu_vin_identities,
         )
-        audit["engine_ecu_responded"] = engine_ecu_responded
-        if audit["ok"]:
-            vb.require(
-                "engine_ecu_responded",
-                engine_ecu_responded,
-                ok_message="Powertrain ECU responded.",
-                fail_message=f"Engine / powertrain ECU ({motor_grp}/g_eme/g_sme/g_mrsme) did not respond to IDENT; powertrain VIN/faults could NOT be verified.",
-                unavailable_on_fail=True,
-            )
-            vb.require(
-                "odometer_available",
-                bool(odo_vals),
-                ok_message=f"Verified {len(odo_vals)} odometer source(s).",
-                fail_message="No odometer reading could be retrieved from EGS or GWSZ/KOMBI; mileage consistency could NOT be verified.",
-                unavailable_on_fail=True,
-            )
-
-        full_vin17_ecu_count = sum(len(ecus) for ecus in unique_vin17.values())
-        evaluate_prepurchase_dtc_verdict(
-            vb,
-            dtc_summary=audit.get("dtc_summary") or {},
-            dtc_codes_by_ecu=audit.get("dtc_codes_by_ecu") or {},
-            dtc_counts_by_ecu=audit.get("dtc_counts_by_ecu") or {},
-            audit_ok=bool(audit["ok"]),
-            dtc_reads_ok=int(audit.get("dtc_reads_ok") or 0),
-            dtc_reads_failed=int(audit.get("dtc_reads_failed") or 0),
-            budget_exceeded=bool(aud_scan.budget_exceeded),
-        )
-
-        # Strict fail-closed PASS criteria enforced by AuditVerdictBuilder!
-        sufficient_coverage = (
-            audit["ok"]
-            and audit["responding_ecus"] >= 2
-            and engine_ecu_responded
-            and is_valid_vin(audit["vin"])
-            and full_vin17_ecu_count >= 2
-            and len(odo_vals) >= 1
-            and audit.get("dtc_reads_ok", 0) >= 1
-            and audit.get("dtc_reads_failed", 0) == 0
-            and not aud_scan.budget_exceeded
-        )
-        if audit["ok"]:
-            if aud_scan.partial_scan or aud_scan.scan_status != "complete":
-                vb.warn(
-                    "scan_completeness",
-                    f"Partial ECU scan during pre-purchase audit: {audit['responding_ecus']}/{audit['probed_ecus']} ECUs responded "
-                    f"(coverage={float(audit.get('coverage_ratio') or 0.0):.1%}, scan_status={audit.get('scan_status')}); non-responding ECUs were not checked.",
-                )
-            if sufficient_coverage:
-                vb.ok("cross_ecu_coverage", f"Cross-ECU coverage verified ({audit['responding_ecus']} ECUs, {full_vin17_ecu_count} full-VIN ECUs).")
-            else:
-                vb.unavailable(
-                    "cross_ecu_coverage",
-                    f"Insufficient cross-ECU verification for PASS (responding_ecus={audit['responding_ecus']}, full_17char_vin_ecus={full_vin17_ecu_count}; require >=2 ECUs with full 17-char VIN).",
-                )
-
-        verdict_bundle = vb.build(vehicle_responded=audit["ok"])
-        audit["red_flags"] = verdict_bundle["red_flags"]
-        audit["warnings"] = verdict_bundle["warnings"]
-        audit["verdict"] = verdict_bundle["verdict"]
-        audit["audit_checks"] = verdict_bundle["audit_checks"]
-        audit["required_checks_total"] = verdict_bundle["required_checks_total"]
-        audit["required_checks_ok"] = verdict_bundle["required_checks_ok"]
 
         vin_slug = safe_filename_slug(audit["vin"] or "UNKNOWN_VIN")
         aud_export_status: dict[str, str] = {}
@@ -1723,9 +1415,12 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
         tag_aud = unique_tag()
         aud_json_p = cfg.paths.exports_dir / f"pre_purchase_audit_{vin_slug}_{tag_aud}.json"
         aud_md_p = cfg.paths.exports_dir / f"pre_purchase_audit_{vin_slug}_{tag_aud}.md"
+        # Attach pending session_close BEFORE exporting JSON so disk file and bounded MCP reply stay consistent (#39)
+        ctx.consume_pending_session_close(audit)
         try:
             atomic_write_text(aud_json_p, _json(audit), encoding="utf-8")
             audit["export_json_path"] = str(aud_json_p)
+            audit["report_json_path"] = str(aud_json_p)
             aud_files_written.append(str(aud_json_p))
             aud_export_status["json"] = "ok"
         except OSError as j_exc:
@@ -1738,14 +1433,22 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             aud_export_status["markdown"] = "ok"
         except OSError as md_exc:
             aud_export_status["markdown"] = f"error: {md_exc}"
+            audit["export_md_error"] = str(md_exc)
             audit.setdefault("warnings", []).append(f"Pre-purchase Markdown export failed: {md_exc}")
         audit["export_status"] = aud_export_status
         audit["export_complete"] = aud_export_status.get("json") == "ok" and aud_export_status.get("markdown") == "ok"
         audit["local_files_written"] = aud_files_written
-        audit["export_scope"] = "pre_purchase_audit_json_md" if aud_files_written else "none"
+        audit["export_scope"] = "pre_purchase_audit_data_json" if aud_export_status.get("json") == "ok" else ("pre_purchase_audit_md" if aud_files_written else "none")
         try:
             safety.write_audit("vehicle_pre_purchase_audit", {"vin": vin_slug, "verdict": audit["verdict"], "red_flags": len(audit["red_flags"])})
         except OSError as audit_exc:
             audit["audit_warning"] = f"Audit log write failed (pre-purchase reports preserved): {audit_exc}"
             audit["warnings"].append(audit["audit_warning"])
-        return _bounded(audit, prefix="pre_purchase_audit")
+        return _bounded(
+            audit,
+            prefix="pre_purchase_audit",
+            write_overflow_file=False,
+            data_export_path=str(aud_json_p) if aud_export_status.get("json") == "ok" else "",
+            data_export_field="report_json_path",
+            export_scope=audit["export_scope"],
+        )

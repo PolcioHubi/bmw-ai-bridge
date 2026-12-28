@@ -39,17 +39,67 @@ final class PsdzFaService {
         }
     }
 
+    private static boolean isVinFieldName(String localName) {
+        return localName != null
+            && (localName.equalsIgnoreCase("vin")
+                || localName.equalsIgnoreCase("vinLong")
+                || localName.equalsIgnoreCase("vin17"));
+    }
+
+    private static String localNameStripped(Node node) {
+        if (node == null) return null;
+        String ln = node.getLocalName() != null ? node.getLocalName() : node.getNodeName();
+        if (ln != null) {
+            int colon = ln.indexOf(':');
+            if (colon >= 0) ln = ln.substring(colon + 1);
+        }
+        return ln;
+    }
+
+    private static String extractSingleVinFromElement(Element el) {
+        if (el == null) return null;
+        String found = null;
+        org.w3c.dom.NamedNodeMap attrs = el.getAttributes();
+        if (attrs != null) {
+            for (int j = 0; j < attrs.getLength(); j++) {
+                Node a = attrs.item(j);
+                if (isVinFieldName(localNameStripped(a))) {
+                    String av = a.getNodeValue() != null ? a.getNodeValue().trim().toUpperCase(Locale.ROOT) : "";
+                    if (PsdzSessionManager.isUsableRealVin(av)) {
+                        if (found != null && !found.equalsIgnoreCase(av)) return null;
+                        found = av;
+                    }
+                }
+            }
+        }
+        NodeList kids = el.getChildNodes();
+        for (int i = 0; i < kids.getLength(); i++) {
+            Node kn = kids.item(i);
+            if (!(kn instanceof Element)) continue;
+            if (isVinFieldName(localNameStripped(kn))) {
+                String tv = kn.getTextContent() != null ? kn.getTextContent().trim().toUpperCase(Locale.ROOT) : "";
+                if (PsdzSessionManager.isUsableRealVin(tv)) {
+                    if (found != null && !found.equalsIgnoreCase(tv)) return null;
+                    found = tv;
+                }
+            }
+        }
+        return found;
+    }
+
     static String extractRawHeaderVin(String rawXml) {
         if (rawXml == null || rawXml.isBlank()) return null;
         try {
+            List<String> allVins = extractAllXmlVins(rawXml);
+            if (allVins.size() > 1) return null;
             Document doc = PsdzPathXmlUtils.parseXmlSafely(PsdzPathXmlUtils.stripBom(rawXml));
             Element hdr = PsdzPathXmlUtils.findFirstByLocalName(doc.getDocumentElement(), "header");
-            if (hdr == null) return null;
-            String v = hdr.getAttribute("vinLong");
-            if (v == null || v.isBlank()) v = hdr.getAttribute("vin");
-            if (v == null || v.isBlank()) return null;
-            String clean = v.trim().toUpperCase(Locale.ROOT);
-            return PsdzSessionManager.isUsableRealVin(clean) ? clean : null;
+            String hdrVin = extractSingleVinFromElement(hdr);
+            if (hdrVin != null) return hdrVin;
+            if (allVins.size() == 1 && PsdzSessionManager.isUsableRealVin(allVins.get(0))) {
+                return allVins.get(0);
+            }
+            return null;
         } catch (Throwable ignored) {
             return null;
         }
@@ -412,12 +462,8 @@ final class PsdzFaService {
                 Node nd = all.item(i);
                 if (!(nd instanceof Element)) continue;
                 Element el = (Element) nd;
-                String ln = el.getLocalName() != null ? el.getLocalName() : el.getNodeName();
-                if (ln != null) {
-                    int colon = ln.indexOf(':');
-                    if (colon >= 0) ln = ln.substring(colon + 1);
-                }
-                if (ln != null && (ln.equalsIgnoreCase("vin") || ln.equalsIgnoreCase("vinLong") || ln.equalsIgnoreCase("vin17"))) {
+                String ln = localNameStripped(el);
+                if (isVinFieldName(ln)) {
                     String txt = el.getTextContent() != null ? el.getTextContent().trim().toUpperCase(Locale.ROOT) : "";
                     if (StandardFA.isValidVin(txt)) found.add(txt);
                 }
@@ -425,12 +471,8 @@ final class PsdzFaService {
                 if (attrs != null) {
                     for (int j = 0; j < attrs.getLength(); j++) {
                         Node a = attrs.item(j);
-                        String an = a.getLocalName() != null ? a.getLocalName() : a.getNodeName();
-                        if (an != null) {
-                            int c = an.indexOf(':');
-                            if (c >= 0) an = an.substring(c + 1);
-                        }
-                        if (an != null && (an.equalsIgnoreCase("vin") || an.equalsIgnoreCase("vinLong") || an.equalsIgnoreCase("vin17"))) {
+                        String an = localNameStripped(a);
+                        if (isVinFieldName(an)) {
                             String av = a.getNodeValue() != null ? a.getNodeValue().trim().toUpperCase(Locale.ROOT) : "";
                             if (StandardFA.isValidVin(av)) found.add(av);
                         }
@@ -559,9 +601,9 @@ final class PsdzFaService {
             out.put("header_b", headerB);
             out.put("standard_fa_b", stdFaB);
             FpDecodeResult fpResB = decodeFpForFa(faB);
-            if (fpResB.fpError != null) {
-                out.put("fp_error_b", fpResB.fpError);
-            }
+            out.put("criteria_by_category_b", fpResB.criteriaByCategory);
+            out.put("salapa_decoded_b", fpResB.salapaDecoded);
+            out.put("fp_error_b", fpResB.fpError);
 
             Map<String, Object> headerChanges = new LinkedHashMap<>();
             addDiffField(headerChanges, "version", String.valueOf(fa.getVersion()), String.valueOf(faB.getVersion()));
@@ -636,11 +678,17 @@ final class PsdzFaService {
         return m;
     }
 
+    private static String normalizeEHoWord(String raw) {
+        if (raw == null) return "";
+        return raw.trim().toUpperCase(Locale.ROOT).replaceFirst("^[+-]+", "").trim();
+    }
+
     private static Set<String> normalizeWordSet(List<String> words) {
         Set<String> out = new LinkedHashSet<>();
         if (words != null) {
             for (String w : words) {
-                if (w != null && !w.isBlank()) out.add(w.trim().toUpperCase(Locale.ROOT));
+                String nw = normalizeEHoWord(w);
+                if (!nw.isEmpty()) out.add(nw);
             }
         }
         return out;
@@ -713,14 +761,33 @@ final class PsdzFaService {
         List<String> addSa = PsdzPathXmlUtils.optStringList(req, "add_sa");
         List<String> remSa = PsdzPathXmlUtils.optStringList(req, "remove_sa");
         if (!addSa.isEmpty() || !remSa.isEmpty()) {
-            List<String> sas = fa.getSALAPAs() != null ? new ArrayList<>(fa.getSALAPAs()) : new ArrayList<>();
+            Set<String> normRem = new LinkedHashSet<>();
             for (String r : remSa) {
                 String nr = normalizeSalapaCode(r);
-                sas.removeIf(x -> normalizeSalapaCode(x).equalsIgnoreCase(nr));
+                if (nr.isEmpty()) {
+                    throw new IllegalArgumentException("Empty or invalid SA code in remove_sa: '" + r + "'");
+                }
+                normRem.add(nr);
             }
+            Set<String> normAdd = new LinkedHashSet<>();
             for (String a : addSa) {
                 String na = normalizeSalapaCode(a);
-                if (!na.isEmpty() && sas.stream().noneMatch(x -> normalizeSalapaCode(x).equalsIgnoreCase(na))) {
+                if (na.isEmpty()) {
+                    throw new IllegalArgumentException("Empty or invalid SA code in add_sa: '" + a + "'");
+                }
+                if (normRem.contains(na)) {
+                    throw new IllegalArgumentException(
+                        "Contradictory FA mutation: SA code '" + na + "' appears in both add_sa and remove_sa"
+                    );
+                }
+                normAdd.add(na);
+            }
+            List<String> sas = fa.getSALAPAs() != null ? new ArrayList<>(fa.getSALAPAs()) : new ArrayList<>();
+            for (String nr : normRem) {
+                sas.removeIf(x -> normalizeSalapaCode(x).equalsIgnoreCase(nr));
+            }
+            for (String na : normAdd) {
+                if (sas.stream().noneMatch(x -> normalizeSalapaCode(x).equalsIgnoreCase(na))) {
                     sas.add(na);
                 }
             }
@@ -730,29 +797,53 @@ final class PsdzFaService {
         List<String> addE = PsdzPathXmlUtils.optStringList(req, "add_e_words");
         List<String> remE = PsdzPathXmlUtils.optStringList(req, "remove_e_words");
         if (!addE.isEmpty() || !remE.isEmpty()) {
-            List<String> ew = fa.getEWords() != null ? new ArrayList<>(fa.getEWords()) : new ArrayList<>();
-            for (String r : remE) ew.removeIf(x -> x.equalsIgnoreCase(r.trim()));
-            for (String a : addE) {
-                String na = a.trim().toUpperCase(Locale.ROOT);
-                if (!na.isEmpty() && ew.stream().noneMatch(x -> x.equalsIgnoreCase(na))) ew.add(na);
-            }
-            fa.setEWords(ew);
+            fa.setEWords(applyNormalizedEHoMutations(fa.getEWords(), addE, remE, "E-Wort"));
         }
 
         List<String> addHo = PsdzPathXmlUtils.optStringList(req, "add_ho_words");
         List<String> remHo = PsdzPathXmlUtils.optStringList(req, "remove_ho_words");
         if (!addHo.isEmpty() || !remHo.isEmpty()) {
-            List<String> hw = fa.getHOWords() != null ? new ArrayList<>(fa.getHOWords()) : new ArrayList<>();
-            for (String r : remHo) hw.removeIf(x -> x.equalsIgnoreCase(r.trim()));
-            for (String a : addHo) {
-                String na = a.trim().toUpperCase(Locale.ROOT);
-                if (!na.isEmpty() && hw.stream().noneMatch(x -> x.equalsIgnoreCase(na))) hw.add(na);
-            }
-            fa.setHOWords(hw);
+            fa.setHOWords(applyNormalizedEHoMutations(fa.getHOWords(), addHo, remHo, "HO-Wort"));
         }
     }
 
+    private static List<String> applyNormalizedEHoMutations(
+            List<String> current, List<String> addRaw, List<String> remRaw, String kindLabel) {
+        Set<String> normRem = new LinkedHashSet<>();
+        for (String r : remRaw) {
+            String nr = normalizeEHoWord(r);
+            if (nr.isEmpty()) {
+                throw new IllegalArgumentException("Empty or invalid " + kindLabel + " code in remove list: '" + r + "'");
+            }
+            normRem.add(nr);
+        }
+        Set<String> normAdd = new LinkedHashSet<>();
+        for (String a : addRaw) {
+            String na = normalizeEHoWord(a);
+            if (na.isEmpty()) {
+                throw new IllegalArgumentException("Empty or invalid " + kindLabel + " code in add list: '" + a + "'");
+            }
+            if (normRem.contains(na)) {
+                throw new IllegalArgumentException(
+                    "Contradictory FA mutation: " + kindLabel + " code '" + na + "' appears in both add and remove lists"
+                );
+            }
+            normAdd.add(na);
+        }
+        List<String> updated = current != null ? new ArrayList<>(current) : new ArrayList<>();
+        for (String nr : normRem) {
+            updated.removeIf(x -> normalizeEHoWord(x).equals(nr));
+        }
+        for (String na : normAdd) {
+            if (updated.stream().noneMatch(x -> normalizeEHoWord(x).equals(na))) {
+                updated.add(na);
+            }
+        }
+        return updated;
+    }
+
     private static String normalizeSalapaCode(String code) {
+        if (code == null) return "";
         String c = code.trim().toUpperCase(Locale.ROOT).replaceFirst("^[$+-]+", "");
         if (c.length() == 6 && c.startsWith("S0") && c.endsWith("A")) {
             c = c.substring(2, 5);
@@ -773,8 +864,35 @@ final class PsdzFaService {
         if (fdlDiff.containsKey("compared_blocks")) {
             target.put("compared_blocks", fdlDiff.get("compared_blocks"));
         }
+        if (fdlDiff.containsKey("compared_config_blocks")) {
+            target.put("compared_config_blocks", fdlDiff.get("compared_config_blocks"));
+        }
+        if (fdlDiff.containsKey("compared_metadata_blocks")) {
+            target.put("compared_metadata_blocks", fdlDiff.get("compared_metadata_blocks"));
+        }
+        if (fdlDiff.containsKey("comparison_mode")) {
+            target.put("comparison_mode", fdlDiff.get("comparison_mode"));
+        }
+        if (fdlDiff.containsKey("defined_functions")) {
+            target.put("defined_functions", fdlDiff.get("defined_functions"));
+        }
         if (fdlDiff.containsKey("compared_functions")) {
             target.put("compared_functions", fdlDiff.get("compared_functions"));
+        }
+        if (fdlDiff.containsKey("skipped_functions")) {
+            target.put("skipped_functions", fdlDiff.get("skipped_functions"));
+        }
+        if (fdlDiff.containsKey("diff_functions_count")) {
+            target.put("diff_functions_count", fdlDiff.get("diff_functions_count"));
+        }
+        if (fdlDiff.containsKey("diff_bytes_count")) {
+            target.put("diff_bytes_count", fdlDiff.get("diff_bytes_count"));
+        }
+        if (fdlDiff.containsKey("diff_blocks_count")) {
+            target.put("diff_blocks_count", fdlDiff.get("diff_blocks_count"));
+        }
+        if (fdlDiff.containsKey("functional_diffs_count")) {
+            target.put("functional_diffs_count", fdlDiff.get("functional_diffs_count"));
         }
         if (fdlDiff.containsKey("raw_block_diff_count")) {
             target.put("raw_block_diff_count", fdlDiff.get("raw_block_diff_count"));
@@ -859,12 +977,29 @@ final class PsdzFaService {
                 byte[] advB = ncdsB[0].getUserDataAdvancedCoding() != null ? ncdsB[0].getUserDataAdvancedCoding() : new byte[0];
                 boolean hasData = (advA.length > 0 || advB.length > 0);
                 boolean bytesEq = hasData && Arrays.equals(advA, advB);
+                int byteDiffCount = 0;
+                if (hasData && !bytesEq) {
+                    int maxLen = Math.max(advA.length, advB.length);
+                    for (int i = 0; i < maxLen; i++) {
+                        Integer ba = (i < advA.length) ? (advA[i] & 0xFF) : null;
+                        Integer bb = (i < advB.length) ? (advB[i] & 0xFF) : null;
+                        if (!java.util.Objects.equals(ba, bb)) byteDiffCount++;
+                    }
+                }
+                advOut.put("comparison_mode", "advanced_bytes");
                 advOut.put("len_a", advA.length);
                 advOut.put("len_b", advB.length);
                 advOut.put("bytes_equal", bytesEq);
                 advOut.put("raw_bytes_equal", bytesEq);
                 advOut.put("compared_blocks", hasData ? 1 : 0);
+                advOut.put("compared_config_blocks", hasData ? 1 : 0);
+                advOut.put("compared_metadata_blocks", 0);
+                advOut.put("defined_functions", 0);
                 advOut.put("compared_functions", 0);
+                advOut.put("skipped_functions", 0);
+                advOut.put("diff_functions_count", 0);
+                advOut.put("diff_bytes_count", byteDiffCount);
+                advOut.put("diff_blocks_count", (hasData && !bytesEq) ? 1 : 0);
                 advOut.put("raw_bytes_fallback", true);
                 advOut.put("raw_block_diff_count", (hasData && !bytesEq) ? 1 : 0);
                 advOut.put("comparison_evidence", !hasDidFilter && hasData);
@@ -908,31 +1043,73 @@ final class PsdzFaService {
         }
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> cafGroups = (List<Map<String, Object>>) parsedCaf.get("datagroups");
+        int signAddr = PsdzCafdInspector.extractCafSignBlockAddress(cafDoc);
+        int tlidAddr = PsdzCafdInspector.extractCafTlidBlockAddress(cafDoc);
+        String signDidHex = signAddr != 0 ? String.format("0x%04X", signAddr) : null;
+        String tlidDidHex = tlidAddr != 0 ? String.format("0x%04X", tlidAddr) : null;
 
         List<Map<String, Object>> diffGroups = new ArrayList<>();
         Set<String> seenDids = new LinkedHashSet<>();
         int totalBlocksCompared = 0;
+        int comparedConfigBlocks = 0;
+        int comparedMetadataBlocks = 0;
+        int totalFunctionsDefined = 0;
         int totalFunctionsCompared = 0;
+        int totalFunctionsSkipped = 0;
         int totalDiffFunctions = 0;
 
         for (Map<String, Object> g : cafGroups) {
             String didHex = (String) g.get("did_hex");
+            String dgName = (String) g.get("name");
+            String dgClass = (String) g.get("datagroup_class");
+            String metaKind = PsdzPathXmlUtils.classifyMetadataBlockKind(didHex, dgClass, dgName, signDidHex, tlidDidHex);
+            boolean isMetadata = (metaKind != null);
             seenDids.add(didHex);
             byte[] rawA = blocksA.get(didHex);
             byte[] rawB = blocksB.get(didHex);
             if (rawA == null && rawB == null) continue;
             totalBlocksCompared++;
-            @SuppressWarnings("unchecked")
-            List<Map<String, Object>> fnsAll = (List<Map<String, Object>>) g.get("functions");
-            if (fnsAll != null) {
-                totalFunctionsCompared += fnsAll.size();
+            if (isMetadata) {
+                comparedMetadataBlocks++;
+            } else {
+                comparedConfigBlocks++;
             }
-            if (Arrays.equals(rawA, rawB)) continue;
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> fns = (List<Map<String, Object>>) g.get("functions");
+            if (fns != null) {
+                totalFunctionsDefined += fns.size();
+            }
+            if (Arrays.equals(rawA, rawB)) {
+                if (fns != null && rawA != null) {
+                    for (Map<String, Object> fn : fns) {
+                        if (!(fn.get("start") instanceof Number) || !(fn.get("end") instanceof Number) || !(fn.get("mask") instanceof Number)
+                            || Boolean.TRUE.equals(fn.get("mask_invalid"))) {
+                            totalFunctionsSkipped++;
+                            continue;
+                        }
+                        int start = ((Number) fn.get("start")).intValue();
+                        int end = ((Number) fn.get("end")).intValue();
+                        int mask = ((Number) fn.get("mask")).intValue();
+                        String maskBin = (String) fn.get("mask_bin");
+                        if (start < 0 || end < start || end >= rawA.length
+                            || PsdzNcdDiffService.extractFunctionValueHex(rawA, start, end, mask, maskBin) == null) {
+                            totalFunctionsSkipped++;
+                            continue;
+                        }
+                        totalFunctionsCompared++;
+                    }
+                }
+                continue;
+            }
 
             Map<String, Object> dg = new LinkedHashMap<>();
             dg.put("did_hex", didHex);
-            dg.put("group_name", g.get("name"));
-            dg.put("datagroup_class", g.get("datagroup_class"));
+            dg.put("group_name", dgName);
+            dg.put("datagroup_class", dgClass);
+            dg.put("metadata_block", isMetadata);
+            if (isMetadata) {
+                dg.put("metadata_kind", metaKind);
+            }
             dg.put("units", g.get("units"));
             dg.put("len_a", rawA != null ? rawA.length : 0);
             dg.put("len_b", rawB != null ? rawB.length : 0);
@@ -940,29 +1117,40 @@ final class PsdzFaService {
             dg.put("hex_b", PsdzPathXmlUtils.bytesToHex(rawB));
 
             List<Map<String, Object>> diffFns = new ArrayList<>();
-            @SuppressWarnings("unchecked")
-            List<Map<String, Object>> fns = (List<Map<String, Object>>) g.get("functions");
-            if (fns != null && rawA != null && rawB != null) {
-                for (Map<String, Object> fn : fns) {
-                    if (!(fn.get("start") instanceof Number) || !(fn.get("end") instanceof Number) || !(fn.get("mask") instanceof Number)) {
-                        continue;
-                    }
-                    int start = ((Number) fn.get("start")).intValue();
-                    int end = ((Number) fn.get("end")).intValue();
-                    int mask = ((Number) fn.get("mask")).intValue();
-                    String maskBin = (String) fn.get("mask_bin");
-                    if (start < 0 || end < start || end >= rawA.length || end >= rawB.length || Boolean.TRUE.equals(fn.get("mask_invalid"))) continue;
-
-                    String valA = PsdzNcdDiffService.extractFunctionValueHex(rawA, start, end, mask, maskBin);
-                    String valB = PsdzNcdDiffService.extractFunctionValueHex(rawB, start, end, mask, maskBin);
-                    if (valA != null && valB != null && !valA.equalsIgnoreCase(valB)) {
-                        Map<String, Object> df = new LinkedHashMap<>(fn);
-                        df.put("value_a_hex", valA);
-                        df.put("option_a", PsdzNcdDiffService.matchOptionName(fn, valA));
-                        df.put("value_b_hex", valB);
-                        df.put("option_b", PsdzNcdDiffService.matchOptionName(fn, valB));
-                        diffFns.add(df);
-                        totalDiffFunctions++;
+            if (fns != null) {
+                if (rawA == null || rawB == null) {
+                    totalFunctionsSkipped += fns.size();
+                } else {
+                    for (Map<String, Object> fn : fns) {
+                        if (!(fn.get("start") instanceof Number) || !(fn.get("end") instanceof Number) || !(fn.get("mask") instanceof Number)
+                            || Boolean.TRUE.equals(fn.get("mask_invalid"))) {
+                            totalFunctionsSkipped++;
+                            continue;
+                        }
+                        int start = ((Number) fn.get("start")).intValue();
+                        int end = ((Number) fn.get("end")).intValue();
+                        int mask = ((Number) fn.get("mask")).intValue();
+                        String maskBin = (String) fn.get("mask_bin");
+                        if (start < 0 || end < start || end >= rawA.length || end >= rawB.length) {
+                            totalFunctionsSkipped++;
+                            continue;
+                        }
+                        String valA = PsdzNcdDiffService.extractFunctionValueHex(rawA, start, end, mask, maskBin);
+                        String valB = PsdzNcdDiffService.extractFunctionValueHex(rawB, start, end, mask, maskBin);
+                        if (valA == null || valB == null) {
+                            totalFunctionsSkipped++;
+                            continue;
+                        }
+                        totalFunctionsCompared++;
+                        if (!valA.equalsIgnoreCase(valB)) {
+                            Map<String, Object> df = new LinkedHashMap<>(fn);
+                            df.put("value_a_hex", valA);
+                            df.put("option_a", PsdzNcdDiffService.matchOptionName(fn, valA));
+                            df.put("value_b_hex", valB);
+                            df.put("option_b", PsdzNcdDiffService.matchOptionName(fn, valB));
+                            diffFns.add(df);
+                            totalDiffFunctions++;
+                        }
                     }
                 }
             }
@@ -981,7 +1169,14 @@ final class PsdzFaService {
                 byte[] rA = blocksA.get(extraDid);
                 byte[] rB = blocksB.get(extraDid);
                 if (rA == null && rB == null) continue;
+                String metaKind = PsdzPathXmlUtils.classifyMetadataBlockKind(extraDid, null, null, signDidHex, tlidDidHex);
+                boolean isMetadata = (metaKind != null);
                 totalBlocksCompared++;
+                if (isMetadata) {
+                    comparedMetadataBlocks++;
+                } else {
+                    comparedConfigBlocks++;
+                }
                 if (!Arrays.equals(rA, rB)) {
                     unmappedRawDiffCount++;
                     Map<String, Object> rawDg = new LinkedHashMap<>();
@@ -989,6 +1184,10 @@ final class PsdzFaService {
                     rawDg.put("group_name", null);
                     rawDg.put("raw_only", true);
                     rawDg.put("unmapped_block", true);
+                    rawDg.put("metadata_block", isMetadata);
+                    if (isMetadata) {
+                        rawDg.put("metadata_kind", metaKind);
+                    }
                     rawDg.put("len_a", rA != null ? rA.length : 0);
                     rawDg.put("len_b", rB != null ? rB.length : 0);
                     rawDg.put("hex_a", PsdzPathXmlUtils.bytesToHex(rA));
@@ -1005,11 +1204,19 @@ final class PsdzFaService {
             errOut.put("ok", false);
             errOut.put("error", "DID filter '" + didFilter + "' matched 0 data blocks in CAFD " + sgbmId + ".");
             errOut.put("caf", sgbmId.toString());
+            errOut.put("comparison_mode", "coding1_decoded");
             errOut.put("did_filter", didFilter);
             errOut.put("filter_matched", false);
             errOut.put("total_blocks_compared", 0);
             errOut.put("compared_blocks", 0);
+            errOut.put("compared_config_blocks", 0);
+            errOut.put("compared_metadata_blocks", 0);
+            errOut.put("defined_functions", 0);
             errOut.put("compared_functions", 0);
+            errOut.put("skipped_functions", 0);
+            errOut.put("diff_functions_count", 0);
+            errOut.put("diff_bytes_count", 0);
+            errOut.put("diff_blocks_count", 0);
             errOut.put("changed_block_count", 0);
             errOut.put("raw_block_diff_count", 0);
             errOut.put("raw_bytes_equal", false);
@@ -1028,6 +1235,7 @@ final class PsdzFaService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("caf", sgbmId.toString());
+        out.put("comparison_mode", "coding1_decoded");
         out.put("caf_id", parsedCaf.get("caf_id"));
         out.put("caf_version", parsedCaf.get("caf_version"));
         out.put("is_trimmed", parsedCaf.get("is_trimmed"));
@@ -1035,7 +1243,14 @@ final class PsdzFaService {
         out.put("fa_b", summarizeFa(faB, rawVinB));
         out.put("total_blocks_compared", totalBlocksCompared);
         out.put("compared_blocks", totalBlocksCompared);
+        out.put("compared_config_blocks", comparedConfigBlocks);
+        out.put("compared_metadata_blocks", comparedMetadataBlocks);
+        out.put("defined_functions", totalFunctionsDefined);
         out.put("compared_functions", totalFunctionsCompared);
+        out.put("skipped_functions", totalFunctionsSkipped);
+        out.put("diff_functions_count", totalDiffFunctions);
+        out.put("diff_bytes_count", 0);
+        out.put("diff_blocks_count", rawBlockDiffCount);
         out.put("changed_block_count", diffGroups.size());
         out.put("unmapped_raw_diff_count", unmappedRawDiffCount);
         out.put("raw_block_diff_count", rawBlockDiffCount);
@@ -1130,28 +1345,47 @@ final class PsdzFaService {
         }
 
         // Header.setVIN rejects ~91% of real ECE/RoW VINs on US NHTSA mod-11 check digit.
-        // Strip vinLong/vin from <header> and retry official FA.parseXML so <vpc>, <created>, and extended FA metadata are preserved!
+        // Strip vinLong/vin/vin17 from <header> and retry official FA.parseXML so <vpc>, <created>, and extended FA metadata are preserved!
         Element hdrStrip = PsdzPathXmlUtils.findFirstByLocalName(doc.getDocumentElement(), "header");
-        if (hdrStrip != null && (hdrStrip.hasAttribute("vinLong") || hdrStrip.hasAttribute("vin"))) {
-            boolean hadVinLong = hdrStrip.hasAttribute("vinLong");
-            String savedVinLong = hadVinLong ? hdrStrip.getAttribute("vinLong") : null;
-            boolean hadVin = hdrStrip.hasAttribute("vin");
-            String savedVin = hadVin ? hdrStrip.getAttribute("vin") : null;
-            try {
-                hdrStrip.removeAttribute("vinLong");
-                hdrStrip.removeAttribute("vin");
-                String sanitizedFaXml = PsdzPathXmlUtils.documentToString(doc);
-                FA sanitized = new FA();
-                sanitized.parseXML(sanitizedFaXml);
-                if (sanitized.isValid() || !requireValid) {
-                    if (sanitized.getEntwicklungsbaureihe() != null || sanitized.isValid()) {
-                        return sanitized;
+        if (hdrStrip != null) {
+            List<String[]> savedVinAttrs = new ArrayList<>();
+            org.w3c.dom.NamedNodeMap hAttrs = hdrStrip.getAttributes();
+            if (hAttrs != null) {
+                for (int i = 0; i < hAttrs.getLength(); i++) {
+                    Node a = hAttrs.item(i);
+                    if (isVinFieldName(localNameStripped(a))) {
+                        savedVinAttrs.add(new String[]{a.getNamespaceURI(), a.getNodeName(), a.getNodeValue()});
                     }
                 }
-            } catch (Throwable ignored) {
-            } finally {
-                if (hadVinLong) hdrStrip.setAttribute("vinLong", savedVinLong);
-                if (hadVin) hdrStrip.setAttribute("vin", savedVin);
+            }
+            if (!savedVinAttrs.isEmpty()) {
+                try {
+                    for (String[] sa : savedVinAttrs) {
+                        if (sa[0] != null) {
+                            String ln = sa[1].contains(":") ? sa[1].substring(sa[1].indexOf(':') + 1) : sa[1];
+                            hdrStrip.removeAttributeNS(sa[0], ln);
+                        } else {
+                            hdrStrip.removeAttribute(sa[1]);
+                        }
+                    }
+                    String sanitizedFaXml = PsdzPathXmlUtils.documentToString(doc);
+                    FA sanitized = new FA();
+                    sanitized.parseXML(sanitizedFaXml);
+                    if (sanitized.isValid() || !requireValid) {
+                        if (sanitized.getEntwicklungsbaureihe() != null || sanitized.isValid()) {
+                            return sanitized;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    for (String[] sa : savedVinAttrs) {
+                        if (sa[0] != null) {
+                            hdrStrip.setAttributeNS(sa[0], sa[1], sa[2]);
+                        } else {
+                            hdrStrip.setAttribute(sa[1], sa[2]);
+                        }
+                    }
+                }
             }
         }
 
@@ -1188,10 +1422,11 @@ final class PsdzFaService {
 
         Element hdrEl = PsdzPathXmlUtils.findFirstByLocalName(faEl, "header");
         if (hdrEl != null) {
-            String vin = hdrEl.getAttribute("vinLong");
-            if (vin == null || vin.isBlank()) vin = hdrEl.getAttribute("vin");
-            if (vin != null && !vin.isBlank()) {
-                trySetHeaderVin(fa, vin);
+            if (extractAllXmlVins(faXml).size() <= 1) {
+                String vin = extractSingleVinFromElement(hdrEl);
+                if (vin != null && !vin.isBlank()) {
+                    trySetHeaderVin(fa, vin);
+                }
             }
             String createdBy = hdrEl.getAttribute("createdBy");
             if (createdBy != null && !createdBy.isBlank()) {

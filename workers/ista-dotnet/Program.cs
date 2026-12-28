@@ -296,8 +296,21 @@ namespace BmwIstaBridge
                 }
 
                 string line;
-                while ((line = protoIn.ReadLine()) != null)
+                while (true)
                 {
+                    try
+                    {
+                        line = protoIn.ReadLine();
+                    }
+                    catch (IOException)
+                    {
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                    if (line == null) break;
                     if (string.IsNullOrWhiteSpace(line)) continue;
                     string reqId = "";
                     string operationLabel = "";
@@ -425,7 +438,8 @@ namespace BmwIstaBridge
                             case "abl_catalog":
                                 res = opBridge.SearchAblModules(
                                     GetStr(p, "query"),
-                                    GetInt(p, "limit", 50));
+                                    GetInt(p, "limit", 50),
+                                    GetStr(p, "model_filter"));
                                 break;
                             case "abl_inspect":
                                 res = opBridge.InspectAblModule(
@@ -465,6 +479,8 @@ namespace BmwIstaBridge
                                     if (guardErr == null)
                                     {
                                         mutatingTaCmd = !dryRunArg && !isReadOnlyTa;
+                                        bool callerPreSnapComplete = !p.ContainsKey("pre_launch_snapshot_complete")
+                                            || GetBool(p, "pre_launch_snapshot_complete", true);
                                         res = opBridge.RunTestAutomation(
                                             cfgPathArg,
                                             dryRunArg,
@@ -472,7 +488,8 @@ namespace BmwIstaBridge
                                             verifiedTaBytes,
                                             isReadOnlyTa,
                                             expectedVinArg,
-                                            hasExpectedVinParam);
+                                            hasExpectedVinParam,
+                                            callerPreSnapComplete);
                                     }
                                     else
                                     {
@@ -504,6 +521,7 @@ namespace BmwIstaBridge
                                     ["ok"] = true,
                                     ["bye"] = true
                                 });
+                                try { protoOut.Flush(); } catch { }
                                 if (!ReferenceEquals(protoOut, Console.Out))
                                 {
                                     try { protoOut.Dispose(); } catch { }
@@ -519,7 +537,20 @@ namespace BmwIstaBridge
                         res["id"] = reqId;
                         bool mutatingResultExecuted =
                             (mutatingEdiabasCmd && (res.ContainsKey("api_ok") || res.ContainsKey("elapsed_ms"))) ||
-                            (mutatingTaCmd && res.ContainsKey("exit_code"));
+                            (mutatingTaCmd && (res.ContainsKey("exit_code") || (res.TryGetValue("ta_process_launched", out object tpl) && tpl is bool tplb && tplb)));
+                        if (IsUnresolvedPayload(res))
+                        {
+                            bool busyHandle = ediabas.HasDetachedBusyHandle
+                                || (res.TryGetValue("busy_dispatch_thread", out object bd) && bd is bool bdb && bdb)
+                                || (res.TryGetValue("detach_worker", out object dw) && dw is bool dwb && dwb)
+                                || (res.TryGetValue("process_left_running", out object plr) && plr is bool plrb && plrb);
+                            if (!res.ContainsKey("busy_dispatch_thread"))
+                                res["busy_dispatch_thread"] = busyHandle;
+                            if (!res.ContainsKey("process_left_running"))
+                                res["process_left_running"] = busyHandle;
+                            if (!res.ContainsKey("worker_idle_after_unknown"))
+                                res["worker_idle_after_unknown"] = !busyHandle;
+                        }
                         if (!TrySerializeAndWriteResponse(
                             protoOut,
                             ser,
@@ -562,6 +593,7 @@ namespace BmwIstaBridge
                         }
                     }
                 }
+                try { protoOut.Flush(); } catch { }
                 if (!ReferenceEquals(protoOut, Console.Out))
                 {
                     try { protoOut.Dispose(); } catch { }
@@ -641,14 +673,18 @@ namespace BmwIstaBridge
                 ? "Post-start result loss; execution state is UNKNOWN."
                 : error;
             if (safeErr.Length > 1000) safeErr = safeErr.Substring(0, 1000) + "...";
+            bool busyDispatch = detachWorker || processLeftRunning;
+            bool idleAfterUnknown = !busyDispatch;
             return string.Format(
                 CultureInfo.InvariantCulture,
-                "{{\"id\":\"{0}\",\"ok\":false,\"execution_state\":\"UNKNOWN\",\"unresolved\":true,\"error_code\":\"ERR_EXECUTION_STATE_UNKNOWN\",\"error_code_str\":\"ERR_EXECUTION_STATE_UNKNOWN\",\"pid\":{1},\"process_name\":\"BmwIstaBridge.exe\",\"operation\":\"{2}\",\"detach_worker\":{3},\"process_left_running\":{4},\"error\":\"{5}\"}}",
+                "{{\"id\":\"{0}\",\"ok\":false,\"execution_state\":\"UNKNOWN\",\"execution_outcome\":\"UNKNOWN\",\"unresolved\":true,\"error_code\":\"ERR_EXECUTION_STATE_UNKNOWN\",\"error_code_str\":\"ERR_EXECUTION_STATE_UNKNOWN\",\"pid\":{1},\"process_name\":\"BmwIstaBridge.exe\",\"operation\":\"{2}\",\"detach_worker\":{3},\"process_left_running\":{4},\"busy_dispatch_thread\":{5},\"worker_idle_after_unknown\":{6},\"error\":\"{7}\"}}",
                 EscapeJsonString(reqId),
                 pid,
                 EscapeJsonString(operation),
                 detachWorker ? "true" : "false",
                 processLeftRunning ? "true" : "false",
+                busyDispatch ? "true" : "false",
+                idleAfterUnknown ? "true" : "false",
                 EscapeJsonString(safeErr));
         }
 
@@ -672,6 +708,9 @@ namespace BmwIstaBridge
             if (res.TryGetValue("process_left_running", out object p) && p is bool pb && pb) return true;
             if (res.TryGetValue("execution_state", out object es) && es != null &&
                 string.Equals(es.ToString().Trim(), "UNKNOWN", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (res.TryGetValue("execution_outcome", out object eo) && eo != null &&
+                string.Equals(eo.ToString().Trim(), "UNKNOWN", StringComparison.OrdinalIgnoreCase))
                 return true;
             if (res.TryGetValue("error_code", out object ec) && ec != null &&
                 string.Equals(ec.ToString().Trim(), "ERR_EXECUTION_STATE_UNKNOWN", StringComparison.OrdinalIgnoreCase))

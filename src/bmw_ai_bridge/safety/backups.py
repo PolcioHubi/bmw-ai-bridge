@@ -88,6 +88,327 @@ def _evaluate_backup_ncd_coverage(
     return True, missing_ecus, missing_cafds
 
 
+_BACKUP_HMAC_KEY_HEX_LEN = 64
+_VALID_ARTIFACT_SOURCES: frozenset[str] = frozenset(
+    {"ecu_direct", "vcm_fallback", "offline_import", "unknown_legacy"}
+)
+
+
+def _normalize_artifact_source(raw: Any) -> str:
+    """Normalize per-artifact provenance source; missing/unrecognized values default to 'unknown_legacy' (#22)."""
+    s = str(raw or "").strip().lower()
+    return s if s in _VALID_ARTIFACT_SOURCES else "unknown_legacy"
+
+
+def _parse_utc_timestamp_age(raw: Any, now_ts: float) -> tuple[bool, float | None]:
+    """Parse ISO-8601 UTC timestamp and compute age in hours (rejecting >5 min future timestamps)."""
+    s = str(raw or "").strip()
+    if not s:
+        return False, None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta_h = (now_ts - dt.timestamp()) / 3600.0
+        if delta_h >= -(5.0 / 60.0):
+            return True, max(0.0, delta_h)
+        return False, None
+    except ValueError:
+        return False, None
+
+
+def is_unpublished_backup_dir(backup_dir: Path) -> bool:
+    """Return True when a backup directory still carries an '.unpublished' marker (#26)."""
+    try:
+        return (backup_dir / ".unpublished").is_file()
+    except OSError:
+        return False
+
+
+def _norm_path_ci(p: Path | str) -> str:
+    """Case-insensitive normalized path key for cross-platform Windows collision detection (#18)."""
+    return os.path.normpath(str(p)).replace("\\", "/").lower()
+
+
+def collect_unique_ncd_manifest_entries(
+    saved_ncds: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validates worker-reported NCD files for uniqueness (case-insensitive path & identity) before manifest signing (#18)."""
+    files_out: dict[str, str] = {}
+    sha_out: dict[str, str] = {}
+    missing_paths: list[str] = []
+    collision_errors: list[str] = []
+    seen_paths_ci: dict[str, str] = {}
+    seen_identities: dict[tuple[str, str], str] = {}
+
+    for item in saved_ncds:
+        if not isinstance(item, dict):
+            missing_paths.append(str(item))
+            continue
+        p_str = str(item.get("path") or "").strip()
+        if not p_str:
+            missing_paths.append("<empty>")
+            continue
+        p = Path(p_str)
+        if not p.is_file():
+            missing_paths.append(p_str)
+            continue
+
+        lex_ci = _norm_path_ci(p)
+        try:
+            res_ci = _norm_path_ci(p.resolve())
+        except OSError:
+            res_ci = lex_ci
+
+        diag_norm = normalize_ecu_hex(str(item.get("diag_addr") or ""))
+        cafd_norm = str(item.get("cafd") or "").strip().lower()
+        if diag_norm and cafd_norm and (diag_norm, cafd_norm) in seen_identities:
+            first_k = seen_identities[(diag_norm, cafd_norm)]
+            collision_errors.append(
+                f"Duplicate NCD identity (0x{diag_norm.upper()}, {cafd_norm}) collides with '{first_k}' ({p.name}); refusing to double-count or overwrite."
+            )
+            continue
+
+        if lex_ci in seen_paths_ci or res_ci in seen_paths_ci:
+            first_k = seen_paths_ci.get(res_ci) or seen_paths_ci[lex_ci]
+            collision_errors.append(
+                f"Duplicate/case-colliding NCD file path '{p}' collides with '{first_k}'; refusing to hash the same file twice."
+            )
+            continue
+
+        base_key = f"ncd_{item.get('diag_addr', 'xx')}_{item.get('cafd', 'caf')}"
+        key = base_key
+        dup_i = 2
+        while key in files_out:
+            key = f"{base_key}_{dup_i}"
+            dup_i += 1
+        files_out[key] = str(p)
+        sha_out[key] = sha256_file(p)
+        seen_paths_ci[lex_ci] = key
+        seen_paths_ci[res_ci] = key
+        if diag_norm and cafd_norm:
+            seen_identities[(diag_norm, cafd_norm)] = key
+
+    return {
+        "files": files_out,
+        "sha256": sha_out,
+        "verified_count": len(files_out),
+        "missing_paths": missing_paths,
+        "collision_errors": collision_errors,
+    }
+
+
+def backup_covers_ecus_per_ecu(
+    binfo: dict[str, Any],
+    ecus_norm_set: set[str],
+    cafds_by_ecu: dict[str, list[tuple[str, str]]],
+) -> bool:
+    """Checks per-ECU verified NCD and exact CAFD-version coverage without pooling across ECUs."""
+    if not ecus_norm_set:
+        has_any_b, _, _ = _evaluate_backup_ncd_coverage(binfo, set(), [])
+        return has_any_b
+    for ea in sorted(ecus_norm_set):
+        has_any_e, miss_e, miss_c = _evaluate_backup_ncd_coverage(
+            binfo, {ea}, cafds_by_ecu.get(ea, [])
+        )
+        if not has_any_e or miss_e or miss_c:
+            return False
+    return True
+
+
+def find_fresh_backup_for_single_ecu(
+    verifier: Any,
+    vin_clean: str,
+    max_age_hours: float,
+    ecu_norm_h: str,
+    req_strs: list[str],
+    req_specs: list[tuple[str, str]],
+) -> tuple[Path | None, list[str]]:
+    """Finds the newest non-expired verified backup covering a single ECU and its exact CAFD specs."""
+    if not ecu_norm_h:
+        return None, []
+    cand = verifier.find_latest_backup(
+        vin_clean,
+        require_both_fa_svt=True,
+        max_age_hours=max_age_hours,
+        require_valid_created_utc=True,
+        require_any_ncd=True,
+        required_ncd_ecus={ecu_norm_h},
+        required_ncd_cafds=set(req_strs) if req_strs else None,
+    )
+    if cand is None:
+        return None, []
+    c_ver = verifier.verify_backup_dir(cand, expected_vin=vin_clean)
+    c_age = float(c_ver.get("age_hours_exact", c_ver.get("age_hours", 0.0)))
+    has_c, miss_ce, miss_cc = _evaluate_backup_ncd_coverage(c_ver, {ecu_norm_h}, req_specs)
+    if not (
+        c_ver.get("ok")
+        and c_ver.get("has_both_fa_and_svt")
+        and c_ver.get("created_utc_valid")
+        and c_age <= float(max_age_hours)
+        and has_c
+        and not miss_ce
+        and not miss_cc
+    ):
+        return None, []
+    ncd_paths_e: list[str] = []
+    for a_entry in c_ver.get("verified_ncds") or []:
+        if not isinstance(a_entry, dict):
+            continue
+        if normalize_ecu_hex(str(a_entry.get("ecu_norm") or a_entry.get("ecu_hex") or "")) == ecu_norm_h:
+            ap = str(a_entry.get("path") or "")
+            if ap:
+                ncd_paths_e.append(ap)
+    return cand, sorted(dict.fromkeys(ncd_paths_e))
+
+
+def resolve_rollback_svt_context(
+    verifier: Any,
+    vin_clean: str,
+    selected_bdir: Path,
+    selected_ver: dict[str, Any],
+    selected_svt_p: Path | None,
+    selected_backup_fresh: bool,
+    max_age_hours: float,
+    *,
+    compare_svts_fn: Callable[[Path, Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Separates restored artifact source (backup A) from current topology source (SVT_ist, e.g. newer backup B) (#16)."""
+    warnings: list[str] = []
+    latest_fresh_bdir = verifier.find_latest_backup(
+        vin_clean,
+        require_both_fa_svt=True,
+        max_age_hours=max_age_hours,
+        require_valid_created_utc=True,
+    )
+    lf_ver: dict[str, Any] | None = None
+    lf_valid = False
+    if latest_fresh_bdir is not None:
+        lf_ver = (
+            selected_ver
+            if latest_fresh_bdir == selected_bdir
+            else verifier.verify_backup_dir(latest_fresh_bdir, expected_vin=vin_clean)
+        )
+        lf_age_exact = float(lf_ver.get("age_hours_exact", lf_ver.get("age_hours", 0.0)))
+        lf_valid = bool(
+            lf_ver.get("ok")
+            and lf_ver.get("provenance_ok")
+            and str(lf_ver.get("vin") or "").strip().upper() == vin_clean
+            and lf_ver.get("has_both_fa_and_svt")
+            and lf_ver.get("created_utc_valid")
+            and lf_age_exact <= float(max_age_hours)
+        )
+        if not lf_valid:
+            latest_fresh_bdir = None
+            lf_ver = None
+
+    sel_age_exact = float(selected_ver.get("age_hours_exact", selected_ver.get("age_hours", float("inf"))))
+    topo_bdir: Path | None = None
+    topo_ver: dict[str, Any] | None = None
+    if latest_fresh_bdir is not None and lf_ver is not None:
+        lf_age_exact = float(lf_ver.get("age_hours_exact", lf_ver.get("age_hours", float("inf"))))
+        if (
+            selected_backup_fresh
+            and selected_svt_p is not None
+            and selected_svt_p.exists()
+            and sel_age_exact <= lf_age_exact
+        ):
+            topo_bdir = selected_bdir
+            topo_ver = selected_ver
+        else:
+            topo_bdir = latest_fresh_bdir
+            topo_ver = lf_ver
+    elif selected_backup_fresh and selected_svt_p is not None and selected_svt_p.exists():
+        topo_bdir = selected_bdir
+        topo_ver = selected_ver
+
+    current_svt_p: Path | None = None
+    current_svt_source = "none"
+    current_svt_confirmed = False
+    if topo_ver is not None:
+        t_paths = topo_ver.get("verified_file_paths") or {}
+        t_svt_ist = str(t_paths.get("svt_ist_xml") or "")
+        t_svt_vcm = str(t_paths.get("svt_vcm_xml") or "")
+        t_raw = t_svt_ist or t_svt_vcm
+        if t_raw and Path(t_raw).exists():
+            current_svt_p = Path(t_raw)
+            raw_src = _normalize_artifact_source(topo_ver.get("svt_ist_source"))
+            svt_acq_valid = bool(topo_ver.get("svt_acquired_utc_valid", False))
+            svt_age_raw = topo_ver.get("svt_age_hours")
+            svt_acq_fresh = (
+                svt_acq_valid
+                and (svt_age_raw is None or float(svt_age_raw) <= float(max_age_hours))
+            )
+            if raw_src == "vcm_fallback" or bool(topo_ver.get("svt_direct_read_failed")) or not t_svt_ist:
+                current_svt_source = "vcm_fallback"
+                current_svt_confirmed = False
+                warnings.append(
+                    f"Current SVT_ist in '{topo_bdir.name if topo_bdir else 'backup'}' originates from VCM fallback "
+                    "(live ECU topology unconfirmed); live SVT verification is required before execution."
+                )
+            elif raw_src == "offline_import":
+                current_svt_source = "offline_import"
+                current_svt_confirmed = False
+                warnings.append(
+                    f"Current SVT_ist in '{topo_bdir.name if topo_bdir else 'backup'}' originates from offline import "
+                    "(not a live vehicle read); live SVT verification is required before execution."
+                )
+            elif raw_src == "ecu_direct" and svt_acq_fresh and bool(topo_ver.get("live_topology_confirmed", True)):
+                current_svt_source = "ecu_direct"
+                current_svt_confirmed = True
+            elif raw_src == "ecu_direct":
+                current_svt_source = "ecu_direct"
+                current_svt_confirmed = False
+                warnings.append(
+                    f"Current SVT_ist in '{topo_bdir.name if topo_bdir else 'backup'}' lacks a fresh, valid acquisition timestamp "
+                    "(live ECU topology unconfirmed); live SVT verification is required before execution."
+                )
+            else:
+                current_svt_source = "unknown_legacy"
+                current_svt_confirmed = False
+                warnings.append(
+                    f"Current SVT_ist in '{topo_bdir.name if topo_bdir else 'backup'}' originates from a legacy/unattributed backup "
+                    "(source='unknown_legacy', live ECU topology unconfirmed); live SVT verification is required before execution."
+                )
+
+    eff_svt_p = current_svt_p if current_svt_p is not None else selected_svt_p
+    svt_topology_diverged = False
+    if (
+        topo_bdir is not None
+        and topo_bdir != selected_bdir
+        and selected_svt_p is not None
+        and selected_svt_p.exists()
+        and current_svt_p is not None
+        and current_svt_p.exists()
+    ):
+        if compare_svts_fn is not None:
+            cmp_res = compare_svts_fn(selected_svt_p, current_svt_p)
+            if (not cmp_res.get("ok")) or bool(cmp_res.get("has_software_changes")):
+                svt_topology_diverged = True
+        elif sha256_file(selected_svt_p) != sha256_file(current_svt_p):
+            svt_topology_diverged = True
+        if svt_topology_diverged:
+            warnings.append(
+                f"Selected restore backup ({selected_bdir.name}) SVT differs from newer verified current topology "
+                f"backup ({topo_bdir.name}); using newer SVT_ist for evaluation and params_preview, and requiring live verification before execution."
+            )
+
+    current_svt_available = bool(current_svt_p is not None and current_svt_confirmed)
+    current_svt_verified = bool(current_svt_p is not None and current_svt_confirmed and not svt_topology_diverged)
+    return {
+        "latest_fresh_bdir": latest_fresh_bdir,
+        "current_svt_backup_dir": topo_bdir,
+        "current_svt_p": current_svt_p,
+        "eff_svt_p": eff_svt_p,
+        "current_svt_source": current_svt_source,
+        "current_svt_available": current_svt_available,
+        "current_svt_confirmed": current_svt_confirmed,
+        "current_svt_verified": current_svt_verified,
+        "svt_topology_diverged": svt_topology_diverged,
+        "warnings": warnings,
+    }
+
+
 class BackupVerifier:
     """Golden Backup HMAC manifest signer, SHA-256/XML integrity verifier, and VIN backup locator."""
 
@@ -108,11 +429,42 @@ class BackupVerifier:
                 flags |= getattr(os, "O_BINARY")
             try:
                 fd = os.open(str(key_p), flags, 0o600)
+                write_ok = False
                 try:
-                    os.write(fd, key_bytes)
+                    written = 0
+                    view = memoryview(key_bytes)
+                    while written < len(key_bytes):
+                        n = os.write(fd, view[written:])
+                        if n <= 0:
+                            raise OSError(
+                                f"Zero-progress write ({n}) while initializing backup HMAC key '{key_p}' "
+                                f"({written}/{len(key_bytes)} bytes written)."
+                            )
+                        written += n
+                    if written != len(key_bytes):
+                        raise OSError(
+                            f"Incomplete write while initializing backup HMAC key '{key_p}' "
+                            f"({written}/{len(key_bytes)} bytes written)."
+                        )
                     os.fsync(fd)
+                    write_ok = True
                 finally:
                     os.close(fd)
+                    if not write_ok:
+                        try:
+                            key_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                persisted = key_p.read_bytes().strip()
+                if len(persisted) != len(key_bytes) or persisted != key_bytes:
+                    try:
+                        key_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise RuntimeError(
+                        f"Backup HMAC key file '{key_p}' failed post-write length/content verification "
+                        f"({len(persisted)}/{len(key_bytes)} bytes persisted)."
+                    )
                 return key_bytes
             except FileExistsError:
                 raw = b""
@@ -121,12 +473,12 @@ class BackupVerifier:
                         raw = key_p.read_bytes().strip()
                     except OSError:
                         raw = b""
-                    if len(raw) >= 32:
+                    if len(raw) >= _BACKUP_HMAC_KEY_HEX_LEN:
                         break
                     time.sleep(0.02)
-                if len(raw) < 32:
+                if len(raw) < _BACKUP_HMAC_KEY_HEX_LEN:
                     raise RuntimeError(
-                        f"Backup HMAC key file '{key_p}' is corrupt or truncated ({len(raw)} bytes < 32); refusing silent key rotation."
+                        f"Backup HMAC key file '{key_p}' is corrupt or truncated ({len(raw)} bytes < {_BACKUP_HMAC_KEY_HEX_LEN}); refusing silent key rotation."
                     )
                 return raw
 
@@ -139,24 +491,28 @@ class BackupVerifier:
             raw = key_p.read_bytes().strip()
         except OSError as exc:
             raise RuntimeError(f"Backup HMAC key file '{key_p}' could not be read: {exc}") from exc
-        if len(raw) < 32:
+        if len(raw) < _BACKUP_HMAC_KEY_HEX_LEN:
             raise RuntimeError(
-                f"Backup HMAC key file '{key_p}' is corrupt or truncated ({len(raw)} bytes < 32); refusing silent key rotation."
+                f"Backup HMAC key file '{key_p}' is corrupt or truncated ({len(raw)} bytes < {_BACKUP_HMAC_KEY_HEX_LEN}); refusing silent key rotation."
             )
         return raw
 
     def _compute_manifest_hmac(self, data: dict[str, Any], *, key_override: bytes | None = None) -> str:
         key = key_override if key_override is not None else self._load_or_create_backup_hmac_key()
+        payload: dict[str, Any] = {
+            "ok": bool(data.get("ok")),
+            "vin": str(data.get("vin") or "").strip().upper(),
+            "created_utc": str(data.get("created_utc") or "").strip(),
+            "provenance_source": str(data.get("provenance_source") or "").strip(),
+            "ncd_count": data.get("ncd_count", 0),
+            "files": data.get("files") or {},
+            "sha256": data.get("sha256") or {},
+        }
+        # Seal per-artifact provenance when present on new manifests without breaking historical manifests (#22)
+        if "artifact_provenance" in data:
+            payload["artifact_provenance"] = data.get("artifact_provenance")
         canonical = json.dumps(
-            {
-                "ok": bool(data.get("ok")),
-                "vin": str(data.get("vin") or "").strip().upper(),
-                "created_utc": str(data.get("created_utc") or "").strip(),
-                "provenance_source": str(data.get("provenance_source") or "").strip(),
-                "ncd_count": data.get("ncd_count", 0),
-                "files": data.get("files") or {},
-                "sha256": data.get("sha256") or {},
-            },
+            payload,
             sort_keys=True,
             ensure_ascii=False,
         ).encode("utf-8")
@@ -401,11 +757,29 @@ class BackupVerifier:
         ecu_set: set[str] = set()
         cafds_by_ecu: dict[str, set[str]] = {}
         cafd_versions_by_ecu: dict[str, set[str]] = {}
+        seen_ncd_paths_ci: dict[str, str] = {}
+        unique_ncd_resolved: set[str] = set()
         for k in verified_ncd_keys:
+            ncd_path_str = verified_file_paths[k]
+            ncd_p = Path(ncd_path_str)
+            lex_ci = _norm_path_ci(ncd_p)
+            try:
+                res_ci = _norm_path_ci(ncd_p.resolve())
+            except OSError:
+                res_ci = lex_ci
+            if lex_ci in seen_ncd_paths_ci or res_ci in seen_ncd_paths_ci:
+                first_k = seen_ncd_paths_ci.get(res_ci) or seen_ncd_paths_ci[lex_ci]
+                hash_errors.append(
+                    f"Duplicate/colliding NCD file path in manifest: '{k}' resolves to the same file as '{first_k}' ({ncd_path_str})."
+                )
+            else:
+                seen_ncd_paths_ci[lex_ci] = k
+                seen_ncd_paths_ci[res_ci] = k
+                unique_ncd_resolved.add(res_ci)
             parts = k.split("_")
             ecu_norm = normalize_ecu_hex(parts[1]) if len(parts) > 2 else ""
             raw_cafd_tok = "_".join(parts[2:]) if len(parts) > 2 else ""
-            file_name_tok = Path(verified_file_paths[k]).name
+            file_name_tok = ncd_p.name
             cafd_id, cafd_ver = extract_cafd_id_and_version(file_name_tok)
             if not cafd_id:
                 cafd_id, cafd_ver = extract_cafd_id_and_version(raw_cafd_tok)
@@ -425,17 +799,22 @@ class BackupVerifier:
                 "ecu_hex": f"0x{ecu_norm.upper()}" if ecu_norm else "",
                 "cafd_id": cafd_id,
                 "cafd_version": cafd_ver,
-                "path": verified_file_paths[k],
+                "path": ncd_path_str,
             })
         verified_ncd_ecus = sorted(ecu_set)
         verified_ncd_cafds_by_ecu = {k_ecu: sorted(v_set) for k_ecu, v_set in sorted(cafds_by_ecu.items())}
         verified_ncd_cafd_versions_by_ecu = {k_ecu: sorted(v_set) for k_ecu, v_set in sorted(cafd_versions_by_ecu.items())}
-        ncd_count = len(verified_ncd_keys)
-        # Cross-check manifest-declared ncd_count against actually verified ncd_* manifest entries (#30)
+        ncd_count = len(unique_ncd_resolved)
+        # Cross-check manifest-declared ncd_count against actually verified UNIQUE ncd_* files (#30, #18)
         raw_claimed_ncds = data.get("ncd_count")
-        if isinstance(raw_claimed_ncds, int) and not isinstance(raw_claimed_ncds, bool) and raw_claimed_ncds != ncd_count:
+        if (
+            isinstance(raw_claimed_ncds, int)
+            and not isinstance(raw_claimed_ncds, bool)
+            and (raw_claimed_ncds != len(verified_ncd_keys) or raw_claimed_ncds != ncd_count)
+        ):
             hash_errors.append(
-                f"Manifest ncd_count mismatch: manifest declares {raw_claimed_ncds}, but {ncd_count} verified ncd_* file(s) exist in manifest."
+                f"Manifest ncd_count mismatch: manifest declares {raw_claimed_ncds}, "
+                f"but {len(verified_ncd_keys)} verified ncd_* key(s) and {ncd_count} unique NCD file(s) exist in manifest."
             )
         # Golden Backup integrity requires BOTH FA.xml and SVT XML (#25)
         if not (has_fa and has_svt):
@@ -451,23 +830,59 @@ class BackupVerifier:
             dir_mtime = None
         mtime_age_h = max(0.0, (now_ts - dir_mtime) / 3600.0) if dir_mtime is not None else 0.0
         created_raw = str(data.get("created_utc") or "").strip()
-        created_valid = False
-        created_age_h: float | None = None
-        if created_raw:
-            try:
-                c_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
-                if c_dt.tzinfo is None:
-                    c_dt = c_dt.replace(tzinfo=timezone.utc)
-                delta_h = (now_ts - c_dt.timestamp()) / 3600.0
-                if delta_h >= -(5.0 / 60.0):  # reject future timestamps beyond 5 min clock skew
-                    created_valid = True
-                    created_age_h = max(0.0, delta_h)
-            except ValueError:
-                created_valid = False
+        created_valid, created_age_h = _parse_utc_timestamp_age(created_raw, now_ts)
         age_hours_exact = max(mtime_age_h, created_age_h if created_age_h is not None else 0.0)
         age_hours = round(age_hours_exact, 2)
 
+        # #22: Per-artifact provenance (FA, SVT, NCD) — NEVER default missing source to 'ecu_direct'!
+        raw_art_prov = data.get("artifact_provenance")
+        art_prov: dict[str, Any] = raw_art_prov if isinstance(raw_art_prov, dict) else {}
+
+        def _extract_artifact_prov(
+            art_key: str,
+            top_src_key: str,
+            top_acq_key: str,
+            *,
+            present: bool,
+        ) -> tuple[str, str, bool, float | None]:
+            if not present:
+                return "none", "", False, None
+            entry = art_prov.get(art_key)
+            entry_d: dict[str, Any] = entry if isinstance(entry, dict) else {}
+            raw_s = entry_d.get("source") if "source" in entry_d else data.get(top_src_key)
+            norm_s = _normalize_artifact_source(raw_s)
+            if "acquired_utc" in entry_d:
+                acq_raw = str(entry_d.get("acquired_utc") or "").strip()
+            elif top_acq_key in data:
+                acq_raw = str(data.get(top_acq_key) or "").strip()
+            elif norm_s == "ecu_direct":
+                # Pre-artifact_provenance manifest with explicit ecu_direct: fall back to manifest created_utc
+                acq_raw = created_raw
+            else:
+                acq_raw = ""
+            acq_valid, acq_age = _parse_utc_timestamp_age(acq_raw, now_ts)
+            return norm_s, acq_raw, acq_valid, acq_age
+
+        fa_source, fa_acq_utc, fa_acq_valid, fa_age_h = _extract_artifact_prov(
+            "fa", "fa_source", "fa_acquired_utc", present=has_fa
+        )
+        svt_source, svt_acq_utc, svt_acq_valid, svt_age_h = _extract_artifact_prov(
+            "svt", "svt_ist_source", "svt_acquired_utc", present=has_svt
+        )
+        ncd_source, ncd_acq_utc, ncd_acq_valid, ncd_age_h = _extract_artifact_prov(
+            "ncd", "ncd_source", "ncd_acquired_utc", present=(ncd_count > 0)
+        )
+
         ok = bool(verified_files) and provenance_ok and not hash_errors and not xml_errors
+        archival_valid = ok
+        live_topology_confirmed = bool(
+            ok
+            and has_svt
+            and ("svt_ist_xml" in verified_files)
+            and svt_source == "ecu_direct"
+            and svt_acq_valid
+            and not bool(data.get("svt_direct_read_failed"))
+        )
         is_partial = bool(
             data.get("partial")
             or data.get("ncd_partial_failure")
@@ -487,10 +902,39 @@ class BackupVerifier:
             norm_bw = []
         return {
             "ok": ok,
+            "archival_valid": archival_valid,
+            "live_topology_confirmed": live_topology_confirmed,
             "partial": is_partial,
             "ncd_partial_failure": bool(data.get("ncd_partial_failure")),
+            "svt_direct_read_failed": bool(data.get("svt_direct_read_failed")),
+            "svt_topology_confirmed": live_topology_confirmed,
             "backup_warnings": norm_bw,
-            **({"svt_ist_source": data["svt_ist_source"]} if data.get("svt_ist_source") else {}),
+            "svt_ist_source": svt_source if has_svt else "none",
+            "fa_source": fa_source,
+            "ncd_source": ncd_source,
+            "svt_acquired_utc": svt_acq_utc,
+            "svt_acquired_utc_valid": svt_acq_valid,
+            **({"svt_age_hours": round(svt_age_h, 4)} if svt_age_h is not None else {}),
+            "artifact_provenance": {
+                "fa": {
+                    "source": fa_source,
+                    "acquired_utc": fa_acq_utc or None,
+                    "acquired_utc_valid": fa_acq_valid,
+                    **({"age_hours": round(fa_age_h, 4)} if fa_age_h is not None else {}),
+                },
+                "svt": {
+                    "source": svt_source,
+                    "acquired_utc": svt_acq_utc or None,
+                    "acquired_utc_valid": svt_acq_valid,
+                    **({"age_hours": round(svt_age_h, 4)} if svt_age_h is not None else {}),
+                },
+                "ncd": {
+                    "source": ncd_source,
+                    "acquired_utc": ncd_acq_utc or None,
+                    "acquired_utc_valid": ncd_acq_valid,
+                    **({"age_hours": round(ncd_age_h, 4)} if ncd_age_h is not None else {}),
+                },
+            },
             "path": str(backup_dir),
             "name": backup_dir.name,
             "vin": m_vin,
@@ -542,6 +986,10 @@ class BackupVerifier:
         for p in entries:
             try:
                 if not p.is_dir():
+                    continue
+                # #26: Filter unpublished / in-progress / UNKNOWN-worker directories BEFORE status calculation
+                # (without deleting UNKNOWN-worker directories!).
+                if is_unpublished_backup_dir(p):
                     continue
                 # Exclude non-Golden-Backup IDR (Instant Data Restore) archive directories from Golden Backup lists (#560)
                 if not (p / "golden_manifest.json").is_file():

@@ -377,10 +377,46 @@ namespace BmwIstaBridge
             int maxFiles = 5000,
             DateTime? minModifiedUtc = null)
         {
+            return SafeWalkFilesWithDepthFlag(
+                rootDir,
+                pattern,
+                recursive,
+                out depthTruncated,
+                out maxFilesReached,
+                out _,
+                null,
+                maxDepth,
+                maxFiles,
+                minModifiedUtc);
+        }
+
+        private static List<string> SafeWalkFilesWithDepthFlag(
+            string rootDir,
+            string pattern,
+            bool recursive,
+            out bool depthTruncated,
+            out bool maxFilesReached,
+            out int errorCount,
+            List<string> errorSamples,
+            int maxDepth = 16,
+            int maxFiles = 5000,
+            DateTime? minModifiedUtc = null)
+        {
             depthTruncated = false;
             maxFilesReached = false;
+            errorCount = 0;
+            int localErrorCount = 0;
+            const int maxErrorSamples = 50;
             var results = new List<string>();
             if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) return results;
+
+            void RecordWalkError(string scope, string path, Exception ex)
+            {
+                localErrorCount++;
+                if (errorSamples != null && errorSamples.Count < maxErrorSamples)
+                    errorSamples.Add($"{scope}({path}): {ex.GetType().Name}: {ex.Message}");
+            }
+
             var stack = new Stack<Tuple<string, int>>();
             stack.Push(Tuple.Create(rootDir, 0));
             while (stack.Count > 0 && results.Count < maxFiles)
@@ -388,52 +424,102 @@ namespace BmwIstaBridge
                 var cur = stack.Pop();
                 string dir = cur.Item1;
                 int depth = cur.Item2;
-                IEnumerable<string> files = null;
-                try { files = Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly); }
-                catch { }
-                if (files != null)
+                IEnumerator<string> fileEnum = null;
+                try
                 {
-                    foreach (var f in files)
+                    fileEnum = Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly).GetEnumerator();
+                }
+                catch (Exception ex)
+                {
+                    RecordWalkError("enum_files", dir, ex);
+                }
+                if (fileEnum != null)
+                {
+                    using (fileEnum)
                     {
-                        try
+                        while (true)
                         {
-                            if (IsUnsafeReparsePointEntry(f, File.GetAttributes(f)))
+                            string f;
+                            try
+                            {
+                                if (!fileEnum.MoveNext()) break;
+                                f = fileEnum.Current;
+                            }
+                            catch (Exception ex)
+                            {
+                                RecordWalkError("enum_files_next", dir, ex);
+                                break;
+                            }
+                            try
+                            {
+                                if (IsUnsafeReparsePointEntry(f, File.GetAttributes(f)))
+                                    continue;
+                                if (minModifiedUtc.HasValue && File.GetLastWriteTimeUtc(f) < minModifiedUtc.Value)
+                                    continue;
+                            }
+                            catch (Exception ex)
+                            {
+                                RecordWalkError("file_stat", f, ex);
                                 continue;
-                            if (minModifiedUtc.HasValue && File.GetLastWriteTimeUtc(f) < minModifiedUtc.Value)
-                                continue;
-                        }
-                        catch { continue; }
-                        results.Add(f);
-                        if (results.Count >= maxFiles)
-                        {
-                            maxFilesReached = true;
-                            return results;
+                            }
+                            results.Add(f);
+                            if (results.Count >= maxFiles)
+                            {
+                                maxFilesReached = true;
+                                errorCount = localErrorCount;
+                                return results;
+                            }
                         }
                     }
                 }
                 if (recursive)
                 {
-                    IEnumerable<string> subDirs = null;
-                    try { subDirs = Directory.EnumerateDirectories(dir); }
-                    catch { }
-                    if (subDirs != null)
+                    IEnumerator<string> dirEnum = null;
+                    try
                     {
-                        foreach (var sd in subDirs)
+                        dirEnum = Directory.EnumerateDirectories(dir).GetEnumerator();
+                    }
+                    catch (Exception ex)
+                    {
+                        RecordWalkError("enum_dirs", dir, ex);
+                    }
+                    if (dirEnum != null)
+                    {
+                        using (dirEnum)
                         {
-                            try
+                            while (true)
                             {
-                                if (IsUnsafeReparsePointEntry(sd, File.GetAttributes(sd)))
+                                string sd;
+                                try
+                                {
+                                    if (!dirEnum.MoveNext()) break;
+                                    sd = dirEnum.Current;
+                                }
+                                catch (Exception ex)
+                                {
+                                    RecordWalkError("enum_dirs_next", dir, ex);
+                                    break;
+                                }
+                                try
+                                {
+                                    if (IsUnsafeReparsePointEntry(sd, File.GetAttributes(sd)))
+                                        continue;
+                                }
+                                catch (Exception ex)
+                                {
+                                    RecordWalkError("dir_stat", sd, ex);
                                     continue;
+                                }
+                                if (depth < maxDepth)
+                                    stack.Push(Tuple.Create(sd, depth + 1));
+                                else
+                                    depthTruncated = true;
                             }
-                            catch { continue; }
-                            if (depth < maxDepth)
-                                stack.Push(Tuple.Create(sd, depth + 1));
-                            else
-                                depthTruncated = true;
                         }
                     }
                 }
             }
+            errorCount = localErrorCount;
             return results;
         }
 

@@ -202,15 +202,116 @@ def _resolve_live_ctx(
     eff_ip = (enet_ip or cached_ip).strip()
     return eff_vin, eff_v, eff_rpm, eff_ip
 
+def resolve_dcan_com_binding(
+    *,
+    requested_com_port: str = "",
+    enet_ip: str = "",
+    dcan_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Separates ``requested_com_port`` from ``effective_com_port`` for STD:OBD (#34).
+
+    Never rewrites system ``OBD.INI``. When ``dcan_backend == 'native_obd32'`` and an
+    explicit target COM port conflicts with active ``OBD.INI`` (or ``OBD.INI`` cannot be
+    confirmed), marks ``com_port_mismatch=True`` and ``com_port_verified=False``.
+    """
+    explicit_req = normalize_com_port(requested_com_port) or normalize_com_port(enet_ip)
+    chosen_com, notes = select_dcan_com_port(com_port=requested_com_port, enet_ip=enet_ip)
+    info = dcan_info if isinstance(dcan_info, dict) else {}
+    backend = str(info.get("dcan_backend") or "").strip().lower()
+    obd_ini_port = normalize_com_port(
+        str(info.get("obd_ini_com_port") or info.get("effective_com_port") or "")
+    )
+    obd_ini_path = str(info.get("obd_ini_path") or "")
+
+    effective_com = ""
+    com_port_verified = False
+    com_port_mismatch = False
+    com_port_source = "unverified"
+    error_msg = ""
+
+    if backend == "native_obd32":
+        if obd_ini_port:
+            effective_com = obd_ini_port
+            com_port_source = "obd_ini"
+            if explicit_req:
+                if explicit_req == obd_ini_port:
+                    com_port_verified = True
+                else:
+                    com_port_mismatch = True
+                    com_port_verified = False
+                    error_msg = (
+                        f"Native OBD32 COM port conflict: requested '{explicit_req}' "
+                        f"but active OBD.INI ('{obd_ini_path or 'OBD.INI'}') configures '{obd_ini_port}'. "
+                        "OBD.INI is never modified automatically."
+                    )
+                    notes.append(error_msg)
+            else:
+                com_port_verified = True
+        else:
+            effective_com = ""
+            com_port_source = "obd_ini_unconfirmed"
+            com_port_verified = False
+            if explicit_req:
+                com_port_mismatch = True
+                error_msg = (
+                    f"Native OBD32 cannot confirm requested COM port '{explicit_req}' because "
+                    "no active OBD.INI with [OBD] Port= was found. OBD.INI is never rewritten automatically."
+                )
+                notes.append(error_msg)
+            else:
+                notes.append(
+                    "Native OBD32 active COM port could not be confirmed from OBD.INI (com_port_verified=False)."
+                )
+    elif backend == "ediabaslib":
+        # EdiabasLib binds ObdComPort dynamically at ediabas_init; effective_com_port is confirmed by worker readback.
+        com_port_source = "ediabaslib_pending_init"
+        effective_com = ""
+        com_port_verified = False
+    else:
+        com_port_source = "requested_only"
+        effective_com = ""
+        com_port_verified = False
+
+    return {
+        "requested_com_port": explicit_req or chosen_com,
+        "explicit_requested_com_port": explicit_req,
+        "effective_com_port": effective_com,
+        "com_port_verified": com_port_verified,
+        "com_port_mismatch": com_port_mismatch,
+        "com_port_source": com_port_source,
+        "dcan_backend": backend,
+        "obd_ini_path": obd_ini_path,
+        "notes": notes,
+        "error": error_msg,
+    }
+
+
 def _resolve_transport_target(
     interface: str,
     *,
     enet_ip: str = "",
     com_port: str = "",
+    dcan_info: dict[str, Any] | None = None,
 ) -> tuple[str, str, list[str]]:
-    """Resolves ENET IP vs K+DCAN COM port cleanly without conflating transport parameters."""
+    """Resolves ENET IP vs K+DCAN COM port cleanly without conflating transport parameters.
+
+    For STD:OBD when ``dcan_info`` is provided, separates requested COM port from
+    verified effective COM port (never reporting an unconfirmed/conflicting requested
+    port as the active effective port in native OBD32 mode, #34).
+    """
     iface_u = (interface or "ENET").strip().upper()
     if iface_u in _DCAN_INTERFACES:
+        if isinstance(dcan_info, dict) and str(dcan_info.get("dcan_backend") or "").strip().lower() == "native_obd32":
+            binding = resolve_dcan_com_binding(
+                requested_com_port=com_port,
+                enet_ip=enet_ip,
+                dcan_info=dcan_info,
+            )
+            # Pass requested port (if explicit) to worker so C# enforces fail-closed conflict rejection,
+            # while reporting only the verified effective_com_port as the resolved COM port.
+            target_arg = str(binding["explicit_requested_com_port"] or binding["effective_com_port"] or "")
+            eff_com = str(binding["effective_com_port"] or "") if binding["com_port_verified"] else ""
+            return target_arg, eff_com, list(binding["notes"])
         chosen_com, dcan_notes = select_dcan_com_port(com_port=com_port, enet_ip=enet_ip)
         return chosen_com, chosen_com, dcan_notes
     notes: list[str] = []

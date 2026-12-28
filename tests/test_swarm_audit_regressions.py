@@ -896,7 +896,8 @@ def test_java_worker_strict_optbool_auth29_vin_and_patch_fdl_mask_hex(tmp_path: 
             timeout_s=45.0,
         )
         assert r_mask_empty.get("ok") is False
-        assert "not found" in str(r_mask_empty.get("error") or "").lower(), r_mask_empty
+        err_mask_empty = str(r_mask_empty.get("error") or "").lower()
+        assert "not found" in err_mask_empty or "selector contradiction" in err_mask_empty, r_mask_empty
 
         r_bad_hex = client.call(
             "patch_fdl",

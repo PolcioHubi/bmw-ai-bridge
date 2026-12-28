@@ -21,13 +21,38 @@ _GENERIC_HEADINGS = {
 _MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MB decompression cap against zip-bomb payloads
 
 _DOC_BODY_START_RE = re.compile(
-    r"<(?:[A-Za-z0-9_-]+:)?(?:TABLE|TBODY|ROW|TIGHTENING|INCLUDE_TIGHTENING|TD_GENERAL|STEP|PINS|PINTABLE)\b",
+    r"<(?:[A-Za-z0-9_-]+:)?(?:SECTION|CHAPTER|SUBGROUP|TABLE|TBODY|ROW|TIGHTENING|INCLUDE_TIGHTENING|TD_GENERAL|STEP|PINS|PINTABLE)\b",
     re.IGNORECASE,
 )
 
 _XML_DECL_ENC_RE = re.compile(rb'<\?xml[^>]*encoding\s*=\s*["\']([A-Za-z0-9._-]+)["\']', re.IGNORECASE)
+_XML_DECL_STR_RE = re.compile(r"^(<\?xml\b[^?]*?\?>)", re.IGNORECASE)
+_XML_DECL_ENC_STR_RE = re.compile(r'(\bencoding\s*=\s*)(["\'])([A-Za-z0-9._-]+)\2', re.IGNORECASE)
 
 _VALIDITYINFO_ATTR_RE = re.compile(r'\b(?:VALIDITYINFO|VALIDITIES|VALIDITY)\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', re.IGNORECASE)
+
+
+class XmlDecodeError(ValueError):
+    """Typed error for ISTA XML payload decompression/decode failures (#53)."""
+
+    def __init__(self, code: str, message: str, *, doc_id: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.doc_id = doc_id
+
+
+class CorruptCompressionError(XmlDecodeError):
+    """Raised when a compressed ISTA XML payload has corrupt or truncated gzip/zlib data (#53)."""
+
+    def __init__(self, message: str, *, doc_id: str = "") -> None:
+        super().__init__("corrupt_compression", message, doc_id=doc_id)
+
+
+class DecompressionLimitError(XmlDecodeError):
+    """Raised when a compressed ISTA XML payload exceeds decompression safety caps (#53)."""
+
+    def __init__(self, message: str, *, doc_id: str = "") -> None:
+        super().__init__("decompression_limit_exceeded", message, doc_id=doc_id)
 
 _CHASSIS_CODE_RE = re.compile(r"\b([EFGIUKRJ]0?\d{2}|RR0?\d{2})\b", re.IGNORECASE)
 _CHASSIS_FAMILY_RE = re.compile(r"\b((?:[EFGIUKRJ]\d|RR\d)X)\b", re.IGNORECASE)
@@ -57,7 +82,7 @@ def _unique_doc_slug(doc_id: str, source_db: str = "") -> str:
     return f"{safe}_{h10}"
 
 
-def _decompress_capped(raw: bytes, *, wbits: int) -> bytes:
+def _decompress_capped(raw: bytes, *, wbits: int, doc_id: str = "") -> bytes:
     """Decompresses gzip (including multi-member gzip streams, #173) or zlib with a hard byte cap."""
     chunks: list[bytes] = []
     total = 0
@@ -67,23 +92,41 @@ def _decompress_capped(raw: bytes, *, wbits: int) -> bytes:
     while True:
         members += 1
         if members > 256:
-            raise ValueError("Compressed payload exceeds maximum concatenated gzip member count (256)")
+            raise DecompressionLimitError(
+                "Compressed payload exceeds maximum concatenated gzip member count (256)",
+                doc_id=doc_id,
+            )
         dec = zlib.decompressobj(wbits)
         cap_left = _MAX_DECOMPRESSED_BYTES - total
-        out = dec.decompress(remaining, cap_left + 1)
+        try:
+            out = dec.decompress(remaining, cap_left + 1)
+        except zlib.error as exc:
+            raise CorruptCompressionError(f"Corrupt compressed stream: {exc}", doc_id=doc_id) from exc
         total += len(out)
         if total > _MAX_DECOMPRESSED_BYTES or dec.unconsumed_tail:
-            raise ValueError(f"Decompressed payload exceeds {_MAX_DECOMPRESSED_BYTES} byte safety cap")
+            raise DecompressionLimitError(
+                f"Decompressed payload exceeds {_MAX_DECOMPRESSED_BYTES} byte safety cap",
+                doc_id=doc_id,
+            )
         chunks.append(out)
         if not dec.eof:
             # Never pass cap_left (~64 MiB) to flush(length), which allocates `length` as initial buffer size!
-            rem = dec.flush()
+            try:
+                rem = dec.flush()
+            except zlib.error as exc:
+                raise CorruptCompressionError(f"Corrupt compressed stream during flush: {exc}", doc_id=doc_id) from exc
             total += len(rem)
             if total > _MAX_DECOMPRESSED_BYTES:
-                raise ValueError(f"Decompressed payload exceeds {_MAX_DECOMPRESSED_BYTES} byte safety cap")
+                raise DecompressionLimitError(
+                    f"Decompressed payload exceeds {_MAX_DECOMPRESSED_BYTES} byte safety cap",
+                    doc_id=doc_id,
+                )
             chunks.append(rem)
         if not dec.eof:
-            raise ValueError("Truncated or incomplete compressed stream (missing EOF trailer)")
+            raise CorruptCompressionError(
+                "Truncated or incomplete compressed stream (missing EOF trailer)",
+                doc_id=doc_id,
+            )
         if is_gzip and dec.unused_data:
             # Only continue into a concatenated gzip member if remaining bytes start with gzip magic 0x1F 0x8B
             # (ignoring trailing NUL padding after the gzip trailer).
@@ -157,7 +200,23 @@ def _decode_xml_bytes(raw: bytes) -> str:
         return raw.decode("cp1252", errors="replace")
 
 
-def _decode_xml_payload(data: Any, compressed_data: Any) -> str:
+def normalize_xml_utf8_declaration(xml_text: str) -> str:
+    """Strips stray leading BOM and synchronizes any `<?xml ... encoding="..."?>` declaration to UTF-8 (#51)."""
+    if not xml_text:
+        return ""
+    cleaned = xml_text.lstrip("\ufeff")
+    m_decl = _XML_DECL_STR_RE.match(cleaned)
+    if not m_decl:
+        return cleaned
+    decl = m_decl.group(1)
+    if _XML_DECL_ENC_STR_RE.search(decl):
+        new_decl = _XML_DECL_ENC_STR_RE.sub(r'\1"UTF-8"', decl, count=1)
+        return new_decl + cleaned[m_decl.end() :]
+    return cleaned
+
+
+def _decode_xml_payload_strict(data: Any, compressed_data: Any, *, doc_id: str = "") -> str:
+    """Decodes an ISTA XML payload, raising `CorruptCompressionError` or `DecompressionLimitError` on bad compression (#53)."""
     if isinstance(data, str) and data.strip():
         return data
     if isinstance(data, (bytes, bytearray)) and len(data) > 0:
@@ -167,22 +226,31 @@ def _decode_xml_payload(data: Any, compressed_data: Any) -> str:
     if isinstance(compressed_data, (bytes, bytearray)) and len(compressed_data) > 0:
         raw = bytes(compressed_data)
         if raw[:2] == b"\x1f\x8b":
-            try:
-                return _decode_xml_bytes(_decompress_capped(raw, wbits=16 + zlib.MAX_WBITS))
-            except Exception:
-                return ""
+            return _decode_xml_bytes(_decompress_capped(raw, wbits=16 + zlib.MAX_WBITS, doc_id=doc_id))
         if raw[:2] in (b"\x78\x9c", b"\x78\xda", b"\x78\x01", b"\x78\x5e"):
-            try:
-                return _decode_xml_bytes(_decompress_capped(raw, wbits=zlib.MAX_WBITS))
-            except Exception:
-                return ""
+            return _decode_xml_bytes(_decompress_capped(raw, wbits=zlib.MAX_WBITS, doc_id=doc_id))
+        last_err: Exception | None = None
         for wbits in (16 + zlib.MAX_WBITS, zlib.MAX_WBITS, -zlib.MAX_WBITS):
             try:
-                return _decode_xml_bytes(_decompress_capped(raw, wbits=wbits))
-            except Exception:
-                pass
-        return ""
+                return _decode_xml_bytes(_decompress_capped(raw, wbits=wbits, doc_id=doc_id))
+            except DecompressionLimitError:
+                raise
+            except (CorruptCompressionError, zlib.error, ValueError) as exc:
+                last_err = exc
+        detail = f": {last_err}" if last_err is not None else ""
+        doc_part = f" for document '{doc_id}'" if doc_id else ""
+        raise CorruptCompressionError(
+            f"Corrupt or unsupported compressed XML payload{doc_part}{detail}",
+            doc_id=doc_id,
+        )
     return ""
+
+
+def _decode_xml_payload(data: Any, compressed_data: Any) -> str:
+    try:
+        return _decode_xml_payload_strict(data, compressed_data)
+    except XmlDecodeError:
+        return ""
 
 
 def _extract_validity_attr(attrs: str, *, fallback: str = "", collapse_ws: bool = False) -> str:
@@ -194,6 +262,40 @@ def _extract_validity_attr(attrs: str, *, fallback: str = "", collapse_ws: bool 
     if collapse_ws:
         val = re.sub(r"\s+", " ", val).strip()
     return val or fallback
+
+
+def _extract_all_validity_attrs(attrs: str, *, collapse_ws: bool = False) -> list[str]:
+    """Extracts ALL `VALIDITYINFO`/`VALIDITIES`/`VALIDITY` attributes in order, deduplicated."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _VALIDITYINFO_ATTR_RE.finditer(attrs or ""):
+        val = html.unescape(m.group(1) or m.group(2) or "")
+        if collapse_ws:
+            val = re.sub(r"\s+", " ", val).strip()
+        else:
+            val = val.strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def _extract_all_validity_tags(xml_slice: str) -> list[str]:
+    """Extracts ALL `<VALIDITYINFO>`, `<VALIDITIES>`, and `<VALIDITY>` element texts in order, deduplicated."""
+    if not xml_slice:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(
+        r"<(?:[A-Za-z0-9_-]+:)?(VALIDITYINFO|VALIDITIES|VALIDITY)(?:\s+(?:[^>/]|/(?!>))*)?>(.*?)</(?:[A-Za-z0-9_-]+:)?\1>",
+        xml_slice,
+        re.IGNORECASE | re.DOTALL,
+    ):
+        val = _clean_xml_inline(m.group(2))
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
 
 
 _ROOT_TAG_TO_DOC_TYPE: dict[str, str] = {
@@ -787,3 +889,109 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     if row_excluded_others_only:
         return "unverified" if eng_subvariant_excluded else "match"
     return "unverified"
+
+
+def _assess_conjunctive_validity(
+    levels: list[str] | tuple[str, ...],
+    doc_title: str,
+    model_filter: str,
+) -> str:
+    """Conjunctively evaluates multi-level validity constraints (document, section, table, row, child) (#48).
+
+    Rules:
+    - An explicit `mismatch` at ANY level (or in `doc_title`) immediately excludes the entry (`mismatch`).
+    - Child constraints NEVER replace or override parent constraints.
+    - An unknown / unverified condition at ANY non-empty level is NEVER upgraded to `match`.
+    - Returns `match` only when at least one level (or `doc_title`) positively matches `model_filter`
+      and EVERY non-empty constraint level is satisfied.
+    """
+    mf = (model_filter or "").strip()
+    if not mf:
+        return "unverified"
+
+    clean_levels: list[str] = []
+    seen: set[str] = set()
+    for raw_lvl in levels or ():
+        s = str(raw_lvl or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            clean_levels.append(s)
+
+    title_s = (doc_title or "").strip()
+    title_st = _assess_model_validity("", title_s, mf) if title_s else "unverified"
+    if title_st == "mismatch":
+        return "mismatch"
+
+    if not clean_levels:
+        return title_st
+
+    mf_up = mf.upper()
+    has_req_chassis = bool(_CHASSIS_CODE_RE.search(mf_up) or _CHASSIS_FAMILY_RE.search(mf_up))
+    req_engines = [e.upper() for e in _ENGINE_CODE_RE.findall(mf_up)]
+
+    any_match = False
+    any_unverified = False
+    for lvl in clean_levels:
+        st = _assess_model_validity(lvl, "", mf)
+        if st == "mismatch":
+            return "mismatch"
+        if st == "match":
+            any_match = True
+            continue
+        # Check if `lvl` is an engine-only constraint satisfied by `model_filter`'s engine when filter has chassis+engine
+        if has_req_chassis and req_engines:
+            lvl_clean = _EXCLUSION_CLAUSE_RE.sub(" ", lvl)
+            lvl_has_chassis = bool(_CHASSIS_CODE_RE.search(lvl_clean) or _CHASSIS_FAMILY_RE.search(lvl_clean))
+            lvl_has_engine = bool(_ENGINE_CODE_RE.search(lvl_clean))
+            if not lvl_has_chassis and lvl_has_engine:
+                eng_st = _assess_model_validity(lvl, "", " ".join(req_engines))
+                if eng_st == "mismatch":
+                    return "mismatch"
+                if eng_st == "match":
+                    continue
+        any_unverified = True
+
+    if any_unverified:
+        return "unverified"
+    if any_match or title_st == "match":
+        return "match"
+    return "unverified"
+
+
+_ABL_TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def assess_abl_module_model_validity(
+    abl_name: str,
+    model_filter: str,
+    *,
+    dtc_codes: list[str] | None = None,
+) -> str:
+    """Evaluates model validity for underscore/separator-delimited ABL module names (audit #35).
+
+    Tokenizes on non-alphanumeric separators (e.g. `ABL_G20_2AAF_TEST` -> `ABL G20 TEST`) so chassis
+    and engine tokens embedded between underscores are recognized without altering global repair-doc
+    rules, and excludes queried DTC code tokens so a hex DTC is never misclassified as a vehicle model.
+    """
+    mf = (model_filter or "").strip()
+    if not mf:
+        return "unverified"
+    stem = str(abl_name or "").strip()
+    if stem.lower().endswith(".dll"):
+        stem = stem[:-4]
+    raw_tokens = [tok for tok in _ABL_TOKEN_SPLIT_RE.split(stem) if tok]
+    if not raw_tokens:
+        return "unverified"
+    excluded_dtc_tokens: set[str] = set()
+    for code in dtc_codes or ():
+        c_up = str(code or "").strip().upper()
+        if not c_up:
+            continue
+        bare = c_up[2:] if c_up.startswith("0X") else c_up
+        if bare:
+            excluded_dtc_tokens.add(bare)
+            excluded_dtc_tokens.add(f"0X{bare}")
+    filtered_tokens = [tok for tok in raw_tokens if tok.upper() not in excluded_dtc_tokens]
+    if not filtered_tokens:
+        return "unverified"
+    return _assess_model_validity(" ".join(filtered_tokens), "", mf)

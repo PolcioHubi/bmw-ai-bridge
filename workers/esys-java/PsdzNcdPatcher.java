@@ -463,6 +463,12 @@ final class PsdzNcdPatcher {
         return null;
     }
 
+    private static String formatResolvedBtldHex(SGBMID btldSgbmId) {
+        if (btldSgbmId == null) return null;
+        long id = btldSgbmId.getIDAsLong() & 0xFFFFFFFFL;
+        return id != 0L ? String.format("%08X", id) : null;
+    }
+
     static Map<String, Object> handleSignNcd(JsonObject req) throws Exception {
         String cafTarget = PsdzPathXmlUtils.reqString(req, "caf");
         SGBMID sgbmId = PsdzSessionManager.resolveSgbmId(cafTarget);
@@ -496,6 +502,7 @@ final class PsdzNcdPatcher {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("caf", sgbmId.toString());
         out.put("btld", btldSgbmId.toString());
+        out.put("resolved_btld", formatResolvedBtldHex(btldSgbmId));
         out.put("sign_key_id", btldSgbmId.toString());
         out.put("sign_did_hex", signDidHex);
         out.put("obd_crc32", ncd.getOBDCRC32());
@@ -559,6 +566,7 @@ final class PsdzNcdPatcher {
         // 1. Load base NCD from ncd_file, or factory FA, or blocks_spec
         NCD baseNcd;
         String ncdFile = PsdzPathXmlUtils.optString(req, "ncd_file");
+        PsdzPathXmlUtils.assertDistinctInputOutputPaths(ncdFile, PsdzPathXmlUtils.optString(req, "out_ncd_file"), "ncd_file", "out_ncd_file");
         String faFile = PsdzPathXmlUtils.optString(req, "fa_file");
         String blocksSpec = PsdzPathXmlUtils.optString(req, "blocks_spec");
         if (ncdFile != null && !ncdFile.isBlank()) {
@@ -634,6 +642,7 @@ final class PsdzNcdPatcher {
                 );
             }
             BigInteger maskReqBig = PsdzNcdDiffService.extractPatchMaskSpec(po);
+            Integer maskReqWidthBytes = PsdzPathXmlUtils.extractPatchMaskExplicitBytes(po);
             boolean hasExplicitCoords = (normDid != null && startReq != null);
             boolean allowTrimmedCoordFallback = PsdzPathXmlUtils.optBool(po, "allow_trimmed_coord_fallback", hasExplicitCoords);
             String optionNameReq = PsdzPathXmlUtils.optString(po, "option_name");
@@ -650,6 +659,7 @@ final class PsdzNcdPatcher {
             Map<String, Object> matchedGroup = null;
             Map<String, Object> matchedFn = null;
             int matchCount = 0;
+            String widthMismatchErr = null;
 
             for (Map<String, Object> g : cafGroups) {
                 String gDid = (String) g.get("did_hex");
@@ -693,11 +703,18 @@ final class PsdzNcdPatcher {
                         if (st == startReq) matches = true;
                     }
 
-                    // Enforce all explicitly provided coordinate constraints (arbitrary-width BigInteger mask comparison)
-                    if (matches && fnIndexReq != null && idx != fnIndexReq) matches = false;
-                    if (matches && startReq != null && st != startReq) matches = false;
-                    if (matches && endReq != null && en != endReq) matches = false;
-                    if (matches && maskReqBig != null && !fnMaskBig.equals(maskReqBig)) matches = false;
+                    // Enforce all explicitly provided coordinate constraints simultaneously
+                    if (matches) {
+                        String cErr = PsdzPathXmlUtils.checkPatchCoordinateConstraints(
+                            fnIndexReq, idx, startReq, st, endReq, en, maskReqBig, fnMaskBig,
+                            maskReqWidthBytes, fnMaskBin != null ? fnMaskBin : (String) fn.get("mask_hex"),
+                            1, false, "Patch[" + pIdx + "]"
+                        );
+                        if (cErr != null) {
+                            widthMismatchErr = cErr;
+                            matches = false;
+                        }
+                    }
 
                     if (matches) {
                         matchCount++;
@@ -710,6 +727,9 @@ final class PsdzNcdPatcher {
             }
 
             if (matchedFn == null || matchedGroup == null) {
+                if (widthMismatchErr != null) {
+                    throw new IllegalArgumentException(widthMismatchErr);
+                }
                 throw new IllegalArgumentException(
                     "Target function not found in CAF " + sgbmId
                     + " (function_name=" + fnNameReq + ", did_hex=" + normDid
@@ -838,6 +858,7 @@ final class PsdzNcdPatcher {
             applied.put("start", start);
             applied.put("end", end);
             applied.put("mask_hex", matchedFn.get("mask_hex"));
+            PsdzPathXmlUtils.copyMaskMetadata(matchedFn, applied);
             applied.put("before_hex", beforeHex);
             applied.put("before_option", beforeOption);
             applied.put("after_hex", afterHex);
@@ -1038,12 +1059,14 @@ final class PsdzNcdPatcher {
             }
         }
 
+        String resolvedBtld = formatResolvedBtldHex(btldSgbmId);
         if (requireSigned && !signed) {
             Map<String, Object> fail = new LinkedHashMap<>();
             fail.put("ok", false);
             if (extraFields != null) fail.putAll(extraFields);
             fail.put("caf", sgbmId.toString());
             if (btldSgbmId != null) fail.put("btld", btldSgbmId.toString());
+            fail.put("resolved_btld", resolvedBtld);
             fail.put("signed", false);
             fail.put("require_signed", true);
             fail.put("error", signError != null ? signError : "Signing required (require_signed=true) but NCD could not be signed");
@@ -1079,7 +1102,7 @@ final class PsdzNcdPatcher {
         String outNcdFile = PsdzPathXmlUtils.optString(req, "out_ncd_file");
         boolean wroteFile = false;
         if (outNcdFile != null && !outNcdFile.isBlank()) {
-            PsdzCafdInspector.writeNcdToFile(patchedNcd, outNcdFile);
+            PsdzCafdInspector.writeNcdToFile(patchedNcd, outNcdFile, false, PsdzPathXmlUtils.optString(req, "ncd_file"));
             wroteFile = true;
         }
 
@@ -1089,6 +1112,7 @@ final class PsdzNcdPatcher {
         out.put("caf", sgbmId.toString());
         if (wroteFile) out.put("out_ncd_file", outNcdFile);
         if (btldSgbmId != null) out.put("btld", btldSgbmId.toString());
+        out.put("resolved_btld", resolvedBtld);
         out.put("sub_cvn", subCvn);
         out.put("signed", signed);
         out.put("applied_patches", appliedPatches);
@@ -1132,6 +1156,7 @@ final class PsdzNcdPatcher {
         FA faForGen = null;
         FP fpForGen = null;
         String ncdFile = PsdzPathXmlUtils.optString(req, "ncd_file");
+        PsdzPathXmlUtils.assertDistinctInputOutputPaths(ncdFile, PsdzPathXmlUtils.optString(req, "out_ncd_file"), "ncd_file", "out_ncd_file");
         String faFile = PsdzPathXmlUtils.optString(req, "fa_file");
         String blocksSpec = PsdzPathXmlUtils.optString(req, "blocks_spec");
         if (ncdFile != null && !ncdFile.isBlank()) {
@@ -1307,6 +1332,7 @@ final class PsdzNcdPatcher {
                 );
             }
             BigInteger wantMask = PsdzNcdDiffService.extractPatchMaskSpec(po);
+            Integer wantMaskWidthBytes = PsdzPathXmlUtils.extractPatchMaskExplicitBytes(po);
             boolean hasExplicitFdlCoords = (wantGroupRaw != null && wantStart != null);
             boolean allowTrimmedCoordFallback = PsdzPathXmlUtils.optBool(po, "allow_trimmed_coord_fallback", hasExplicitFdlCoords);
             String wantFnId = PsdzPathXmlUtils.optString(po, "function_id");
@@ -1330,6 +1356,7 @@ final class PsdzNcdPatcher {
             BigInteger defaultUnitMask = BigInteger.valueOf(isWordLayout ? 0xFFFFL : 0xFFL);
             FdlFunctionRef matchedRef = null;
             int matchCount = 0;
+            String widthMismatchErr = null;
 
             String wantBare = (wantGroupRaw != null) ? wantGroupRaw.replaceFirst("(?i)^0x", "") : null;
             for (FdlFunctionRef ref : allFunctions) {
@@ -1362,28 +1389,28 @@ final class PsdzNcdPatcher {
                 if (wantIndex != null && ref.fnIndex != wantIndex) {
                     continue;
                 }
-                if (wantStart != null || wantEnd != null || wantMask != null) {
+                if (wantStart != null || wantEnd != null || wantMask != null || wantMaskWidthBytes != null) {
                     Element si = PsdzPathXmlUtils.firstChildElement(ref.fnEl, "storageInfo");
                     if (si == null) continue;
-                    if (wantStart != null) {
-                        int st = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "start"), -1);
-                        if (st != wantStart) continue;
-                    }
-                    if (wantEnd != null) {
-                        int en = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "end"), PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "start"), -1));
-                        if (en != wantEnd) continue;
-                    }
+                    int stW = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "start"), -1);
+                    int enW = PsdzPathXmlUtils.parseIntSafe(PsdzPathXmlUtils.childText(si, "end"), stW);
+                    String ms = PsdzPathXmlUtils.childText(si, "mask");
+                    BigInteger fmk = null;
                     if (wantMask != null) {
-                        String ms = PsdzPathXmlUtils.childText(si, "mask");
-                        BigInteger fmk;
                         try {
                             fmk = (ms != null && !ms.isBlank())
                                 ? (ref.isCoding23 ? PsdzNcdDiffService.parseCoding23MaskStrict(ms) : PsdzNcdDiffService.parseMaskBigIntStrict(ms))
                                 : defaultUnitMask;
                         } catch (IllegalArgumentException ignored) {
-                            fmk = null;
                         }
-                        if (fmk == null || !fmk.equals(wantMask)) continue;
+                    }
+                    String cErr = PsdzPathXmlUtils.checkPatchCoordinateConstraints(
+                        null, ref.fnIndex, wantStart, stW, wantEnd, enW, wantMask, fmk,
+                        wantMaskWidthBytes, ms, isWordLayout ? 2 : 1, ref.isCoding23, "FDL patch[" + pIdx + "]"
+                    );
+                    if (cErr != null) {
+                        widthMismatchErr = cErr;
+                        continue;
                     }
                 }
                 matchCount++;
@@ -1391,6 +1418,9 @@ final class PsdzNcdPatcher {
             }
 
             if (matchedRef == null) {
+                if (widthMismatchErr != null) {
+                    throw new IllegalArgumentException(widthMismatchErr);
+                }
                 throw new IllegalArgumentException(
                     "FDL patch[" + pIdx + "] target function not found (did_hex=" + wantDid
                     + ", function_name=" + wantName + ", function_index=" + wantIndex

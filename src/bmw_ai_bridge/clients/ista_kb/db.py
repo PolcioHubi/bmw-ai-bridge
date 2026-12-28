@@ -16,8 +16,9 @@ from ...config import BridgeConfig
 from ...file_io import atomic_write_bytes
 from .svg import sanitize_svg_bytes
 from .xml_decode import (
+    XmlDecodeError,
     _assess_model_validity,
-    _decode_xml_payload,
+    _decode_xml_payload_strict,
     _decompress_capped,
     _extract_doc_meta,
     _safe_int,
@@ -234,17 +235,24 @@ class IstaDbBase:
         best = max(candidates, key=lambda item: (item[0], item[1], item[2]))
         return (best[3], best[4], best[5], best[0], best[6])
 
-    def _fetch_raw_document(
+    def _fetch_raw_document_with_meta(
         self,
         doc_id: str,
         source_db: str = "",
-    ) -> tuple[str, str]:
-        """Fetches raw decoded XML text and source DB label by exact `doc_id` using unified cross-DB revision resolution."""
+    ) -> tuple[str, str, int | None, list[str]]:
+        """Fetches `(xml_text, db_label, revision_modified, fetch_errors)` atomically per document (audit #24).
+
+        Never leaks `fetch_errors` across documents; also updates thread-local `last_fetch_errors`
+        for backward compatibility.
+        """
         fetch_errs: list[str] = []
         self._local.last_fetch_errors = fetch_errs
+        self._local.last_fetch_error_code = ""
+        self._local.last_fetch_error_detail = ""
         doc_id_clean = str(doc_id or "").replace("\x00", "").strip()
         if not doc_id_clean:
-            return "", ""
+            self._local.last_fetch_error_code = "not_found"
+            return "", "", None, list(fetch_errs)
 
         resolved = self._resolve_latest_xml_revision(
             doc_id_clean,
@@ -252,23 +260,45 @@ class IstaDbBase:
             db_errors=fetch_errs,
         )
         if resolved is None or not resolved[4]:
-            return "", ""
+            self._local.last_fetch_error_code = "db_error" if fetch_errs else "not_found"
+            return "", "", (resolved[3] if resolved is not None else None), list(fetch_errs)
 
-        db_label, con, win_rowid, _win_mod, _is_live = resolved
+        db_label, con, win_rowid, win_mod, _is_live = resolved
         try:
             best = con.execute(
                 "SELECT data, compressed_data FROM xmlvalueprimitive WHERE rowid = ?",
                 (win_rowid,),
             ).fetchone()
             if best is not None:
-                xml_text = _decode_xml_payload(best[0], best[1])
+                try:
+                    xml_text = _decode_xml_payload_strict(best[0], best[1], doc_id=doc_id_clean)
+                except XmlDecodeError as dec_exc:
+                    self._local.last_fetch_error_code = dec_exc.code
+                    self._local.last_fetch_error_detail = str(dec_exc)
+                    err_msg = f"{db_label} [{dec_exc.code}] ({doc_id_clean}): {dec_exc}"
+                    if err_msg not in fetch_errs:
+                        fetch_errs.append(err_msg)
+                    return "", db_label, win_mod, list(fetch_errs)
                 if xml_text:
-                    return xml_text, db_label
+                    return xml_text, db_label, win_mod, list(fetch_errs)
         except sqlite3.DatabaseError as exc:
+            self._local.last_fetch_error_code = "db_error"
+            self._local.last_fetch_error_detail = str(exc)
             err_msg = f"{db_label}: {exc}"
             if err_msg not in fetch_errs:
                 fetch_errs.append(err_msg)
-        return "", ""
+            return "", db_label, win_mod, list(fetch_errs)
+        self._local.last_fetch_error_code = "not_found"
+        return "", db_label, win_mod, list(fetch_errs)
+
+    def _fetch_raw_document(
+        self,
+        doc_id: str,
+        source_db: str = "",
+    ) -> tuple[str, str]:
+        """Fetches raw decoded XML text and source DB label by exact `doc_id` using unified cross-DB revision resolution."""
+        xml_text, db_label, _win_mod, _errs = self._fetch_raw_document_with_meta(doc_id, source_db=source_db)
+        return xml_text, db_label
 
     @staticmethod
     def _find_latest_revision_state(con: sqlite3.Connection, doc_id: str) -> tuple[int, int, bool] | None:
@@ -476,7 +506,14 @@ class IstaDbBase:
                             seen_ids.add(sid)
                             continue
                         data_head, cdata = nr[0], nr[1]
-                    xml_text = _decode_xml_payload(data_head, cdata)
+                    try:
+                        xml_text = _decode_xml_payload_strict(data_head, cdata, doc_id=sid)
+                    except XmlDecodeError as dec_exc:
+                        err_msg = f"{win_label} [{dec_exc.code}] ({sid}): {dec_exc}"
+                        if cross_db_errors is not None and err_msg not in cross_db_errors:
+                            cross_db_errors.append(err_msg)
+                        seen_ids.add(sid)
+                        continue
                     if not xml_text:
                         seen_ids.add(sid)
                         continue
@@ -507,7 +544,13 @@ class IstaDbBase:
                                         cross_db_errors.append(err_msg)
                                     full_row = None
                                 if full_row is not None and full_row[0] is not None:
-                                    full_doc_up = _decode_xml_payload(full_row[0], None).upper()
+                                    try:
+                                        full_doc_up = _decode_xml_payload_strict(full_row[0], None, doc_id=sid).upper()
+                                    except XmlDecodeError as dec_exc:
+                                        err_msg = f"{win_label} [{dec_exc.code}] ({sid}): {dec_exc}"
+                                        if cross_db_errors is not None and err_msg not in cross_db_errors:
+                                            cross_db_errors.append(err_msg)
+                                        full_doc_up = ""
                                     has_tigh_in_head = (
                                         "<TIGH:" in full_doc_up
                                         or "INCLUDE_TIGHTENING" in full_doc_up
@@ -620,9 +663,16 @@ class IstaDbBase:
                 return {
                     "ok": False,
                     "stream_id": sid_int,
+                    "partial": True,
+                    "latest_revision_verified": False,
+                    "stream_db_errors": list(stream_db_errors),
                     "error": f"Stream DB query failed for {sid_int}: {'; '.join(stream_db_errors)}",
                 }
-            return {"ok": False, "error": f"Stream ID {sid_int} not found in streamdataprimitive OTHER/{self._lang}"}
+            return {
+                "ok": False,
+                "stream_id": sid_int,
+                "error": f"Stream ID {sid_int} not found in streamdataprimitive OTHER/{self._lang}",
+            }
 
         raw = blob
         is_common_zlib = len(blob) >= 2 and blob[:2] in (b"\x78\x9c", b"\x78\xda", b"\x78\x01", b"\x78\x5e")
@@ -705,11 +755,19 @@ class IstaDbBase:
         target_dir = out_dir or self.cfg.paths.exports_dir
         out_p = target_dir / f"ista_stream_{sid_int}{ext}"
         atomic_write_bytes(out_p, raw)
-        return {
+        res_stream: dict[str, Any] = {
             "ok": True,
             "stream_id": sid_int,
             "source_db": source_db,
             "size_bytes": len(raw),
             "extension": ext,
             "path": str(out_p),
+            "partial": bool(stream_db_errors),
+            "latest_revision_verified": not bool(stream_db_errors),
         }
+        if stream_db_errors:
+            res_stream["stream_db_errors"] = list(stream_db_errors)
+            res_stream["warnings"] = [
+                f"Could not verify newer revisions/deletions in all stream databases: {'; '.join(stream_db_errors)}"
+            ]
+        return res_stream

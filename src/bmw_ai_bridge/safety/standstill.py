@@ -16,6 +16,30 @@ from .validators import (
 
 _PARK_NEUTRAL_GEARS = frozenset({"P", "N", "PARK", "NEUTRAL"})
 
+AUTO_TRANSMISSION_SA_CODES = frozenset({"205", "206", "2TB", "2TC", "2TE", "2TF", "2MK"})
+
+
+def normalize_sa_code(code: str) -> str:
+    """Canonicalizes BMW FA SA/SALAPA option codes so e.g. '0205', '205', 'S0205A', 'SA0205' all map to '205' (#10)."""
+    c = str(code or "").strip().upper().lstrip("$+-")
+    if len(c) == 6 and c.startswith("S0") and c.endswith("A"):
+        c = c[2:-1]
+    elif len(c) == 6 and c.startswith("SA0"):
+        c = c[3:]
+    elif len(c) == 5 and c.startswith("S0"):
+        c = c[2:]
+    elif len(c) == 5 and c.startswith("SA"):
+        c = c[2:]
+    elif len(c) == 4 and c[0] in ("S", "0"):
+        c = c[1:]
+    return c
+
+
+def is_auto_transmission_sa(code: str) -> bool:
+    """Returns True when a raw or normalized SA code indicates an automatic/DCT/SMG transmission (EGS fitted)."""
+    norm = normalize_sa_code(code)
+    return bool(norm) and norm in AUTO_TRANSMISSION_SA_CODES
+
 
 @dataclass(frozen=True)
 class StandstillEvaluation:
