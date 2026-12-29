@@ -600,22 +600,15 @@ final class PsdzNcdPatcher {
         }
 
         // Clone coding1 entries into mutable byte buffers AND immutable original snapshots (for UNDO before_hex)
-        Map<String, NCD.Coding1NcdEntry> entryByDid = new LinkedHashMap<>();
+        Map<String, NCD.Coding1NcdEntry> entryByDid = PsdzCafdInspector.indexCoding1Entries(baseNcd);
         Map<String, byte[]> blockDataByDid = new LinkedHashMap<>();
         Map<String, byte[]> origBlockDataByDid = new LinkedHashMap<>();
-        if (baseNcd.getUserDataCoding1() != null) {
-            for (NCD.Coding1NcdEntry e : baseNcd.getUserDataCoding1()) {
-                String didHex = String.format("0x%04X", e.getBlockAddress());
-                byte[] copy = e.getUserData() != null ? Arrays.copyOf(e.getUserData(), e.getUserData().length) : new byte[0];
-                byte[] prev = blockDataByDid.get(didHex);
-                if (prev != null && !Arrays.equals(prev, copy)) {
-                    throw new IllegalArgumentException("Duplicate conflicting block DID " + didHex + " in NCD");
-                }
-                entryByDid.put(didHex, e);
-                blockDataByDid.put(didHex, copy);
-                origBlockDataByDid.put(didHex, Arrays.copyOf(copy, copy.length));
-            }
-        }
+        entryByDid.forEach((didHex, entry) -> {
+            byte[] data = entry.getUserData();
+            byte[] copy = data != null ? Arrays.copyOf(data, data.length) : new byte[0];
+            blockDataByDid.put(didHex, copy);
+            origBlockDataByDid.put(didHex, Arrays.copyOf(copy, copy.length));
+        });
 
         List<Map<String, Object>> cafGroups = (List<Map<String, Object>>) parsedCaf.get("datagroups");
         List<Map<String, Object>> appliedPatches = new ArrayList<>();
@@ -1245,9 +1238,7 @@ final class PsdzNcdPatcher {
             Element el = (Element) allNodes.item(i);
             String ln = PsdzPathXmlUtils.localName(el);
             if ("datagroup".equalsIgnoreCase(ln)) {
-                String dgId = el.getAttribute("address");
-                if (dgId == null || dgId.isBlank()) dgId = el.getAttribute("id");
-                if (dgId == null || dgId.isBlank()) dgId = el.getAttribute("did");
+                String dgId = PsdzPathXmlUtils.dataGroupAddress(el);
                 String dgDidHex = (dgId != null && !dgId.isBlank()) ? PsdzPathXmlUtils.normalizeDidHex(dgId) : null;
                 String dgName = el.getAttribute("name");
                 int fnIdx = 0;
@@ -1266,9 +1257,7 @@ final class PsdzNcdPatcher {
                 Node parentNode = el.getParentNode();
                 String parentLocal = (parentNode instanceof Element) ? PsdzPathXmlUtils.localName((Element) parentNode) : "";
                 if ("datagroup".equalsIgnoreCase(parentLocal)) continue; // already collected above
-                String gid = el.getAttribute("groupId");
-                if (gid == null || gid.isBlank()) gid = el.getAttribute("id");
-                String gKey = (gid != null && !gid.isBlank()) ? gid.trim() : "DATA";
+                String gKey = PsdzPathXmlUtils.fdlGroupKey(el);
                 String gName = coding23GroupNames.getOrDefault(gKey, gKey);
                 int idx = groupCounters.getOrDefault(gKey, 0);
                 groupCounters.put(gKey, idx + 1);
@@ -1277,14 +1266,7 @@ final class PsdzNcdPatcher {
         }
 
         // Build Coding 1 block protection map (read-only, signature, TLID) matching handlePatchNcd
-        Map<String, NCD.Coding1NcdEntry> fdlEntryByDid = new LinkedHashMap<>();
-        if (!isAdv && baseNcd.getUserDataCoding1() != null) {
-            for (NCD.Coding1NcdEntry e : baseNcd.getUserDataCoding1()) {
-                if (e != null) {
-                    fdlEntryByDid.put(String.format("0x%04X", e.getBlockAddress()), e);
-                }
-            }
-        }
+        Map<String, NCD.Coding1NcdEntry> fdlEntryByDid = PsdzCafdInspector.indexCoding1Entries(baseNcd);
         Document cafDocForFdl = null;
         int fdlSignAddr = baseNcd.getSignatureBlockAddress();
         int fdlTlidAddr = baseNcd.getTlidBlockAddress();
@@ -1632,7 +1614,7 @@ final class PsdzNcdPatcher {
                 && cpsMatchesVin(ncds[0].getCodingProofStamp(), vinPrep.targetVin, isAdvGen);
         }
         boolean vinBound = genOk && cpsVerified;
-        boolean draftOnly = !vinBound;
+        boolean draftOnly = !vinBound || !ncds[0].isValid();
         String outNcdFile = PsdzPathXmlUtils.optString(req, "out_ncd_file");
         boolean wroteNcd = false;
         if (outNcdFile != null && !outNcdFile.isBlank() && genOk) {
@@ -1656,7 +1638,8 @@ final class PsdzNcdPatcher {
             out.put("cps_placeholder_zero", cpsPlaceholderZero);
             out.put(
                 "warning",
-                isAdvGen
+                vinBound ? "Generated NCD is draft_only=true because the SDK marked it invalid."
+                    : isAdvGen
                     ? "Generated Coding 2/3 NCD is draft_only=true (vin_bound=false, cps_verified=false); SDK did not bind VIN/CPS — do not flash directly."
                     : "Generated Coding 1 NCD is draft_only=true (vin_bound=false, cps_verified=false); pass a valid 17-char VIN or stamp CPS before coding."
             );
@@ -1701,16 +1684,28 @@ final class PsdzNcdPatcher {
         NCD[] ncds = PsdzSessionManager.logic.generateNCD(new FWLCto[]{fwl});
 
         String cpsWarning = null;
+        String requestedVin = PsdzPathXmlUtils.optString(req, "vin");
+        boolean explicitVin = requestedVin != null && !requestedVin.isBlank();
+        if (explicitVin) {
+            requestedVin = requestedVin.trim().toUpperCase(Locale.ROOT);
+            if (faFile == null || faFile.isBlank() || !PsdzSessionManager.isUsableRealVin(requestedVin)) {
+                throw new IllegalArgumentException("Explicit FWL VIN requires a valid VIN and FA file");
+            }
+        }
         if (faFile != null && !faFile.isBlank() && ncds != null) {
-            boolean requireCps = PsdzPathXmlUtils.optBool(req, "require_cps_update", true);
+            boolean requireCps = explicitVin || PsdzPathXmlUtils.optBool(req, "require_cps_update", true);
             try {
                 String cpsFaXml = PsdzPathXmlUtils.readXmlFileSafely(faFile);
                 FA fa = PsdzFaService.loadFaFromXml(cpsFaXml);
-                String rawCpsVin = PsdzPathXmlUtils.optString(req, "vin");
+                String rawCpsVin = requestedVin;
                 if (rawCpsVin == null || rawCpsVin.isBlank()) rawCpsVin = PsdzFaService.extractRawHeaderVin(cpsFaXml);
                 for (int i = 0; i < ncds.length; i++) {
                     if (ncds[i] != null) {
                         ncds[i] = updateCpsSafe(ncds[i], fa, rawCpsVin);
+                        if (explicitVin && !cpsMatchesVin(ncds[i].getCodingProofStamp(), requestedVin,
+                                PsdzCafdInspector.isAdvancedCodingNcd(ncds[i]))) {
+                            throw new IllegalStateException("FWL CPS update did not confirm the requested VIN");
+                        }
                     }
                 }
             } catch (Throwable t) {
@@ -1730,6 +1725,9 @@ final class PsdzNcdPatcher {
         boolean fwlOk = ncds != null && ncds.length > 0 && ncds[0] != null;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", fwlOk);
+        out.put("cps_verified", fwlOk && explicitVin);
+        out.put("vin_bound", fwlOk && explicitVin);
+        out.put("draft_only", !fwlOk || !explicitVin || !ncds[0].isValid());
         if (!fwlOk) {
             out.put("error", "PSdZ generateNCD from FWL returned empty/null result");
         }

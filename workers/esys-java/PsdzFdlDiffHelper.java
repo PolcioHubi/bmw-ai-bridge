@@ -738,12 +738,10 @@ final class PsdzFdlDiffHelper {
                 Node parent = el.getParentNode();
                 if (parent instanceof Element && "datagroup".equalsIgnoreCase(PsdzPathXmlUtils.localName((Element) parent))) {
                     Element dg = (Element) parent;
-                    String addr = dg.getAttribute("address");
-                    if (addr == null || addr.isBlank()) addr = dg.getAttribute("id");
-                    if (addr != null && !addr.isBlank()) groupCtx = PsdzPathXmlUtils.normalizeDidHex(addr) + "/";
+                    String addr = PsdzPathXmlUtils.dataGroupAddress(dg);
+                    if (!addr.isBlank()) groupCtx = PsdzPathXmlUtils.normalizeDidHex(addr) + "/";
                 } else {
-                    String gid = el.getAttribute("groupId");
-                    if (gid != null && !gid.isBlank()) groupCtx = gid.trim() + "/";
+                    groupCtx = PsdzPathXmlUtils.fdlGroupKey(el) + "/";
                 }
 
                 String baseKey;

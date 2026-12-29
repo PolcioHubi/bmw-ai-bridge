@@ -1200,6 +1200,26 @@ final class PsdzPathXmlUtils {
         }
     }
 
+    static String dataGroupAddress(Element group) {
+        String address = "";
+        for (String field : new String[]{"address", "did", "groupId", "id"}) {
+            String value = group.getAttribute(field).trim();
+            if (value.isEmpty()) continue;
+            if (address.isEmpty()) address = value;
+            else if (!normalizeDidHex(address).equalsIgnoreCase(normalizeDidHex(value))) {
+                throw new IllegalArgumentException("Conflicting CAFD datagroup address fields");
+            }
+        }
+        return address;
+    }
+
+    static String fdlGroupKey(Element function) {
+        // A standalone function's id identifies the function when groupId is present.
+        String key = function.getAttribute("groupId").trim();
+        if (key.isEmpty()) key = function.getAttribute("id").trim();
+        return key.isEmpty() ? "DATA" : key;
+    }
+
     static String normalizeDidHex(String raw) {
         if (raw == null) return "0x0000";
         String clean = raw.trim().replace("0x", "").replace("0X", "");

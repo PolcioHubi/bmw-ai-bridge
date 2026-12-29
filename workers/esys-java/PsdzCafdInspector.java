@@ -69,11 +69,9 @@ final class PsdzCafdInspector {
             String name = dg.getAttribute("name");
             if ("SYSTEM".equalsIgnoreCase(cls != null ? cls.trim() : "")
                 && targetName.equalsIgnoreCase(name != null ? name.trim() : "")) {
-                String addr = dg.getAttribute("address");
-                if (addr == null || addr.isBlank()) addr = dg.getAttribute("id");
-                if (addr == null || addr.isBlank()) addr = dg.getAttribute("did");
-                if (addr != null && !addr.isBlank()) {
-                    return PsdzPathXmlUtils.parseHexOrInt(addr, 0);
+                String addr = PsdzPathXmlUtils.dataGroupAddress(dg);
+                if (!addr.isBlank()) {
+                    return PsdzPathXmlUtils.parseHexOrInt(PsdzPathXmlUtils.normalizeDidHex(addr), 0);
                 }
             }
         }
@@ -337,21 +335,37 @@ final class PsdzCafdInspector {
         }
     }
 
-    static Map<String, byte[]> ncdToBlockMap(NCD ncd) {
-        Map<String, byte[]> blocks = new LinkedHashMap<>();
-        if (ncd != null && ncd.getUserDataCoding1() != null) {
-            for (NCD.Coding1NcdEntry e : ncd.getUserDataCoding1()) {
-                if (e.getUserData() != null) {
-                    String didHex = String.format("0x%04X", e.getBlockAddress());
-                    byte[] copy = Arrays.copyOf(e.getUserData(), e.getUserData().length);
-                    byte[] prev = blocks.get(didHex);
-                    if (prev != null && !Arrays.equals(prev, copy)) {
-                        throw new IllegalArgumentException("Duplicate conflicting block DID " + didHex + " in NCD");
-                    }
-                    blocks.put(didHex, copy);
-                }
+    static void verifyNcdIdentityForExport(NCD ncd, SGBMID expected, String label) {
+        if (ncd == null || ncd.getCafId() == null || ncd.getCafId().length == 0) {
+            throw new IllegalArgumentException(label + ": NCD CAFD identity missing");
+        }
+        if (expected == null || buildCafIdBytes(expected).length == 0) {
+            throw new IllegalArgumentException(label + ": requested CAFD identity missing");
+        }
+        verifyNcdMatchesCafSgbmId(ncd, expected, label);
+    }
+
+    static Map<String, NCD.Coding1NcdEntry> indexCoding1Entries(NCD ncd) {
+        Map<String, NCD.Coding1NcdEntry> entries = new LinkedHashMap<>();
+        if (ncd == null || ncd.getUserDataCoding1() == null) return entries;
+        for (NCD.Coding1NcdEntry entry : ncd.getUserDataCoding1()) {
+            if (entry == null) throw new IllegalArgumentException("Missing NCD Coding 1 entry");
+            String did = String.format("0x%04X", entry.getBlockAddress());
+            NCD.Coding1NcdEntry previous = entries.putIfAbsent(did, entry);
+            if (previous != null && (previous.isWritable() != entry.isWritable()
+                    || !Arrays.equals(previous.getUserData(), entry.getUserData()))) {
+                throw new IllegalArgumentException("Duplicate conflicting block DID " + did + " in NCD");
             }
         }
+        return entries;
+    }
+
+    static Map<String, byte[]> ncdToBlockMap(NCD ncd) {
+        Map<String, byte[]> blocks = new LinkedHashMap<>();
+        indexCoding1Entries(ncd).forEach((did, entry) -> {
+            byte[] data = entry.getUserData();
+            if (data != null) blocks.put(did, Arrays.copyOf(data, data.length));
+        });
         return blocks;
     }
 
@@ -585,6 +599,7 @@ final class PsdzCafdInspector {
         Document cafDoc = loadCafDoc(cafTarget);
 
         NCD ncd = loadNcd(req, sgbmId, cafDoc);
+        verifyNcdIdentityForExport(ncd, sgbmId, "verify_ncd");
         Map<String, byte[]> blocks = ncdToBlockMap(ncd);
         boolean verified = PsdzSessionManager.logic.verifyNcdAgainstCafAndFp(ncd, PsdzSessionManager.toSgbmIdCto(sgbmId), fp);
 
@@ -716,6 +731,7 @@ final class PsdzCafdInspector {
         out.put("ncd_valid_flag", ncdValidFlag);
         out.put("factory_reference_ok", factoryReferenceOk);
         out.put("signature_verified", null);
+        out.put("integrity_scope", "caf_fp_and_factory_reference");
         out.put("obd_crc32", ncd.getOBDCRC32());
         out.put("integrity_status", integrityStatus);
         out.put("blocks_checked", blocks.size());
@@ -747,13 +763,17 @@ final class PsdzCafdInspector {
 
     static String extractCondOrInterpHex(Element parent, boolean isCoding23, int unitHexWidth) {
         if (parent == null) return null;
-        String uv = extractUnitValsHex(PsdzPathXmlUtils.firstChildElement(parent, "values"), unitHexWidth);
-        if (uv != null && !uv.isBlank()) return uv;
-        String directVal = PsdzPathXmlUtils.childText(parent, "value");
-        if (directVal != null && !directVal.isBlank()) {
-            String clean = directVal.trim().replace("0x", "").replace("0X", "").replaceAll("\\s+", "").toUpperCase(Locale.ROOT);
-            if (!clean.isEmpty()) return ((clean.length() & 1) != 0) ? ("0" + clean) : clean;
+        Element values = PsdzPathXmlUtils.firstChildElement(parent, "values");
+        String resolved = extractUnitValsHex(values, unitHexWidth);
+        for (String value : new String[]{PsdzPathXmlUtils.childText(values, "value"), PsdzPathXmlUtils.childText(parent, "value")}) {
+            if (value == null || value.isBlank()) continue;
+            String hex = PsdzPathXmlUtils.normalizeStrictHex(value.replaceAll("\\s+", ""), "FDL value");
+            if (resolved != null && !resolved.equalsIgnoreCase(hex)) {
+                throw new IllegalArgumentException("Conflicting FDL value encodings");
+            }
+            resolved = hex;
         }
+        if (resolved != null) return resolved;
         // Coding 2/3 <defVal> is xsd:hexBinary direct text (e.g. <defVal>23</defVal>) with no child elements
         if (isCoding23 && !PsdzPathXmlUtils.hasChildElements(parent)) {
             String rawTxt = parent.getTextContent();
@@ -809,7 +829,7 @@ final class PsdzCafdInspector {
         int dgCount = dgNodes != null ? dgNodes.getLength() : 0;
         for (int i = 0; i < dgCount; i++) {
             Element dg = (Element) dgNodes.item(i);
-            String addr = dg.getAttribute("address");
+            String addr = PsdzPathXmlUtils.dataGroupAddress(dg);
             String didHex = PsdzPathXmlUtils.normalizeDidHex(addr);
             if (normFilter != null && !normFilter.equalsIgnoreCase(didHex)) {
                 continue;
@@ -897,12 +917,7 @@ final class PsdzCafdInspector {
 
                     Map<String, Object> opt = new LinkedHashMap<>();
                     opt.put("name", PsdzPathXmlUtils.childText(fk, "paramName"));
-                    Element valsEl = PsdzPathXmlUtils.firstChildElement(fk, "values");
-                    String valHex = extractUnitValsHex(valsEl, unitHexWidth);
-                    if (valHex == null && valsEl != null) {
-                        String vt = PsdzPathXmlUtils.childText(valsEl, "value");
-                        if (vt != null && !vt.isBlank()) valHex = vt;
-                    }
+                    String valHex = extractCondOrInterpHex(fk, false, unitHexWidth);
                     if (valHex != null) opt.put("value_hex", valHex);
 
                     Map<String, String> seriesRules = new LinkedHashMap<>();
@@ -978,9 +993,7 @@ final class PsdzCafdInspector {
             if (pNode instanceof Element && "datagroup".equalsIgnoreCase(PsdzPathXmlUtils.localName((Element) pNode))) {
                 continue; // already processed in Coding 1 loop above
             }
-            String gid = child.getAttribute("groupId");
-            if (gid == null || gid.isBlank()) gid = child.getAttribute("id");
-            String gKey = (gid != null && !gid.isBlank()) ? gid.trim() : "DATA";
+            String gKey = PsdzPathXmlUtils.fdlGroupKey(child);
             String gName = coding23Groups.getOrDefault(gKey, gKey);
             String rawFilterBare = rawFilter != null ? rawFilter.replaceFirst("(?i)^0x", "") : null;
             String normGKey = PsdzPathXmlUtils.normalizeDidHex(gKey);
@@ -1019,17 +1032,7 @@ final class PsdzCafdInspector {
                 if (!"condParam".equalsIgnoreCase(PsdzPathXmlUtils.localName(fk))) continue;
                 Map<String, Object> opt = new LinkedHashMap<>();
                 opt.put("name", PsdzPathXmlUtils.childText(fk, "paramName"));
-                Element valsEl = PsdzPathXmlUtils.firstChildElement(fk, "values");
-                String valStr = extractUnitValsHex(valsEl, unitHexWidth);
-                if (valStr == null && valsEl != null) {
-                    String vt = PsdzPathXmlUtils.childText(valsEl, "value");
-                    if (vt != null && !vt.isBlank()) valStr = vt;
-                }
-                if (valStr == null) {
-                    // Coding 2/3 schema: <condParam><paramName>...</paramName><value>HEX</value></condParam>
-                    String directV = PsdzPathXmlUtils.childText(fk, "value");
-                    if (directV != null && !directV.isBlank()) valStr = directV.trim().toUpperCase(Locale.ROOT);
-                }
+                String valStr = extractCondOrInterpHex(fk, true, unitHexWidth);
                 if (valStr != null) opt.put("value_hex", valStr);
                 options.add(opt);
             }

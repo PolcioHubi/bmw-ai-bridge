@@ -265,6 +265,7 @@ final class PsdzLiveVehicleService {
             } catch (Throwable t) {
                 out.put("vin_error", t.getMessage());
             }
+            PsdzFaService.requireConsistentVin(verifiedLiveVin, vin);
             if (vin == null && PsdzSessionManager.isUsableRealVin(verifiedLiveVin)) {
                 vin = verifiedLiveVin.trim().toUpperCase(Locale.ROOT);
             }
@@ -310,6 +311,8 @@ final class PsdzLiveVehicleService {
                         }
                     }
                 }
+            } catch (PsdzFaService.VinConflict conflict) {
+                throw conflict;
             } catch (Throwable t) {
                 out.put("fa_error", t.getMessage());
             }
@@ -497,6 +500,13 @@ final class PsdzLiveVehicleService {
             CloseResult closeResult) {
         Map<String, Object> out = (baseOut != null) ? baseOut : new LinkedHashMap<>();
         out.put("ok", false);
+        if (primaryError instanceof PsdzFaService.VinConflict) {
+            out.put("vin_conflict", true);
+            out.put("error_code", "ERR_VIN_CONFLICT");
+            out.remove("vin");
+            out.remove("fa");
+            out.remove("fa_xml");
+        }
         String msg = primaryError != null
             ? (primaryError.getClass().getSimpleName() + ": " + primaryError.getMessage())
             : "Unknown PSdZ operation error";
@@ -744,6 +754,7 @@ final class PsdzLiveVehicleService {
                         errors.add(err);
                         continue;
                     }
+                    PsdzCafdInspector.verifyNcdIdentityForExport(ncd, s, "requestNCD");
                     PsdzCafdInspector.writeNcdToFileExclusive(ncd, outFile.getAbsolutePath());
                     seenIdentities.add(identityKey);
                     seenNamesLower.add(nameKey);
@@ -753,6 +764,8 @@ final class PsdzLiveVehicleService {
                     saved.put("diag_addr", daHex);
                     saved.put("base_variant", baseVariant);
                     saved.put("cafd", cafdStr);
+                    saved.put("embedded_caf_id_hex", PsdzPathXmlUtils.bytesToHex(ncd.getCafId()));
+                    saved.put("embedded_version_present", ncd.getCafId().length >= 7);
                     saved.put("path", outFile.getAbsolutePath());
                     saved.put("size_bytes", outFile.length());
                     savedNcds.add(saved);
@@ -879,6 +892,8 @@ final class PsdzLiveVehicleService {
                     odo.put("offset_km", gwsz.getGWSZOffset());
                     odo.put("kombi_display_km", gwsz.getGWSZKombiDisplay());
                     out.put("odometer", odo);
+                } else {
+                    errors.put("odometer", "requestGWSZ returned no odometer data");
                 }
             } catch (Throwable t) {
                 errors.put("odometer", t.getClass().getSimpleName() + ": " + t.getMessage());
@@ -930,6 +945,7 @@ final class PsdzLiveVehicleService {
             } catch (Throwable t) {
                 errors.put("vcm_backup_vin", t.getClass().getSimpleName() + ": " + t.getMessage());
             }
+            PsdzFaService.requireConsistentVin(reqVin, (String) vcmBackup.get("vin"));
             try {
                 GenericPsdzResult<GenericFailureResponse<IStufenTriple>> bIs = vcm.requestIStufenFromBackup(conn);
                 if (bIs != null && bIs.getResultObject() != null) {
@@ -962,10 +978,13 @@ final class PsdzLiveVehicleService {
                         StandardFA bSfa = bFa.getResultObject().getResultObject();
                         String bVin = (String) vcmBackup.get("vin");
                         if (bVin == null || bVin.isBlank()) bVin = bSfa.getVIN();
+                        PsdzFaService.requireConsistentVin(reqVin, bVin);
                         FA fa = PsdzFaService.standardFaToFa(bSfa, bVin);
                         vcmBackup.put("fa", PsdzFaService.summarizeFa(fa, bVin));
                     }
                 }
+            } catch (PsdzFaService.VinConflict conflict) {
+                throw conflict;
             } catch (Throwable t) {
                 errors.put("vcm_backup_fa", t.getClass().getSimpleName() + ": " + t.getMessage());
             }

@@ -1039,7 +1039,7 @@ final class PsdzNcdDiffService {
         out.put("comparison_evidence", hasComparisonEvidence);
         PsdzPathXmlUtils.annotateSemanticEqual(out, hasConfigEvidence, comparedConfigFunctionCount, false, filterUnmatched, functionalDiffsCount);
         // Never report matches_target=true when 0 blocks compared (empty maps or unmatched did_filter) (A08 / #89)
-        out.put("matches_target", hasComparisonEvidence && !filterUnmatched && diffs.isEmpty() && rawBlockDiffs.isEmpty() && rawBytesEqual);
+        out.put("matches_target", hasConfigEvidence && !filterUnmatched && diffs.isEmpty() && rawBlockDiffs.isEmpty() && rawBytesEqual);
         if (hasFilter) {
             out.put("did_filter", didFilter);
             out.put("filter_matched", comparedBlockCount > 0);

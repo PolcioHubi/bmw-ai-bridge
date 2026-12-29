@@ -879,6 +879,9 @@ final class PsdzFaService {
         if (fdlDiff.containsKey("compared_functions")) {
             target.put("compared_functions", fdlDiff.get("compared_functions"));
         }
+        if (fdlDiff.containsKey("compared_config_functions")) {
+            target.put("compared_config_functions", fdlDiff.get("compared_config_functions"));
+        }
         if (fdlDiff.containsKey("skipped_functions")) {
             target.put("skipped_functions", fdlDiff.get("skipped_functions"));
         }
@@ -1055,6 +1058,8 @@ final class PsdzFaService {
         int comparedMetadataBlocks = 0;
         int totalFunctionsDefined = 0;
         int totalFunctionsCompared = 0;
+        int comparedConfigFunctions = 0;
+        int configDiffFunctions = 0;
         int totalFunctionsSkipped = 0;
         int totalDiffFunctions = 0;
 
@@ -1097,6 +1102,7 @@ final class PsdzFaService {
                             continue;
                         }
                         totalFunctionsCompared++;
+                        if (!isMetadata) comparedConfigFunctions++;
                     }
                 }
                 continue;
@@ -1142,6 +1148,7 @@ final class PsdzFaService {
                             continue;
                         }
                         totalFunctionsCompared++;
+                        if (!isMetadata) comparedConfigFunctions++;
                         if (!valA.equalsIgnoreCase(valB)) {
                             Map<String, Object> df = new LinkedHashMap<>(fn);
                             df.put("value_a_hex", valA);
@@ -1150,6 +1157,7 @@ final class PsdzFaService {
                             df.put("option_b", PsdzNcdDiffService.matchOptionName(fn, valB));
                             diffFns.add(df);
                             totalDiffFunctions++;
+                            if (!isMetadata) configDiffFunctions++;
                         }
                     }
                 }
@@ -1247,6 +1255,8 @@ final class PsdzFaService {
         out.put("compared_metadata_blocks", comparedMetadataBlocks);
         out.put("defined_functions", totalFunctionsDefined);
         out.put("compared_functions", totalFunctionsCompared);
+        out.put("compared_config_functions", comparedConfigFunctions);
+        out.put("functional_diffs_count", configDiffFunctions);
         out.put("skipped_functions", totalFunctionsSkipped);
         out.put("diff_functions_count", totalDiffFunctions);
         out.put("diff_bytes_count", 0);
@@ -1256,8 +1266,8 @@ final class PsdzFaService {
         out.put("raw_block_diff_count", rawBlockDiffCount);
         out.put("raw_bytes_equal", rawBytesEqual);
         out.put("comparison_evidence", hasEvidence);
-        PsdzPathXmlUtils.annotateSemanticEqual(out, hasEvidence, totalFunctionsCompared, false, false, totalDiffFunctions);
-        out.put("matches_target", hasEvidence && totalDiffFunctions == 0 && rawBlockDiffCount == 0);
+        PsdzPathXmlUtils.annotateSemanticEqual(out, comparedConfigBlocks > 0, comparedConfigFunctions, false, false, configDiffFunctions);
+        out.put("matches_target", comparedConfigBlocks > 0 && totalDiffFunctions == 0 && rawBlockDiffCount == 0);
         if (didFilter != null && !didFilter.isBlank()) {
             out.put("did_filter", didFilter);
             out.put("filter_matched", true);
@@ -1267,7 +1277,17 @@ final class PsdzFaService {
         return out;
     }
 
+    static final class VinConflict extends IllegalArgumentException {
+        VinConflict() { super("Conflicting VINs returned by VCM/FA. Refusing to combine vehicle identities."); }
+    }
+
+    static void requireConsistentVin(String first, String second) {
+        if (PsdzSessionManager.isUsableRealVin(first) && PsdzSessionManager.isUsableRealVin(second)
+                && !first.trim().equalsIgnoreCase(second.trim())) throw new VinConflict();
+    }
+
     static FA standardFaToFa(StandardFA sfa, String vin) {
+        requireConsistentVin(vin, sfa.getVIN());
         FA fa = new FA();
         fa.setVersion(sfa.getVersion());
         if (sfa.getEntwicklungsbaureihe() != null) fa.setEntwicklungsbaureihe(sfa.getEntwicklungsbaureihe());
