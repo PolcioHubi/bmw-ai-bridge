@@ -481,6 +481,14 @@ final class PsdzSvtTalKisService {
         final Map<String, Map<String, Object>> byKey = new LinkedHashMap<>();
         final Map<String, List<String>> keysByAddr = new LinkedHashMap<>();
         final Set<String> duplicateAddrs = new LinkedHashSet<>();
+        final Map<String, String> baseKeys = new LinkedHashMap<>();
+    }
+
+    private static List<Object> svtIdentity(SvtIndexResult idx, String key) {
+        Map<String, Object> row = idx.byKey.get(key);
+        Object ids = row.get("sgbmids");
+        Set<?> software = ids instanceof List ? new LinkedHashSet<>((List<?>) ids) : Set.of();
+        return java.util.Arrays.asList(idx.baseKeys.get(key), row.get("base_variant"), row.get("svk_version"), software);
     }
 
     private static String extractOptionalEcuName(ECU ecu) {
@@ -555,6 +563,7 @@ final class PsdzSvtTalKisService {
             copy.put("ecu_key", fullKey);
             copy.put("ecu_index", ecuAddrIndex);
             idx.byKey.put(fullKey, copy);
+            idx.baseKeys.put(fullKey, baseKey);
         }
         return idx;
     }
@@ -596,12 +605,31 @@ final class PsdzSvtTalKisService {
                     if ((rc & 2) != 0) metadataChangedCount++;
                 }
             } else {
-                Set<String> allKeys = new LinkedHashSet<>();
-                allKeys.addAll(keysA);
-                allKeys.addAll(keysB);
-                for (String key : allKeys) {
+                // Match equal records before pairing leftovers. Occurrence suffixes are local to each snapshot.
+                Map<List<Object>, java.util.Deque<String>> exact = new LinkedHashMap<>();
+                for (String key : keysB) {
+                    exact.computeIfAbsent(svtIdentity(idxB, key), k -> new java.util.ArrayDeque<>()).add(key);
+                }
+                List<String> unmatchedA = new ArrayList<>();
+                Set<String> unmatchedB = new LinkedHashSet<>(keysB);
+                for (String key : keysA) {
+                    java.util.Deque<String> matches = exact.get(svtIdentity(idxA, key));
+                    if (matches == null || matches.isEmpty()) unmatchedA.add(key);
+                    else {
+                        unmatchedB.remove(matches.remove());
+                        unchangedCount++;
+                    }
+                }
+                Map<String, java.util.Deque<String>> remaining = new LinkedHashMap<>();
+                for (String key : unmatchedB) {
+                    remaining.computeIfAbsent(idxB.baseKeys.get(key), k -> new java.util.ArrayDeque<>()).add(key);
+                }
+                for (String key : unmatchedA) {
                     Map<String, Object> ea = idxA.byKey.get(key);
-                    Map<String, Object> eb = idxB.byKey.get(key);
+                    java.util.Deque<String> matches = remaining.get(idxA.baseKeys.get(key));
+                    String match = matches == null ? null : matches.poll();
+                    if (match != null) unmatchedB.remove(match);
+                    Map<String, Object> eb = idxB.byKey.get(match);
                     int rc = compareSvtEcuPair(addr, ea, eb, addedEcus, removedEcus, changedEcus, metadataChangedEcus);
                     if (rc == 0) unchangedCount++;
                     else {
@@ -609,6 +637,7 @@ final class PsdzSvtTalKisService {
                         if ((rc & 2) != 0) metadataChangedCount++;
                     }
                 }
+                for (String key : unmatchedB) addedEcus.add(idxB.byKey.get(key));
             }
         }
 
