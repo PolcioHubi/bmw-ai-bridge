@@ -470,6 +470,10 @@ class TestC10PerAttemptResultDirAndSnapshot:
                         return {
                             "ok": True,
                             "dry_run": False,
+                            "execution_confirmed": True,
+                            "pre_snapshot_complete": True,
+                            "post_snapshot_complete": True,
+                            "final_report_file": str(rdir / "report_attempt.xml"),
                             "parsed_results": {
                                 "ok": True,
                                 "status": "ok",
@@ -556,7 +560,11 @@ class TestC10PerAttemptResultDirAndSnapshot:
                     seen_pre_snaps.append(list(p.get("pre_launch_snapshot") or []))
                     if mode_state["write_new"]:
                         (shared_res_dir / "fresh_report.xml").write_text("<report>new attempt</report>", encoding="utf-8")
-                    return {"ok": True, "exit_code": 0}
+                    return {
+                        "ok": True, "exit_code": 0, "execution_confirmed": True,
+                        "pre_snapshot_complete": True, "post_snapshot_complete": True,
+                        "final_report_file": str(shared_res_dir / "fresh_report.xml" if mode_state["write_new"] else old_report),
+                    }
                 return {"ok": True, "dry_run": True}
 
             monkeypatch.setattr(orch.ista_net, "call", _fake_ta)

@@ -535,7 +535,7 @@ class TestP115VoReadbackMetadataVsConfig:
             ],
         }
         res, calls = self._run_vo_readback(
-            cfg, tmp_path, diff_payload=diff_payload, verify_payload={"ok": True, "signature_valid": True}
+            cfg, tmp_path, diff_payload=diff_payload, verify_payload={"ok": True, "signature_verified": True}
         )
         assert res["ok"] is True
         assert res["readback_verified"] is True

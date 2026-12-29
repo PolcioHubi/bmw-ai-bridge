@@ -667,7 +667,7 @@ class TestP111ExplicitVinNcdGeneration:
         assert res["vin_bound"] is False
         assert res["approved_for_vehicle_write"] is False
 
-    def test_matching_vin_confirmed_approved(self, cfg: BridgeConfig, tmp_path: Path) -> None:
+    def test_matching_vin_valid_ncd_still_requires_live_approval(self, cfg: BridgeConfig, tmp_path: Path) -> None:
         fa = self._write_fa(tmp_path, "fa_match.xml", "WBA3A5C50DF123456")
         mcp, _ = _make_server(
             cfg,
@@ -675,6 +675,8 @@ class TestP111ExplicitVinNcdGeneration:
                 "ok": True,
                 "coding_schema": "coding1",
                 "cps": "WBA3A5C50DF123456",
+                "cps_verified": True,
+                "ncds": [{"caf_id": "cafd_000017be.caf.062_010_112", "valid": True, "vin_bound": True}],
                 "vin_bound": True,
                 "draft_only": False,
             },
@@ -686,7 +688,8 @@ class TestP111ExplicitVinNcdGeneration:
         assert res["ok"] is True
         assert res["draft_only"] is False
         assert res["vin_bound"] is True
-        assert res["approved_for_vehicle_write"] is True
+        assert res["validation_confirmed"] is True
+        assert res["approved_for_vehicle_write"] is False
 
 
 # =============================================================================

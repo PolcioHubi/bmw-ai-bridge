@@ -76,6 +76,9 @@ def _get_tools_map(server: Any) -> dict[str, Any]:
 # #20 (Py): TA snapshot completeness & final report binding
 # =============================================================================
 class TestAudit20TaSnapshotCompleteness:
+    # Each case exercises the Python evidence check after an affirmative worker report.
+    worker_ok = {"ok": True, "execution_confirmed": True, "pre_snapshot_complete": True, "post_snapshot_complete": True}
+
     def test_auxiliary_file_only_is_not_final_report(self, tmp_path: Path) -> None:
         rdir = tmp_path / "ta_res"
         rdir.mkdir()
@@ -85,7 +88,7 @@ class TestAudit20TaSnapshotCompleteness:
         assert pre["complete"] is True
         # Only an auxiliary log file is written during run
         (rdir / "runner_debug.log").write_text("log line", encoding="utf-8")
-        out = _enforce_new_ta_report_artifact({"ok": True}, rdir, pre)
+        out = _enforce_new_ta_report_artifact(dict(self.worker_ok), rdir, pre)
         assert out["ok"] is False
         assert out["execution_confirmed"] is False
         assert out["error_code"] == "ERR_STALE_OR_MISSING_TA_REPORT"
@@ -112,7 +115,7 @@ class TestAudit20TaSnapshotCompleteness:
         # Restore stat and write a new report; pre-snapshot was incomplete so execution_confirmed MUST be False
         monkeypatch.setattr(Path, "stat", orig_stat)
         (rdir / "new_report.xml").write_text("<new/>", encoding="utf-8")
-        out = _enforce_new_ta_report_artifact({"ok": True}, rdir, pre)
+        out = _enforce_new_ta_report_artifact(dict(self.worker_ok), rdir, pre)
         assert out["ok"] is False
         assert out["execution_confirmed"] is False
         assert out["pre_snapshot_complete"] is False
@@ -126,7 +129,7 @@ class TestAudit20TaSnapshotCompleteness:
         pre = _snapshot_result_dir_detailed(rdir, max_files=2)
         assert pre["complete"] is False
         assert pre["truncated"] is True
-        out = _enforce_new_ta_report_artifact({"ok": True}, rdir, pre)
+        out = _enforce_new_ta_report_artifact(dict(self.worker_ok), rdir, pre)
         assert out["ok"] is False
         assert out["execution_confirmed"] is False
 
@@ -142,7 +145,7 @@ class TestAudit20TaSnapshotCompleteness:
 
         # Worker claims parsed report came from stale.xml -> must reject!
         out_stale = _enforce_new_ta_report_artifact(
-            {"ok": True, "parsed_results": {"source_files": [str(stale)]}},
+            {**self.worker_ok, "parsed_results": {"source_files": [str(stale)]}},
             rdir,
             pre,
         )
@@ -152,7 +155,7 @@ class TestAudit20TaSnapshotCompleteness:
 
         # Worker binds fresh_report.xml -> accepted with execution_confirmed=True!
         out_ok = _enforce_new_ta_report_artifact(
-            {"ok": True, "parsed_results": {"source_files": [str(fresh)]}},
+            {**self.worker_ok, "parsed_results": {"source_files": [str(fresh)]}},
             rdir,
             pre,
         )

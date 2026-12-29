@@ -238,14 +238,15 @@ def test_wave3_universal_bmw_platforms_and_security_regressions(cfg, tmp_path):
     ta_sing.write_text(json.dumps({"vehicleactions": [{"actions": [{"name": "ExecuteMeasurePlanAction"}]}]}), encoding="utf-8")
     assert classify_test_automation_config(ta_sing)[:2] == ("flash", True)
 
-    # 8. E-Sys client: reject passive DCAN, blank project omits PROJECT=, empty exclude string ignored
+    # 8. E-Sys client: reject passive DCAN, blank project omits PROJECT=, blank exclusion rejected
     esys_cli = EsysClient(cfg)
     with pytest.raises(ValueError, match="D-CAN"):
         esys_cli.connection_properties_lines(interface="DCAN")
     blank_lines = "\n".join(esys_cli.connection_properties_lines(interface="ETHERNET", project="", vehicle_info=""))
     assert "PROJECT =" not in blank_lines and "VEHICLE_INFO =" not in blank_lines
-    f_empty = esys_cli.build_tal_filter_xml(exclude_ecus_hex=[""], out_path=tmp_path / "f_empty.xml")
-    assert "ECUFilter" not in f_empty.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        esys_cli.build_tal_filter_xml(exclude_ecus_hex=[""], out_path=tmp_path / "f_empty.xml")
+    assert not (tmp_path / "f_empty.xml").exists()
     with pytest.raises(ValueError):
         esys_cli.build_tal_filter_xml(exclude_ecus_hex=["0x1FF"], out_path=tmp_path / "f_bad.xml")
 

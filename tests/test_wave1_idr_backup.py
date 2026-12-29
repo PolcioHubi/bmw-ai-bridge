@@ -396,7 +396,12 @@ class TestWave1A10TalIdBackup:
             )
             assert dry["ok"] is True and dry.get("plan_hash"), dry
             assert dry["idr_backup_plan"]["tal_has_id_backup"] is True
-            assert "idr_tal_<plan_hash>" in str(dry["idr_backup_plan"]["reserved_backup_dir"])
+            preview = dry["idr_backup_plan"]
+            assert preview["reserved_backup_dir"] is None and preview["preview_only"] is True
+            template = Path(preview["backup_dir_template"])
+            assert template.name == "idr_tal_PLAN_HASH_PREFIX"
+            assert _extract_idr_path_from_exec_cfg(Path(dry["tal_exec_config"])) == template
+            assert not template.exists()
 
             live = json.loads(
                 tools["esys_tal_execute"].fn(
@@ -654,11 +659,11 @@ class TestWave1A11IdrReadinessAndSingleManifestOwner:
         try:
             # 1. backup_live producing TAL only (no backup data files) -> status='tal_planned', NOT valid for restore_live!
             plan_only_dir = cfg.paths.backups_dir / VIN_A / "idr_bkp_planned"
-            monkeypatch.setattr(
-                orch.esys_java,
-                "call",
-                lambda cmd, p=None, **kw: {"ok": True, "mode": "backup_live", "backup_dir": str(plan_only_dir)},
-            )
+            def _fake_java_plan(cmd: str, p: dict[str, Any], **kw: Any) -> dict[str, Any]:
+                Path(p["out_tal_file"]).write_text('<tal><talLine diagAddress="40"><idBackup/></talLine></tal>', encoding="utf-8")
+                return {"ok": True, "mode": "backup_live", "backup_dir": str(p["backup_dir"])}
+
+            monkeypatch.setattr(orch.esys_java, "call", _fake_java_plan)
             dry_p = json.loads(
                 tools["esys_svt_tal_calculate"].fn(
                     idr_mode="backup_live",
@@ -694,6 +699,7 @@ class TestWave1A11IdrReadinessAndSingleManifestOwner:
                 )
             )
             assert live_p["ok"] is True, live_p
+            assert live_p["generated_only"] is True and live_p["restore_executed"] is False
             assert live_p["idr_backup_status"] == "tal_planned"
             assert live_p["idr_backup_ready_for_restore"] is False
             man_planned = json.loads((plan_only_dir / "idr_manifest.json").read_text(encoding="utf-8"))
@@ -726,7 +732,7 @@ class TestWave1A11IdrReadinessAndSingleManifestOwner:
                 bdir = Path(str((p or {})["backup_dir"]))
                 bdir.mkdir(parents=True, exist_ok=True)
                 (bdir / "ecu_40_backup.bin").write_bytes(b"REAL_LIVE_IDR_DATA")
-                return {"ok": True, "mode": "backup_live", "backup_dir": str(bdir)}
+                return _fake_java_plan(cmd, p or {}, **kw)
 
             monkeypatch.setattr(orch.esys_java, "call", _fake_java_writes_files)
             dry_c = json.loads(

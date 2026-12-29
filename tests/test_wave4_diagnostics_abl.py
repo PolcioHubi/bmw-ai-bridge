@@ -679,8 +679,14 @@ class TestC07ExecuteAblLimitationAndProof:
         finally:
             orch.close()
 
+    @pytest.mark.parametrize("module, status, proven", [
+        ("", "", False),
+        ("ABL_DIFFERENT_MOD", "completed", False),
+        ("ABL_TARGET_MOD", "planned", False),
+        ("ABL_TARGET_MOD", "completed", True),
+    ])
     def test_live_exit_zero_requires_positive_proof_of_requested_abl(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, module: str, status: str, proven: bool,
     ) -> None:
         _cfg, orch, tools = _make_env(tmp_path, monkeypatch)
         try:
@@ -715,7 +721,12 @@ class TestC07ExecuteAblLimitationAndProof:
                         rdir = Path(extract_test_automation_result_dir(Path(p["config_json_path"]).read_bytes()))
                         rdir.mkdir(parents=True, exist_ok=True)
                         (rdir / "report.xml").write_text("<report status='completed'/>", encoding="utf-8")
-                        return {"ok": True, "exit_code": 0, "parsed_results": scenario["parsed_results"]}
+                        return {
+                            "ok": True, "exit_code": 0, "parsed_results": scenario["parsed_results"],
+                            "ta_process_launched": True, "execution_confirmed": True,
+                            "pre_snapshot_complete": True, "post_snapshot_complete": True,
+                            "final_report_file": str(rdir / "report.xml"),
+                        }
                     return {"ok": True, "dry_run": True}
                 return {"ok": False}
 
@@ -746,42 +757,25 @@ class TestC07ExecuteAblLimitationAndProof:
                     confirm_plan_hash=dry["plan_hash"],
                 ))
 
-            # 1. Generic vehicle-test success with NO trace of ABL -> NOT proven!
-            r_no_trace = _run_pair({"ok": True, "status": "ok", "test_plan_items": []})
-            assert r_no_trace["ok"] is False
-            assert r_no_trace["abl_executed"] is False
-            assert r_no_trace["error_code"] == "ERR_ABL_EXECUTION_UNPROVEN"
-
-            # 2. Different ABL module completed -> NOT proven!
-            r_other = _run_pair({
-                "ok": True,
-                "status": "ok",
-                "test_plan_items": [{"id": "ABL_DIFFERENT_MOD", "status": "completed"}],
+            # Use an isolated bus per scenario. An unproven attempt must prevent the next live attempt.
+            result = _run_pair({
+                "ok": True, "status": "ok",
+                "test_plan_items": [{"id": module, "status": status}] if module else [],
             })
-            assert r_other["ok"] is False
-            assert r_other["abl_executed"] is False
-            assert r_other["error_code"] == "ERR_ABL_EXECUTION_UNPROVEN"
-            assert "ABL_DIFFERENT_MOD" in r_other["abl_execution_proof"]["other_modules"]
-
-            # 3. Requested ABL only planned/pending -> NOT proven!
-            r_pending = _run_pair({
-                "ok": True,
-                "status": "ok",
-                "test_plan_items": [{"id": "ABL_TARGET_MOD", "status": "planned"}],
-            })
-            assert r_pending["ok"] is False
-            assert r_pending["abl_executed"] is False
-            assert r_pending["error_code"] == "ERR_ABL_EXECUTION_UNPROVEN"
-
-            # 4. Positive completion evidence for exact requested ABL -> PROVEN!
-            r_ok = _run_pair({
-                "ok": True,
-                "status": "ok",
-                "test_plan_items": [{"id": "ABL_TARGET_MOD", "status": "completed"}],
-            })
-            assert r_ok["ok"] is True, r_ok
-            assert r_ok["abl_executed"] is True
-            assert r_ok["abl_execution_proof"]["evidence_count"] == 1
+            assert result["ok"] is proven, result
+            assert result["abl_executed"] is proven
+            if proven:
+                assert result["abl_execution_proof"]["evidence_count"] == 1
+                assert result["execution_outcome"] == "CONFIRMED_OK"
+                assert not orch.arbiter.get_unresolved_operation()
+            else:
+                assert result["error_code"] == "ERR_ABL_EXECUTION_UNPROVEN"
+                assert result["execution_outcome"] == "UNKNOWN"
+                assert result["do_not_retry_vehicle_operation"] is True
+                assert result["bus_latched_unresolved"] is True
+                assert orch.arbiter.get_unresolved_operation()
+                if module == "ABL_DIFFERENT_MOD":
+                    assert module in result["abl_execution_proof"]["other_modules"]
             # Never silently falls back to ediabas_job!
             assert "ediabas_job" not in called_cmds
         finally:

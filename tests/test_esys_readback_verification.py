@@ -265,6 +265,8 @@ class TestEsysCodingReadbackVerification:
             assert res["compliance_status"] == "mismatch"
             assert len(res["readback_verification"]["diffs"]) == 1
             assert "Golden Backup" in res["readback_verification"]["rollback_hint"]
+            assert "Do not retry" in res["readback_verification"]["rollback_hint"]
+            assert "esys_coding_execute(" not in res["readback_verification"]["rollback_hint"]
             assert res["execution"]["ok"] is True  # original execution preserved
         finally:
             orch.close()
@@ -286,6 +288,8 @@ class TestEsysCodingReadbackVerification:
             assert res["readback_verified"] is False
             assert res["execution"]["ok"] is True
             assert "Golden Backup" in res["readback_verification"]["rollback_hint"]
+            assert "Do not retry" in res["readback_verification"]["rollback_hint"]
+            assert "esys_coding_execute(" not in res["readback_verification"]["rollback_hint"]
         finally:
             orch.close()
 
@@ -397,6 +401,8 @@ class TestEsysCodingReadbackVerification:
             assert res["execution"]["ok"] is True
             assert res["tal_calculation"]["ok"] is True
             assert "Golden Backup" in res["rollback_hint"]
+            assert "Do not retry" in res["rollback_hint"]
+            assert "esys_coding_execute(" not in res["rollback_hint"]
         finally:
             orch.close()
 
@@ -424,6 +430,8 @@ class TestEsysCodingReadbackVerification:
             assert res["readback_verified"] is False
             assert res["execution"]["ok"] is True
             assert "Golden Backup" in res["rollback_hint"]
+            assert "Do not retry" in res["rollback_hint"]
+            assert "esys_coding_execute(" not in res["rollback_hint"]
         finally:
             orch.close()
 
@@ -914,6 +922,8 @@ class TestEsysCodingReadbackVerification:
             assert res["execution"]["ok"] is True
             assert res["tal_calculation"]["ok"] is True
             assert "Golden Backup" in res["rollback_hint"]
+            assert "Do not retry" in res["rollback_hint"]
+            assert "esys_coding_execute(" not in res["rollback_hint"]
             assert res["readback_verification"]["written_ncds"][0]["written_ncd_source"] == str(ncd.resolve())
             assert res["readback_verification"]["written_ncds"][0]["written_ncd_sha256"] == expected_sha
             assert orch.arbiter.get_unresolved_operation() is None
@@ -946,6 +956,8 @@ class TestEsysCodingReadbackVerification:
             assert res["execution"]["ok"] is True
             assert res["tal_calculation"]["ok"] is True
             assert "Golden Backup" in res["rollback_hint"]
+            assert "Do not retry" in res["rollback_hint"]
+            assert "esys_coding_execute(" not in res["rollback_hint"]
             comp = res["readback_verification"]["comparisons"][0]
             assert comp["written_ncd_source"] == str(ncd.resolve())
             assert comp["written_ncd_sha256"] == expected_sha

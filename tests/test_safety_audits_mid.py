@@ -321,6 +321,7 @@ def test_wave11_security_audit_ten_findings(cfg, tmp_path, monkeypatch):
         encoding="utf-8",
     )
     m_w11 = {
+        "svt_ist_source": "ecu_direct",
         "ok": True,
         "vin": vin_a,
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -1738,7 +1739,11 @@ def test_wave18_findings_23_to_31_regressions(cfg, tmp_path, monkeypatch):
         svt_23 = bdir_23 / "SVT_ist.xml"
         ncd_40 = bdir_23 / "40_000017be.ncd"
         fa_23.write_text(f'<faList><fa><standardFA vinLong="{vin}" series="F048" typeKey="HT33"/></fa></faList>', encoding="utf-8")
-        svt_23.write_text(f'<svt vin="{vin}"><ecuList><ecu><diagAddr>0x40</diagAddr></ecu><ecu><diagAddr>0x60</diagAddr></ecu></ecuList></svt>', encoding="utf-8")
+        svt_23.write_text(
+            f'<svt vin="{vin}"><ecuList><ecu><diagAddr>0x40</diagAddr><cafd id="000017be"/></ecu>'
+            '<ecu><diagAddr>0x60</diagAddr><cafd id="00001234"/></ecu></ecuList></svt>',
+            encoding="utf-8",
+        )
         ncd_40.write_bytes(b"\x01\x02\x03\x04")
         m_23 = {
             "ok": True,

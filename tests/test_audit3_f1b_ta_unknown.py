@@ -101,6 +101,7 @@ class TestAudit3F27TaUnknownOutcome:
             "post_snapshot_complete": True,
             "execution_confirmed": False,
             "execution_outcome": "CONFIRMED_REJECTED",
+            "no_effects_confirmed": True,
             "correlated_report_files": [str(rep)],
             "parsed_results": {
                 "ok": True,
@@ -180,6 +181,7 @@ class TestAudit3F27TaUnknownOutcome:
             "ok": True,
             "ta_process_launched": True,
             "exit_code": 0,
+            "pre_snapshot_complete": True, "post_snapshot_complete": True, "execution_confirmed": True,
             "final_report_file": str(stale),
             "correlated_report_files": [str(stale)],
         }
@@ -518,6 +520,7 @@ class TestAudit3F29FinalReportContract:
 
         csharp_payload_unchanged = {
             "ok": True,
+            "pre_snapshot_complete": True, "post_snapshot_complete": True, "execution_confirmed": True,
             "final_report_file": str(stale_final),
             "correlated_report_files": [str(stale_final), str(other_xml)],
             "parsed_results": {
@@ -550,6 +553,7 @@ class TestAudit3F29FinalReportContract:
 
         csharp_payload = {
             "ok": True,
+            "pre_snapshot_complete": True, "post_snapshot_complete": True, "execution_confirmed": True,
             "final_report_file": "run_final.xml",
             "correlated_report_files": ["run_final.xml"],
             "parsed_results": {

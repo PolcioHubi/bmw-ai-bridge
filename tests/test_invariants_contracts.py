@@ -528,6 +528,8 @@ def test_matrix_09_findings_60_to_66_invariants(tmp_path, monkeypatch):
         def _fake_idr_java(cmd, p=None, **kw):
             bdir_passed = Path((p or {})["backup_dir"])
             observed_idr_payload.append((bdir_passed / "payload.bin").read_bytes())
+            lines = "".join(f'<talLine diagAddress="{addr}"><idRestore/></talLine>' for addr in p["include_ecus_hex"])
+            Path(p["out_tal_file"]).write_text(f"<tal>{lines}</tal>", encoding="utf-8")
             return {"ok": True}
         monkeypatch.setattr(orch.esys_java, "call", _fake_idr_java)
 
@@ -552,6 +554,7 @@ def test_matrix_09_findings_60_to_66_invariants(tmp_path, monkeypatch):
             confirm_vehicle_stationary_pn_brake=True, dry_run=False, confirm_plan_hash=idr_dry["plan_hash"],
         ))
         assert idr_live["ok"] is True and observed_idr_payload == [b"PLANNED_ID_RESTORE_DATA"], (idr_live, observed_idr_payload)
+        assert idr_live["generated_only"] is True and idr_live["restore_executed"] is False
 
         # #66: IDR provenance scan MUST catch foreign-VIN XML even beyond the 32nd XML file!
         idr_many_dir = orch.cfg.paths.backups_dir / VIN_A / "idr_many"

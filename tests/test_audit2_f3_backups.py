@@ -412,9 +412,13 @@ class TestFinding17CafdParseErrorVsEmpty:
                 )
             )
             assert rb["ok"] is True, rb
-            assert rb["offline_complete"] is True, rb
-            assert rb["ready_for_execution"] is True, rb
-            assert "svt_parse_errors_by_ecu" not in rb
+            assert rb["archival_valid"] is True, rb
+            assert rb["offline_complete"] is False, rb
+            assert rb["ready_for_execution"] is False, rb
+            assert rb["verification_required"] is True
+            assert "0x60" not in rb["ncd_covered_ecus"]
+            assert "0x40" in rb["ncd_covered_ecus"]
+            assert "0x60" in rb["svt_parse_errors_by_ecu"]
             assert rb["cafd_requirement_status_by_ecu"]["0x40"] == "ok"
             assert rb["cafd_requirement_status_by_ecu"]["0x60"] == "empty"
         finally:
