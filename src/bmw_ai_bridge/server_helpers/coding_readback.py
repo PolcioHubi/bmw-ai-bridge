@@ -673,6 +673,9 @@ def _build_written_ncd_metas(
     )
     src_list = list(source_ncd_paths or [])
     handoff_list = list(verified_ncd_handoff or [])
+    if handoff_list:
+        snap_ncds_live = [str((h.get("snapshot_path") or h.get("staged_path")) if isinstance(h, dict)
+                              else (getattr(h, "snapshot_path", "") or h.staged_path)) for h in handoff_list]
 
     metas: list[_WrittenNcdMeta] = []
     records: list[dict[str, Any]] = []
@@ -739,6 +742,8 @@ def _compare_ncd_pair(
     """Compares an already identity-verified non-empty expected NCD against read-back NCD (A07, A08, A09, P1-15)."""
     try:
         exp_sha = sha256_file(expected_path)
+        if expected_sha_hint and exp_sha != expected_sha_hint:
+            raise OSError("Local reference differs from approved SHA-256. ECU compliance is unknown.")
         rb_sha = sha256_file(readback_path)
     except OSError as exc:
         return {
@@ -908,20 +913,9 @@ def _check_vo_ncd_integrity(
     # Positive signature verification: do NOT infer signature validity solely from verified_against_caf_and_fp=True
     if sig_verified is True:
         return "verified", "verify_ncd confirmed signature_verified=True", details
-    if raw_int_status == "verified" and sig_verified is not False and caf_fp_ok is not False and ncd_valid_flag is not False:
-        return "verified", "verify_ncd confirmed integrity_status='verified'", details
     if raw_int_status == "unverified":
         detail = str(v_res.get("reason") or "verify_ncd reported integrity_status='unverified' (signature not independently confirmed)")
         return "unverified", detail, details
-
-    has_structured = any(
-        k in v_res
-        for k in ("verified_against_caf_and_fp", "ncd_valid_flag", "factory_reference_ok", "signature_verified", "integrity_status")
-    )
-    if not has_structured:
-        for flag_key in ("signature_valid", "valid", "verified"):
-            if v_res.get(flag_key) is True:
-                return "verified", f"verify_ncd confirmed {flag_key}=True", details
 
     if caf_fp_ok is True:
         return "unverified", "verify_ncd matched CAF/FP but did not independently confirm cryptographic signature", details
@@ -973,6 +967,16 @@ def _fail_readback(
     return out_live
 
 
+def capture_vo_targets(svt_path: str, ecu_norm: str) -> tuple[str, ...]:
+    """Freeze the independently versioned target set before dispatch."""
+    if not svt_path:
+        return ()
+    parsed = parse_svt_ecu_cafds(Path(svt_path), ecu_norm)
+    if parsed.parse_error or {s[0].upper() for s in parsed.cafd_sgbmids} != set(parsed.cafd_ids):
+        return ()
+    return tuple(sorted({_format_full_sgbmid(s) for s in parsed.cafd_sgbmids}))
+
+
 def _verify_fa_coding_readback(
     *,
     esys_java: Any,
@@ -982,6 +986,7 @@ def _verify_fa_coding_readback(
     ecu_norm: str,
     eff_fa_path: str,
     svt_for_rb: str,
+    expected_targets: tuple[str, ...] | None = None,
     rb_dir: Path,
     ecu_saved_ncds: list[dict[str, Any]],
     ignored_foreign: list[dict[str, Any]],
@@ -991,18 +996,7 @@ def _verify_fa_coding_readback(
     rollback_hint: str,
 ) -> dict[str, Any]:
     """Verifies VO (`fa`) coding read-back against `generate_ncd` when available, else `unverified_read_only` (A06)."""
-    svt_targets: list[str] = []
-    if svt_for_rb:
-        try:
-            svt_p = Path(svt_for_rb)
-            if svt_p.is_file():
-                parsed_svt = parse_svt_ecu_cafds(svt_p, ecu_norm)
-                if parsed_svt.parse_error is None and parsed_svt.cafd_sgbmids:
-                    svt_targets = sorted({_format_full_sgbmid(t) for t in parsed_svt.cafd_sgbmids})
-        except OSError:
-            svt_targets = []
-
-    target_sgbmids = svt_targets if svt_targets else sorted(rb_by_sgbmid.keys())
+    target_sgbmids = expected_targets if expected_targets is not None else capture_vo_targets(svt_for_rb, ecu_norm)
     expected_id_counts: Counter[str] = Counter(_extract_cafd_id_hex(s) for s in target_sgbmids if _extract_cafd_id_hex(s))
 
     targets_resolved: list[_VerifiedReadbackNcd] = []
@@ -1052,8 +1046,8 @@ def _verify_fa_coding_readback(
     has_verification_error = False
     has_integrity_invalid = False
     has_integrity_unverified = False
-    has_unverified_ref = False
-    unverified_reasons: list[str] = []
+    has_unverified_ref = not bool(target_sgbmids)
+    unverified_reasons: list[str] = [] if target_sgbmids else ["Missing complete versioned SVT target list"]
 
     for rb_item in targets_resolved:
         full_sgbmid = rb_item.full_sgbmid
@@ -1402,6 +1396,7 @@ def run_coding_readback_verification(
     use_server: bool = False,
     readback_dir: Path | None = None,
     settle_s: float = 1.5,
+    expected_targets: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Reads back ECU NCD(s) after `cdDeploy` and verifies compliance without leaking local OSErrors into UNKNOWN latch."""
     written_metas, written_records = _build_written_ncd_metas(
@@ -1488,7 +1483,7 @@ def run_coding_readback_verification(
         out_live["execution_state"] = "UNKNOWN"
         out_live["bus_latched_unresolved"] = bool(lt_rb.get("persisted"))
         out_live["unresolved_operation"] = lt_rb
-        out_live["rollback_hint"] = rollback_hint
+        out_live["do_not_retry_vehicle_operation"] = True
         out_live["readback_readable"] = False
         out_live["readback_verified"] = False
         out_live["compliance_status"] = "unknown"
@@ -1501,7 +1496,7 @@ def run_coding_readback_verification(
             "ecu_diag_hex": ecu_diag_hex,
             "readback_dir": str(rb_dir),
             "error": unk_err,
-            "rollback_hint": rollback_hint,
+            "do_not_retry_vehicle_operation": True,
             **({"written_ncds": written_records} if written_records else {}),
         }
         return out_live
@@ -1567,6 +1562,7 @@ def run_coding_readback_verification(
             ecu_norm=ecu_norm,
             eff_fa_path=eff_fa_path,
             svt_for_rb=svt_for_rb,
+            expected_targets=expected_targets,
             rb_dir=rb_dir,
             ecu_saved_ncds=ecu_saved_ncds,
             ignored_foreign=ignored_foreign,
@@ -1628,11 +1624,7 @@ def run_coding_readback_verification(
     written_resolved: list[tuple[_WrittenNcdMeta, Path, str, str, str | None]] = []
     expected_id_counts: Counter[str] = Counter()
     for idx, meta in enumerate(written_metas):
-        eff_written_path = (
-            meta.staged_path
-            if (meta.staged_path is not None and meta.staged_path.is_file())
-            else meta.snap_path
-        )
+        eff_written_path = meta.staged_path or meta.snap_path
         w_cid, full_sgbmid, w_err = _resolve_written_ncd_identity(
             eff_written_path,
             meta.source_path,

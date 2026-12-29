@@ -36,6 +36,7 @@ class VerifiedNcdHandoff:
     staged_path: str  # Actual file path passed to E-Sys NCD_LIST
     sha256: str  # SHA-256 of the verified file bytes
     btld_status: str = "matched"
+    snapshot_path: str = ""
 
 
 def _strip_utf8_bom_bytes(raw: bytes) -> bytes:
@@ -456,7 +457,6 @@ def build_verified_ncd_handoff(
     art_ncds: list[dict[str, Any]] = (
         [e for e in art_ncds_raw if isinstance(e, dict)] if isinstance(art_ncds_raw, list) else []
     )
-    src_list = list(source_ncd_paths or [])
 
     handoffs: list[VerifiedNcdHandoff] = []
     for idx, raw_np in enumerate(raw_ncds):
@@ -476,19 +476,16 @@ def build_verified_ncd_handoff(
                 [],
                 f"Verified NCD binding ECU 0x{binding.ecu_hex.upper()} disagrees with target ECU 0x{ecu_norm.upper()}.",
             )
-        art_entry = art_ncds[idx] if idx < len(art_ncds) else {}
-        src_path = (
-            snap_to_src.get(str(raw_np))
-            or (str(art_entry.get("path") or "") if art_entry else "")
-            or (str(src_list[idx]) if idx < len(src_list) else "")
-            or str(raw_np)
-        )
-        file_sha = str(art_entry.get("sha256") or "") if art_entry else ""
-        if not file_sha:
-            try:
-                file_sha = sha256_file(Path(eff_np))
-            except OSError:
-                file_sha = ""
+        src_path = snap_to_src.get(str(raw_np), str(raw_np))
+        art_entry = next((e for e in art_ncds if Path(str(e.get("path") or "")) == Path(src_path)), None)
+        if art_ncds and not art_entry:
+            return [], f"Missing plan identity for '{Path(raw_np).name}'."
+        try:
+            file_sha = sha256_file(Path(raw_np))
+            if (art_entry and file_sha != art_entry.get("sha256")) or sha256_file(Path(eff_np)) != file_sha:
+                return [], f"NCD bytes do not match the approved file '{Path(raw_np).name}'."
+        except OSError as exc:
+            return [], f"Unable to verify staged NCD bytes: {exc}"
         full_sgbmid = f"cafd_{sgbmid_tup[0].lower()}.caf.{sgbmid_tup[1]:03d}_{sgbmid_tup[2]:03d}_{sgbmid_tup[3]:03d}"
         handoffs.append(
             VerifiedNcdHandoff(
@@ -500,6 +497,7 @@ def build_verified_ncd_handoff(
                 staged_path=eff_np,
                 sha256=file_sha,
                 btld_status=binding.btld_status,
+                snapshot_path=str(raw_np),
             )
         )
     return handoffs, None

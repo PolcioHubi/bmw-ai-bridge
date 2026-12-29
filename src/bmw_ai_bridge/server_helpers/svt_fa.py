@@ -83,6 +83,8 @@ def _extract_ecus_from_svt(svt_xml_path: Path) -> list[str]:
             if el.tag.split("}")[-1].lower() == "ecu":
                 saw_ecu = True
                 norm = _extract_ecu_diag_from_element(el)
+                if not norm:
+                    return []
                 if norm:
                     _add_addr(norm, default_base=16)
         if not saw_ecu:
@@ -114,27 +116,13 @@ def _extract_ecus_from_tal(tal_xml_path: Path) -> list[str]:
     """
     if not tal_xml_path.exists():
         return []
-    found: list[str] = []
-    seen: set[str] = set()
+    from .coding_validation import parse_tal_lines
     try:
-        root = ET.parse(tal_xml_path).getroot()
-        for el in root.iter():
-            local = el.tag.split("}")[-1].lower()
-            if local == "talline":
-                raw = (el.attrib.get("diagAddress") or "").strip()
-                if raw:
-                    try:
-                        val = int(raw, 16)
-                        if 0 <= val <= 0xFF:
-                            hx = f"0x{val:02X}"
-                            if hx not in seen:
-                                seen.add(hx)
-                                found.append(hx)
-                    except ValueError:
-                        pass
-    except Exception:
-        pass
-    return found
+        lines = parse_tal_lines(ET.parse(tal_xml_path).getroot())
+    except (ET.ParseError, OSError):
+        return []
+    return list(dict.fromkeys(f"0x{line.ecu_hex.upper()}" for line in lines if line.ecu_hex
+                              and line.is_active and (not line.has_explicit_categories or line.active_categories)))
 
 
 def _extract_svt_cafds_for_ecu(svt_xml_path: Path, ecu_norm_hex: str) -> set[str]:

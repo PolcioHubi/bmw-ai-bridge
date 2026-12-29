@@ -44,18 +44,11 @@ def build_tal_filter_xml(
     root = ET.Element("talfilter")
     all_ecu = ET.SubElement(root, "allEcu")
 
-    def _parse_addr(raw_hex: str) -> int:
-        dec = int(raw_hex.strip().lower().removeprefix("0x"), 16)
-        if dec < 0 or dec > 0xFF:
-            raise ValueError(f"ECU diagnostic address '{raw_hex}' out of valid 0x00..0xFF range")
-        return dec
-
-    raw_excl = [str(h) for h in (exclude_ecus_hex or []) if str(h).strip()]
-    raw_incl = [str(h) for h in (include_ecus_hex or []) if str(h).strip()]
-    if include_ecus_hex is not None and not raw_incl:
-        raise ValueError("include_ecus_hex was explicitly provided but contains no valid ECU diagnostic addresses (refusing to fall back to allEcu).")
-    excluded_set = {_parse_addr(h) for h in raw_excl}
-    included_set = {_parse_addr(h) for h in raw_incl} - excluded_set
+    from ...safety.validators import normalize_ecu_list
+    raw_excl = normalize_ecu_list(exclude_ecus_hex) or []
+    raw_incl = normalize_ecu_list(include_ecus_hex, include=True) or []
+    excluded_set = {int(h, 16) for h in raw_excl}
+    included_set = {int(h, 16) for h in raw_incl} - excluded_set
     if include_ecus_hex is not None and not included_set:
         raise ValueError("include_ecus_hex became empty after applying exclude_ecus_hex (refusing to emit empty/allEcu TAL filter).")
     default_off = bool(raw_incl)

@@ -37,6 +37,7 @@ from ..server_helpers import (
 from ..server_helpers.coding_readback import (
     _count_diff_ncd_changes as _count_diff_ncd_changes,
     evaluate_diff_ncd_result as evaluate_diff_ncd_result,
+    capture_vo_targets,
     run_coding_readback_verification,
 )
 from ..server_helpers.coding_validation import (
@@ -257,6 +258,17 @@ def _validate_input_file_path(raw: str, label: str, *, required: bool = True) ->
     return None
 
 
+def _resolve_coding_type(mode: str | None, files: list[str] | None) -> str:
+    if mode is None:
+        return "ncd" if files else "fa"
+    normalized = mode.strip().lower()
+    if normalized == "fdl":
+        normalized = "ncd"
+    if normalized not in {"fa", "shipment", "ncd"} or (files and normalized != "ncd"):
+        raise ValueError(f"Unknown coding_type or conflicting ncd_paths for '{mode}'.")
+    return normalized
+
+
 def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
     cfg = ctx.cfg
     orch = ctx.orch
@@ -276,7 +288,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
         svt_soll_xml_path: SvtSollXmlPathParam = "",
         tal_xml_path: TalXmlPathParam = "",
         ncd_paths: Annotated[list[str] | None, Field(description="List of .ncd files for FDL coding.")] = None,
-        coding_type: Annotated[str, Field(description="Coding mode: 'fa' (VO), 'shipment', or 'ncd' (FDL).")] = "fa",
+        coding_type: Annotated[str | None, Field(description="Coding mode fa, shipment, ncd or fdl. Defaults to ncd with files, fa otherwise.")] = None,
         allow_dme_flash: AllowDmeFlashParam = False,
         project: ProjectParam = "",
         vehicle_info: VehicleInfoParam = "",
@@ -309,11 +321,10 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 ),
                 extra={"blocked_by_safety": True, "use_server": True, "verify_after_write": True},
             )
-        eff_type = "ncd" if ncd_paths else coding_type.lower().strip()
-        if eff_type == "fdl":
-            eff_type = "ncd"
-        if eff_type not in ("fa", "shipment", "ncd"):
-            return err_response("ERR_INVALID_INPUT", f"Unknown coding_type '{coding_type}'. Valid: 'fa', 'shipment', 'ncd'.")
+        try:
+            eff_type = _resolve_coding_type(coding_type, ncd_paths)
+        except ValueError as exc:
+            return err_response("ERR_INVALID_INPUT", str(exc))
         if eff_type == "ncd" and not ncd_paths:
             return err_response("ERR_INVALID_INPUT", "ncd_paths must be non-empty when coding_type='ncd'")
         for raw_p, lbl, req in (
@@ -411,7 +422,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                     prefix = f"{b_code_c}: " if b_code_c and b_code_c not in b_err_c else ""
                     return Path(), Path(), Path(), "", staged_ncds, ncd_stage_warnings, [], f"{prefix}{b_err_c}"
                 # #12: Use the exact deduplicated binding order for BOTH staging/NCD_LIST and readback handoff
-                unique_raw_ncds_c = [p for p in raw_ncds_c if p in coding_bindings]
+                unique_raw_ncds_c = list(coding_bindings)
                 # Strictly stage against target SVT_soll (or SVT_ist when SVT_soll was not supplied); NEVER union IST+SOLL (A03)!
                 eff_ncds_c, staged_ncds, ncd_stage_warnings, stage_err = _stage_ncd_files_for_esys(
                     unique_raw_ncds_c,
@@ -539,6 +550,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             )
             exec_res = esys_cli.run_batch(["-talexecution", str(ex_cfg)], use_server=use_server, dry_run=True, log_prefix=f"coding_{ecu_diag_hex}")
             out_dry: dict[str, Any] = {
+                "coding_type": eff_type,
                 "ok": bool(calc_res.get("ok")) and bool(exec_res.get("ok")),
                 "verify_after_write": bool(verify_after_write),
                 "tal_filter_xml": str(f_xml),
@@ -741,6 +753,8 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                     require_explicit_target=True,
                 )
             # A09: Prepare read-back directory BEFORE starting -talexecution so local mkdir errors abort safely pre-write!
+            svt_for_rb = str(snaps.get("svt_soll_xml") or (snaps.get("svt_xml") if not svt_soll_xml_path else None) or eff_svt_soll)
+            vo_targets = capture_vo_targets(svt_for_rb, ecu_norm) if verify_after_write and eff_type == "fa" else None
             precreated_readback_dir: Path | None = None
             if verify_after_write:
                 precreated_readback_dir = (
@@ -820,17 +834,13 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             if ncd_warnings:
                 out_live["ncd_filename_warnings"] = ncd_warnings
 
-            rollback_hint = (
-                f"Restore original ECU {ecu_diag_hex} coding from verified Golden Backup under "
-                f"{cfg.paths.backups_dir / ctx.vin} using esys_coding_execute(coding_type='ncd', ncd_paths=[<backup_ncd>])."
-            )
+            rollback_hint = "Do not retry or restore automatically. Preserve the verified Golden Backup and review execution and read-back evidence."
             if not exec_res.get("ok"):
                 if precreated_readback_dir is not None:
                     try:
                         precreated_readback_dir.rmdir()
                     except OSError:
                         pass
-                out_live["rollback_hint"] = rollback_hint
                 return out_live
 
             if not verify_after_write:
@@ -847,7 +857,8 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 ecu_norm=ecu_norm,
                 eff_type=eff_type,
                 eff_fa_path=str(snaps.get("fa_xml") or fa_xml_path),
-                svt_for_rb=str(snaps.get("svt_soll_xml") or snaps.get("svt_xml") or svt_xml_path),
+                svt_for_rb=svt_for_rb,
+                expected_targets=vo_targets,
                 snap_ncds_live=list(snap_ncds_live),
                 source_ncd_paths=list(resolved_ncd_paths),
                 artifact_hashes=grant.artifact_hashes,
@@ -935,7 +946,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             bool, Field(description="Allow smacTransferStatus SMAC checks in TAL filter.")
         ] = False,
         allow_sfa_deploy: Annotated[bool, Field(description="Allow sfaDeploy Secure Feature Activation actions in TAL.")] = False,
-        coding_type: Annotated[str, Field(description="Coding source for cdDeploy: 'fa', 'shipment', or 'ncd'.")] = "fa",
+        coding_type: Annotated[str | None, Field(description="Coding mode fa, shipment, ncd or fdl. Defaults to ncd with files, fa otherwise.")] = None,
         ncd_paths: Annotated[list[str] | None, Field(description="List of .ncd files when coding_type='ncd'.")] = None,
         parallel_programming: Annotated[
             bool, Field(description="Enable parallel multi-ECU programming during TAL execution.")
@@ -970,14 +981,10 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             p_err = _validate_input_file_path(raw_p, lbl, required=True)
             if p_err is not None:
                 return err_response(p_err[0], p_err[1])
-        eff_tal_coding_type = (coding_type or "fa").strip().lower()
-        if eff_tal_coding_type == "fdl":
-            eff_tal_coding_type = "ncd"
-        if eff_tal_coding_type not in {"fa", "shipment", "ncd"}:
-            return err_response("ERR_INVALID_INPUT", f"Invalid coding_type '{coding_type}'. Allowed: 'fa', 'shipment', 'ncd'.")
-        if ncd_paths and eff_tal_coding_type != "ncd":
-            # Match esys_coding_execute: passing ncd_paths promotes coding_type to 'ncd' so NCDs are ALWAYS validated & staged!
-            eff_tal_coding_type = "ncd"
+        try:
+            eff_tal_coding_type = _resolve_coding_type(coding_type, ncd_paths)
+        except ValueError as exc:
+            return err_response("ERR_INVALID_INPUT", str(exc))
         if eff_tal_coding_type == "ncd" and not ncd_paths:
             return err_response(
                 "ERR_INVALID_INPUT",
@@ -999,7 +1006,12 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                     extra={"blocked_by_safety": True},
                 )
 
-        excl = [e.strip() for e in (exclude_ecus_hex or []) if str(e).strip()]
+        from ..safety.validators import normalize_ecu_list
+        try:
+            excl = normalize_ecu_list(exclude_ecus_hex) or []
+            include_ecus_hex = normalize_ecu_list(include_ecus_hex, include=True)
+        except ValueError as exc:
+            return err_response("ERR_INVALID_INPUT", str(exc))
         excl_norm = {normalize_ecu_hex(e) for e in excl}
         if not allow_dme_flash:
             for dme_addr in _protected_dme_addrs(cfg):
@@ -1036,6 +1048,9 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                         "coding_type='ncd' requires at least one active confirmed cdDeploy TAL line, "
                         "but TAL contains none for scoped ECUs.",
                     )
+                missing_svt = tal_cd_ecus.difference(scoped_ecus)
+                if missing_svt:
+                    return [], {}, "ERR_INVALID_NCD", f"Missing cdDeploy ECU(s) from SVT_soll: {sorted(missing_svt)}"
                 scoped_ecus = [e_norm for e_norm in scoped_ecus if e_norm in tal_cd_ecus]
             if not scoped_ecus:
                 return (
@@ -1050,6 +1065,9 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 [svt_soll_p],
                 require_svt_cafds=True,
             )
+            missing_files = set(scoped_ecus) - {b.ecu_hex for b in bindings_map.values()}
+            if not b_err and missing_files:
+                return [], {}, "ERR_INVALID_NCD", f"Missing local NCD for cdDeploy ECU(s): {sorted(missing_files)}"
             return scoped_ecus, bindings_map, b_code, b_err
 
         fa_tal_vin = extract_fa_xml_vin(Path(fa_xml_path))
@@ -1187,7 +1205,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             if eff_tal_coding_type == "ncd" and raw_tal_ncds:
                 ecu_hint_tal = normalize_ecu_hex(include_ecus_hex[0]) if (include_ecus_hex and len(include_ecus_hex) == 1) else ""
                 unique_tal_ncds = (
-                    [p for p in raw_tal_ncds if p in ncd_bindings]
+                    list(ncd_bindings)
                     if ncd_bindings is not None
                     else list(raw_tal_ncds)
                 )
@@ -1296,7 +1314,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 idr_dir_dry, tal_has_idb_dry, tal_idb_ecus_dry, idr_dir_err = _resolve_tal_idr_backup_dir(
                     ctx,
                     tal_xml_path,
-                    str(getattr(pf, "plan_hash", "") or ""),
+                    "PLAN_HASH_PREFIX",
                 )
                 if idr_dir_err is not None:
                     return idr_dir_err
@@ -1331,6 +1349,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             exec_res = esys_cli.run_batch(b_args, use_server=use_server, dry_run=True, timeout_s=7200, log_prefix="tal_exec")
             ok_dry = bool(exec_res.get("ok"))
             out_tal_dry: dict[str, Any] = {
+                "coding_type": eff_tal_coding_type,
                 "ok": ok_dry,
                 "next_step": (
                     f"Verify preflight & TAL filter, then re-call 'esys_tal_execute' with dry_run=False, confirm_plan_hash='{pf.plan_hash}'."
@@ -1347,15 +1366,9 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 out_tal_dry["idr_backup_plan"] = {
                     "tal_has_id_backup": tal_has_idb_dry,
                     "id_backup_ecus": tal_idb_ecus_dry,
-                    "reserved_backup_dir": (
-                        idr_backup_path
-                        if idr_backup_path
-                        else (
-                            str(cfg.paths.backups_dir / ctx.vin.strip().upper() / "idr_tal_<plan_hash>")
-                            if (tal_has_idb_dry and is_valid_vin(ctx.vin))
-                            else None
-                        )
-                    ),
+                    "reserved_backup_dir": idr_backup_path or None,
+                    "backup_dir_template": idr_dir_dry or None,
+                    "preview_only": True,
                 }
             if staged_ncds:
                 out_tal_dry["staged_ncd_files"] = staged_ncds

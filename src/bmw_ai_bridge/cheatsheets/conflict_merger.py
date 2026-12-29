@@ -505,6 +505,16 @@ def _compute_patch_byte_bits(
         unit_max_mask = (1 << unit_bits) - 1
         full_span_mask = (1 << span_bits) - 1
         base_byte = start * unit_bytes
+        if is_coding23 and val_hex and mask_int and mask_int > 0:
+            if len(val_hex) != span_bytes * 2:
+                raise ValueError(f"Coding 2/3 field requires exactly {span_bytes} byte(s).")
+            repeat = span_units > 1 and mask_int <= unit_max_mask and len(mask_bin or "") <= unit_bits
+            width = unit_bytes * 2 if repeat else span_bytes * 2
+            for pos in range(0, len(val_hex), width):
+                value = int(val_hex[pos:pos + width], 16)
+                scalar_bool = span_bytes == 1 and ncd_data_type == "boolean" and value in (0, 1)
+                if not scalar_bool and value & ~mask_int:
+                    raise ValueError(f"Value sets bits outside Coding 2/3 mask 0x{mask_int:X}.")
 
         if span_units == 1:
             m = mask_int if (mask_int is not None and mask_int > 0) else unit_max_mask
@@ -597,6 +607,7 @@ def _compute_patch_byte_bits(
         "mask_int": mask_int,
         "function_name": fn_name,
         "function_index": fn_idx,
+        "function_id": patch.get("function_id", patch.get("functionId")),
         "value_hex": val_hex,
         "option_name": opt_name,
         "schema_confirmed": schema_confirmed,
@@ -765,15 +776,11 @@ def detect_and_merge_patch_conflicts(
                 if did_a and did_b and did_a != did_b:
                     continue
                 both_have_same_did = bool(did_a) and (did_a == did_b)
-                if fn_a and fn_b and fn_a == fn_b and both_have_same_did:
-                    same_target = True
-                elif (
-                    both_have_same_did
-                    and prev_fp.get("function_index") is not None
-                    and cur_fp.get("function_index") is not None
-                    and str(prev_fp["function_index"]) == str(cur_fp["function_index"])
-                ):
-                    same_target = True
+                if (fn_a != fn_b or any(str(prev_fp.get(k)) != str(cur_fp.get(k))
+                                         for k in ("function_index", "function_id"))):
+                    continue
+                same_target = both_have_same_did and bool(fn_a or cur_fp.get("function_index") is not None
+                                                          or cur_fp.get("function_id") is not None)
                 if not same_target:
                     continue
                 val_a = f"hex:{prev_fp['value_hex']}" if prev_fp.get("value_hex") else f"opt:{(prev_fp.get('option_name') or '').lower()}"

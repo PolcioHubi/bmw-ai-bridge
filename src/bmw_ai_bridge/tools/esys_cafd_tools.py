@@ -43,6 +43,7 @@ from ..mcp_helpers.responses import (
 from ..orchestrator import _assert_no_symlink_or_junction
 from ..presets import F48_CODING_PRESETS, verify_preset_cafd_match
 from ..safety import extract_fa_xml_vins, is_valid_vin
+from ..safety.validators import normalize_ecu_hex
 from ..server_helpers import (
     _resolve_esys_target,
     _resolve_live_ctx,
@@ -64,6 +65,7 @@ from ..server_helpers.cafd_tool_helpers import (
     normalize_fa_e_ho_word_lists,
     normalize_fa_sa_code_lists,
 )
+from .context import audit_completed
 from .context import (
     ServerContext,
     _annotate_diff_equality_metadata,
@@ -122,7 +124,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         ] = "",
         fwl_paths: Annotated[list[str] | None, Field(description="List of .fwl file paths for fwl_to_ncd conversion.")] = None,
         swe_id: Annotated[str, Field(description="SWE SGBMID to detect compatible CAFD for.")] = "",
-        ecu_addr: Annotated[str, Field(description="ECU diagnostic hex address hint for detect_caf_for_swe.")] = "",
+        ecu_addr: Annotated[str, Field(description="ECU diagnostic hex address for SWE lookup or BTLD selection.")] = "",
         istep: Annotated[str, Field(description="Target I-Step string hint for detect_caf_for_swe.")] = "",
         btld: BtldParam = "",
         raw_fa_hex: Annotated[str, Field(description="Raw hex-encoded FA byte stream for parse_fa_stream.")] = "",
@@ -184,7 +186,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 del_res = ocm_store.delete_custom_names(caf_id, name_entries)
             except ValueError as exc:
                 return err_response("ERR_INVALID_INPUT", str(exc))
-            safety.write_audit(
+            audit_completed(safety, del_res,
                 "esys_ocm_delete_name",
                 {"caf_id": caf_id, "deleted_count": del_res.get("deleted_count", 0), "ok": True},
             )
@@ -228,7 +230,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                     "Refused to overwrite existing verified official/community OpenCAFDMap name(s); pass force_override_verified=True to override.",
                     extra=save_res,
                 )
-            safety.write_audit(
+            audit_completed(safety, save_res,
                 "esys_ocm_save_name",
                 {
                     "caf_id": eff_caf_target,
@@ -354,9 +356,9 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 p["remove_e_words"] = norm_gen_rem_e
             gen_res = esys_java.call("generate_ncd", p)
             _canonicalize_generated_ncd_file(gen_res, out_ncd, caf_id_fallback=caf_id, btld=btld)
+            _annotate_ncd_vin_binding_status(gen_res, requested_vin=val_vin, fa_had_vin=fa_had_vin)
             if not include_blocks:
                 _compact_generate_ncd_response(gen_res)
-            _annotate_ncd_vin_binding_status(gen_res, requested_vin=val_vin, fa_had_vin=fa_had_vin)
             if _short_caf_meta and isinstance(gen_res, dict):
                 gen_res.update(_short_caf_meta)
             return _bounded(gen_res, prefix="generate_ncd")
@@ -402,6 +404,11 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 p["btld"] = btld
             if svt_xml_path:
                 p["svt_file"] = svt_xml_path
+            if ecu_addr:
+                normalized_addr = normalize_ecu_hex(ecu_addr)
+                if not normalized_addr:
+                    return err_response("ERR_INVALID_INPUT", "ecu_addr must be a one-byte hexadecimal address.")
+                p["ecu_addr"] = normalized_addr
             sign_res = esys_java.call("sign_ncd", p)
             _canonicalize_generated_ncd_file(sign_res, out_ncd, caf_id_fallback=caf_id, btld=btld, prefer_res_btld=True)
             return _json(sign_res)
@@ -553,9 +560,12 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 p["fa_file"] = fa_xml_path
                 if val_vin:
                     p["vin"] = val_vin
-                # Implicit FA CPS refresh must not fail ~91% of ECE Coding 2/3 BMWs on Header.setVIN
-                p["require_cps_update"] = False
+                p["require_cps_update"] = bool(val_vin)
             fwl_res = esys_java.call("fwl_to_ncd", p)
+            if fwl_res.get("ok") and fwl_res.get("cps_warning"):
+                fwl_res.update(draft_only=True, vin_bound=False, approved_for_vehicle_write=False)
+                if p.get("vin"):
+                    return err_response("ERR_INVALID_INPUT", "Explicit VIN update could not be confirmed.")
             _canonicalize_generated_ncd_file(fwl_res, fwl_out_0, src_filename_hint=fwl_paths[0])
             return _bounded(fwl_res, prefix="fwl_to_ncd")
 
@@ -642,6 +652,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         require_signed: Annotated[
             bool | None, Field(description="Require valid NCD signature on output (None = backend default).")
         ] = None,
+        ecu_addr: Annotated[str, Field(description="Optional diagnostic hex address for BTLD selection.")] = "",
     ) -> str:
         """Offline FDL editor, re-signer & AI E-Sys XML Cheatsheet Suite PRO (`mode='auto'|'coding1'|'fdl_xml'`). Strictly offline local disk tool (NEVER touches or writes to a live vehicle): can write/overwrite local `.ncd` exports and create, overwrite, or delete local XML cheatsheet entries (`save_cheatsheet=True` with `cheatsheet_mode='append'|'overwrite_entry'|'overwrite_file'`, `delete_cheat_id='...'`) and optional local `names/my_names.tsv` entries (`also_save_ocm_names=True`). Supports patching parameters (`{function_name?, did_hex?, function_index?, start?, end?, mask?, option_name? | value_hex?}`), previewing BEFORE->AFTER changes (`preview_only=True`), applying curated F48 presets (`list_presets=True`), searching/filtering/applying community XML cheat sheets (`list_cheatsheets=True`, `search_cheatsheets='...'`, `cheatsheet_series='...'`, `cheatsheet_author='...'`, `cheat_id='...'`, `cheat_ids=[...]`), and auto-reverse-engineering cheat codes from `source_before_ncd_path` vs `ncd_file_path` / `ncd_file_path` vs `fa_xml_path` with `[UNDO]` generation."""
         cs_catalog = CheatsheetCatalog(cfg.paths.cheatsheets_dir)
@@ -1234,6 +1245,11 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             req["btld"] = btld
         if svt_xml_path:
             req["svt_file"] = svt_xml_path
+        if ecu_addr:
+            normalized_addr = normalize_ecu_hex(ecu_addr)
+            if not normalized_addr:
+                return err_response("ERR_INVALID_INPUT", "ecu_addr must be a one-byte hexadecimal address.")
+            req["ecu_addr"] = normalized_addr
         if require_signed is not None:
             req["require_signed"] = bool(require_signed)
         elif preview_only:

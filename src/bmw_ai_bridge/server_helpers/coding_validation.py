@@ -215,7 +215,7 @@ def parse_svt_ecu_records(svt_path: Path) -> tuple[list[SvtEcuEntry], dict[str, 
             continue
         ecu_norm = _extract_ecu_diag_from_element(el)
         if not ecu_norm:
-            continue
+            return [], {}, f"SVT ECU #{len(records) + 1} has a missing, invalid or conflicting diagnostic address."
         base_variant, ecu_variant, svk_meta = _extract_ecu_metadata(el)
         cafds_s: set[str] = set()
         sgbs_l: list[tuple[str, int, int, int]] = []
@@ -251,6 +251,10 @@ def parse_svt_ecu_records(svt_path: Path) -> tuple[list[SvtEcuEntry], dict[str, 
                         mi, si, pi = int(ma), int(su), int(pa)
                         if 0 <= mi <= 255 and 0 <= si <= 255 and 0 <= pi <= 255:
                             ver_ok = True
+                    if pc == "CAFD" and (not id_ok or (not ver_ok and any(
+                        _local_tag(ch.tag) in {"mainversion", "subversion", "patchversion"} for ch in sub
+                    ))):
+                        return [], {}, f"Invalid or incomplete CAFD SGBMID on ECU 0x{ecu_norm}."
                     if pc == "BTLD" and id_ok:
                         btlds_s.add(sid.lower())
                     elif pc == "CAFD" and id_ok:
@@ -276,6 +280,8 @@ def parse_svt_ecu_records(svt_path: Path) -> tuple[list[SvtEcuEntry], dict[str, 
                         sgbs_l.append(parsed_c)
                     svk_comps.add(("CAFD", parsed_c[0], parsed_c[1], parsed_c[2], parsed_c[3]))
                 elif m_c:
+                    if not re.fullmatch(r"(?:cafd[_-]?)?[a-f0-9]{8}", cid_raw, re.I):
+                        return [], {}, f"Malformed CAFD version on ECU 0x{ecu_norm}."
                     incomplete_svk.add(("CAFD", m_c.group(1).lower()))
 
         rec = SvtEcuEntry(
@@ -737,7 +743,7 @@ def resolve_ncd_paths_once(
             hint = f" (checked CWD and path_ncd='{base_dir}')" if base_dir is not None else ""
             return [], resolved_base_str, ("ERR_FILE_NOT_FOUND", f"ncd file not found: {raw_item}{hint}")
 
-    return resolved_ncds, resolved_base_str, None
+    return list(dict.fromkeys(resolved_ncds)), resolved_base_str, None
 
 
 def resolve_ncd_ecu_bindings(

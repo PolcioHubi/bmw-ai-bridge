@@ -437,16 +437,7 @@ def _paginate_and_filter_caf_datagroups(
                     if isinstance(raw_opts, list):
                         if opt_cap > 0 and len(raw_opts) > opt_cap:
                             fn_copy["options_total"] = len(raw_opts)
-                            opts_slice = list(raw_opts[:opt_cap])
-                            # Ensure query-matched options beyond opt_cap are included in preview (#372)
-                            if q:
-                                extra_hits = [
-                                    o for o in raw_opts[opt_cap:]
-                                    if q in json.dumps(o, ensure_ascii=False).lower()
-                                ]
-                                if extra_hits:
-                                    keep_head = max(0, opt_cap - len(extra_hits))
-                                    opts_slice = list(raw_opts[:keep_head]) + extra_hits[:opt_cap]
+                            opts_slice = sorted(raw_opts, key=lambda o: q not in json.dumps(o, ensure_ascii=False).lower())[:opt_cap] if q else raw_opts[:opt_cap]
                             fn_copy["options_truncated"] = True
                         else:
                             opts_slice = raw_opts

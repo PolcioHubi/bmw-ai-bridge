@@ -116,6 +116,16 @@ def normalize_ecu_hex(addr: Any) -> str:
     return f"{val:02x}"
 
 
+def normalize_ecu_list(addresses: list[str] | None, *, include: bool = False) -> list[str] | None:
+    """Preserve omitted scope and reject any malformed selector."""
+    if addresses is None:
+        return None
+    values = list(dict.fromkeys(normalize_ecu_hex(a) for a in addresses))
+    if "" in values or (include and not values):
+        raise ValueError("Invalid ECU diagnostic address or empty include_ecus_hex.")
+    return values
+
+
 def normalize_tal_diag_address(addr: Any) -> str:
     """Canonical lowercase 2-digit hex diagnostic address for TAL/SVT comparison (P1-17)."""
     return normalize_ecu_hex(addr)
@@ -205,10 +215,10 @@ def validate_svt_xml_restore_content(root_xml: ET.Element) -> str | None:
         if tag_l != "ecu":
             continue
         has_ecu = True
-        if _extract_ecu_diag_from_element(el):
-            return None
+        if not _extract_ecu_diag_from_element(el):
+            return "SVT XML contains <ecu> element(s) without any valid 1-byte ECU diagnostic address"
     if has_ecu:
-        return "SVT XML contains <ecu> element(s) without any valid 1-byte ECU diagnostic address"
+        return None
     return "SVT XML lacks ECU entries (no <ecu> elements found)"
 
 
