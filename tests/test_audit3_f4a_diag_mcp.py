@@ -316,8 +316,9 @@ class TestAudit3RebootEcus39:
         # g_mmi must NEVER be called and g_kombi must NOT be retried!
         assert calls == [("g_kombi", "IDENT"), ("g_kombi", "STEUERGERAETE_RESET"), ("g_dsc", "IDENT")]
 
+    @pytest.mark.parametrize("missing,seen", [("g_mmi", False), ("g_mmi", True), ("g_dsc", False)])
     def test_39_reboot_all_skips_absent_optional_ecu_and_succeeds(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str, seen: bool
     ) -> None:
         class _FakeIsta:
             def call(self, cmd: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
@@ -325,7 +326,7 @@ class TestAudit3RebootEcus39:
                     return {"ok": True}
                 sg = str(params.get("sgbd", ""))
                 job = str(params.get("job", ""))
-                if sg == "g_mmi" and job == "IDENT":
+                if sg == missing and job == "IDENT":
                     return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
                 return {"ok": True, "job_status": "OKAY", "sets": [{"JOB_STATUS": "OKAY"}]}
 
@@ -342,11 +343,12 @@ class TestAudit3RebootEcus39:
             vehicle_speed_kmh=0.0,
             gear_position="P",
             architecture="BN2020",
+            discovered_ecus={missing: "known_module"} if seen else {},
             telemetry_source="live_ediabas",
         )
         monkeypatch.setattr(
             "bmw_ai_bridge.tools.ista_live_tools.UNIVERSAL_SCAN_GROUPS",
-            {"BN2020": ["g_mmi", "g_kombi"]},
+            {"BN2020": [missing, "g_kombi"]},
         )
         mcp = _FakeMcp()
         register_ista_live_tools(mcp, ctx)
@@ -375,6 +377,12 @@ class TestAudit3RebootEcus39:
                 dry_run=False,
             )
         )
+        if seen or missing == "g_dsc":
+            assert live["ok"] is False
+            assert live["rebooted_ok"] == 0
+            assert live["rebooted_failed"] == 1
+            assert not any(row.get("skipped") for row in live["results"])
+            return
         assert live["ok"] is True
         assert live["rebooted_ok"] == 1
         assert live["rebooted_failed"] == 0

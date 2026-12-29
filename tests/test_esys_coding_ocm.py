@@ -1222,6 +1222,7 @@ def test_wave12_esys_ultra_offline_parity(cfg, tmp_path, monkeypatch):
                 return {"ok": True, "standard_fa": {"series": "F048", "type_key": "HT33", "sa_codes": ["6CP"]}}
             return {"ok": True}
         monkeypatch.setattr(orch.esys_java, "call", _fake_full_bkp_java)
+        monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda **kw: {"state": "clear", "processes": [], "error": ""})
         def _fake_full_bkp_ed(cmd, params=None, **kw):
             params = params or {}
             if cmd == "ediabas_job":
@@ -1272,6 +1273,9 @@ def test_wave12_esys_ultra_offline_parity(cfg, tmp_path, monkeypatch):
             vin=vin, interface="ENET", target_ip="169.254.1.10",
             voltage_v=13.6, rpm=0.0, vehicle_speed_kmh=0.0, gear_position="P", telemetry_source="live_ediabas",
         )
+        # Restrict the synthetic topology to responding modules and a genuinely optional target.
+        monkeypatch.setattr("bmw_ai_bridge.tools.ista_live_tools.UNIVERSAL_SCAN_GROUPS",
+                            {"BN2020": ["g_cas", "g_kombi", "g_motor", "g_pdc"]})
         reset_called: list[str] = []
         def _fake_reboot_ed(cmd, params=None, **kw):
             params = params or {}

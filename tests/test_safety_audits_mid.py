@@ -1603,7 +1603,7 @@ def test_wave17_unified_scanner_verdict_and_readonly_orchestrator(cfg, tmp_path,
 
         def _slow_call(cmd, params=None, **kw):
             calls_t["n"] += 1
-            fake_clock["t"] += 2.0
+            fake_clock["t"] += 12.0
             if (params or {}).get("job") == "IDENT":
                 return {"ok": True, "sets": [{"VARIANTE": (params or {}).get("sgbd")}]}
             return {"ok": True, "sets": [{}]}
@@ -1615,7 +1615,7 @@ def test_wave17_unified_scanner_verdict_and_readonly_orchestrator(cfg, tmp_path,
             ["g_cas", "g_motor", "g_kombi", "g_dsc", "g_egs"],
             interface="ENET",
             remote_host="169.254.1.10",
-            max_duration_s=1.0,
+            max_duration_s=10.0,
         )
         assert summ.budget_exceeded is True and summ.responding_ecus == 1 and summ.partial_scan is True, summ
         monkeypatch.setattr("bmw_ai_bridge.diagnostics.time.monotonic", real_mono)

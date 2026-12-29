@@ -968,20 +968,20 @@ def test_wave26_all_fixes_regression(tmp_path: Path, monkeypatch):
         assert f_stale.get("voltage_v") is None and f_stale.get("rpm") is None, f_stale
 
         # 4. W26-04: EdiabasScanner budget overrun between IDENT and FS_LESEN increments dtc_reads_failed & populates dtc_failed_ecus
+        scan_clock = [100.0]
         class _SlowFakeIsta:
             def call(self, cmd, params=None):
                 p = params or {}
                 if p.get("job") == "IDENT":
-                    _time.sleep(0.05)
+                    scan_clock[0] += 12.0
                     return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "VARIANTE": "BDC_BODY"}]}
                 return {"ok": True, "sets": [{"JOB_STATUS": "OKAY"}]}
 
         sc = EdiabasScanner(_SlowFakeIsta())
         with monkeypatch.context() as mp:
             # Force deadline to expire right after IDENT returns on the first ECU (idx=0 checks deadline before IDENT too, #468)
-            ticks = iter([100.0, 100.1, 200.0, 200.1])
-            mp.setattr("bmw_ai_bridge.diagnostics.time.monotonic", lambda: next(ticks, 200.5))
-            summary = sc.scan_ecus(["g_cas", "g_motor"], interface="ENET", remote_host=IP_A, max_duration_s=1.0)
+            mp.setattr("bmw_ai_bridge.diagnostics.time.monotonic", lambda: scan_clock[0])
+            summary = sc.scan_ecus(["g_cas", "g_motor"], interface="ENET", remote_host=IP_A, max_duration_s=10.0)
         assert summary.budget_exceeded is True
         assert summary.dtc_reads_failed >= 1 and "bdc_body" in summary.dtc_failed_ecus, summary
         assert summary.dtc_scan_complete is False
