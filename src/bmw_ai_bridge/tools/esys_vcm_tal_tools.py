@@ -396,21 +396,20 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                         v_fa = {"ok": False, "error": f"PSdZ FA validation failed: {fa_exc}"}
                     if not isinstance(v_fa, dict):
                         return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_FA", "error": "Invalid worker response."}
-                    if isinstance(v_fa, dict):
-                        v_ok = v_fa.get("ok") is True
-                        v_valid = v_fa.get("valid")
-                        v_fp_err = v_fa.get("fp_error")
-                        if not v_ok or v_valid is not True or bool(v_fp_err):
-                            return {
-                                "ok": False,
-                                "blocked_by_safety": True,
-                                "error_code": "ERR_INVALID_FA",
-                                "error": (
-                                    f"PSdZ FA validation failed for '{eff_p.name}' "
-                                    f"({v_fp_err or v_fa.get('error') or 'invalid FA'}); refusing VCM write."
-                                ),
-                                "psdz_validation": v_fa,
-                            }
+                    v_ok = v_fa.get("ok") is True
+                    v_valid = v_fa.get("valid")
+                    v_fp_err = v_fa.get("fp_error")
+                    if not v_ok or v_valid is not True or bool(v_fp_err):
+                        return {
+                            "ok": False,
+                            "blocked_by_safety": True,
+                            "error_code": "ERR_INVALID_FA",
+                            "error": (
+                                f"PSdZ FA validation failed for '{eff_p.name}' "
+                                f"({v_fp_err or v_fa.get('error') or 'invalid FA'}); refusing VCM write."
+                            ),
+                            "psdz_validation": v_fa,
+                        }
                 elif vt in ("WRITE_MASTER_ISTUFEN", "WRITE_BACKUP_ISTUFEN"):
                     # Validate strict BMW I-Step format & consistent mainseries prefix (RT-4)
                     istep_re = re.compile(r"^[A-Z0-9]{4}-\d{2}-\d{2}-\d{3}$")

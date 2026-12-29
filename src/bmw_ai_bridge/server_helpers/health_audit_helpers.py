@@ -313,7 +313,7 @@ def _measurements(sets: Any) -> list[tuple[str, float, str]]:
     readings: list[tuple[str, float, str]] = []
     if not isinstance(sets, list):
         return readings
-    for row in sets[1:] if len(sets) > 1 else sets:
+    for row in sets:
         if not isinstance(row, dict):
             continue
         fields = {str(k).upper(): v for k, v in row.items()}
@@ -336,13 +336,13 @@ def has_battery_measurement(sets: Any, probe: str) -> bool:
     for name, value, unit in _measurements(sets):
         if value < 0:
             continue
-        if probe == "soh" and ("SOH" in name or "ALTERUNG" in name and "KAPAZITAET" in name):
+        if probe == "soh" and re.fullmatch(r"(?:STAT_)?(?:HV_)?(?:SOH|ALTERUNG_(?:EL_)?KAPAZITAET)(?:_TS|_HVS)?", name):
             if value <= 100 and unit in ("", "%", "percent", "prozent"):
                 return True
-        if probe == "isolation" and ("ISOLATION" in name or "ISOLIERWIDERSTAND" in name):
+        if probe == "isolation" and re.fullmatch(r"(?:STAT_)?(?:HV_)?(?:ISO|ISOLATION(?:SWIDERSTAND)?|ISOLIERWIDERSTAND)(?:_G2X)?", name):
             if unit in ("", "ohm", "kohm", "mohm", "ω", "kω", "mω"):
                 return True
-        if probe == "history" and ("VORSCHAEDIGUNG" in name or "TIEFENTLADUNG" in name):
+        if probe == "history" and ("VORSCHAEDIGUNG" in name or "TIEFENTLADUNG" in name or name == "STAT_BATT_HIST"):
             return True
     return False
 

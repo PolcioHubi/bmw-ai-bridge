@@ -440,7 +440,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                                 "results": results_rb,
                             }
                         if not id_r.get("ok") or not assess_ediabas_telemetry_completeness(id_r).trusted:
-                            if (is_ecu_not_fitted_response(id_r) and sg.lower() in OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS
+                            if (is_ecu_not_fitted_response(id_r) and sg.lower() in (OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS | {"g_mmi"})
                                     and sg.lower() not in {str(k).lower() for k in disc_rb}
                                     and sg.lower() not in {str(v).lower() for v in disc_rb.values()}):
                                 results_rb.append({

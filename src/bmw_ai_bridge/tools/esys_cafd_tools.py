@@ -562,7 +562,8 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                     p["vin"] = val_vin
                 p["require_cps_update"] = bool(val_vin)
             fwl_res = esys_java.call("fwl_to_ncd", p)
-            if fwl_res.get("ok") and fwl_res.get("cps_warning"):
+            if fwl_res.get("ok") and (fwl_res.get("cps_warning") or fwl_res.get("cps_verified") is not True
+                                      or fwl_res.get("vin_bound") is not True):
                 fwl_res.update(draft_only=True, vin_bound=False, approved_for_vehicle_write=False)
                 if p.get("vin"):
                     return err_response("ERR_INVALID_INPUT", "Explicit VIN update could not be confirmed.")

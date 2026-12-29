@@ -396,7 +396,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             return _json(res)
         def _esys_server_process_confirmed_absent() -> tuple[bool, dict[str, Any]]:
             ext = arbiter.external_bus_state()
-            if ext.get("state") != "clear":
+            if esys_cli.get_managed_server_pids() or ext.get("state") != "clear":
                 return False, ext
             return True, ext
 
@@ -440,7 +440,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     })
                 close_res = esys_cli.run_batch(["-closeconnection"], use_server=True, dry_run=False, timeout_s=30)
                 can_clear = bool(close_res.get("ok"))
-                if not can_clear and close_res.get("exit_code") == 3:
+                if close_res.get("exit_code") == 3:
                     absent2, _ = _esys_server_process_confirmed_absent()
                     can_clear = absent2
                 if can_clear:
@@ -494,7 +494,9 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     should_clear = bool(res.get("ok")) and not res.get("foreign_server_detected")
                     if res.get("exit_code") == 3:
                         should_clear = not res.get("foreign_server_detected") and _esys_server_process_confirmed_absent()[0]
-                        if not should_clear:
+                        if should_clear:
+                            res.update(ok=True, already_stopped=True)
+                        else:
                             res.update(ok=False, already_stopped=False, error_code="ERR_ESYS_SERVER_STILL_OPEN",
                                        error="Cannot confirm that the unreachable server stopped. Retaining session state.")
                     if should_clear and not arbiter.set_esys_server_connection(False):

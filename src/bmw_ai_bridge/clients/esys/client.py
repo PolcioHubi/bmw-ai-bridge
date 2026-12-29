@@ -745,8 +745,9 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                         with self._managed_server_lock:
                             self._prune_managed_servers_locked()
                         return {
-                            "ok": True,
-                            "already_stopped": True,
+                            "ok": False,
+                            "already_stopped": False,
+                            "server_unreachable": True,
                             "exit_code": 3,
                             "process_owned": bool(owned_pids),
                             "ownership_confirmed": bool(owned_pids),

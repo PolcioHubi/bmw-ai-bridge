@@ -568,13 +568,16 @@ def record_live_post_exec_audit(
             **({"error": err_msg} if err_msg else {}),
         }
         if isinstance(res, dict):
+            execution = res.get("execution")
+            primary = execution if isinstance(execution, dict) else {}
             for field in ("execution_outcome", "execution_state", "error_code", "unresolved", "do_not_retry_vehicle_operation"):
-                value = res.get(field)
+                value = res.get(field, primary.get(field))
                 if isinstance(value, (bool, str)):
                     audit_payload[field] = value[:128] if isinstance(value, str) else value
             for field in ("completed_steps", "unexecuted_targets", "attempted_targets"):
-                if isinstance(res.get(field), list):
-                    audit_payload[field + "_count"] = len(res[field])
+                steps = res.get(field, primary.get(field))
+                if isinstance(steps, list):
+                    audit_payload[field + "_count"] = len(steps)
         if session_close_info is not None:
             audit_payload["session_close_ok"] = bool(session_close_info.get("ok"))
             if session_close_info.get("execution_state"):
