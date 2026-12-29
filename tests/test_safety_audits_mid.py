@@ -1638,7 +1638,8 @@ def test_wave17_unified_scanner_verdict_and_readonly_orchestrator(cfg, tmp_path,
             sc.scan_ecus(["g_cas", "g_motor", "g_kombi"], interface="ENET", remote_host="169.254.1.10")
         assert unk_calls["n"] == 1
         assert (orch.arbiter.status().get("unresolved_operation") or {}).get("active") is True
-        assert orch.arbiter.clear_unresolved_operation(operator_verified_ecu_state=True)["cleared"] is True
+        cleared = orch.arbiter.clear_unresolved_operation(operator_verified_ecu_state=True)
+        assert cleared.get("cleared") is True, cleared
 
         # 3d. vehicle_pre_purchase_audit emits structured audit_checks from AuditVerdictBuilder
         def _clean_audit_call(cmd, params=None, **kw):
@@ -1663,7 +1664,7 @@ def test_wave17_unified_scanner_verdict_and_readonly_orchestrator(cfg, tmp_path,
             if jb == "STATUS_LESEN" and "KILOMETERSTAND" in ar:
                 return {"ok": True, "sets": [{"STAT_KILOMETERSTAND_WERT": 54000}]}
             if jb == "STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE":
-                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_HIST_COUNT": 0}]}
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_BATT_HIST_WERT": 0}]}
             if jb.startswith("STATUS_EDR_READ_PUBLIC_DATA_"):
                 return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_EDR_DATA": "00 00 00 00"}]}
             if sg == "sme_01" and jb == "STATUS_LESEN":

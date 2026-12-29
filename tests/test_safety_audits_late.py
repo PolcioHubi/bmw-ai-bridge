@@ -1321,7 +1321,7 @@ def test_wave28_6_agent_adversarial_audit_regressions(tmp_path, monkeypatch):
                 if jb == "FS_LESEN":
                     return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "F_VERSION": 3, "_REQUEST": "19 02", "_RESPONSE": "59 02"}]}
                 if jb == "STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE":
-                    return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_HIST_WERT": 0}]}
+                    return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_BATT_HIST_WERT": 0}]}
                 if jb.startswith("STATUS_EDR_READ_PUBLIC_DATA_"):
                     # Clean ACSM5 response with real EDIABAS _REQUEST/_RESPONSE hex telegrams and 00 payload!
                     return {
@@ -1633,7 +1633,7 @@ def test_wave29_6_agent_adversarial_audit_regressions(cfg, tmp_path, monkeypatch
             if jb == "CPS_LESEN":
                 return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "CPS_VIN17": vin, "CPS_VIN7": vin[-7:]}]}
             if jb == "STATUS_BATTERIEVORSCHAEDIGUNGSHISTORIE" and sg == "g_zgw":
-                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_HIST_COUNT": 0}]}
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_BATT_HIST_WERT": 0}]}
             if jb == "STATUS_LESEN" and sg == "bcp_sp21" and ar == "ARG;KM_STAND":
                 return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_KM_STAND_WERT": 12500}]}
             if jb == "STATUS_LESEN" and sg == "kombsp18" and ar == "ARG;GWSZ_ANZEIGE_WERT":

@@ -1423,12 +1423,13 @@ def test_second_audit_critical_regressions(cfg, tmp_path, monkeypatch):
         (rb_dir / "ncds").mkdir(parents=True)
         fa_rb = _sample_f48_fa_xml(rb_dir / "FA.xml", vin=v_rb)
         svt_rb = rb_dir / "SVT_ist.xml"
-        svt_rb.write_text('<?xml version="1.0" encoding="UTF-8"?><svt><ecu><diagnosticAddress physicalOffsetAsHex="40"/></ecu></svt>', encoding="utf-8")
-        n40 = rb_dir / "ncds" / "ECU_40_BDC_BODY_cafd_000017be.ncd"
+        svt_rb.write_text(svt_cod.read_text(encoding="utf-8").replace(vin, v_rb), encoding="utf-8")
+        n40 = rb_dir / "ncds" / "ECU_40_BDC_BODY_cafd_000017be.caf.085_010_028.ncd"
         n12 = rb_dir / "ncds" / "ECU_12_DME_BAC2_cafd_00000b0a.ncd"
         n63 = rb_dir / "ncds" / "ECU_63_HU_ENTRYNAV_cafd_00000ded.ncd"
-        for nf in (n40, n12, n63):
-            nf.write_text("S00A0000000017BE550A1CBB\n", encoding="utf-8")
+        n40.write_text("S00A0000000017BE550A1CA5\n", encoding="utf-8")
+        n12.write_text("S00A000000000B0A550A1C65\n", encoding="utf-8")
+        n63.write_text("S00A000000000DED550A1C80\n", encoding="utf-8")
         files_rb = {
             "fa_xml": str(fa_rb), "svt_ist_xml": str(svt_rb),
             "ncd_40_cafd_000017be": str(n40), "ncd_12_cafd_00000b0a": str(n12), "ncd_63_cafd_00000ded": str(n63),
@@ -2533,7 +2534,7 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Invalid GATEWAY_VIN"):
         esys_cli_t.connection_properties_lines(vin="G5E4832")
     # Explicit empty include_ecus_hex MUST fail closed instead of falling back to allEcu!
-    with pytest.raises(ValueError, match="allEcu"):
+    with pytest.raises(ValueError, match="include_ecus_hex"):
         esys_cli_t.build_tal_filter_xml(include_ecus_hex=["   "], coding_only=True)
 
     # Tactical server checks: _validate_batch_output_args rewrites relative paths; _validate_properties_target_binding catches .config, ':' & whitespace syntax
@@ -2694,11 +2695,18 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
             kb_s.close()
 
         # 2. rollback_plan MUST use SHA-256-verified manifest paths, ignoring unverified rogue FA.xml / SVT_ist.xml on disk!
-        alt_bdir = tmp_path / "bkp_alt_names"
+        alt_bdir = cfg_s.paths.backups_dir / vin / "bkp_alt_names"
         alt_bdir.mkdir()
         verified_fa = _sample_f48_fa_xml(alt_bdir / "fahrzeugauftrag.xml", vin=vin)
         verified_svt = alt_bdir / "svt_verified.xml"
-        verified_svt.write_text(svt_modern.read_text(encoding="utf-8"), encoding="utf-8")
+        verified_svt.write_text(
+            svt_modern.read_text(encoding="utf-8").replace(
+                "</ecu>", '<standardSGBMID><processClass>CAFD</processClass><id>000017BE</id>'
+                '<mainVersion>85</mainVersion><subVersion>10</subVersion><patchVersion>28</patchVersion>'
+                '</standardSGBMID></ecu>',
+            ),
+            encoding="utf-8",
+        )
         # Plant unverified rogue FA.xml and SVT_ist.xml in the same directory
         (alt_bdir / "FA.xml").write_text(_sample_f48_fa_xml(tmp_path / "rogue_fa.xml", vin="WBA5R1C07LFH99999").read_text(encoding="utf-8"), encoding="utf-8")
         (alt_bdir / "SVT_ist.xml").write_text("<svt/>", encoding="utf-8")
@@ -2815,7 +2823,7 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
             ("dme_only", '<svt><ecu><diagnosticAddress physicalOffset="18" physicalOffsetAsHex="12"/></ecu></svt>'),
             ("ecu_no_addr", "<svt><ecu/></svt>"),
         ):
-            b_nf = tmp_path / f"bkp_no_fallback_{label}"
+            b_nf = cfg_s.paths.backups_dir / vin / f"bkp_no_fallback_{label}"
             b_nf.mkdir()
             fa_nf = _sample_f48_fa_xml(b_nf / "FA.xml", vin=vin)
             svt_nf = b_nf / "SVT_ist.xml"
@@ -3390,7 +3398,7 @@ def test_wave8_14_point_audit_regressions(cfg, tmp_path, monkeypatch):
                 if jb == "STATUS_LESEN" and "KILOMETERSTAND" in str(p.get("args") or ""):
                     return {"ok": True, "sets": [{"KILOMETERSTAND_WERT": 20000}]}
                 if jb == "STATUS_BETRIEBSSTUNDENZAEHLER":
-                    return {"ok": True, "sets": [{"BETRIEBSSTUNDEN": 1000, "EINH": "h"}]}  # 20000/1000 = 20 km/h (in 18..24 warning zone!)
+                    return {"ok": True, "sets": [{"BETRIEBSSTUNDEN": 1000, "BETRIEBSSTUNDEN_EINH": "h"}]}  # 20000/1000 = 20 km/h (in 18..24 warning zone!)
                 if jb.startswith("STATUS_EDR_READ_PUBLIC_DATA_"):
                     return {"ok": False, "error_text": "EDR read timeout"}
             return {"ok": False}

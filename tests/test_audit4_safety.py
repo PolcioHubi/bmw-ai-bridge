@@ -28,6 +28,8 @@ from bmw_ai_bridge.server_helpers.ista_live_helpers import (
     _snapshot_result_dir_detailed,
 )
 
+from tests._helpers import _create_verified_backup
+
 VIN_A = "WBA00000XAA000001"
 VIN_B = "WBA000001AA000002"
 
@@ -304,3 +306,31 @@ def test_unpublished_marker_creation_failure_stops_before_reading_workers(offlin
     assert marker_write.call_args.args[0].name == ".unpublished"
     assert not orch.safety._list_verified_backup_pairs(VIN_A)
     java.assert_not_called()
+
+
+def test_explicit_rollback_without_cafd_is_blocked_even_with_an_ncd(offline_server, cfg):
+    _, tools = offline_server
+    directory = _create_verified_backup(cfg, VIN_A)
+    result = json.loads(tools["vehicle_backups_manage"].fn(
+        action="rollback_plan", vin=VIN_A, backup_dir=str(directory), target_ecus_hex=["0x40"],
+    ))
+    assert result["ok"] and result["cafd_requirement_status_by_ecu"] == {"0x40": "empty"}
+    assert not result["ready_for_execution"] and result["blocked_by_safety_policy"]
+    assert not any(step.get("tool") == "esys_coding_execute" and step.get("ready") for step in result["rollback_steps"])
+
+
+def test_external_archive_cannot_satisfy_gate_by_itself(offline_server, cfg, tmp_path, monkeypatch):
+    orch, tools = offline_server
+    with monkeypatch.context() as archive:
+        archive.setattr(cfg.paths, "data_dir", tmp_path / "external")
+        directory = _create_verified_backup(cfg, VIN_A)
+    manifest_path = directory / "golden_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    orch.safety.sign_backup_manifest(manifest)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert not orch.safety._list_verified_backup_pairs(VIN_A)
+    result = json.loads(tools["vehicle_backups_manage"].fn(
+        action="rollback_plan", vin=VIN_A, backup_dir=str(directory),
+    ))
+    assert result["ok"] and result["archival_valid"], result
+    assert not result["ready_for_execution"] and "restore_vcm_fa" in result["blocked_steps"]
