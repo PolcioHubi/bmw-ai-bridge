@@ -379,58 +379,27 @@ def _classify_mutating_ta_outcome(run_res: dict[str, Any]) -> dict[str, Any]:
         or "stdout_tail" in out
     )
 
-    if (
-        eo == "NOT_SENT"
-        or launched is False
-        or (out.get("blocked_by_safety") is True and not has_post_launch_evidence)
-        or (
-            not has_post_launch_evidence
-            and (
-                err_code in ("ERR_TELEMETRY_STALE", "ERR_SAFETY_BLOCKED", "ERR_TA_SNAPSHOT_INCOMPLETE", "ERR_INVALID_INPUT", "ERR_FILE_NOT_FOUND")
-                or out.get("ok") is False
-            )
-        )
+    if not has_post_launch_evidence and (
+        eo == "NOT_SENT" or launched is False or out.get("blocked_by_safety") is True
+        or err_code in ("ERR_TELEMETRY_STALE", "ERR_SAFETY_BLOCKED", "ERR_TA_SNAPSHOT_INCOMPLETE", "ERR_INVALID_INPUT", "ERR_FILE_NOT_FOUND")
     ):
         out["ta_process_launched"] = False
         out["execution_outcome"] = "NOT_SENT"
         out["unresolved"] = False
         return out
 
-    if out.get("ok") is True and out.get("execution_confirmed") is not False:
+    if (out.get("ok") is True and out.get("execution_confirmed") is True
+            and out.get("pre_snapshot_complete") is True and out.get("post_snapshot_complete") is True):
         out["ta_process_launched"] = True
         out["execution_outcome"] = "CONFIRMED_OK"
         out["execution_confirmed"] = True
         out["unresolved"] = False
         return out
 
-    parsed = out.get("parsed_results")
-    parsed_dict = parsed if isinstance(parsed, dict) else {}
-    p_status = str(parsed_dict.get("status") or "").strip().lower()
-    p_corr = parsed_dict.get("correlated_report_files") or out.get("correlated_report_files")
-    has_correlated = isinstance(p_corr, list) and len(p_corr) > 0
-    log_incomplete = str(out.get("log_scan_status") or "").strip().lower() == "incomplete"
-    snap_incomplete = (
-        out.get("pre_snapshot_complete") is False
-        or out.get("post_snapshot_complete") is False
-        or parsed_dict.get("pre_snapshot_complete") is False
-        or parsed_dict.get("post_snapshot_complete") is False
-    )
-    partial_or_parse_err = (
-        parsed_dict.get("partial") is True
-        or int(parsed_dict.get("skipped_source_files") or 0) > 0
-        or bool(parsed_dict.get("parse_errors"))
-    )
-    is_confirmed_rejected = (
-        out.get("ok") is False
-        and not log_incomplete
-        and not snap_incomplete
-        and not partial_or_parse_err
-        and (
-            (eo == "CONFIRMED_REJECTED" and (not parsed_dict or p_status in ("error", "cancelled")))
-            or (has_correlated and p_status in ("error", "cancelled"))
-        )
-    )
-    if is_confirmed_rejected:
+    # A failed report step cannot exclude effects of earlier steps.
+    if (eo == "CONFIRMED_REJECTED" and out.get("no_effects_confirmed") is True
+            and out.get("ok") is False and out.get("pre_snapshot_complete") is True
+            and out.get("post_snapshot_complete") is True):
         out["ta_process_launched"] = True
         out["execution_outcome"] = "CONFIRMED_REJECTED"
         out["execution_confirmed"] = False
@@ -469,9 +438,9 @@ def _enforce_new_ta_report_artifact(
     post_local_complete = bool(post_info["complete"])
     post_local_errors = list(post_info["errors"])
 
-    worker_pre_complete = run_res.get("pre_snapshot_complete") is not False
-    worker_post_complete = run_res.get("post_snapshot_complete") is not False
-    worker_confirmed = run_res.get("execution_confirmed") is not False
+    worker_pre_complete = run_res.get("pre_snapshot_complete") is True
+    worker_post_complete = run_res.get("post_snapshot_complete") is True
+    worker_confirmed = run_res.get("execution_confirmed") is True
 
     pre_complete = pre_local_complete and worker_pre_complete
     post_complete = post_local_complete and worker_post_complete

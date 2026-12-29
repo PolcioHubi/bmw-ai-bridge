@@ -13,6 +13,8 @@ from typing import Annotated, Any, Callable
 from pydantic import Field
 
 from ..diagnostics import is_ecu_not_fitted_response, is_ecu_transport_error
+from ..diagnostics.completeness import OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS
+from ..telemetry_completeness import assess_ediabas_telemetry_completeness
 from ..diagnostics.scanner import project_decoded_dtc
 from ..mcp_helpers import (
     MUTATING_VEHICLE_ANN,
@@ -74,6 +76,7 @@ from ..server_helpers.ista_live_helpers import (
     _validate_staged_ta_snapshot,
     _verify_abl_execution_evidence as _verify_abl_execution_evidence,
 )
+from .context import audit_completed
 from .context import ServerContext
 from .param_types import (
     AllowDmeFlashParam,
@@ -316,6 +319,8 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
             eff_vin_rb, _, _, eff_ip_rb = _resolve_live_ctx(arbiter, vin=vin, enet_ip=enet_ip, interface=interface)
             ctx_prev_rb = _fresh_vehicle_ctx(arbiter, eff_vin_rb)
             is_all_reboot = any(t.upper() == "ALL" for t in raw_targets)
+            if is_all_reboot and len(ecu_sgbds or []) != 1:
+                return err_response("ERR_INVALID_INPUT", "ALL must be the sole reboot target.")
             if is_all_reboot:
                 arch_rb = _infer_vehicle_architecture(vin_hint=eff_vin_rb, ctx_prev=ctx_prev_rb, interface=interface, target=eff_ip_rb) or "BN2020"
                 cand_sgbds = list(UNIVERSAL_SCAN_GROUPS.get(arch_rb, UNIVERSAL_SCAN_GROUPS["BN2020"]))
@@ -370,6 +375,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 results_rb: list[dict[str, Any]] = []
                 ok_cnt = 0
                 fail_cnt = 0
+                attempted: list[str] = []
 
                 def _rb_stale_abort(stale_err: dict[str, Any], *, idx: int, aborted_sg: str) -> dict[str, Any]:
                     completed_ecus = [str(item.get("sgbd") or "") for item in results_rb if item.get("ok") is True]
@@ -380,7 +386,9 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         "ok": False,
                         "action": "reboot_ecus",
                         "partial_ok": has_partial,
-                        "execution_outcome": "PARTIAL_STALE_ABORT" if has_partial else "NOT_SENT",
+                        "execution_outcome": "PARTIAL_STALE_ABORT" if attempted else "NOT_SENT",
+                        "attempted_targets": list(attempted),
+                        "do_not_retry_vehicle_operation": bool(attempted),
                         "rebooted_ok": ok_cnt,
                         "rebooted_failed": fail_cnt,
                         "completed_steps": completed_ecus,
@@ -431,8 +439,10 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                                 "excluded_dme_sgbds": excluded_dme_sgbds,
                                 "results": results_rb,
                             }
-                        if not id_r.get("ok"):
-                            if is_ecu_not_fitted_response(id_r):
+                        if not id_r.get("ok") or not assess_ediabas_telemetry_completeness(id_r).trusted:
+                            if (is_ecu_not_fitted_response(id_r) and sg.lower() in OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS
+                                    and sg.lower() not in {str(k).lower() for k in disc_rb}
+                                    and sg.lower() not in {str(v).lower() for v in disc_rb.values()}):
                                 results_rb.append({
                                     "sgbd": sg,
                                     "skipped": True,
@@ -478,6 +488,8 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                     if isinstance(r_rst, dict) and r_rst.get("error_code") == "ERR_TELEMETRY_STALE":
                         return _rb_stale_abort(r_rst, idx=idx, aborted_sg=sg)
+                    if r_rst.get("execution_outcome") != "NOT_SENT":
+                        attempted.append(sg)
                     unres_rst = _detect_unresolved_execution(r_rst)
                     if unres_rst is not None or r_rst.get("timed_out"):
                         fail_cnt += 1
@@ -888,6 +900,8 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         out_live["abl_executed"] = True
                         out_live["execution_outcome"] = "CONFIRMED_OK"
                     else:
+                        out_live.update(execution_outcome="UNKNOWN", execution_state="UNKNOWN", unresolved=True,
+                                        do_not_retry_vehicle_operation=True)
                         out_live["error_code"] = "ERR_ABL_EXECUTION_UNPROVEN"
                         out_live["error"] = str(proof.get("reason") or f"Execution of ABL '{abl_real_name}' was not proven by parsed report.")
                 else:
@@ -1036,7 +1050,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     res["unresolved_operation"] = lt_ta
                 res["classified_risk"] = ta_risk
                 res["detected_actions"] = ta_actions
-                safety.write_audit("ista_test_automation", {"config": str(cfg_p), "risk": ta_risk, "dry_run": False, "ok": res.get("ok")})
+                audit_completed(safety, res, "ista_test_automation", {"config": str(cfg_p), "risk": ta_risk, "dry_run": False, "ok": res.get("ok")})
                 return _bounded(res, prefix="test_automation")
 
             if not initial_res_dir:
@@ -1213,6 +1227,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
             if fallback_sgbd.lower().startswith("d_") and _fresh_vehicle_ctx(arbiter, vin).get("architecture") == "BN2000_E_SERIES":
                 primary_sgbd = fallback_sgbd
                 fallback_sgbd = ""
+                proc = {**proc, "sgbd": primary_sgbd, "fallback_grp": fallback_sgbd}
 
             is_mut = bool(proc.get("mutating")) or is_ediabas_job_mutating(str(proc.get("job") or ""))
 
@@ -1361,7 +1376,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
                 res["bus_latched_unresolved"] = bool(lt_svc.get("persisted"))
                 res["unresolved_operation"] = lt_svc
-            safety.write_audit("ista_service_procedure", {"procedure": proc_key, "ok": res.get("ok")})
+            audit_completed(safety, res, "ista_service_procedure", {"procedure": proc_key, "ok": res.get("ok")})
             return _json(res)
 
         # action == 'search'
@@ -1543,7 +1558,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     default_proc="TestAutomation.exe",
                     vin_hint=eff_vin,
                 )
-            safety.write_audit("ista_test_automation_workflow", {"workflow": workflow, "ok": run_res.get("ok"), "result_dir": out_res_dir or None, "unresolved": bool(lt_ta)})
+            audit_completed(safety, run_res, "ista_test_automation_workflow", {"workflow": workflow, "ok": run_res.get("ok"), "result_dir": out_res_dir or None, "unresolved": bool(lt_ta)})
             if lt_ta is not None:
                 unk_wf: dict[str, Any] = {
                     "ok": False,

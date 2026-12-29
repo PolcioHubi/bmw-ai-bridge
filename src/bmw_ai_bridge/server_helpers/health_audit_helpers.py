@@ -12,7 +12,7 @@ from ..bmw_dictionaries import lookup_ecu_description
 from ..mcp_helpers import (
     err_response,
     extract_first_value,
-    extract_numeric_value,
+    parse_finite_float,
 )
 from ..presets import (
     F48_UKL2_GROUPS,
@@ -308,6 +308,45 @@ def render_health_report_markdown(
     return "\n".join(md_lines) + "\n"
 
 
+def _measurements(sets: Any) -> list[tuple[str, float, str]]:
+    """Pair numeric signals only with units belonging to the same field and row."""
+    readings: list[tuple[str, float, str]] = []
+    if not isinstance(sets, list):
+        return readings
+    for row in sets[1:] if len(sets) > 1 else sets:
+        if not isinstance(row, dict):
+            continue
+        fields = {str(k).upper(): v for k, v in row.items()}
+        for name, raw in fields.items():
+            if name.endswith(("_TEXT", "_UNIT", "_EINH", "_STATUS", "_INFO", "_ID", "_NAME", "_BEZ")) or isinstance(raw, bool):
+                continue
+            value = parse_finite_float(raw)
+            if value is None:
+                continue
+            base = re.sub(r"_(?:WERT|VALUE|VAL)$", "", name)
+            units = {str(fields[key]).strip().lower() for key in
+                     (base + "_EINH", base + "_UNIT", name + "_EINH", name + "_UNIT") if fields.get(key)}
+            if len(units) <= 1:
+                readings.append((base, value, next(iter(units), "")))
+    return readings
+
+
+def has_battery_measurement(sets: Any, probe: str) -> bool:
+    """Require a numeric value for the requested diagnostic channel."""
+    for name, value, unit in _measurements(sets):
+        if value < 0:
+            continue
+        if probe == "soh" and ("SOH" in name or "ALTERUNG" in name and "KAPAZITAET" in name):
+            if value <= 100 and unit in ("", "%", "percent", "prozent"):
+                return True
+        if probe == "isolation" and ("ISOLATION" in name or "ISOLIERWIDERSTAND" in name):
+            if unit in ("", "ohm", "kohm", "mohm", "ω", "kω", "mω"):
+                return True
+        if probe == "history" and ("VORSCHAEDIGUNG" in name or "TIEFENTLADUNG" in name):
+            return True
+    return False
+
+
 def has_ediabas_data_payload(sets_obj: Any) -> bool:
     """Return True only if EDIABAS sets contain at least one non-header/non-metadata/non-telegram data field."""
     if not isinstance(sets_obj, list) or not sets_obj:
@@ -470,7 +509,9 @@ def parse_dde_operating_hours(
 ) -> None:
     """Parse Diesel DDE STATUS_BETRIEBSSTUNDENZAEHLER result with strict completeness & unit verification (#36)."""
     op_assess = assess_ediabas_telemetry_completeness(op_h)
-    hrs_v = extract_numeric_value(op_h, ("BETRIEBSSTUNDEN", "STUNDEN", "ZEIT", "WERT"))
+    hours = [(v, unit) for name, v, unit in _measurements(op_h.get("sets"))
+             if "BETRIEBSSTUNDEN" in name or name in {"STUNDEN", "BETRIEBSZEIT"}]
+    hrs_v, unit_raw = hours[0] if len(set(hours)) == 1 else (None, "")
     if not op_assess.trusted or hrs_v is None or hrs_v <= 0:
         reason_detail = f" ({op_assess.reason})" if op_assess.reason else ""
         if op_assess.has_data_loss:
@@ -481,9 +522,6 @@ def parse_dde_operating_hours(
             "mileage-vs-hours plausibility check could NOT be verified.",
         )
         return
-    unit_raw = str(
-        extract_first_value(op_h, ("BETRIEBSSTUNDENZAEHLER_EINH", "BETRIEBSSTUNDEN_EINH", "EINH", "UNIT"), include_metadata=True) or ""
-    ).strip().lower()
     if unit_raw in ("s", "sec", "sec.", "sek", "sek.", "sekunden", "seconds"):
         audit["operating_hours"] = round(hrs_v / 3600.0, 1)
         vb.ok("dde_operating_hours", f"DDE operating hours: {audit['operating_hours']} h.")
@@ -514,7 +552,11 @@ def evaluate_psdz_forensics_result(
     """Evaluate a successful PSdZ live_ecu_health response into odometer_sources and AuditVerdictBuilder."""
     raw_ph_errs = ph.get("errors")
     ph_errs: dict[str, Any] = raw_ph_errs if isinstance(raw_ph_errs, dict) else {}
-    if ph.get("partial_errors") or ph_errs:
+    odo = ph.get("odometer")
+    has_odo = isinstance(odo, dict) and odo.get("ok") is not False and not odo.get("error") and any(
+        type(odo.get(k)) in (int, float) and 0 <= odo[k] < 2_000_000 for k in ("ram_km", "eeprom_km", "kombi_display_km")
+    )
+    if ph.get("partial_errors") or ph_errs or not has_odo:
         vb.unavailable(
             "psdz_forensics_complete",
             f"PSdZ live forensics reported partial_errors={ph.get('partial_errors')} ({ph_errs or 'sub-read failure'}); "
@@ -524,7 +566,7 @@ def evaluate_psdz_forensics_result(
         vb.ok("psdz_forensics_complete", "PSdZ live forensics completed without partial errors.")
     odo = ph.get("odometer") or {}
     odo_err = (odo.get("error") if isinstance(odo, dict) else None) or ph_errs.get("odometer")
-    if odo_err or (isinstance(odo, dict) and odo.get("ok") is False):
+    if odo_err or not has_odo:
         vb.unavailable(
             "psdz_gwsz_odometer",
             f"PSdZ GWSZ odometer read failed ({odo_err or 'read failed'}); odometer cross-check is incomplete.",

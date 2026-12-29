@@ -223,12 +223,16 @@ class EdiabasScanner:
         call_kwargs: dict[str, Any] = {}
         call_fn = self._ista_net.call
         if deadline is not None:
-            rem_s = max(1.0, deadline - time.monotonic())
-            if cmd == "ediabas_job" and "timeout_ms" not in call_params:
-                call_params["timeout_ms"] = int(min(60.0, rem_s) * 1000)
+            rem_s = min(60.0, deadline - time.monotonic())
+            if rem_s < 5.0:
+                return {"ok": False, "error_code": "ERR_SCAN_BUDGET", "execution_outcome": "NOT_SENT"}
+            if cmd == "ediabas_job":
+                call_params["timeout_ms"] = min(int((rem_s - 2.0) * 1000), int(call_params.get("timeout_ms") or 60000))
             accepts_timeout_s = True
             try:
                 sig = inspect.signature(call_fn)
+                if "deadline_mono" in sig.parameters:
+                    call_kwargs["deadline_mono"] = min(deadline, time.monotonic() + rem_s)
                 accepts_timeout_s = "timeout_s" in sig.parameters or any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                 )
@@ -286,7 +290,7 @@ class EdiabasScanner:
                 deadline=deadline,
             )
             if not init_res.get("ok"):
-                init_budget_exceeded = deadline is not None and time.monotonic() >= deadline
+                init_budget_exceeded = init_res.get("error_code") == "ERR_SCAN_BUDGET" or (deadline is not None and time.monotonic() >= deadline)
                 return ScanSummary(
                     ok=False,
                     init_ok=False,
@@ -346,7 +350,7 @@ class EdiabasScanner:
 
         for idx, sgbd in enumerate(targets):
             # Check deadline BEFORE idx == 0 as well so init overrun never starts IDENT past budget (#468)
-            if deadline is not None and time.monotonic() >= deadline:
+            if deadline is not None and deadline - time.monotonic() < 5.0:
                 budget_exceeded = True
                 extra_warnings.append(
                     f"Scan lease time budget ({max_duration_s:.0f}s) exceeded after {idx}/{len(targets)} ECU(s); remaining ECUs were not probed."
@@ -466,7 +470,7 @@ class EdiabasScanner:
                 )
                 continue
 
-            if deadline is not None and time.monotonic() >= deadline:
+            if deadline is not None and deadline - time.monotonic() < 5.0:
                 budget_exceeded = True
                 extra_warnings.append(
                     f"Scan lease time budget ({max_duration_s:.0f}s) exceeded before FS_LESEN on {sgbd}; remaining ECUs/DTC reads skipped."
@@ -621,7 +625,7 @@ class EdiabasScanner:
                         f"Conflicting DTC code fields in single FS_LESEN row on {real_prg or sgbd}: {entry['conflicting_codes']}"
                     )
                 if include_freeze_frames:
-                    if deadline is not None and time.monotonic() >= deadline:
+                    if deadline is not None and deadline - time.monotonic() < 5.0:
                         budget_exceeded = True
                         if not ff_budget_warned:
                             ff_budget_warned = True

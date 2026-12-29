@@ -47,6 +47,7 @@ from ..server_helpers import (
     _select_discovered_enet_vehicle,
 )
 from ..server_helpers.vin_telemetry import (
+    extract_ecu_vin_info,
     _extract_engine_rpm_detail,
     _extract_voltage_bounds,
 )
@@ -59,7 +60,7 @@ from ..server_helpers.health_audit_helpers import (
     evaluate_odometer_and_hours_plausibility,
     evaluate_psdz_forensics_result,
     finalize_prepurchase_verdict,
-    has_ediabas_data_payload,
+    has_battery_measurement,
     is_acsm_edr_supported_prg,
     merge_dual_dme_rpm_detailed,
     parse_dde_operating_hours,
@@ -74,6 +75,7 @@ from ..server_helpers.prepurchase_helpers import (
     render_prepurchase_markdown,
 )
 from ..server_helpers.vin_telemetry import assess_ediabas_telemetry_completeness
+from .context import audit_completed
 from .context import (
     ServerContext,
     _UnresolvedExecutionAbort,
@@ -259,6 +261,9 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     if gw_vin.get("ok"):
                         if gw_grp == gw_candidates[0] and cand_gw != gw_candidates[0]:
                             gw_grp = cand_gw
+                        if extract_ecu_vin_info(gw_vin)["vin_conflict"]:
+                            arbiter.clear_vehicle_context()
+                            return err_response("ERR_VIN_MISMATCH", "Conflicting full VINs within one ECU response.", extra={"vin_conflict": True})
                         raw_vin = _extract_ecu_vin_from_result(gw_vin)
                         if is_valid_vin(raw_vin):
                             gw_grp = cand_gw
@@ -454,6 +459,11 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 nonlocal verified_hr_vin
                 ecu_addr_val = extract_first_value(ident, ("ID_SG_ADR", "ADR", "ECU_ADR"))
                 ecu_addr_present = ecu_addr_val is not None and (not isinstance(ecu_addr_val, str) or bool(ecu_addr_val.strip()))
+                vin_info = extract_ecu_vin_info(ident)
+                if vin_info["vin_conflict"]:
+                    for full in vin_info["full_vins"]:
+                        hr_ecu_vins[f"conflict_{len(hr_ecu_vins)}"] = full
+                    return None
                 id_vin = _extract_ecu_vin_from_result(ident)
                 if is_valid_vin(id_vin):
                     # Key by unique ECU identity (PRG + diag address / target) so two ECUs sharing a PRG NEVER overwrite each other's VIN (#465 [P1])
@@ -480,7 +490,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     return None
                 ser_val = str(extract_first_value(ident, ("ID_SERIEN_NR", "SERIENNUMMER", "ECU_SERIAL", "SERIAL_NUMBER")) or "").strip()
                 if not ser_val:
-                    ser_r = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "SERIENNUMMER_LESEN", "interface": interface, "remote_host": eff_ip})
+                    ser_r = hr_scanner._call_checked(f"hr_serial_{sgbd}", "ediabas_job", {"sgbd": sgbd, "job": "SERIENNUMMER_LESEN", "interface": interface, "remote_host": eff_ip}, deadline=hr_deadline)
                     lt_sr = _latch_if_unresolved(ser_r, owner="ediabas", operation=f"hr_serial_{sgbd}", default_proc="BmwIstaBridge.exe", vin_hint=verified_hr_vin)
                     if lt_sr is not None:
                         raise UnresolvedExecutionError(
@@ -492,7 +502,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     if ser_r.get("ok"):
                         ser_val = str(extract_first_value(ser_r, ("SERIENNUMMER", "ID_SERIEN_NR", "SERIAL_NUMBER", "SNR", "STAT_SERIENNUMMER")) or "").strip()
                 if not ser_val:
-                    aif_r = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "AIF_LESEN", "interface": interface, "remote_host": eff_ip})
+                    aif_r = hr_scanner._call_checked(f"hr_aif_{sgbd}", "ediabas_job", {"sgbd": sgbd, "job": "AIF_LESEN", "interface": interface, "remote_host": eff_ip}, deadline=hr_deadline)
                     lt_ar = _latch_if_unresolved(aif_r, owner="ediabas", operation=f"hr_aif_{sgbd}", default_proc="BmwIstaBridge.exe", vin_hint=verified_hr_vin)
                     if lt_ar is not None:
                         raise UnresolvedExecutionError(
@@ -512,6 +522,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 return {"ecu_info": ecu_info_rec}
 
             hr_scanner = orch.make_scanner(owner="ediabas", vin_hint=verified_hr_vin or vin_hint)
+            hr_deadline = time.monotonic() + 120.0
             hr_scan = hr_scanner.scan_ecus(
                 targets,
                 interface=interface,
@@ -771,7 +782,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             if callable(rec_fn):
                 rec_fn(report)
         try:
-            safety.write_audit("vehicle_health_report", {"vin": vin_slug, "ok": report["ok"], "fault_count": len(report["faults_summary"])})
+            audit_completed(safety, report, "vehicle_health_report", {"vin": vin_slug, "ok": report["ok"], "fault_count": len(report["faults_summary"])})
         except OSError as audit_exc:
             report["audit_warning"] = f"Audit log write failed (health reports preserved): {audit_exc}"
             report["warnings"].append(report["audit_warning"])
@@ -927,13 +938,23 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 nonlocal verified_audit_vin
                 eff_prg = real_prg or grp
                 discovered_prgs[grp] = eff_prg
+                vin_info = extract_ecu_vin_info(ident)
+                if vin_info["vin_conflict"]:
+                    for full in vin_info["full_vins"]:
+                        audit['ecu_vins'][f"conflict_{len(audit['ecu_vins'])}"] = full
+                    return None
                 ecu_vin = _extract_ecu_vin_from_result(ident)
                 if not is_valid_vin(ecu_vin):
                     short_fallback = ecu_vin if len(ecu_vin) == 7 else ""
                     for vj in ("STATUS_FAHRGESTELLNUMMER", "CPS_LESEN", "C_FG_LESEN", "AIF_LESEN"):
-                        vr = _aud_job(f"vin_{grp}_{vj}", {"sgbd": grp, "job": vj, "interface": interface, "remote_host": eff_ip})
+                        vr = aud_scanner._call_checked(f"vin_{grp}_{vj}", "ediabas_job", {"sgbd": grp, "job": vj, "interface": interface, "remote_host": eff_ip}, deadline=aud_deadline)
                         if not isinstance(vr, dict) or not vr.get("ok"):
                             continue
+                        vin_info = extract_ecu_vin_info(vr)
+                        if vin_info["vin_conflict"]:
+                            for full in vin_info["full_vins"]:
+                                audit['ecu_vins'][f"conflict_{len(audit['ecu_vins'])}"] = full
+                            return None
                         cand = _extract_ecu_vin_from_result(vr)
                         if not cand or len(set(cand)) <= 1:
                             continue
@@ -961,6 +982,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
 
             try:
                 aud_scanner = orch.make_scanner(owner="ediabas", vin_hint=audit.get("vin") or vin_hint)
+                aud_deadline = time.monotonic() + 120.0
                 aud_scan = aud_scanner.scan_ecus(
                     core_groups,
                     interface=interface,
@@ -1041,7 +1063,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                             )
                             audit["battery_predamage_history"] = bdc_hist
                             bdc_assess = assess_ediabas_telemetry_completeness(bdc_hist)
-                            if not bdc_assess.trusted or not has_ediabas_data_payload(bdc_hist.get("sets")):
+                            if not bdc_assess.trusted or not has_battery_measurement(bdc_hist.get("sets"), "history"):
                                 if bdc_assess.has_data_loss:
                                     audit.setdefault("incomplete_reads", {})["bdc_battery_predamage_history"] = f"{eff_gw_grp}: {bdc_assess.reason}"
                                 bdc_reason = bdc_assess.reason or bdc_hist.get("error_text") or bdc_hist.get("error") or "empty payload"
@@ -1205,18 +1227,18 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     for s_arg in soh_args:
                         ev_soh = _aud_job("ev_hv_soh", {"sgbd": sme_prg, "job": "STATUS_LESEN", "args": s_arg, "interface": interface, "remote_host": eff_ip})
                         ev_soh_assess = assess_ediabas_telemetry_completeness(ev_soh)
-                        if ev_soh_assess.trusted and has_ediabas_data_payload(ev_soh.get("sets")):
+                        if ev_soh_assess.trusted and has_battery_measurement(ev_soh.get("sets"), "soh"):
                             break
                     ev_iso: dict[str, Any] = {"ok": False, "error": "no isolation probe executed"}
                     ev_iso_assess = assess_ediabas_telemetry_completeness(ev_iso)
                     for i_arg in iso_args:
                         ev_iso = _aud_job("ev_hv_iso", {"sgbd": sme_prg, "job": "STATUS_LESEN", "args": i_arg, "interface": interface, "remote_host": eff_ip})
                         ev_iso_assess = assess_ediabas_telemetry_completeness(ev_iso)
-                        if ev_iso_assess.trusted and has_ediabas_data_payload(ev_iso.get("sets")):
+                        if ev_iso_assess.trusted and has_battery_measurement(ev_iso.get("sets"), "isolation"):
                             break
                     audit["powertrain_wear"]["ev_hv_soh"] = ev_soh
                     audit["powertrain_wear"]["ev_hv_isolation"] = ev_iso
-                    if not ev_soh_assess.trusted or not has_ediabas_data_payload(ev_soh.get("sets")):
+                    if not ev_soh_assess.trusted or not has_battery_measurement(ev_soh.get("sets"), "soh"):
                         if ev_soh_assess.has_data_loss:
                             audit.setdefault("incomplete_reads", {})["ev_hv_soh"] = f"{sme_prg}: {ev_soh_assess.reason}"
                         soh_reason = ev_soh_assess.reason or ev_soh.get("error_text") or ev_soh.get("error") or "empty payload"
@@ -1227,7 +1249,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                         )
                     else:
                         vb.ok("ev_hv_soh", "EV/PHEV HV battery SoH read.")
-                    if not ev_iso_assess.trusted or not has_ediabas_data_payload(ev_iso.get("sets")):
+                    if not ev_iso_assess.trusted or not has_battery_measurement(ev_iso.get("sets"), "isolation"):
                         if ev_iso_assess.has_data_loss:
                             audit.setdefault("incomplete_reads", {})["ev_hv_isolation"] = f"{sme_prg}: {ev_iso_assess.reason}"
                         iso_reason = ev_iso_assess.reason or ev_iso.get("error_text") or ev_iso.get("error") or "empty payload"
@@ -1440,7 +1462,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
         audit["local_files_written"] = aud_files_written
         audit["export_scope"] = "pre_purchase_audit_data_json" if aud_export_status.get("json") == "ok" else ("pre_purchase_audit_md" if aud_files_written else "none")
         try:
-            safety.write_audit("vehicle_pre_purchase_audit", {"vin": vin_slug, "verdict": audit["verdict"], "red_flags": len(audit["red_flags"])})
+            audit_completed(safety, audit, "vehicle_pre_purchase_audit", {"vin": vin_slug, "verdict": audit["verdict"], "red_flags": len(audit["red_flags"])})
         except OSError as audit_exc:
             audit["audit_warning"] = f"Audit log write failed (pre-purchase reports preserved): {audit_exc}"
             audit["warnings"].append(audit["audit_warning"])

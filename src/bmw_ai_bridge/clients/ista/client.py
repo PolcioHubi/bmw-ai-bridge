@@ -584,6 +584,7 @@ class IstaDotNetClient(BusGuardMixin):
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float = 60.0,
+        deadline_mono: float | None = None,
         authorize_write: bool = False,
         allow_dme_write: bool = False,
         allow_mutating_ta: bool = False,
@@ -623,6 +624,7 @@ class IstaDotNetClient(BusGuardMixin):
                 cmd,
                 norm_params,
                 timeout_s=timeout_s,
+                deadline_mono=deadline_mono,
                 authorize_write=authorize_write,
                 allow_dme_write=allow_dme_write,
                 allow_mutating_ta=allow_mutating_ta,
@@ -643,6 +645,7 @@ class IstaDotNetClient(BusGuardMixin):
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float = 60.0,
+        deadline_mono: float | None = None,
         authorize_write: bool = False,
         allow_dme_write: bool = False,
         allow_mutating_ta: bool = False,
@@ -675,12 +678,17 @@ class IstaDotNetClient(BusGuardMixin):
                 )
                 or _ta_build_fixed_paths
             )
+            is_ta_ro_cmd = bool(is_live_cmd) and not authorize_write and cmd in (
+                "ista_test_automation", "ista_run_ta", "ista_run_abl",
+            )
             eff_timeout_s = max(1.0, float(timeout_s)) if cmd == "ediabas_end" else max(5.0, float(timeout_s))
             last_err: Exception | None = None
-            total_deadline: float | None = None
+            total_deadline: float | None = None if authorize_write else deadline_mono
             for attempt in range(2):
                 if total_deadline is not None:
-                    rem_startup = max(1.0, total_deadline - time.monotonic())
+                    rem_startup = total_deadline - time.monotonic()
+                    if deadline_mono is not None and rem_startup < 5.0:
+                        return {"ok": False, "error_code": "ERR_SCAN_BUDGET", "execution_outcome": "NOT_SENT"}
                     if total_deadline <= time.monotonic():
                         raise TimeoutError(
                             f"BmwIstaBridge timed out after {eff_timeout_s:.1f}s before retry of '{cmd}'"
@@ -705,6 +713,11 @@ class IstaDotNetClient(BusGuardMixin):
                 assert proc.stdin is not None
                 req_id = uuid.uuid4().hex[:12]
                 req_params = dict(params or {})
+                if deadline_mono is not None and not authorize_write and cmd == "ediabas_job":
+                    remaining_ms = int((deadline_mono - time.monotonic() - 2.0) * 1000)
+                    if remaining_ms < 1000:
+                        return {"ok": False, "error_code": "ERR_SCAN_BUDGET", "execution_outcome": "NOT_SENT"}
+                    req_params["timeout_ms"] = min(remaining_ms, int(req_params.get("timeout_ms") or 60000))
                 # Unconditionally strip any caller-injected worker authorization fields
                 for reserved_key in (
                     "_worker_auth_sig", "_worker_auth", "_worker_plan_hash",
@@ -837,7 +850,7 @@ class IstaDotNetClient(BusGuardMixin):
                         detached_reader = self._dcan_reader_thread if dcan else self._reader_thread
                         detached_stderr = self._dcan_stderr_file if dcan else self._stderr_file
                         # Keep stdin unclosed when detaching a live mutating worker while wt holds BufferedWriter lock
-                        self._invoke_cleanup_handles(
+                        cleanup_info = self._invoke_cleanup_handles(
                             kill_if_alive=not authorize_write,
                             dcan=dcan,
                             close_stdin=not authorize_write,
@@ -853,7 +866,7 @@ class IstaDotNetClient(BusGuardMixin):
                             self._detached_cleanup_threads = [
                                 t for t in self._detached_cleanup_threads if t.is_alive()
                             ] + [t_eof]
-                        if authorize_write or (is_live_cmd and proc.poll() is None):
+                        if authorize_write or (is_live_cmd and proc.poll() is None) or (is_ta_ro_cmd and not cleanup_info.get("tree_terminated")):
                             return make_unknown_state_result(
                                 (
                                     f"BmwIstaBridge stdin write timed out after {eff_timeout_s:.1f}s for '{cmd}' (id={req_id}). "
@@ -863,6 +876,7 @@ class IstaDotNetClient(BusGuardMixin):
                                 pid=worker_pid,
                                 timed_out=True,
                                 process_left_running=(proc.poll() is None),
+                                **({"tree_terminated": bool(cleanup_info.get("tree_terminated"))} if is_ta_ro_cmd else {}),
                             )
                         raise TimeoutError(
                             f"BmwIstaBridge timed out writing request '{cmd}' to stdin after {eff_timeout_s:.1f}s (id={req_id}). stderr={err_tail[-800:]}"
@@ -873,7 +887,7 @@ class IstaDotNetClient(BusGuardMixin):
                     except (BrokenPipeError, OSError) as e:
                         last_err = e
                         still_alive = proc.poll() is None
-                        self._cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan)
+                        cleanup_info = self._invoke_cleanup_handles(kill_if_alive=not authorize_write, dcan=dcan, close_stdin=True)
                         if authorize_write:
                             return make_unknown_state_result(
                                 f"BmwIstaBridge pipe failed during mutating '{cmd}': {e}. Execution state is UNKNOWN.",
@@ -881,20 +895,18 @@ class IstaDotNetClient(BusGuardMixin):
                                 pid=worker_pid,
                                 process_left_running=still_alive,
                             )
-                        if is_live_cmd and proc.poll() is None:
+                        if is_live_cmd and (proc.poll() is None or (is_ta_ro_cmd and not cleanup_info.get("tree_terminated"))):
                             return make_unknown_state_result(
-                                f"BmwIstaBridge pipe failed during live '{cmd}': {e} and worker (pid={worker_pid}) survived kill; bus latched UNKNOWN.",
+                                f"BmwIstaBridge pipe failed during live '{cmd}': {e}. Cleanup unconfirmed.",
                                 process_name="BmwIstaBridge.exe",
                                 pid=worker_pid,
-                                process_left_running=True,
+                                process_left_running=proc.poll() is None,
+                                **({"tree_terminated": bool(cleanup_info.get("tree_terminated"))} if is_ta_ro_cmd else {}),
                             )
                         if attempt == 0 and is_idempotent:
                             continue
                         raise RuntimeError(f"BmwIstaBridge pipe failed during '{cmd}': {e}") from e
 
-                    is_ta_ro_cmd = bool(is_live_cmd) and not authorize_write and cmd in (
-                        "ista_test_automation", "ista_run_ta", "ista_run_abl",
-                    )
                     while True:
                         rem = total_deadline - time.monotonic()
                         if rem <= 0:
@@ -1100,7 +1112,7 @@ class IstaDotNetClient(BusGuardMixin):
                         detached_reader = self._dcan_reader_thread if dcan else self._reader_thread
                         detached_stderr = self._dcan_stderr_file if dcan else self._stderr_file
                         defer_stdin_eof = bool(authorize_write and wt_alive)
-                        self._invoke_cleanup_handles(
+                        cleanup_info = self._invoke_cleanup_handles(
                             kill_if_alive=not authorize_write,
                             dcan=dcan,
                             close_stdin=not defer_stdin_eof,
@@ -1132,7 +1144,7 @@ class IstaDotNetClient(BusGuardMixin):
                         elif (
                             not authorize_write
                             and is_live_cmd
-                            and proc.poll() is None
+                            and (proc.poll() is None or (is_ta_ro_cmd and not cleanup_info.get("tree_terminated")))
                             and self._on_unresolved_hook is not None
                         ):
                             self._on_unresolved_hook(
@@ -1144,7 +1156,8 @@ class IstaDotNetClient(BusGuardMixin):
                                     "process_left_running": True,
                                     "pid": worker_pid,
                                     "process_name": "BmwIstaBridge.exe",
-                                    "error": f"Interrupted during live ISTA/EDIABAS command '{cmd}' and worker survived kill ({type(exc).__name__}: {exc})",
+                                    "tree_terminated": cleanup_info.get("tree_terminated", False),
+                                    "error": f"Live ISTA/EDIABAS command '{cmd}' interrupted without confirmed cleanup ({type(exc).__name__}: {exc})",
                                 },
                             )
                     raise

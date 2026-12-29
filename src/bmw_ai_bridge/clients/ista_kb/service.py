@@ -150,7 +150,7 @@ class IstaKnowledgeBase(IstaDbBase):
 
         tag_clause = INFO_TYPE_FTS_CLAUSE.get(raw_type) or INFO_TYPE_FTS_CLAUSE.get(want_type, "")
         fts_q = f"({base_q}) AND {tag_clause}" if tag_clause else base_q
-
+        requested_fts = fts_q
         agg = _SourceAggregator()
         db_errors: list[str] = []
         results: list[dict[str, Any]] = []
@@ -263,6 +263,7 @@ class IstaKnowledgeBase(IstaDbBase):
                 no_model_q = f"({q_fts}) AND {tag_clause}"
                 hits = _record_ebo_con_fallback(no_model_q, mark_relaxed=True)
                 if hits:
+                    fts_q = no_model_q
                     results.extend(hits)
             if not results and q_fts:
                 resolved_ids = self._resolve_component_ids_for_query(query, model_filter=model_filter)
@@ -278,6 +279,8 @@ class IstaKnowledgeBase(IstaDbBase):
         # Fallback without strict tag clause ONLY for thematic/non-root info types (like SBS)
         if not results and tag_clause and want_type == "SBS" and self.xml_engb_path.exists():
             results = _query_xml_db(self.xml_engb_path, self.xml_engb_label, base_q)
+            if results:
+                fts_q = base_q
 
         # Deduplicate while preserving BM25 order
         deduped: list[dict[str, Any]] = []
@@ -305,6 +308,8 @@ class IstaKnowledgeBase(IstaDbBase):
             "ok": True,
             "query": query,
             "fts_query": fts_q,
+            "requested_fts_query": requested_fts,
+            "filters_relaxed": requested_fts != fts_q,
             "info_type": info_type,
             "model_filter": model_filter,
             "count": len(deduped),
@@ -1059,7 +1064,7 @@ class IstaKnowledgeBase(IstaDbBase):
         # Rank best-matching torque rows first, then strip internal keys
         all_torques.sort(key=lambda x: (1 if x.get("model_match") == "match" else 0, x.get("_score", 0)), reverse=True)
         final_torques: list[dict[str, Any]] = []
-        for t in all_torques[: lim * 2]:
+        for t in all_torques[:lim]:
             row = {k: v for k, v in t.items() if not k.startswith("_")}
             final_torques.append(row)
 
@@ -1301,7 +1306,7 @@ class IstaKnowledgeBase(IstaDbBase):
                 all_specs.append(sp)
 
         all_specs.sort(key=lambda x: (1 if x.get("model_match") == "match" else 0, x.get("_score", 0)), reverse=True)
-        final_specs = [{k: v for k, v in s.items() if not k.startswith("_")} for s in all_specs[: lim * 2]]
+        final_specs = [{k: v for k, v in s.items() if not k.startswith("_")} for s in all_specs[:lim]]
 
         if fluid_fetch_errors:
             agg.record_direct(
