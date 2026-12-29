@@ -276,6 +276,7 @@ namespace BmwIstaBridge
                     return errResp;
                 }
 
+                bool isBroadcast = WorkerSafetyGuard.IsFunctionalBroadcastSgbd(cleanSgbd);
                 ushort sets = 0;
                 bool hasSets = _apiResultSets(_handle, out sets) != 0;
                 bool resultSetsReadFailed = !hasSets;
@@ -446,7 +447,7 @@ namespace BmwIstaBridge
                                 unnamedUnreadFieldsInStatuslessSets += setUnnamedUnreadFields;
                         }
                         // Preserve Set 0 slot even when empty (when ECU sets >= 1 exist) so Set 1 is NEVER shifted into index 0!
-                        if (row.Count > 0 || (s == 0 && sets > 0))
+                        if (isBroadcast || row.Count > 0 || (s == 0 && sets > 0))
                             resultSets.Add(row);
                     }
                 }
@@ -454,7 +455,7 @@ namespace BmwIstaBridge
                 // Collect JOB_STATUS across ALL result sets (functional broadcast jobs return one set per ECU: sets 1..N).
                 // On single-ECU jobs (is_broadcast=false), Set 0 carries JOB_STATUS=OKAY and data sets 1..N legitimately
                 // omit JOB_STATUS — do NOT count single-ECU data sets as missing_ecu_job_status_sets (#35).
-                bool isBroadcast = WorkerSafetyGuard.IsFunctionalBroadcastSgbd(cleanSgbd);
+                string broadcastTransportStatus = "";
                 var jobStatuses = new List<string>();
                 bool anyOkay = false;
                 bool anyErrorStatus = false;
@@ -472,6 +473,11 @@ namespace BmwIstaBridge
                             if (!string.IsNullOrEmpty(st))
                             {
                                 foundStatusInSet = true;
+                                if (isBroadcast && rsIdx == 0)
+                                {
+                                    broadcastTransportStatus = st;
+                                    break;
+                                }
                                 jobStatuses.Add(st);
                                 if (st.Equals("OKAY", StringComparison.OrdinalIgnoreCase))
                                     anyOkay = true;
@@ -485,12 +491,14 @@ namespace BmwIstaBridge
                         }
                     }
                     // In functional broadcast responses, Set 0 is global metadata and each ECU gets a non-empty set >= 1.
-                    // Track any non-empty ECU set >= 1 that omitted JOB_STATUS so mutating broadcasts cannot mask partial failure!
-                    if (rsIdx >= 1 && rs.Count > 0 && !foundStatusInSet)
+                    // An empty broadcast slot is also missing status evidence.
+                    if (rsIdx >= 1 && (rs.Count > 0 || isBroadcast) && !foundStatusInSet)
                     {
                         dataSetsWithoutJobStatus++;
                     }
                 }
+                bool transportError = broadcastTransportStatus.Length > 0 &&
+                    !broadcastTransportStatus.Equals("OKAY", StringComparison.OrdinalIgnoreCase);
                 int broadcastMissingJobStatusSets = isBroadcast ? dataSetsWithoutJobStatus : 0;
 
                 // Read-only functional broadcast probes (e.g. f01 IDENT_FUNKTIONAL) succeed if at least one ECU returned OKAY
@@ -511,13 +519,14 @@ namespace BmwIstaBridge
                     || jobStatusFieldReadError
                     || jobStatuses.Count == 0
                     || broadcastMutatingMissingStatus
+                    || (isBroadcast && (transportError || (anyOkay && anyErrorStatus)))
                     || (isBroadcast && unnamedUnreadFieldsInStatuslessSets > 0));
                 bool ecuOk = mutatingResultUnknown
                     ? false
                     : (jobStatuses.Count == 0
-                        ? (isBuiltInInfoJob && !isMutatingJob && resultSets.Count > 0)
+                        ? (isBuiltInInfoJob && !isMutatingJob && !isBroadcast && resultSets.Count > 0)
                         : ((isBroadcast && !isMutatingJob)
-                            ? anyOkay
+                            ? anyOkay && !transportError
                             : (anyOkay && !anyErrorStatus && !broadcastMutatingMissingStatus)));
                 string executionOutcome = mutatingResultUnknown
                     ? "UNKNOWN"
@@ -540,7 +549,8 @@ namespace BmwIstaBridge
                             ? firstErrorStatus
                             : (jobStatuses.Count == 0 ? "MISSING_JOB_STATUS" : "ERROR")));
 
-                bool readIncomplete = hasDataLoss || broadcastMissingJobStatusSets > 0;
+                bool readIncomplete = hasDataLoss || broadcastMissingJobStatusSets > 0
+                    || (isBroadcast && (jobStatuses.Count == 0 || transportError));
                 var response = new Dictionary<string, object>
                 {
                     ["ok"] = ecuOk,
@@ -553,6 +563,8 @@ namespace BmwIstaBridge
                     ["execution_outcome"] = executionOutcome,
                     ["is_broadcast"] = isBroadcast,
                     ["broadcast_optional_ecu_errors"] = isBroadcast && anyOkay && anyErrorStatus,
+                    ["broadcast_transport_status"] = broadcastTransportStatus,
+                    ["broadcast_ecu_status_count"] = isBroadcast ? jobStatuses.Count : 0,
                     ["data_loss"] = hasDataLoss,
                     ["read_incomplete"] = readIncomplete,
                     ["partial_ecu_errors"] = (anyOkay && anyErrorStatus) || broadcastMissingJobStatusSets > 0 || hasDataLoss,
