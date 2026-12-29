@@ -162,6 +162,11 @@ def collect_unique_ncd_manifest_entries(
 
         diag_norm = normalize_ecu_hex(str(item.get("diag_addr") or ""))
         cafd_norm = str(item.get("cafd") or "").strip().lower()
+        file_id, file_ver = extract_cafd_id_and_version(p.name)
+        reported_id, reported_ver = extract_cafd_id_and_version(cafd_norm)
+        if (file_id and reported_id and file_id != reported_id) or (file_ver and reported_ver and file_ver != reported_ver):
+            collision_errors.append(f"Conflicting NCD file and reported CAFD identity for {p.name}.")
+            continue
         if diag_norm and cafd_norm and (diag_norm, cafd_norm) in seen_identities:
             first_k = seen_identities[(diag_norm, cafd_norm)]
             collision_errors.append(
@@ -781,12 +786,12 @@ class BackupVerifier:
             raw_cafd_tok = "_".join(parts[2:]) if len(parts) > 2 else ""
             file_name_tok = ncd_p.name
             cafd_id, cafd_ver = extract_cafd_id_and_version(file_name_tok)
-            if not cafd_id:
-                cafd_id, cafd_ver = extract_cafd_id_and_version(raw_cafd_tok)
-            elif not cafd_ver:
-                _, key_ver = extract_cafd_id_and_version(raw_cafd_tok)
-                if key_ver:
-                    cafd_ver = key_ver
+            key_id, key_ver = extract_cafd_id_and_version(raw_cafd_tok)
+            if (key_id and cafd_id and key_id != cafd_id) or (key_ver and cafd_ver and key_ver != cafd_ver):
+                hash_errors.append(f"NCD CAFD identity mismatch between manifest and file '{ncd_p.name}'.")
+                continue
+            cafd_id = cafd_id or key_id
+            cafd_ver = cafd_ver or key_ver
             if ecu_norm:
                 ecu_set.add(ecu_norm)
                 if cafd_id:

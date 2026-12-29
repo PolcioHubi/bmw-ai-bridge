@@ -868,7 +868,10 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
                 export_items.append((out_p, str(res[xml_key])))
                 export_keys.append((xml_key, out_p))
         if export_items:
-            atomic_write_file_set(export_items, encoding="utf-8")
+            marker = cfg.paths.exports_dir / f"ISTA_{tag}.complete"
+            atomic_write_file_set(export_items, encoding="utf-8", marker_path=marker,
+                                  marker_payload="\n".join(p.name for _, p in export_keys) + "\n")
+            res["export_completion_marker"] = str(marker)
             for xml_key, out_p in export_keys:
                 saved[xml_key + "_path"] = str(out_p)
                 if not include_xml:

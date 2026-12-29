@@ -218,6 +218,7 @@ def atomic_write_file_set(
                 f"{target_path.suffix}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}"
             )
             raw_bytes = content if isinstance(content, (bytes, bytearray)) else str(content).encode(encoding)
+            staged.append((tmp_path, target_path, len(raw_bytes)))
             tmp_path.write_bytes(raw_bytes)
             st_size = tmp_path.stat().st_size
             if st_size != len(raw_bytes):
@@ -234,7 +235,6 @@ def atomic_write_file_set(
                         os.fsync(f_sync.fileno())
                 except OSError:
                     pass
-            staged.append((tmp_path, target_path, len(raw_bytes)))
 
         published: list[Path] = []
         for tmp_path, target_path, _ in staged:

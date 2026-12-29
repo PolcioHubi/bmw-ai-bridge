@@ -369,10 +369,17 @@ def publish_backup_manifest_durable(
     atomic_write_text_durable(manifest_path, json_dumps(manifest))
     verification = safety.verify_backup_dir(out_dir, expected_vin=vin_clean)
     if verification.get("ok"):
-        try:
-            unpublished_marker.unlink(missing_ok=True)
-        except OSError:
-            pass
+        import time
+        for attempt in range(3):
+            try:
+                unpublished_marker.unlink(missing_ok=True)
+                verification["published"] = True
+                break
+            except OSError as exc:
+                if attempt == 2:
+                    verification.update(published=False, publication_error=str(exc))
+                else:
+                    time.sleep(0.025 * (attempt + 1))
     return manifest_path, verification
 
 
@@ -609,7 +616,7 @@ def evaluate_rollback_svt_and_ncd_coverage(
         elif req_e.status == "ecu_absent":
             if e not in ecus_not_in_svt:
                 ecus_not_in_svt.append(e)
-        else:
+        elif req_e.status == "ok":
             valid_svt_ecus.append(e)
             if req_e.cafd_spec_strs:
                 required_cafds_by_ecu[e] = [s.upper() for s in req_e.cafd_spec_strs]
@@ -672,7 +679,7 @@ def build_rollback_fa_step(
         "tool": "esys_read_vcm",
         "params_preview": {"mode": "batch", "vcm_target": "WRITE_MASTER_FA", "write_file_path": str(fa_p), "vin": vin_clean, "dry_run": True},
     }
-    if not fa_backup_required or selected_backup_fresh:
+    if not fa_backup_required:
         fa_step["ready"] = True
         fa_step["blocked_by_safety_policy"] = False
     elif latest_fresh_bdir is not None:
@@ -727,7 +734,7 @@ def build_rollback_ncd_step(
         "available_ncds": ncd_files,
         "note": "Use coding_type='ncd' with the exact ECU's backed-up .ncd file (protected DME addresses excluded by default).",
     }
-    if ncd_backup_required and not selected_backup_fresh:
+    if ncd_backup_required:
         fresh_dirs_by_ecu: dict[str, str] = {}
         uncovered_fresh_ecus: list[str] = []
         for n_ecu in ncd_target_ecus:

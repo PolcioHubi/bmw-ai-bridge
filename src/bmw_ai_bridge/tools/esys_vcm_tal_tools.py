@@ -53,6 +53,7 @@ from ..server_helpers.svt_fa import (
     _collect_idr_backup_files,
     _publish_idr_manifest_atomic,
 )
+from .context import audit_completed
 from .context import ServerContext
 from .param_types import (
     AllowDmeFlashParam, ConfirmPlanHashParam, ConfirmStationaryParam, DryRunOptParam,
@@ -306,14 +307,15 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     else:
                         # No VIN embedded in SVT_soll -> strictly cross-check ECU topology against verified Golden Backup SVT_ist!
                         vin_clean = target_vin.strip().upper()
-                        bkp_dir = safety.find_latest_backup(vin_clean)
-                        bkp_info = safety.verify_backup_dir(bkp_dir, expected_vin=vin_clean) if bkp_dir is not None else None
-                        bkp_svt_path_str = (
-                            (bkp_info.get("verified_file_paths") or {}).get("svt_ist_xml")
-                            or (bkp_info.get("verified_file_paths") or {}).get("svt_vcm_xml")
-                            if (bkp_info and bkp_info.get("ok"))
-                            else ""
-                        )
+                        limit_h = float(cfg.safety.backup_max_age_hours)
+                        bkp_svt_path_str = next((
+                            str(info["verified_file_paths"]["svt_ist_xml"])
+                            for _, info in safety._list_verified_backup_pairs(vin_clean)
+                            if info.get("live_topology_confirmed") is True and info.get("created_utc_valid")
+                            and info.get("has_both_fa_and_svt") and info.get("svt_acquired_utc_valid")
+                            and float(info.get("age_hours_exact", float("inf"))) <= limit_h
+                            and float(info.get("svt_age_hours", float("inf"))) <= limit_h
+                        ), "")
                         if not bkp_svt_path_str:
                             return {
                                 "ok": False,
@@ -392,11 +394,13 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                         v_fa = esys_java.call("decode_fa_fp", {"fa_file": str(eff_p)}, timeout_s=60.0)
                     except Exception as fa_exc:
                         v_fa = {"ok": False, "error": f"PSdZ FA validation failed: {fa_exc}"}
+                    if not isinstance(v_fa, dict):
+                        return {"ok": False, "blocked_by_safety": True, "error_code": "ERR_INVALID_FA", "error": "Invalid worker response."}
                     if isinstance(v_fa, dict):
-                        v_ok = bool(v_fa.get("ok"))
+                        v_ok = v_fa.get("ok") is True
                         v_valid = v_fa.get("valid")
                         v_fp_err = v_fa.get("fp_error")
-                        if (not v_ok) or (v_valid is False) or bool(v_fp_err):
+                        if not v_ok or v_valid is not True or bool(v_fp_err):
                             return {
                                 "ok": False,
                                 "blocked_by_safety": True,
@@ -621,7 +625,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
             if conn_cfg is not None:
                 res["connection_config"] = str(conn_cfg)
             res["out_dir"] = str(out_dir)
-            safety.write_audit("esys_read_vcm", {"target": vt, "ok": res.get("ok"), "dry_run": bool(dry_run)})
+            audit_completed(safety, res, "esys_read_vcm", {"target": vt, "ok": res.get("ok"), "dry_run": bool(dry_run)})
             return _json(res)
 
         if vt == "DISCOVER":
@@ -707,7 +711,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         out_svt_file: Annotated[str, Field(description="Optional output path for edited SVT XML file.")] = "",
         allow_dme_flash: AllowDmeFlashParam = False,
         coding_only: Annotated[bool, Field(description="Generate coding-only TAL (cdDeploy only, no flash).")] = False,
-        tal_type: Annotated[str, Field(description="Batch TAL calculation type: 'normal', 'idrBackup', or 'idrRestore'.")] = "normal",
+        tal_type: Annotated[str, Field(description="Only normal is supported. Select IDR operations via idr_mode.")] = "normal",
         idr_backup_path: Annotated[str, Field(description="Path to IDR backup directory/file for idr_mode operations.")] = "",
         idr_mode: Annotated[str, Field(description="IDR mode: '', 'restore_offline', 'backup_live', or 'restore_live'.")] = "",
         tal_xml_path: TalXmlPathParam = "",
@@ -728,6 +732,15 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         dry_run: DryRunOptParam = None,
     ) -> str:
         """Calculate SVT_soll and TAL offline via Java PSdZ (with real TALFilter, KIS Exclusion `kis_exclude_ecus_hex`, per-ECU TAL breakdown, DME 0x12 alert, human-readable SVT descriptions, offline SVT-Editor `svt_action='describe'|'edit'`, offline 26.10 programming-protection check `svt_action='programming_protection'`, offline 26.10 SWE file lookup `svt_action='find_swe_files'`, and native PSdZ Idr backup/restore TAL via `idr_mode='restore_offline'|'backup_live'|'restore_live'`) OR official E-Sys `-talcalculation` (supports `apply_approved_bip_ref`)."""
+        from ..safety.validators import normalize_ecu_list
+        try:
+            include_ecus_hex = normalize_ecu_list(include_ecus_hex, include=True)
+            exclude_ecus_hex = normalize_ecu_list(exclude_ecus_hex)
+        except ValueError as exc:
+            return err_response("ERR_INVALID_INPUT", str(exc))
+        if tal_type.strip().lower() != "normal":
+            return err_response("ERR_SAFETY_BLOCKED", "Only normal tal_type is supported. Use idr_mode for IDR.", extra={"blocked_by_safety": True})
+        tal_type = "normal"
         svt_act = (svt_action or "").strip().lower()
         if svt_act and svt_act not in ("describe", "edit", "programming_protection", "find_swe_files"):
             return err_response(
@@ -886,6 +899,9 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     return err_response("ERR_INVALID_INPUT", "include_ecus_hex cannot be empty or whitespace-only; omit include_ecus_hex to target all non-excluded TAL ECUs.")
             if clean_idr_incl:
                 idr_targets = [e for e in clean_idr_incl if e not in excl_norm_set]
+                absent = set(idr_targets) - {normalize_ecu_hex(e) for e in tal_ecus}
+                if absent:
+                    return err_response("ERR_INVALID_INPUT", f"Requested targets missing from active TAL lines: {sorted(absent)}")
                 if not idr_targets:
                     return err_response("ERR_INVALID_INPUT", "All requested include_ecus_hex targets were excluded by exclude_ecus_hex.")
             else:
@@ -913,8 +929,8 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
             }
             if eff_idr_excl:
                 idr_p["exclude_ecus_hex"] = eff_idr_excl
-            if clean_idr_incl:
-                idr_p["include_ecus_hex"] = clean_idr_incl
+            if idr_targets:
+                idr_p["include_ecus_hex"] = [normalize_ecu_hex(e) for e in idr_targets]
             if im in ("backup_live", "restore_live"):
                 # Live PSdZ IDR sessions default to dry_run=True and go through full ExecutionOrchestrator (voltage, RPM, VIN, plan_hash)!
                 eff_idr_dry = True if dry_run is None else bool(dry_run)
@@ -991,6 +1007,13 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                         mutating=(im == "restore_live"),
                         assert_fresh=fresh_chk_idr,
                     )
+                    if isinstance(r_idr, dict) and r_idr.get("ok"):
+                        r_idr.update(generated_only=True, restore_executed=False)
+                        emitted = {normalize_ecu_hex(e) for e in _extract_ecus_from_tal(out_idr_tal)}
+                        if emitted != {normalize_ecu_hex(e) for e in idr_targets}:
+                            r_idr.update(ok=False, error_code="ERR_INVALID_TAL", idr_backup_ready_for_restore=False,
+                                         error="Generated IDR TAL does not match the confirmed targets.")
+                            return r_idr
                     if im == "backup_live" and isinstance(r_idr, dict) and r_idr.get("ok"):
                         if not is_valid_vin(ctx.vin):
                             r_idr["ok"] = False
@@ -1123,13 +1146,6 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     "ERR_INVALID_INPUT",
                     "kis_exclude_ecus_hex is not supported with use_batch_talcalc=True; use offline PSdZ Java mode (use_batch_talcalc=False) or pass exclude_ecus_hex.",
                 )
-            if tal_type.strip().lower() != "normal":
-                return err_response(
-                    "ERR_SAFETY_BLOCKED",
-                    f"use_batch_talcalc=True only supports offline/normal TAL calculation (got tal_type='{tal_type}'). "
-                    "For live vehicle IDR backup/restore, use guarded idr_mode='backup_live' or idr_mode='restore_live' with SafetyGate preflight & confirm_plan_hash.",
-                    extra={"blocked_by_safety": True},
-                )
             if not svt_soll_xml_path:
                 return err_response("ERR_INVALID_INPUT", "svt_soll_xml_path is required when use_batch_talcalc=True")
             eff_vin, _, _, eff_ip = _resolve_live_ctx(arbiter, vin=vin, enet_ip=enet_ip, interface=interface)
@@ -1178,6 +1194,11 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 res["tal_filter_xml"] = str(filt)
             return _json(res)
 
+        proj_is_full, proj_conflict_err = _validate_explicit_project_vs_istep(
+            project=target_selector, vehicle_info=vehicle_info, istep_shipment=istep_shipment, istep_target=istep_target,
+        )
+        if proj_conflict_err is not None:
+            return _json(proj_conflict_err)
         eff_svt_ist_for_kis = svt_ist_xml_path
         kis_tmp_svt: Path | None = None
         kis_excluded_info: list[dict[str, Any]] = []
@@ -1212,14 +1233,6 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                             kis_tmp_svt.unlink(missing_ok=True)
                         return err_response("ERR_INVALID_XML", f"KIS Exclusion SVT preprocessing failed: {exc}")
 
-        proj_is_full, proj_conflict_err = _validate_explicit_project_vs_istep(
-            project=target_selector,
-            vehicle_info=vehicle_info,
-            istep_shipment=istep_shipment,
-            istep_target=istep_target,
-        )
-        if proj_conflict_err is not None:
-            return _json(proj_conflict_err)
 
         params: dict[str, Any] = {
             "fa_file": fa_xml_path,
@@ -1282,7 +1295,10 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 export_items.append((out_p, str(res[xml_key])))
                 export_keys.append((xml_key, out_p))
         if export_items:
-            atomic_write_file_set(export_items, encoding="utf-8")
+            marker = cfg.paths.exports_dir / f"KIS_{tag}.complete"
+            atomic_write_file_set(export_items, encoding="utf-8", marker_path=marker,
+                                  marker_payload="\n".join(p.name for _, p in export_keys) + "\n")
+            res["export_completion_marker"] = str(marker)
             for xml_key, out_p in export_keys:
                 saved[xml_key + "_path"] = str(out_p)
                 if not include_xml:

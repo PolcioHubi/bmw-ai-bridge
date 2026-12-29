@@ -161,11 +161,19 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                 payload["pid"] = latch.get("pid")
                 payload["latch_nonce"] = latch.get("latch_nonce")
             try:
-                unpublished_marker.write_text(_json(payload), encoding="utf-8")
+                atomic_write_text_durable(unpublished_marker, _json(payload))
+            except OSError:
+                if status == "in_progress":
+                    raise
+
+        try:
+            _write_unpublished("in_progress")
+        except OSError as exc:
+            try:
+                out_dir.rmdir()
             except OSError:
                 pass
-
-        _write_unpublished("in_progress")
+            return err_response("ERR_BACKUP_PUBLICATION", f"Unable to mark the new backup as unpublished: {exc}")
         try:
             manifest: dict[str, Any] = {
                 "ok": False,
@@ -504,6 +512,9 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                                     safety=safety,
                                     unpublished_marker=unpublished_marker,
                                 )
+                                if ver_part.get("published") is False:
+                                    return err_response("ERR_BACKUP_PUBLICATION", "Verified partial backup retained in quarantine.",
+                                                        extra={"backup_dir": str(out_dir), "verification": ver_part})
                                 if not ver_part.get("ok"):
                                     shutil.rmtree(out_dir, ignore_errors=True)
                                     try:
@@ -563,6 +574,9 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                 safety=safety,
                 unpublished_marker=unpublished_marker,
             )
+            if base_verification.get("published") is False:
+                return err_response("ERR_BACKUP_PUBLICATION", "Verified backup retained in quarantine.",
+                                    extra={"backup_dir": str(out_dir), "verification": base_verification})
             if not base_verification.get("ok"):
                 shutil.rmtree(out_dir, ignore_errors=True)
                 safety.write_audit("vehicle_snapshot_backup", {"vin": vin_clean, "ok": False, "verification": base_verification})
@@ -1096,6 +1110,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                 and bool(ver.get("has_both_fa_and_svt"))
                 and bool(ver.get("created_utc_valid"))
                 and ver_age_exact <= float(cfg.safety.backup_max_age_hours)
+                and any(candidate.resolve() == bdir.resolve() for candidate, _ in safety._list_verified_backup_pairs(vin_clean))
             )
             # #16: Separate restored FA/NCD artifact source (backup A) from verified current topology source (SVT_ist, e.g. newer backup B)
             svt_ctx = resolve_rollback_svt_context(
@@ -1175,6 +1190,13 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
             steps: list[dict[str, Any]] = []
             blocked_steps: list[str] = []
             alternate_ncd_backups: dict[str, dict[str, Any]] = {}
+            for ecu, status in cafd_requirement_status_by_ecu.items():
+                if status != "empty":
+                    continue
+                reason = f"ECU {ecu} has no CAFD in the target SVT. Coding cannot be planned."
+                rollback_warnings.append(reason)
+                if explicit_mode:
+                    svt_parse_errors_by_ecu[ecu] = reason
 
             # P1-18: Evaluate FA backup freshness using SafetyGate rules (without registering a plan)
             if fa_p is not None and fa_p.exists():
