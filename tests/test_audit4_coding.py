@@ -185,4 +185,3 @@ def test_hex_to_decimal_tal_filter_round_trip(tmp_path, addr):
     assert [el.text for el in ET.parse(target).findall(".//diagAdr")] == ["64"]
     with pytest.raises(ValueError):
         build_tal_filter_xml(include_ecus_hex=[addr], exclude_ecus_hex=["40"], out_path=tmp_path / "empty.xml")
-

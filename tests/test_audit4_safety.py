@@ -304,4 +304,3 @@ def test_unpublished_marker_creation_failure_stops_before_reading_workers(offlin
     assert marker_write.call_args.args[0].name == ".unpublished"
     assert not orch.safety._list_verified_backup_pairs(VIN_A)
     java.assert_not_called()
-

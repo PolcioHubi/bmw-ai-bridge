@@ -175,4 +175,3 @@ def test_partial_forensics_without_a_gwsz_reading_never_claims_full_coverage(odo
     assert "psdz_forensics_complete" not in {call.args[0] for call in verdict.ok.call_args_list}
     assert "psdz_forensics_complete" in {call.args[0] for call in verdict.unavailable.call_args_list}
     assert not audit["odometer_sources"]
-

@@ -78,4 +78,3 @@ def test_offline_java_vin_fdl_svt_and_ncd_contracts(cfg, tmp_path):
         check=True, timeout=60, cwd=tmp_path,
     )
     subprocess.run([java, "-ea", f"@{classpath}", "OfflineProbe"], check=True, timeout=60, cwd=tmp_path)
-
