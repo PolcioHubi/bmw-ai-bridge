@@ -51,7 +51,6 @@ def test_p1_35_save_name_rejects_range_excluding_validated_version_and_separates
     ocm_root = _make_ocm_root(tmp_path)
     store = OpenCafdMapStore(ocm_root)
     caf_a = "cafd_000017be.caf.062_010_112"
-    caf_b = "cafd_000017be.caf.063_010_112"
 
     # Official BMW name exists on B (different layout/function) to confirm unvalidated wider range does not shadow B
     comm_tsv = ocm_root / "names" / "versioned" / "community_b.tsv"

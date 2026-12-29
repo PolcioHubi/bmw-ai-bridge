@@ -9,9 +9,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-import pytest
 
-from bmw_ai_bridge.clients.ista_kb.parsers import build_dtc_lookup_variants, parse_fault_hex_query
+from bmw_ai_bridge.clients.ista_kb.parsers import build_dtc_lookup_variants
 from bmw_ai_bridge.diagnostics.scanner import EdiabasScanner, EcuScanEntry, ScanSummary
 from bmw_ai_bridge.diagnostics.verdict import AuditVerdictBuilder
 from bmw_ai_bridge.opencafdmap.dtc_index import OfflineDtcIndex
@@ -26,8 +25,6 @@ from bmw_ai_bridge.server_helpers.prepurchase_helpers import (
 )
 from bmw_ai_bridge.tools.context import _annotate_diff_equality_metadata
 from bmw_ai_bridge.tools.ista_kb_tools import (
-    _collect_source_completeness,
-    _lookup_prg_dtc_with_variants,
     _search_abl_modules_for_dtc,
     register_ista_kb_tools,
 )

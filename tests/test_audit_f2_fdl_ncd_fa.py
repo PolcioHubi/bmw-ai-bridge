@@ -16,13 +16,12 @@ from bmw_ai_bridge.cafd_norm import (
     parse_mask_field,
     validate_patch_span_limits,
 )
-from bmw_ai_bridge.cheatsheets.parser import normalize_patches_for_xml, parse_cheatsheet_xml
+from bmw_ai_bridge.cheatsheets.parser import parse_cheatsheet_xml
 from bmw_ai_bridge.cheatsheets.validator import (
     detect_and_merge_patch_conflicts,
     normalize_patch_did_aliases,
     patches_from_diff_ncd,
     resolve_patches_against_caf_struct,
-    validate_and_enrich_patches_with_caf,
     validate_and_normalize_patch_inputs,
     verify_undo_restores_block,
 )

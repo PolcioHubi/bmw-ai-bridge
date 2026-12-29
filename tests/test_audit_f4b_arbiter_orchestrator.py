@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import json
 import subprocess
-import types
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from bmw_ai_bridge.arbiter import BusConflictError, VehicleBusArbiter
-from bmw_ai_bridge.clients import _worker_ipc
+from bmw_ai_bridge.arbiter import BusConflictError
 from bmw_ai_bridge.clients.esys.client import EsysClient
 from bmw_ai_bridge.clients.ista.client import IstaDotNetClient
 from bmw_ai_bridge.config import load_config
@@ -703,6 +701,7 @@ def test_p1_32_post_publish_audit_errors_preserve_local_outcomes(tmp_path: Path,
         # 1. revoke_execution_plan (single + all)
         h1 = orch.safety.register_plan({"op": "t1"}, risk="clear_faults", vin=VIN_TEST)
         h2 = orch.safety.register_plan({"op": "t2"}, risk="clear_faults", vin=VIN_TEST)
+        assert h1 != h2
 
         def _boom_audit(event: str, payload: dict[str, Any]) -> Path:
             raise OSError("disk full on audit log")

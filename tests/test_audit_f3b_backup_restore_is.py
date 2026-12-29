@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from bmw_ai_bridge.arbiter import BusConflictError, UnresolvedExecutionError
+from bmw_ai_bridge.arbiter import BusConflictError
 from bmw_ai_bridge.config import BridgeConfig
 from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
 from bmw_ai_bridge.safety import SafetyGate, sha256_file

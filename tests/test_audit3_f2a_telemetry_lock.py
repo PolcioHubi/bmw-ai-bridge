@@ -14,7 +14,6 @@ from typing import Any
 
 import pytest
 
-from bmw_ai_bridge.arbiter import VehicleBusArbiter
 from bmw_ai_bridge.clients.esys.client import EsysClient
 from bmw_ai_bridge.config import (
     BridgeConfig,

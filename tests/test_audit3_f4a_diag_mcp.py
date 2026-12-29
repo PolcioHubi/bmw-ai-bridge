@@ -39,7 +39,6 @@ from bmw_ai_bridge.server_helpers.vin_telemetry import (  # noqa: E402
 )
 from bmw_ai_bridge.tools.context import ServerContext  # noqa: E402
 from bmw_ai_bridge.tools.ediabas_tools import register_ediabas_tools  # noqa: E402
-from bmw_ai_bridge.tools.health_audit_tools import register_health_audit_tools  # noqa: E402
 from bmw_ai_bridge.tools.ista_live_tools import register_ista_live_tools  # noqa: E402
 from bmw_ai_bridge.tools.setup_tools import register_setup_tools  # noqa: E402
 
