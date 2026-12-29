@@ -577,14 +577,16 @@ namespace BmwIstaBridge
                     catch (Exception ex)
                     {
                         Console.Error.WriteLine($"[BmwIstaBridge] Unhandled exception for reqId={reqId}: {ex}");
-                        if (ediabas.HasDetachedBusyHandle)
+                        // A handler exception after admission cannot certify that dispatch never happened.
+                        if (ediabas.HasDetachedBusyHandle || mutatingTaCmd || mutatingEdiabasCmd)
                         {
+                            bool busy = ediabas.HasDetachedBusyHandle || mutatingTaCmd;
                             if (!TryWriteRawLine(protoOut, BuildMinimalUnknownJson(
                                 reqId,
                                 operationLabel,
-                                $"Unhandled exception with active detached APIBUSY handle ({ex.GetType().Name}: {ex.Message})",
-                                detachWorker: true,
-                                processLeftRunning: true)))
+                                $"Unconfirmed worker result after admission ({ex.GetType().Name}: {ex.Message})",
+                                detachWorker: busy,
+                                processLeftRunning: busy)))
                                 break;
                         }
                         else if (!TryWriteRawLine(protoOut, BuildMinimalResolvedErrorJson(reqId, ex.Message, ex.GetType().Name)))
