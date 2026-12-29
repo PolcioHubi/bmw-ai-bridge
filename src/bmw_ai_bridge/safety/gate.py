@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import deque
+import heapq
 import json
 import re
 import threading
@@ -885,12 +885,11 @@ class SafetyGate:
                 "complete": False,
             }
 
-        collected: deque[tuple[float, int, str, dict[str, Any]]] = deque(maxlen=cap * 3)
+        collected: list[tuple[float, int, str, dict[str, Any]]] = []
         seq = 0
-        for idx, log_path in enumerate(files):
+        for log_path in files:
             m_fdate = self._AUDIT_FILE_DATE_RE.match(log_path.name)
             file_date = m_fdate.group(1) if m_fdate else ""
-            file_entries: deque[tuple[float, int, str, dict[str, Any]]] = deque(maxlen=cap * 3)
             try:
                 # P2-10: Split strictly on physical LF/CRLF line endings (binary iteration),
                 # never str.splitlines() which corrupts JSON values containing U+2028 / U+2029.
@@ -921,7 +920,11 @@ class SafetyGate:
                                 entry_date = dt.strftime("%Y-%m-%d")
                             except ValueError:
                                 ts_val = -1.0
-                        file_entries.append((ts_val, seq, entry_date, parsed))
+                        item = (ts_val, seq, entry_date, parsed)
+                        if len(collected) < cap:
+                            heapq.heappush(collected, item)
+                        elif item > collected[0]:
+                            heapq.heapreplace(collected, item)
                         seq += 1
             except OSError as exc:
                 skipped_files_count += 1
@@ -929,10 +932,6 @@ class SafetyGate:
                     read_errors.append(f"{log_path.name}: {type(exc).__name__}: {exc}")
                 continue
             files_scanned += 1
-            collected.extend(file_entries)
-            # Always scan at least the 2 newest daily files (handles midnight-boundary entries, #341)
-            if len(collected) >= cap * 3 and idx >= 1:
-                break
 
         collected_sorted = sorted(collected, key=lambda item: (item[0], item[1]))
         selected = collected_sorted[-cap:]

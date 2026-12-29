@@ -42,10 +42,12 @@ from ..server_helpers import (
     _select_discovered_enet_vehicle,
 )
 from ..server_helpers.vin_telemetry import (
+    extract_ecu_vin_info,
     _extract_engine_rpm_detail,
     _extract_voltage_bounds,
     assess_ediabas_telemetry_completeness,
 )
+from .context import audit_completed
 from .context import (
     ServerContext,
     _UnresolvedExecutionAbort,
@@ -140,7 +142,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
             link_data_swi=link_data_swi,
         )
         try:
-            safety.write_audit("bridge_setup", res)
+            audit_completed(safety, res, "bridge_setup", res)
         except Exception as audit_err:
             res = dict(res)
             res["audit_write_ok"] = False
@@ -306,6 +308,9 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
 
                 # 3. Universal VIN extraction (C_FG_LESEN / STATUS_FAHRGESTELLNUMMER / AIF_LESEN / IDENT) — never trust unverified vin_hint as live ECU VIN!
                 gw_vin_res: dict[str, Any] = {"ok": False}
+                if extract_ecu_vin_info(gw_ident)["vin_conflict"]:
+                    arbiter.clear_vehicle_context()
+                    return err_response("ERR_VIN_MISMATCH", "Conflicting full VINs within one ECU response.", extra={"vin_conflict": True})
                 raw_vin = _extract_ecu_vin_from_result(gw_ident)
                 if not is_valid_vin(raw_vin):
                     vin_probe_order = ([gw_sgbd] if gw_sgbd else []) + [g for g in gw_candidates if g != gw_sgbd]
@@ -314,6 +319,9 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                             vr = _vc_job(f"vin_{v_sgbd}_{vjob}", {"sgbd": v_sgbd, "job": vjob, "interface": interface, "remote_host": eff_ip})
                             if vr.get("ok"):
                                 gw_vin_res = vr
+                                if extract_ecu_vin_info(vr)["vin_conflict"]:
+                                    arbiter.clear_vehicle_context()
+                                    return err_response("ERR_VIN_MISMATCH", "Conflicting full VINs within one ECU response.", extra={"vin_conflict": True})
                                 cand_v = _extract_ecu_vin_from_result(vr)
                                 if is_valid_vin(cand_v):
                                     raw_vin = cand_v
@@ -961,7 +969,12 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 "gear_conflict": gear_conflict or None,
                 "gear_conflict_detail": gear_conflict_ctx,
                 "telemetry_read_loss": telemetry_read_loss or None,
-                "telemetry_complete": not bool(telemetry_read_loss),
+                "telemetry_transport_complete": not bool(telemetry_read_loss),
+                "telemetry_missing": [k for k, value in (("voltage", voltage_v), ("rpm", rpm), ("speed", vehicle_speed_kmh)) if value is None]
+                                     + (["gear"] if connect_has_egs and not gear_position else []),
+                "telemetry_complete": bool(comm_ok and not telemetry_read_loss and not voltage_conflict and not rpm_conflict
+                                           and not gear_conflict and voltage_v is not None and rpm is not None
+                                           and vehicle_speed_kmh is not None and (not connect_has_egs or bool(gear_position))),
                 "has_egs": connect_has_egs,
                 "external_bmw_processes": ext_procs,
                 "usb_dcan": ista_net.dcan_info() if interface.strip().upper() in _DCAN_INTERFACES else None,
@@ -978,7 +991,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 },
                 "arbiter": arbiter.status(),
             }
-            safety.write_audit(
+            audit_completed(safety, res,
                 "vehicle_connect",
                 {
                     "ok": comm_ok,

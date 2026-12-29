@@ -43,6 +43,7 @@ from ..server_helpers import (
     _stage_nhtsa_safe_fa_for_vcm_write,
 )
 from ..server_helpers.cafd_tool_helpers import normalize_fa_e_ho_word_lists, normalize_fa_sa_code_lists
+from .context import audit_completed
 from .context import ServerContext
 from .param_types import (
     ConfirmPlanHashParam,
@@ -856,7 +857,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             )
             return _bounded(g_res, prefix="fa_edit")
         try:
-            safety.write_audit("esys_fa_edit", {"edited_fa": str(out_fa), "changes": changes, "write_to_vcm": False, "ok": res["ok"]})
+            audit_completed(safety, res, "esys_fa_edit", {"edited_fa": str(out_fa), "changes": changes, "write_to_vcm": False, "ok": res["ok"]})
         except Exception as audit_err:
             res = dict(res)
             res["audit_write_ok"] = False

@@ -371,8 +371,8 @@ def extract_numeric_value(job_res: dict[str, Any], key_hints: tuple[str, ...]) -
     return best_val
 
 
-def _unit_scale_to_kmh(row: dict[str, Any], key: str) -> float:
-    """Returns a scale factor to km/h if a matching speed unit field is present in `row`, else 1.0."""
+def _unit_scale_to_kmh(row: dict[str, Any], key: str) -> float | None:
+    """Treat absent units as native km/h, reject incompatible explicit units."""
     ku = str(key).upper()
     base = re.sub(r"_(?:WERT|VAL|VALUE)$", "", ku)
     cand_keys = (f"{base}_EINH", f"{base}_UNIT", f"{ku}_EINH", f"{ku}_UNIT", "EINH", "UNIT")
@@ -394,7 +394,7 @@ def _unit_scale_to_kmh(row: dict[str, Any], key: str) -> float:
         return 0.0036
     if raw_unit in ("mph", "mi/h", "miles/h"):
         return 1.609344
-    return 1.0
+    return 1.0 if raw_unit in ("km/h", "kmh", "kph", "km/std", "km/hrs", "kmph") else None
 
 
 def extract_max_numeric_value(
@@ -425,24 +425,31 @@ def extract_max_numeric_value(
     if not assessment.trusted and not allow_partial:
         if not (assessment.has_data_loss and is_speed_hint):
             return None
+    invalid_channel = False
     all_vals: list[float] = []
     for row in job_res.get("sets") or []:
         if not isinstance(row, dict):
             continue
         for k, v in row.items():
             ku = str(k).upper()
-            if ku.endswith(_META_SUFFIXES) or v in (None, "") or isinstance(v, bool):
+            if ku.endswith(_META_SUFFIXES) or not any(h in ku for h in hints_u):
                 continue
-            if not any(h in ku for h in hints_u):
+            if is_speed_hint and re.search(r"(?:^|_)(?:STATUS|STATE|ID|TARGET|SOLL|FLAG|VALID|MAX|MIN|INDEX|ERROR|LIMIT)(?:_|$)", ku):
                 continue
-            num = parse_finite_float(v)
-            if num is None:
-                continue
+            num = None if isinstance(v, bool) else parse_finite_float(v)
             scale = _unit_scale_to_kmh(row, str(k)) if is_speed_hint else 1.0
+            if num is None or scale is None or not math.isfinite(num * scale):
+                invalid_channel = True
+                continue
+            if is_speed_hint and num == 0 and not re.fullmatch(
+                r"(?:STAT_)?(?:DSC_)?(?:VEHICLE_|VEH_|WHEEL_|RAD_?)?(?:GESCHWINDIGKEIT|SPEED|V_RAD|RAD_GESCHW)"
+                r"(?:_RAD)?(?:_(?:VL|VR|HL|HR|FL|FR|RL|RR|FZG))?(?:_(?:WERT|VAL|VALUE))?", ku
+            ):
+                continue
             all_vals.append(abs(num) * scale)
     if all_vals:
         max_val = max(all_vals)
-        if not assessment.trusted and not allow_partial:
+        if (invalid_channel and is_speed_hint) or (not assessment.trusted and not allow_partial):
             return max_val if max_val > 0.0 else None
         return max_val
     return None

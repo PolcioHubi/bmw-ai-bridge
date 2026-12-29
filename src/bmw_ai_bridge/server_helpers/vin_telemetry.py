@@ -216,10 +216,14 @@ def _extract_voltage_candidates(job_res: dict[str, Any]) -> tuple[float | None, 
                 num = float(v)
             else:
                 s = str(v).strip().replace(",", ".")
+                if s.lower().lstrip("+-") in {"nan", "inf", "infinity"}:
+                    return None, []
                 if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", s):
                     continue
                 num = float(s)
-            if not math.isfinite(num) or num < 0.0:
+            if not math.isfinite(num):
+                return None, []
+            if num < 0.0:
                 continue
 
             scaled = _scale_voltage_candidate(ku, num, upper_row)
@@ -328,11 +332,13 @@ def _extract_engine_rpm_detail(job_res: dict[str, Any]) -> tuple[float | None, s
                 num = float(v)
             else:
                 s = str(v).strip().replace(",", ".")
+                if s.lower().lstrip("+-") in {"nan", "inf", "infinity"}:
+                    return None, "nonfinite_rpm", sorted(all_vals)
                 if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", s):
                     continue
                 num = float(s)
             if not math.isfinite(num):
-                continue
+                return None, "nonfinite_rpm", sorted(all_vals)
             # Fail closed on negative RPM fault sentinels (e.g. -1, -32768) so they can never be masked as 0.0 RPM!
             if num < 0.0:
                 return None, f"negative_rpm_sentinel({num})", sorted(all_vals + [num])

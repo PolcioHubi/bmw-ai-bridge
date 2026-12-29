@@ -162,8 +162,8 @@ class PlanLedger:
                 "",
                 "Missing confirm_plan_hash. Run with dry_run=True first and pass the returned plan_hash.",
             )
-        now_mono = time.monotonic()
         with self._plan_lock:
+            now_mono = time.monotonic()
             self._prune_old_plans_locked(now_mono)
             rec = self._plans.get(supplied)
             if rec is None:
@@ -230,8 +230,8 @@ class PlanLedger:
                 rec.execution_ok = bool(ok)
 
     def list_plans(self, *, include_finished: bool = False) -> list[dict[str, Any]]:
-        now_mono = time.monotonic()
         with self._plan_lock:
+            now_mono = time.monotonic()
             self._prune_old_plans_locked(now_mono)
             out = []
             for rec in self._plans.values():
@@ -243,8 +243,8 @@ class PlanLedger:
 
     def revoke_plan(self, plan_hash: str) -> bool:
         ph = (plan_hash or "").strip().lower()
-        now_mono = time.monotonic()
         with self._plan_lock:
+            now_mono = time.monotonic()
             self._refresh_expired_locked(now_mono)
             rec = self._plans.get(ph)
             if rec is not None and rec.status == "pending":
@@ -254,8 +254,8 @@ class PlanLedger:
 
     def revoke_all_plans(self) -> int:
         count = 0
-        now_mono = time.monotonic()
         with self._plan_lock:
+            now_mono = time.monotonic()
             self._refresh_expired_locked(now_mono)
             for rec in self._plans.values():
                 if rec.status == "pending":

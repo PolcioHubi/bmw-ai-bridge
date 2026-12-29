@@ -198,6 +198,7 @@ def attach_session_close_to_result(res: Any, close_status: dict[str, Any] | None
         res["session_close"] = close_status
         if is_session_close_unresolved(close_status):
             res["session_close_unresolved"] = True
+            res["do_not_retry_vehicle_operation"] = True
             res["bus_latched_unresolved"] = bool(close_status.get("bus_latched_unresolved", False))
             if close_status.get("bus_latch_persist_failed"):
                 res["bus_latch_persist_failed"] = True
@@ -566,6 +567,14 @@ def record_live_post_exec_audit(
             "duration_ms": dur_ms,
             **({"error": err_msg} if err_msg else {}),
         }
+        if isinstance(res, dict):
+            for field in ("execution_outcome", "execution_state", "error_code", "unresolved", "do_not_retry_vehicle_operation"):
+                value = res.get(field)
+                if isinstance(value, (bool, str)):
+                    audit_payload[field] = value[:128] if isinstance(value, str) else value
+            for field in ("completed_steps", "unexecuted_targets", "attempted_targets"):
+                if isinstance(res.get(field), list):
+                    audit_payload[field + "_count"] = len(res[field])
         if session_close_info is not None:
             audit_payload["session_close_ok"] = bool(session_close_info.get("ok"))
             if session_close_info.get("execution_state"):
@@ -588,6 +597,7 @@ def record_live_post_exec_audit(
     except Exception as audit_err:
         if isinstance(res, dict):
             res["audit_write_ok"] = False
+            res["do_not_retry_vehicle_operation"] = True
             res["audit_write_error"] = str(audit_err)
             res["post_publish_error"] = {"stage": "audit_log", "error": f"{type(audit_err).__name__}: {audit_err}"}
 

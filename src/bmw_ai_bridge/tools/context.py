@@ -49,6 +49,15 @@ _VER_CAFD_RE = re.compile(
 )
 
 
+def audit_completed(safety: Any, result: dict[str, Any], event: str, payload: dict[str, Any]) -> None:
+    """Preserve completed work if writing its final audit entry fails."""
+    try:
+        safety.write_audit(event, payload)
+    except Exception as exc:
+        result.update(audit_write_ok=False, audit_write_error=str(exc), do_not_retry_vehicle_operation=True,
+                      post_publish_error={"stage": "audit_log", "error": str(exc)})
+
+
 def _normalize_versioned_caf_id(raw_caf: str) -> str:
     """Canonicalizes explicit versioned CAFD IDs (e.g. '000017be-062_010_112', 'cafd_000017be-062_010_112',
     'CAFD-000017BE-062.010.112') to 'cafd_000017be.caf.062_010_112' without guessing versions for bare 8-hex IDs."""
@@ -163,20 +172,18 @@ def _annotate_ncd_vin_binding_status(
         )
     )
 
-    if worker_draft or worker_unbound or (cps_zero and (is_c23 or bool(req_vin_clean))) or warn_implies_unbound or explicit_vin_unconfirmed:
-        res["draft_only"] = True
-        res["vin_bound"] = False
-        res["approved_for_vehicle_write"] = False
-        if not res.get("draft_reason"):
-            res["draft_reason"] = (
-                "Generated NCD is NOT confirmed bound to vehicle VIN/CPS (draft_only=True); "
-                "not approved for live vehicle write."
-            )
-    else:
-        res.setdefault("draft_only", False)
-        if res.get("vin_bound") is None and (fa_had_vin or req_vin_clean):
-            res["vin_bound"] = True
-        res.setdefault("approved_for_vehicle_write", not bool(res["draft_only"]))
+    vin_bound = (res.get("vin_bound") is True and res.get("cps_verified") is True
+                 and not (worker_unbound or cps_zero or warn_implies_unbound or explicit_vin_unconfirmed))
+    valid = bool(ncds) and res.get("valid") is not False and all(
+        isinstance(item, dict) and item.get("valid") is True for item in ncds
+    )
+    res["validation_confirmed"] = valid
+    res["vin_bound"] = vin_bound
+    res["draft_only"] = worker_draft or not vin_bound or not valid
+    # Offline generation cannot grant live SafetyGate authorization.
+    res["approved_for_vehicle_write"] = False
+    if res["draft_only"] and not res.get("draft_reason"):
+        res["draft_reason"] = "Generated NCD lacks confirmed VIN/CPS binding or validation."
 
 
 def _annotate_diff_equality_metadata(
@@ -235,6 +242,9 @@ def _annotate_diff_equality_metadata(
         if isinstance(v_leg, int) and not isinstance(v_leg, bool):
             compared_fns = v_leg
 
+    if "compared_config_functions" in res:
+        config_count = res["compared_config_functions"]
+        compared_fns = config_count if type(config_count) is int else None
     if defined_fns is not None and "defined_functions" not in res:
         res["defined_functions"] = defined_fns
     if skipped_fns is not None:

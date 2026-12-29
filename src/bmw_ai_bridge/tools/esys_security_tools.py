@@ -71,6 +71,7 @@ from ..server_helpers.security_tool_helpers import (
     _validate_opt_paths,
     _validate_server_abort_session_binding,
 )
+from .context import audit_completed
 from .context import ServerContext
 from .param_types import (
     AllowDmeFlashParam, ConfirmPlanHashParam, ConfirmStationaryParam, DiagAddrsParam,
@@ -167,7 +168,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             if conn_cfg is not None:
                 res["connection_config"] = str(conn_cfg)
             enrich_fsc_output(res, app_id_hint=application_number, upgrade_index_hint=upgrade_index)
-            safety.write_audit("esys_fsc_swt", {"action": "status", "ok": res.get("ok"), "dry_run": dry_run})
+            audit_completed(safety, res, "esys_fsc_swt", {"action": "status", "ok": res.get("ok"), "dry_run": dry_run})
             return _json(res)
 
         if act in ("write_vin", "store", "update", "upgrade", "deactivate"):
@@ -380,7 +381,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
 
         if lc == "server_start":
             res = esys_cli.start_batch_server(dry_run=dry_run)
-            safety.write_audit(
+            audit_completed(safety, res,
                 "esys_ecu_advanced",
                 {
                     "cmd": "server_start",
@@ -416,7 +417,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     # Exit code 3 means CANNOT_CONNECT_TO_SERVER; only clear lock if E-Sys process is verified absent!
                     absent, ext_st = _esys_server_process_confirmed_absent()
                     if not absent:
-                        safety.write_audit("esys_ecu_advanced", {"cmd": "server_reset_lock", "ok": False, "reason": "exit_code_3_but_esys_still_running", "external": ext_st})
+                        audit_completed(safety, chk, "esys_ecu_advanced", {"cmd": "server_reset_lock", "ok": False, "reason": "exit_code_3_but_esys_still_running", "external": ext_st})
                         return err_response(
                             "ERR_ESYS_SERVER_STILL_OPEN",
                             "Refusing to clear persistent E-Sys bus lock on exit_code=3 (cannot connect to Batch Server): "
@@ -429,7 +430,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                             "Verified E-Sys server absent, but failed to persist cleared session state to disk.",
                             extra={"esys_server_connection_open": True, "server_check": chk},
                         )
-                    safety.write_audit("esys_ecu_advanced", {"cmd": "server_reset_lock", "ok": True, "server_stopped": True})
+                    audit_completed(safety, chk, "esys_ecu_advanced", {"cmd": "server_reset_lock", "ok": True, "server_stopped": True})
                     return _json({
                         "ok": True,
                         "esys_server_connection_open": False,
@@ -449,7 +450,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                             "Closed E-Sys Batch Server connection, but failed to persist cleared session state to disk.",
                             extra={"esys_server_connection_open": True, "server_check": chk, "close_connection": close_res},
                         )
-                    safety.write_audit("esys_ecu_advanced", {"cmd": "server_reset_lock", "ok": True, "closed_live_connection": True})
+                    audit_completed(safety, close_res, "esys_ecu_advanced", {"cmd": "server_reset_lock", "ok": True, "closed_live_connection": True})
                     return _json({
                         "ok": True,
                         "esys_server_connection_open": False,
@@ -457,7 +458,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                         "close_connection": close_res,
                         "note": "Closed active E-Sys Batch Server connection and cleared persistent bus lock.",
                     })
-                safety.write_audit("esys_ecu_advanced", {"cmd": "server_reset_lock", "ok": False, "reason": "closeconnection_failed"})
+                audit_completed(safety, close_res, "esys_ecu_advanced", {"cmd": "server_reset_lock", "ok": False, "reason": "closeconnection_failed"})
                 return err_response(
                     "ERR_ESYS_SERVER_STILL_OPEN",
                     "Refusing to clear persistent E-Sys bus lock: Batch Server is still running and -closeconnection failed. "
@@ -490,20 +491,19 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                         if lc == "server_stop"
                         else esys_cli.run_batch([flag_sc], use_server=True, dry_run=False, timeout_s=30)
                     )
-                    should_clear = (
-                        not res.get("foreign_server_detected")
-                        and (
-                            bool(res.get("ok"))
-                            or (res.get("exit_code") == 3 and _esys_server_process_confirmed_absent()[0])
-                        )
-                    )
+                    should_clear = bool(res.get("ok")) and not res.get("foreign_server_detected")
+                    if res.get("exit_code") == 3:
+                        should_clear = not res.get("foreign_server_detected") and _esys_server_process_confirmed_absent()[0]
+                        if not should_clear:
+                            res.update(ok=False, already_stopped=False, error_code="ERR_ESYS_SERVER_STILL_OPEN",
+                                       error="Cannot confirm that the unreachable server stopped. Retaining session state.")
                     if should_clear and not arbiter.set_esys_server_connection(False):
                         return err_response(
                             "ERR_STATE_PERSIST_FAILED",
                             f"E-Sys server {flag_sc} completed, but failed to persist cleared session state to disk; bus lock remains active.",
                             extra={"execution": res, "esys_server_connection_open": True},
                         )
-            safety.write_audit("esys_ecu_advanced", {"cmd": lc, "dry_run": dry_run, "ok": res.get("ok")})
+            audit_completed(safety, res, "esys_ecu_advanced", {"cmd": lc, "dry_run": dry_run, "ok": res.get("ok")})
             return _json(res)
         if lc == "server_abort_tal":
             srv_open, sess_vin, sess_ip, sess_gen, active_tal_id = arbiter.get_esys_server_session_snapshot()
@@ -683,7 +683,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                                 },
                             )
             res["connection_config"] = str(conn_cfg)
-            safety.write_audit("esys_ecu_advanced", {"cmd": "server_open", "dry_run": dry_run, "ok": res.get("ok"), "vin": eff_vin_clean, "ip": eff_ip_clean})
+            audit_completed(safety, res, "esys_ecu_advanced", {"cmd": "server_open", "dry_run": dry_run, "ok": res.get("ok"), "vin": eff_vin_clean, "ip": eff_ip_clean})
             return _json(res)
         if lc == "compare_cvn":
             sm_clean, norm_cvn_ecus, cvn_err = _validate_compare_cvn_inputs(
@@ -765,7 +765,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
             else:
                 res = esys_cli.run_batch(pdx_args, use_server=use_server, dry_run=dry_run, log_prefix="pdx_swe_versions", mutating=False)
-            safety.write_audit("esys_ecu_advanced", {"cmd": "-listPdxSweVersions", "dry_run": dry_run, "ok": res.get("ok")})
+            audit_completed(safety, res, "esys_ecu_advanced", {"cmd": "-listPdxSweVersions", "dry_run": dry_run, "ok": res.get("ok")})
             return _json(res)
         if lc in ("ncd_to_fwl_batch", "ncd2fwl", "-ncd2fwl"):
             ncd_args, out_dir_ncd, ncd_fwl_err = _prepare_ncd_to_fwl_args(
@@ -784,7 +784,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             else:
                 res = esys_cli.run_batch(ncd_args, use_server=use_server, dry_run=dry_run, log_prefix="ncd2fwl", mutating=False)
             res["out_dir"] = out_dir_ncd
-            safety.write_audit("esys_ecu_advanced", {"cmd": "-ncd2Fwl", "dry_run": dry_run, "ok": res.get("ok"), "out_dir": out_dir_ncd})
+            audit_completed(safety, res, "esys_ecu_advanced", {"cmd": "-ncd2Fwl", "dry_run": dry_run, "ok": res.get("ok"), "out_dir": out_dir_ncd})
             return _json(res)
         if lc in ("pdx_edit", "pdxedit", "-pdxedit"):
             pdx_edit_args, out_pdx_str, pdx_edit_err = _prepare_pdx_edit_args(
@@ -803,7 +803,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             else:
                 res = esys_cli.run_batch(pdx_edit_args, use_server=use_server, dry_run=dry_run, log_prefix="pdx_edit", mutating=False)
             res["out_file"] = out_pdx_str
-            safety.write_audit("esys_ecu_advanced", {"cmd": "-pdxEdit", "dry_run": dry_run, "ok": res.get("ok"), "out_file": out_pdx_str})
+            audit_completed(safety, res, "esys_ecu_advanced", {"cmd": "-pdxEdit", "dry_run": dry_run, "ok": res.get("ok"), "out_file": out_pdx_str})
             return _json(res)
 
         cmd = raw_cmd if raw_cmd.startswith("-") else f"-{raw_cmd}"
@@ -978,7 +978,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             res = esys_cli.run_batch(args, use_server=use_server, dry_run=dry_run, log_prefix="esys_adv")
         if conn_cfg_str:
             res["connection_config"] = conn_cfg_str
-        safety.write_audit("esys_ecu_advanced", {"cmd": cmd, "dry_run": dry_run, "ok": res.get("ok")})
+        audit_completed(safety, res, "esys_ecu_advanced", {"cmd": cmd, "dry_run": dry_run, "ok": res.get("ok")})
         return _json(res)
 
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
@@ -1052,7 +1052,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 owner="esys", operation="esys_kds_check", interface=interface, target_ip=eff_ip, vin=eff_vin,
                 use_esys_server=False, fn=lambda: esys_java.call("live_kds_check", kds_p, timeout_s=120.0),
             )
-            safety.write_audit("esys_secure_diagnostics", {"action": "kds_check", "vin": eff_vin, "ok": res.get("ok")})
+            audit_completed(safety, res, "esys_secure_diagnostics", {"action": "kds_check", "vin": eff_vin, "ok": res.get("ok")})
             return _bounded(res, prefix="kds_check")
 
         if act == "token_request":
@@ -1228,7 +1228,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 fn=lambda: esys_java.call("live_secure_diagnostics", params, timeout_s=120.0),
             )
             enrich_sfa_output(res)
-            safety.write_audit("esys_secure_diagnostics", {"action": "status", "vin": eff_vin, "ok": res.get("ok")})
+            audit_completed(safety, res, "esys_secure_diagnostics", {"action": "status", "vin": eff_vin, "ok": res.get("ok")})
             return _bounded(res, prefix="secure_diag")
 
         ro_map = _SEC_BATCH_RO_MAP

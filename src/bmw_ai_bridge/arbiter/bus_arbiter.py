@@ -1265,9 +1265,9 @@ class VehicleBusArbiter:
         rpm_max_age_s: float = 15.0,
     ) -> dict[str, Any]:
         """Return fresh cached vehicle context with independent voltage/RPM/speed TTL and strict VIN binding."""
-        now_mono = time.monotonic()
         with self._lock:
             ctx = dict(self._last_vehicle)
+            now_mono = time.monotonic()
         if not ctx:
             return {}
         updated_mono = ctx.get("updated_mono")

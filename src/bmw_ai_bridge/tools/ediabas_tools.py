@@ -44,6 +44,7 @@ from ..server_helpers import (
     _resolve_live_ctx,
 )
 from ..telemetry_completeness import assess_ediabas_telemetry_completeness
+from .context import audit_completed
 from .context import ServerContext
 from .param_types import (
     AllowDmeFlashParam,
@@ -359,7 +360,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 timeout_s=max(45.0, t_ms / 1000.0 + 15.0),
             ),
         )
-        safety.write_audit("ediabas_run_job", {"sgbd": sgbd, "job": job_u, "mutating": False, "ok": res.get("ok"), "job_status": res.get("job_status")})
+        audit_completed(safety, res, "ediabas_run_job", {"sgbd": sgbd, "job": job_u, "mutating": False, "ok": res.get("ok"), "job_status": res.get("job_status")})
         return _bounded(res, prefix=f"ediabas_{sgbd}")
 
     @mcp.tool(annotations=SNAPSHOT_WRITE_LOCAL_ANN)
