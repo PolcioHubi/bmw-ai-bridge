@@ -106,7 +106,28 @@ namespace BmwIstaBridge
             public void AddTestPlanItem(string key, Dictionary<string, object> item) => TryAdd(key, item, SeenTestItems, TestPlanItems, 300, ref TestPlanTruncated);
             public void AddMeasurePlanItem(string key, Dictionary<string, object> item) => TryAdd(key, item, SeenMeasureItems, MeasurePlanItems, 300, ref MeasurePlanTruncated);
 
-            private static void TryAdd(
+            private readonly Dictionary<Dictionary<string, object>, string> keys = new Dictionary<Dictionary<string, object>, string>();
+
+            public void Merge(ReportAccumulator file)
+            {
+                foreach (var row in file.Ecus) AddEcu(file.keys[row], row);
+                foreach (var row in file.Dtcs) AddDtc(file.keys[row], row);
+                foreach (var row in file.TestPlanItems) AddTestPlanItem(file.keys[row], row);
+                foreach (var row in file.MeasurePlanItems) AddMeasurePlanItem(file.keys[row], row);
+                HasErrors |= file.HasErrors;
+                HasCancelled |= file.HasCancelled;
+                HasIncomplete |= file.HasIncomplete;
+                HasRunPositiveCompletion |= file.HasRunPositiveCompletion;
+                HasModulePositiveCompletion |= file.HasModulePositiveCompletion;
+                HasStepPositiveCompletion |= file.HasStepPositiveCompletion;
+                HasEcuPositiveCompletion |= file.HasEcuPositiveCompletion;
+                EcusTruncated |= file.EcusTruncated;
+                DtcsTruncated |= file.DtcsTruncated;
+                TestPlanTruncated |= file.TestPlanTruncated;
+                MeasurePlanTruncated |= file.MeasurePlanTruncated;
+            }
+
+            private void TryAdd(
                 string key,
                 Dictionary<string, object> item,
                 HashSet<string> seen,
@@ -115,7 +136,11 @@ namespace BmwIstaBridge
                 ref bool truncated)
             {
                 if (!seen.Add(key)) return;
-                if (list.Count < cap) list.Add(item);
+                if (list.Count < cap)
+                {
+                    list.Add(item);
+                    keys[item] = key;
+                }
                 else truncated = true;
             }
 
@@ -518,27 +543,32 @@ namespace BmwIstaBridge
                     continue;
                 }
 
-                bool hadRunPositiveBefore = acc.HasRunPositiveCompletion;
+                var candidate = new ReportAccumulator();
                 try
                 {
                     bool parsedThisFile = false;
                     if (ext == ".xml")
                     {
-                        parsedThisFile = ParseXmlReport(filePath, acc);
+                        parsedThisFile = ParseXmlReport(filePath, candidate);
                     }
                     else if (ext == ".json")
                     {
-                        parsedThisFile = ParseJsonReport(filePath, acc);
+                        parsedThisFile = ParseJsonReport(filePath, candidate);
                     }
                     else if (ext == ".html" || ext == ".htm" || ext == ".log" || ext == ".txt")
                     {
-                        parsedThisFile = ParseTextOrHtmlReport(filePath, acc);
+                        parsedThisFile = ParseTextOrHtmlReport(filePath, candidate);
                     }
+                    // Incomplete input still blocks confirmation, even when it could not be classified.
+                    acc.DepthTruncated |= candidate.DepthTruncated;
+                    acc.JsonDepthTruncated |= candidate.JsonDepthTruncated;
+                    acc.TextScanTruncated |= candidate.TextScanTruncated;
                     if (parsedThisFile)
                     {
                         parsedReportCount++;
                         correlatedReportFiles.Add(fi.FullName);
-                        if (!hadRunPositiveBefore && acc.HasRunPositiveCompletion && finalReportFile == null)
+                        acc.Merge(candidate);
+                        if (candidate.HasRunPositiveCompletion && finalReportFile == null)
                             finalReportFile = fi.FullName;
                     }
                 }
@@ -691,24 +721,26 @@ namespace BmwIstaBridge
             // An empty root element like <TestReport/> without any child elements or attributes is NOT a valid report (#189)
             bool recognized = rootNameHint && (doc.Root.HasElements || doc.Root.HasAttributes || !string.IsNullOrWhiteSpace(doc.Root.Value));
 
-            // Check root-level explicit status/result/state/success/ok attributes (#425, #609, C11)
-            foreach (var attr in doc.Root.Attributes())
-            {
-                string an = attr.Name.LocalName.ToLowerInvariant();
-                if (an == "status" || an == "result" || an == "state")
-                {
-                    acc.RecordStatusString(attr.Value);
-                }
-                else if (an == "success" || an == "ok")
-                {
-                    acc.RecordSuccessFlag(attr.Value);
-                }
-            }
-
             foreach (var el in doc.Descendants())
             {
                 string local = el.Name.LocalName;
                 string lower = local.ToLowerInvariant();
+                if (el.HasAttributes && !IsInsideDtcXmlElement(el) &&
+                    lower != "dtc" && lower != "fault" && lower != "faultentry" && lower != "fehler")
+                {
+                    StatusScope scope = ClassifyXmlStatusScope(el);
+                    if (el == doc.Root || scope != StatusScope.Run)
+                    {
+                        foreach (var attr in el.Attributes())
+                        {
+                            string an = attr.Name.LocalName.ToLowerInvariant();
+                            if (an == "status" || an == "result" || an == "state")
+                                acc.RecordStatusString(attr.Value, scope);
+                            else if (an == "success" || an == "ok")
+                                acc.RecordSuccessFlag(attr.Value, scope);
+                        }
+                    }
+                }
 
                 if (lower == "ecu" || lower == "controlunit" || lower == "busecu" || lower == "ecuvariant")
                 {
@@ -905,9 +937,8 @@ namespace BmwIstaBridge
 
         private static StatusScope ClassifyXmlStatusScope(XElement el)
         {
-            for (var anc = el.Parent; anc != null; anc = anc.Parent)
+            for (var anc = el; anc != null; anc = anc.Parent)
             {
-                if (anc.Parent == null) break; // root element stays Run scope
                 string ancL = anc.Name.LocalName.ToLowerInvariant();
                 if (ancL == "ecu" || ancL == "controlunit" || ancL == "busecu" || ancL == "ecuvariant" || ancL == "ecus")
                     return StatusScope.Ecu;

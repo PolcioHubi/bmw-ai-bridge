@@ -217,6 +217,9 @@ namespace BmwIstaBridge
             string tempSnapshotPath = null;
             string mutLogPath = null;
             bool leftRunning = false;
+            bool launched = false;
+            bool processExited = false;
+            int launchedPid = -1;
             bool sawStreamedConsoleError = false;
             try
             {
@@ -351,7 +354,8 @@ namespace BmwIstaBridge
 
                         if (!proc.Start())
                             return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = "Failed to start TestAutomation.exe process." };
-
+                        launched = true;
+                        launchedPid = proc.Id;
                         try { proc.BeginOutputReadLine(); }
                         catch (Exception ex) { streamScanReasons.Add($"stdout_begin_read_exception:{ex.GetType().Name}:{ex.Message}"); }
                         try { proc.BeginErrorReadLine(); }
@@ -452,6 +456,7 @@ namespace BmwIstaBridge
                         }
                         stdoutTail = outSnap.Length <= 50 ? string.Join("\n", outSnap) : string.Join("\n", outSnap.Skip(outSnap.Length - 50));
                         stderrTail = errSnap.Length <= 30 ? string.Join("\n", errSnap) : string.Join("\n", errSnap.Skip(errSnap.Length - 30));
+                        processExited = true;
                         exitCode = proc.ExitCode;
                     }
                 }
@@ -471,43 +476,44 @@ namespace BmwIstaBridge
 
                     PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
                     bool started = false;
-                    using (var fs = new FileStream(mutLogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
-                    {
-                        if (!SetHandleInformation(fs.SafeFileHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
-                        {
-                            int err = Marshal.GetLastWin32Error();
-                            return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = $"SetHandleInformation failed for TestAutomation log (Win32={err})." };
-                        }
-                        IntPtr logHandle = fs.SafeFileHandle.DangerousGetHandle();
-                        var si = new STARTUPINFO
-                        {
-                            cb = Marshal.SizeOf(typeof(STARTUPINFO)),
-                            dwFlags = STARTF_USESTDHANDLES,
-                            hStdInput = IntPtr.Zero,
-                            hStdOutput = logHandle,
-                            hStdError = logHandle
-                        };
-                        var cmdLine = new StringBuilder($"\"{taExe}\" -simulationconfig \"{execConfigPath}\"");
-                        started = CreateProcessW(
-                            taExe,
-                            cmdLine,
-                            IntPtr.Zero,
-                            IntPtr.Zero,
-                            true,
-                            CREATE_NO_WINDOW,
-                            IntPtr.Zero,
-                            _releaseDir,
-                            ref si,
-                            out pi);
-                        if (!started)
-                        {
-                            int err = Marshal.GetLastWin32Error();
-                            return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = $"Failed to start TestAutomation.exe process (Win32={err})." };
-                        }
-                    }
-
                     try
                     {
+                        using (var fs = new FileStream(mutLogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                        {
+                            if (!SetHandleInformation(fs.SafeFileHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+                            {
+                                int err = Marshal.GetLastWin32Error();
+                                return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = $"SetHandleInformation failed for TestAutomation log (Win32={err})." };
+                            }
+                            IntPtr logHandle = fs.SafeFileHandle.DangerousGetHandle();
+                            var si = new STARTUPINFO
+                            {
+                                cb = Marshal.SizeOf(typeof(STARTUPINFO)),
+                                dwFlags = STARTF_USESTDHANDLES,
+                                hStdInput = IntPtr.Zero,
+                                hStdOutput = logHandle,
+                                hStdError = logHandle
+                            };
+                            var cmdLine = new StringBuilder($"\"{taExe}\" -simulationconfig \"{execConfigPath}\"");
+                            started = CreateProcessW(
+                                taExe,
+                                cmdLine,
+                                IntPtr.Zero,
+                                IntPtr.Zero,
+                                true,
+                                CREATE_NO_WINDOW,
+                                IntPtr.Zero,
+                                _releaseDir,
+                                ref si,
+                                out pi);
+                            if (!started)
+                            {
+                                int err = Marshal.GetLastWin32Error();
+                                return new Dictionary<string, object> { ["ok"] = false, ["ta_process_launched"] = false, ["execution_outcome"] = "NOT_SENT", ["error"] = $"Failed to start TestAutomation.exe process (Win32={err})." };
+                            }
+                            launched = true;
+                            launchedPid = unchecked((int)pi.dwProcessId);
+                        }
                         uint waitRes = WaitForSingleObject(pi.hProcess, (uint)waitMs);
                         if (waitRes != WAIT_OBJECT_0)
                         {
@@ -534,6 +540,7 @@ namespace BmwIstaBridge
                                             "verify the ECU state (fault memory / ISTA) before any retry. Do not auto-retry."
                             };
                         }
+                        processExited = true;
                         if (GetExitCodeProcess(pi.hProcess, out uint rawExit))
                         {
                             exitCode = unchecked((int)rawExit);
@@ -595,7 +602,6 @@ namespace BmwIstaBridge
                     result["error"] = $"Required TestAutomation console log scan was incomplete ({logScanError}); execution cannot be confirmed. Do not auto-retry.";
                 }
 
-                bool confirmedRejectedByReport = false;
                 if (!string.IsNullOrWhiteSpace(configuredResultDir))
                 {
                     result["result_dir"] = configuredResultDir;
@@ -613,7 +619,7 @@ namespace BmwIstaBridge
                             preRunSnapshotOmissions: preRunSnap?.Omissions,
                             dedicatedRunDir: dedicatedRunDir);
                         result["parsed_results"] = parsed;
-                        bool postSnapshotComplete = !parsed.ContainsKey("post_snapshot_complete") || !(parsed["post_snapshot_complete"] is bool psc) || psc;
+                        bool postSnapshotComplete = parsed.TryGetValue("post_snapshot_complete", out object post) && post is bool psc && psc;
                         result["post_snapshot_complete"] = postSnapshotComplete;
                         if (parsed.ContainsKey("snapshot_errors"))
                             result["snapshot_errors"] = parsed["snapshot_errors"];
@@ -631,25 +637,12 @@ namespace BmwIstaBridge
                         bool positiveCompletion = parsed.ContainsKey("positive_completion") && parsed["positive_completion"] is bool pc && pc;
                         bool execConfirmed = parsed.ContainsKey("execution_confirmed") && parsed["execution_confirmed"] is bool ec && ec;
                         bool snapshotUncertain = !preSnapshotComplete || !postSnapshotComplete;
-                        int parseErrCount = parsed.TryGetValue("parse_errors", out object peObj) && peObj is ICollection peCol ? peCol.Count : 0;
-                        int correlatedCount = parsed.TryGetValue("correlated_report_files", out object crObj) && crObj is ICollection crCol ? crCol.Count : 0;
 
                         if (skippedSources > 0 || parsedPartial || snapshotUncertain)
                         {
                             result["partial"] = true;
                             result["skipped_source_files"] = skippedSources;
                         }
-
-                        // #27: CONFIRMED_REJECTED only when a verified report from THIS run explicitly documented
-                        // error/cancellation with complete snapshots, complete log scan, and zero skipped/parse errors.
-                        confirmedRejectedByReport =
-                            !logScanIncomplete &&
-                            !snapshotUncertain &&
-                            !parsedPartial &&
-                            skippedSources == 0 &&
-                            parseErrCount == 0 &&
-                            correlatedCount > 0 &&
-                            (pStatus == "error" || pStatus == "cancelled");
 
                         bool missingPositiveProof = !positiveCompletion;
                         if (parsedNotOk || parsedPartial || skippedSources > 0 || !execConfirmed || missingPositiveProof ||
@@ -715,11 +708,7 @@ namespace BmwIstaBridge
                     result["execution_outcome"] = "CONFIRMED_OK";
                     result["unresolved"] = false;
                 }
-                else if (confirmedRejectedByReport)
-                {
-                    result["execution_outcome"] = "CONFIRMED_REJECTED";
-                    result["unresolved"] = false;
-                }
+                // A failed step or cancellation cannot prove that no ECU changes occurred.
                 else if (isMutating)
                 {
                     result["ok"] = false;
@@ -732,6 +721,26 @@ namespace BmwIstaBridge
                 }
 
                 return result;
+            }
+            catch (Exception ex) when (launched)
+            {
+                leftRunning = !processExited;
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["ta_process_launched"] = true,
+                    ["execution_confirmed"] = false,
+                    ["execution_state"] = "UNKNOWN",
+                    ["execution_outcome"] = "UNKNOWN",
+                    ["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN",
+                    ["unresolved"] = true,
+                    ["process_left_running"] = leftRunning,
+                    ["detach_worker"] = leftRunning,
+                    ["pid"] = launchedPid,
+                    ["process_name"] = "TestAutomation.exe",
+                    ["console_log_path"] = mutLogPath,
+                    ["error"] = $"TestAutomation failed after launch ({ex.GetType().Name}). Do not retry until verified."
+                };
             }
             finally
             {
@@ -1089,8 +1098,8 @@ namespace BmwIstaBridge
                 if (proc.HasExited)
                 {
                     parentExited = true;
-                    treeTerminated = true;
-                    return true;
+                    // An absent parent provides no evidence about descendants.
+                    return false;
                 }
             }
             catch
@@ -1126,7 +1135,7 @@ namespace BmwIstaBridge
                         }
                         else
                         {
-                            treeKilled = killer.ExitCode == 0 || killer.ExitCode == 128;
+                            treeKilled = killer.ExitCode == 0;
                         }
                         try { outDrain.Wait(500); errDrain.Wait(500); } catch { }
                     }
