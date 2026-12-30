@@ -380,6 +380,69 @@ function Find-FirstExisting([string[]]$Candidates) {
     return ""
 }
 
+# Publishes one compiled class set to several folders, all or nothing. Every folder gets a verified copy first; only then
+# are the old classes moved aside and the new ones moved in. Any error puts the old classes back in every folder.
+function Publish-JavaClasses([string]$StageDir, [string[]]$SourceFiles, [string[]]$TargetDirs) {
+    $staged = @(Get-ChildItem -LiteralPath $StageDir -File -Filter "*.class" -ErrorAction Stop)
+    foreach ($src in $SourceFiles) {
+        $main = [System.IO.Path]::GetFileNameWithoutExtension($src) + ".class"
+        if (-not ($staged | Where-Object { $_.Name -ieq $main -and $_.Length -gt 0 })) {
+            throw "compiled class set is incomplete ($main is missing)"
+        }
+    }
+    $tag = [System.Guid]::NewGuid().ToString("N")
+    $plan = @($TargetDirs | ForEach-Object {
+        @{ Dir = $_; New = (Join-Path $_ "_new_$tag"); Old = (Join-Path $_ "_old_$tag"); Touched = $false }
+    })
+    $keepOld = $false
+    try {
+        foreach ($t in $plan) {
+            New-Item -ItemType Directory -Force -Path $t.New -ErrorAction Stop | Out-Null
+            New-Item -ItemType Directory -Force -Path $t.Old -ErrorAction Stop | Out-Null
+            foreach ($cls in $staged) {
+                $copy = Join-Path $t.New $cls.Name
+                Copy-Item -LiteralPath $cls.FullName -Destination $copy -Force -ErrorAction Stop
+                if ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($copy)) -cne [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($cls.FullName))) {
+                    throw "copied class $($cls.Name) differs from the compiled one in '$($t.Dir)'"
+                }
+            }
+        }
+        foreach ($t in $plan) {
+            $t.Touched = $true
+            @(Get-ChildItem -LiteralPath $t.Dir -File -Filter "*.class" -ErrorAction Stop) | Move-Item -Destination $t.Old -ErrorAction Stop
+            @(Get-ChildItem -LiteralPath $t.New -File -Filter "*.class" -ErrorAction Stop) | Move-Item -Destination $t.Dir -ErrorAction Stop
+        }
+    } catch {
+        $reason = $_.Exception.Message
+        try {
+            foreach ($t in ($plan | Where-Object { $_.Touched })) {
+                $oldNames = @(Get-ChildItem -LiteralPath $t.Old -File -Filter "*.class" -ErrorAction Stop | ForEach-Object { $_.Name })
+                # A class that is neither moved aside nor new was never replaced (the move stopped at it): keep it
+                @(Get-ChildItem -LiteralPath $t.Dir -File -Filter "*.class" -ErrorAction Stop) | Where-Object {
+                    $oldNames -contains $_.Name -or (($staged | ForEach-Object { $_.Name }) -contains $_.Name -and -not (Test-Path -LiteralPath (Join-Path $t.New $_.Name)))
+                } | Remove-Item -Force -ErrorAction Stop
+                @(Get-ChildItem -LiteralPath $t.Old -File -Filter "*.class" -ErrorAction Stop) | Move-Item -Destination $t.Dir -ErrorAction Stop
+            }
+        } catch {
+            $keepOld = $true
+            throw "$reason; restoring the previous classes also failed ($($_.Exception.Message)). They are kept in: $(($plan | ForEach-Object { $_.Old }) -join ', ')"
+        }
+        throw "$reason; the previous classes were restored"
+    } finally {
+        foreach ($t in $plan) {
+            Remove-Item -LiteralPath $t.New -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not $keepOld) { Remove-Item -LiteralPath $t.Old -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+# Single source for the closing message and the exit code, so "Setup complete" is never shown next to a build error.
+function Get-SetupExitCode([int]$DoctorExitCode, [string[]]$BuildErrorList) {
+    if ($DoctorExitCode -ne 0) { return $DoctorExitCode }
+    if (@($BuildErrorList | Where-Object { $_ }).Count -gt 0) { return 1 }
+    return 0
+}
+
 function Prompt-Path([string]$Label, [string]$Detected, [string]$Fallback) {
     $def = if ($Detected) { $Detected } else { $Fallback }
     if ($NonInteractive) { return $def }
@@ -631,6 +694,7 @@ if (-not $SkipBuild) {
     $istaSqliteDll = if ($istaBinDir) { Join-Path $istaBinDir "System.Data.SQLite.dll" } else { "" }
     if (-not $dotnet -or -not $hasDotnetSdk) {
         Write-Warn "dotnet SDK not found in PATH — skipping C# worker build. Install .NET SDK + .NET Framework 4.8 Developer Pack."
+        if ($istaSqliteDll -and (Test-Path -LiteralPath $istaSqliteDll -PathType Leaf)) { $buildErrors += "C# worker not built (no .NET SDK)" }
     } elseif (-not $istaSqliteDll -or -not (Test-Path -LiteralPath $istaSqliteDll -PathType Leaf)) {
         Write-Warn "ISTA+ TesterGUI\bin\Release\System.Data.SQLite.dll not found under '$BuildIstaHome' — skipping C# ISTA/EDIABAS worker build (E-Sys/PSdZ features still work)."
     } else {
@@ -693,6 +757,7 @@ if (-not $SkipBuild) {
     }
     if (-not $javac) {
         Write-Warn "JDK $buildMinJavaMajor+ (javac.exe >= $buildMinJavaMajor) not found — skipping Java PSdZ worker build. Install Temurin JDK $buildMinJavaMajor+ (e.g. JDK 17 or 21)."
+        if ($jars.Count -gt 0 -and -not $psdzLegacy3x) { $buildErrors += "Java PSdZ worker not built (no JDK $buildMinJavaMajor+)" }
     } elseif ($jars.Count -eq 0) {
         Write-Warn "No E-Sys JAR files found under '$esysLibDir' — skipping Java PSdZ worker build."
     } elseif ($psdzLegacy3x) {
@@ -737,21 +802,12 @@ if (-not $SkipBuild) {
                     Write-Warn "Java 11 worker build failed (exit $javacRc) — keeping existing compiled classes and continuing setup to write config/bridge.toml..."
                     $buildErrors += "Java 11 worker build failed (exit $javacRc)"
                 } else {
-                    $stagedClasses = @(Get-ChildItem -LiteralPath $javaStageDir -File -Filter "*.class")
-                    if ($stagedClasses.Count -eq 0) {
-                        Write-Warn "Java 11 worker build produced no .class files — keeping existing compiled classes..."
-                        $buildErrors += "Java 11 worker build produced no .class files"
-                    } else {
-                        try {
-                            Get-ChildItem -LiteralPath $javaBuildDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction Stop
-                            $stagedClasses | Copy-Item -Destination $javaBuildDir -Force -ErrorAction Stop
-                            Get-ChildItem -LiteralPath $javaSrcDir -File -Filter "*.class" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction Stop
-                            $stagedClasses | Copy-Item -Destination $javaSrcDir -Force -ErrorAction Stop
-                            Write-Ok "Built Java 11 PSdZ worker classes ($($javaSrcFiles.Count) source files, Java 11 bytecode)"
-                        } catch {
-                            Write-Warn "Failed to deploy compiled Java 11 .class files: $($_.Exception.Message)"
-                            $buildErrors += "Failed to deploy compiled Java 11 .class files: $($_.Exception.Message)"
-                        }
+                    try {
+                        Publish-JavaClasses -StageDir $javaStageDir -SourceFiles $javaSrcFiles -TargetDirs @($javaBuildDir, $javaSrcDir)
+                        Write-Ok "Built Java 11 PSdZ worker classes ($($javaSrcFiles.Count) source files, Java 11 bytecode)"
+                    } catch {
+                        Write-Warn "Failed to deploy compiled Java 11 .class files: $($_.Exception.Message)"
+                        $buildErrors += "Failed to deploy compiled Java 11 .class files: $($_.Exception.Message)"
                     }
                 }
             } finally {
@@ -851,19 +907,20 @@ programming_use_case = ""
 Write-Step "5/5 Running bridge doctor..."
 & $PythonExe -X utf8 -m bmw_ai_bridge.cli --config $cfgPath doctor
 $doctorRc = $LASTEXITCODE
+$setupRc = Get-SetupExitCode -DoctorExitCode $doctorRc -BuildErrorList $buildErrors
 
 $pyJson = Escape-Toml $PythonExe
 $cwdJson = Escape-Toml $RepoRoot
 $cfgJson = Escape-Toml $cfgPath
 
-if ($doctorRc -eq 0) {
+if ($setupRc -eq 0) {
     Write-Host "`n============================================================" -ForegroundColor Green
     Write-Host "  Setup complete! Paste this into your MCP client config:" -ForegroundColor Green
     Write-Host "  (Claude Desktop / Cursor / Antigravity / Codex)" -ForegroundColor Green
     Write-Host "============================================================" -ForegroundColor Green
 } else {
     Write-Host "`n============================================================" -ForegroundColor Yellow
-    Write-Host "  Partial setup (bridge doctor reported missing components)." -ForegroundColor Yellow
+    Write-Host "  Partial setup (missing components or failed worker builds)." -ForegroundColor Yellow
     Write-Host "  You can still paste this MCP config for installed modules:" -ForegroundColor Yellow
     Write-Host "============================================================" -ForegroundColor Yellow
 }
@@ -883,10 +940,9 @@ Write-Host "`nOptional Zero-Write Web UI Cockpit (127.0.0.1:8765):" -ForegroundC
 Write-Host "  `"$PythonExe`" -X utf8 -m bmw_ai_bridge.cli ui" -ForegroundColor White
 
 if ($buildErrors.Count -gt 0) {
-    Write-Host "`n[WARN] One or more worker builds failed: $($buildErrors -join '; ')" -ForegroundColor Yellow
+    Write-Host "`n[WARN] One or more worker builds failed or were skipped: $($buildErrors -join '; ')" -ForegroundColor Yellow
 }
-if ($doctorRc -ne 0 -or $buildErrors.Count -gt 0) {
+if ($setupRc -ne 0) {
     Write-Host "`n[WARN] bridge doctor exited with code $doctorRc — review the checks above and re-run setup.ps1 if you want full ISTA + E-Sys readiness." -ForegroundColor Yellow
-    if ($doctorRc -ne 0) { exit $doctorRc }
-    exit 1
+    exit $setupRc
 }

@@ -32,7 +32,10 @@ _REQUIRED_JAVA_WORKER_CLASSES: tuple[str, ...] = (
     "EsysPsdzWorker.class",
     "PsdzCafdInspector.class",
     "PsdzFaService.class",
+    "PsdzFdlDiffHelper.class",
+    "PsdzKisService.class",
     "PsdzLiveVehicleService.class",
+    "PsdzNcdBlocks.class",
     "PsdzNcdDiffService.class",
     "PsdzNcdPatcher.class",
     "PsdzPathXmlUtils.class",
@@ -373,6 +376,22 @@ def _parse_valid_java_class_major(path: Path) -> int | None:
     if pos + 8 > n:
         return None
     return major
+
+
+def _is_legacy_psdz_api(esys_home: Path) -> bool:
+    """True for E-Sys 3.x, whose psdz-api jars lack SecureCoding: the Java worker cannot be built there (same rule as setup.ps1)."""
+    inspected = False
+    for jar in _safe_iterdir(_find_psdz_lib_dir(esys_home) or esys_home):
+        if not (jar.name.lower().startswith("psdz-api") and jar.suffix.lower() == ".jar"):
+            continue
+        try:
+            with zipfile.ZipFile(jar) as zf:
+                if "com/bmw/psdz/api/SecureCoding.class" in zf.namelist():
+                    return False
+                inspected = True
+        except (OSError, zipfile.BadZipFile):
+            continue
+    return inspected
 
 
 def _inspect_psdz_api_class_major(esys_home: Path) -> int | None:
@@ -1115,11 +1134,25 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             f"{sqlite_interop['available_arches'] or ['none']}. Re-run setup.ps1 (which auto-selects the "
             f"{target_arch} worker build) or rebuild with `{rebuild_hint}`."
         )
+    # A worker missing next to its installed BMW software means every tool of that engine fails, so it is not a mere warning.
+    unusable_workers: list[str] = []
+    if ista_gui_ok and not dotnet_built:
+        unusable_workers.append("BmwIstaBridge.exe (ISTA+ and EDIABAS tools)")
+    if esys_bat.is_file() and psdz_jars and not java_built and not _is_legacy_psdz_api(cfg.paths.esys_home):
+        unusable_workers.append("Java PSdZ worker (E-Sys/PSdZ tools)")
+    if not unusable_workers and not dotnet_built and not java_built:
+        unusable_workers.append("both native workers")
+    if unusable_workers and not bitness_mismatch:
+        compiled_workers_detail["unusable_workers"] = unusable_workers
+        compiled_workers_detail["error"] = (
+            f"Not built: {', '.join(unusable_workers)}. Run setup.ps1 (it needs a .NET SDK with the .NET Framework 4.8 Developer Pack "
+            f"for the C# worker and JDK {esys_min_java_major}+ for the Java worker)."
+        )
     add(
         "compiled_workers",
         dotnet_built and java_built and class_compat and (not bitness_mismatch),
         compiled_workers_detail,
-        severity="error" if bitness_mismatch else "warning",
+        severity="error" if bitness_mismatch or unusable_workers else "warning",
     )
 
     # 7. Dynamic Disk Space across all configured drives / mount points

@@ -75,7 +75,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     try:
-        cfg = load_config(eff_config_arg, ensure_dirs=(args.command not in ("doctor", "ui")))
+        # `setup` creates the data directories itself, after run_setup has validated the whole request
+        cfg = load_config(eff_config_arg, ensure_dirs=(args.command not in ("doctor", "ui", "setup")))
     except Exception as e:
         err_stream = sys.stderr if args.command == "serve" else sys.stdout
         print(json.dumps({"ok": False, "error_code": "ERR_CONFIG_INVALID", "error": str(e)}, indent=2, ensure_ascii=False), file=err_stream)
