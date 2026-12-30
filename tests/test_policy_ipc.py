@@ -445,6 +445,22 @@ def test_psdz_is_started_once_per_process_and_only_for_live_commands(scripted: A
     assert len(started) == 2 and len(started[1].psdz_starts) == 1
 
 
+def test_the_dry_run_starts_psdz_so_that_the_first_write_is_not_stale(scripted: Any, clock: list[float]) -> None:
+    client, started, _latched = scripted(wc.ESYS_JAVA, info=_slow_info(clock, 20.0))
+    before = requests_sent_count()
+    assert client.prepare_live_use() == {}
+    after_start = clock[0]
+    assert after_start == 1020.0, "the slow start happened in the dry run"
+    assert client.prepare_live_use() == {} and clock[0] == after_start, "PSdZ already runs"
+    assert _write(client, clock, measured=clock[0])["ok"] is True
+    assert len(started) == 1 and clock[0] == after_start and requests_sent_count() > before
+
+
+def test_a_failed_start_in_the_dry_run_is_only_a_warning(scripted: Any) -> None:
+    client, _started, latched = scripted(wc.ESYS_JAVA, info=lambda _p, m: [{"ok": False, "error": "no such folder", "_req_id": m["_req_id"]}])
+    assert "no such folder" in client.prepare_live_use()["worker_start_warning"] and latched == []
+
+
 def test_a_refused_command_does_not_count_as_a_psdz_start(scripted: Any) -> None:
     refused = {"ok": False, "error_code": wc.ERR_REQUEST_INVALID, "execution_outcome": "NOT_SENT", "blocked_by_worker_guard": True}
     offline = SAMPLES[wc.ESYS_JAVA]["offline_read"]["command"]

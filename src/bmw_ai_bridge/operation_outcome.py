@@ -311,7 +311,8 @@ def is_refused_before_send(res: Any) -> bool:
     if not isinstance(res, dict) or res.get("ok") is True or is_unresolved_response(res) or _contradicts_not_sent(res):
         return False
     stated = _outcome_text(res)
-    return stated == "NOT_SENT" or (not stated and res.get("error_code") == _STALE_CODE)
+    # A worker guard refuses before it touches the interface and states no outcome of its own.
+    return stated == "NOT_SENT" or (not stated and (res.get("blocked_by_safety") is True or res.get("error_code") == _STALE_CODE))
 
 
 def is_stale_refusal(res: Any) -> bool:

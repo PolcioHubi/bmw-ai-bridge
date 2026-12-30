@@ -79,6 +79,8 @@ def _fake_workers_speak_the_contract(request: pytest.FixtureRequest, monkeypatch
 
         monkeypatch.setattr(_worker_ipc, "negotiate_worker", agree_for_fake_workers(_worker_ipc.negotiate_worker))
         monkeypatch.setattr(EsysJavaWorkerClient, "_start_psdz", psdz_runs_in_fake_workers(EsysJavaWorkerClient._start_psdz))
+        # A dry run in a tool test must not start the real PSdZ on this PC just to have it warm.
+        monkeypatch.setattr(EsysJavaWorkerClient, "prepare_live_use", lambda _self: {})
 
 
 @pytest.fixture(scope="function")

@@ -404,6 +404,22 @@ class EsysJavaWorkerClient(WorkerContractMixin, BusGuardMixin):
         "decode_ncd",
     })
 
+    def prepare_live_use(self) -> dict[str, Any]:
+        """Starts PSdZ during a dry run, because the start takes longer than a measurement stays valid.
+
+        Offline and best effort: returns {} when PSdZ runs, otherwise a warning for the preview. The live call checks again.
+        """
+        proc = self._proc
+        if proc is not None and proc is self._psdz_ready_in and proc.poll() is None:
+            return {}
+        try:
+            reply = self.call("info", {}, timeout_s=PSDZ_START_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001
+            reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if reply.get("ok") is True:
+            return {}
+        return {"worker_start_warning": f"PSdZ could not be started yet: {str(reply.get('error') or 'unknown error')[:300]}"}
+
     def _start_psdz(self, proc: Any, q: queue.Queue[str | None], cmd: str, *, version: int | None, deadline: float) -> dict[str, Any] | None:
         """Starts PSdZ with an offline question, so that the freshness check of `cmd` comes after the slow part of the start.
 

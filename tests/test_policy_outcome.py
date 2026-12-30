@@ -183,6 +183,8 @@ def test_only_a_missing_sgbd_or_job_allows_another_sgbd(reply: dict[str, Any], m
 
 def test_refusal_needs_a_plain_statement() -> None:
     assert is_refused_before_send(STALE) and is_refused_before_send({"ok": False, "execution_outcome": "NOT_SENT"})
+    guard = {"ok": False, "blocked_by_safety": True, "blocked_by_worker_guard": True, "error_code": "ERR_WORKER_DME_BLOCKED"}
+    assert is_refused_before_send(guard) and not is_refused_before_send({**guard, "job_sent": True})
     for doubt in ({"execution_outcome": "API_ERROR"}, {"unresolved": True}, {"job_sent": True}, {"ok": True}):
         assert not is_refused_before_send({**STALE, **doubt})
 

@@ -1208,6 +1208,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                         voltage_v=voltage_v,
                         rpm=rpm,
                         dry_run_fn=lambda ctx, _pf: {
+                            **esys_java.prepare_live_use(),
                             "ok": True,
                             "action": "status",
                             "live_executed": False,
@@ -1395,7 +1396,12 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                         confirm_plan_hash=confirm_plan_hash,
                         voltage_v=voltage_v,
                         rpm=rpm,
-                        dry_run_fn=lambda ctx, _pf: {"ok": True, "operation": "unlock_gateway", "params_preview": _gw_unlock_params(ctx)},
+                        dry_run_fn=lambda ctx, _pf: {
+                            **esys_java.prepare_live_use(),
+                            "ok": True,
+                            "operation": "unlock_gateway",
+                            "params_preview": _gw_unlock_params(ctx),
+                        },
                         live_fn=_gw_unlock_live,
                     ),
                     prefix="seclife_unlock_gw",

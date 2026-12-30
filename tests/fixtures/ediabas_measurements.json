@@ -20,6 +20,7 @@
   ],
   "rpm": [
     {"id": "zero", "row": {"STAT_MOTORDREHZAHL_WERT": 0, "STAT_MOTORDREHZAHL_EINH": "1/min"}, "expect": 0.0},
+    {"id": "unit_text_of_mev17_2_and_med17_2", "row": {"STAT_MOTORDREHZAHL_WERT": 0, "STAT_MOTORDREHZAHL_EINH": " Upmin"}, "expect": 0.0},
     {"id": "zero_without_unit", "row": {"STAT_MOTORDREHZAHL_WERT": 0}, "expect": 0.0},
     {"id": "running", "row": {"STAT_MOTORDREHZAHL_WERT": 815, "STAT_MOTORDREHZAHL_EINH": "U/min"}, "expect": 815.0},
     {"id": "lowest_turning", "row": {"STAT_MOTORDREHZAHL_WERT": 0.3, "STAT_MOTORDREHZAHL_EINH": "rpm"}, "expect": 0.3},

@@ -106,6 +106,7 @@ def test_ecus_without_individual_data_are_reported_not_refused(cfg, tmp_path, mo
 def test_empty_plan_or_unconfirmed_ecu_is_refused(cfg, tmp_path, monkeypatch, emit) -> None:
     res, _, _ = _plan(cfg, tmp_path, monkeypatch, emit)
     assert res["ok"] is False and res["error_code"] == "ERR_INVALID_TAL"
+    assert not res.get("executed_steps") and not res.get("completed_steps"), "writing a TAL file is no step on the vehicle"
 
 
 def test_generated_source_outside_the_snapshot_is_refused(cfg, tmp_path, monkeypatch) -> None:

@@ -117,7 +117,7 @@ RPM_EXCLUDE_RE = re.compile(
 )
 
 _RPM_UNITS = frozenset({
-    "", "rpm", "1/min", "/min", "u/min", "upm", "umdr/min", "min-1", "min^-1", "r/min", "rev/min", "1/minute",
+    "", "rpm", "1/min", "/min", "u/min", "upm", "upmin", "umdr/min", "min-1", "min^-1", "r/min", "rev/min", "1/minute",
 })
 
 _NUMBER_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
