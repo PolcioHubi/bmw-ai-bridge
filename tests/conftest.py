@@ -54,14 +54,20 @@ def _ignore_host_bmw_processes(monkeypatch: pytest.MonkeyPatch) -> None:
 
         monkeypatch.setattr(arbiter_pkg, attr, _filtered)
 
+    real_java = arbiter_pkg._has_live_esys_java_process
+
+    def _java(*args: object, **kwargs: object) -> bool | None:
+        return real_java(*args, **kwargs) if _detection_is_faked() else False
+
+    monkeypatch.setattr(arbiter_pkg, "_has_live_esys_java_process", _java)
+
     real_external = bus_arbiter_mod.detect_external_bus_state
 
     def _external(*args: object, **kwargs: object) -> dict[str, object]:
-        if _detection_is_faked() or arbiter_pkg._has_live_esys_java_process is not _real_java_check:
+        if _detection_is_faked() or arbiter_pkg._has_live_esys_java_process is not _java:
             return real_external(*args, **kwargs)
         return {"state": "clear", "processes": [], "error": ""}
 
-    _real_java_check = arbiter_pkg._has_live_esys_java_process
     monkeypatch.setattr(bus_arbiter_mod, "detect_external_bus_state", _external)
 
 
