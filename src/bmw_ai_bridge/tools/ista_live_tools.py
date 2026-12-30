@@ -68,7 +68,7 @@ from ..server_helpers import (
     _resolve_live_ctx,
     _resolve_safe_export_path,
 )
-from ..vin_policy import vins_conflict
+from ..vin_policy import is_valid_full_vin, vins_conflict
 from ..server_helpers.ista_live_helpers import (
     _ABL_NON_EXECUTION_STATUSES as _ABL_NON_EXECUTION_STATUSES,
     _ABL_POSITIVE_COMPLETION_STATUSES as _ABL_POSITIVE_COMPLETION_STATUSES,
@@ -990,6 +990,8 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         except Exception:
                             pass
                     ro_params: dict[str, Any] = {"config_json_path": str(cfg_p), "dry_run": False, "timeout_sec": eff_ta_timeout}
+                    if is_valid_full_vin(eff_vin):
+                        ro_params["expected_vin"] = eff_vin  # lets the worker accept ISTA's vehicle report as proof for this car
                     ro_pre_snap = _snapshot_result_dir_detailed(Path(initial_res_dir)) if initial_res_dir else None
                     if ro_pre_snap is not None:
                         ro_params["pre_launch_snapshot"] = _serialize_pre_launch_snapshot(ro_pre_snap)
@@ -1458,6 +1460,8 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     except Exception:
                         pass
                 wf_run_params: dict[str, Any] = {"config_json_path": str(cfg_p), "dry_run": False, "timeout_sec": eff_timeout}
+                if is_valid_full_vin(eff_vin):
+                    wf_run_params["expected_vin"] = eff_vin
                 wf_pre_snap = _snapshot_result_dir_detailed(Path(out_res_dir)) if out_res_dir else None
                 if wf_pre_snap is not None:
                     wf_run_params["pre_launch_snapshot"] = _serialize_pre_launch_snapshot(wf_pre_snap)

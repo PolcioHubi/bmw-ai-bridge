@@ -221,6 +221,7 @@ namespace BmwIstaBridge
             bool processExited = false;
             int launchedPid = -1;
             bool sawStreamedConsoleError = false;
+            bool sawSkippedAction = false;
             try
             {
                 if (verifiedConfigBytes != null && verifiedConfigBytes.Length > 0)
@@ -312,6 +313,8 @@ namespace BmwIstaBridge
                                 {
                                     if (LineIndicatesConsoleError(e.Data, false))
                                         streamedStdoutError = true;
+                                    if (LineIndicatesSkippedAction(e.Data))
+                                        sawSkippedAction = true;
                                     stdoutRing.Enqueue(e.Data);
                                     while (stdoutRing.Count > 200) stdoutRing.Dequeue();
                                 }
@@ -607,7 +610,7 @@ namespace BmwIstaBridge
                     result["result_dir"] = configuredResultDir;
                     result["dedicated_run_dir"] = dedicatedRunDir;
                     result["pre_snapshot_complete"] = preSnapshotComplete;
-                    if (Directory.Exists(configuredResultDir))
+                    if (Directory.Exists(LongPath(configuredResultDir)))
                     {
                         var parsed = ParseTestAutomationResult(
                             configuredResultDir,
@@ -617,7 +620,10 @@ namespace BmwIstaBridge
                             preRunSnapshotComplete: preSnapshotComplete,
                             preRunSnapshotErrors: preRunSnap?.Errors,
                             preRunSnapshotOmissions: preRunSnap?.Omissions,
-                            dedicatedRunDir: dedicatedRunDir);
+                            dedicatedRunDir: dedicatedRunDir,
+                            vehicleReportProof: isReadOnlyConfig
+                                ? BuildVehicleReportProof(parsedConfigObj, cfgTextUtf8, expectedVin, sawSkippedAction)
+                                : null);
                         result["parsed_results"] = parsed;
                         bool postSnapshotComplete = parsed.TryGetValue("post_snapshot_complete", out object post) && post is bool psc && psc;
                         result["post_snapshot_complete"] = postSnapshotComplete;
@@ -663,6 +669,14 @@ namespace BmwIstaBridge
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but generated no fresh post-start report files in result_dir.";
                                 else if (parsed.ContainsKey("unrecognized_step_statuses"))
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but the report holds step status(es) with an unknown meaning ({string.Join(", ", (List<string>)parsed["unrecognized_step_statuses"])}); execution NOT confirmed.";
+                                else if (parsed.ContainsKey("vehicle_report_objections"))
+                                    result["error"] = $"TestAutomation exited with code {exitCode}, but the ISTA vehicle report does not confirm this run: {string.Join("; ", (List<string>)parsed["vehicle_report_objections"])}.";
+                                else if (isMutating && !positiveCompletion && (pStatus == "ok" || pStatus == "completed_with_faults")
+                                         && parsed.TryGetValue("vehicle_report_found", out object vr) && vr is bool vrb && vrb)
+                                {
+                                    result["error"] = NoStepProofNote;
+                                    result["no_step_proof_in_report"] = true;
+                                }
                                 else if (parsed.ContainsKey("completion_only_in_logs") && !positiveCompletion && (pStatus == "ok" || pStatus == "completed_with_faults"))
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but only a log or text file claims positive completion; an XML, JSON or HTML report is required.";
                                 else if (missingPositiveProof && (pStatus == "ok" || pStatus == "completed_with_faults"))
@@ -774,7 +788,7 @@ namespace BmwIstaBridge
                 res.Complete = true;
                 return res;
             }
-            if (File.Exists(rootDir))
+            if (File.Exists(LongPath(rootDir)))
             {
                 res.DirExisted = false;
                 res.Complete = false;
@@ -783,7 +797,7 @@ namespace BmwIstaBridge
                 res.Omissions.Add("pre_result_dir_not_a_directory");
                 return res;
             }
-            if (!Directory.Exists(rootDir))
+            if (!Directory.Exists(LongPath(rootDir)))
             {
                 res.DirExisted = false;
                 res.Complete = true;
@@ -803,7 +817,7 @@ namespace BmwIstaBridge
                 try
                 {
                     string full = Path.GetFullPath(p);
-                    var fi = new FileInfo(full);
+                    var fi = new FileInfo(LongPath(full));
                     if (!fi.Exists) continue;
                     res.Entries[full] = new FileSnapshotEntry
                     {

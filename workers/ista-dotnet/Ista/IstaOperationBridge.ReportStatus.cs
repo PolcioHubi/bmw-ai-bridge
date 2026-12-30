@@ -23,10 +23,13 @@ namespace BmwIstaBridge
         {
             public readonly List<Dictionary<string, object>> Ecus = new List<Dictionary<string, object>>();
             public readonly List<Dictionary<string, object>> Dtcs = new List<Dictionary<string, object>>();
+            // Entries of the info memory; they are no faults and must not make a run "completed_with_faults".
+            public readonly List<Dictionary<string, object>> InfoEntries = new List<Dictionary<string, object>>();
             public readonly List<Dictionary<string, object>> TestPlanItems = new List<Dictionary<string, object>>();
             public readonly List<Dictionary<string, object>> MeasurePlanItems = new List<Dictionary<string, object>>();
             public readonly HashSet<string> SeenEcus = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly HashSet<string> SeenDtcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> SeenInfoEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly HashSet<string> SeenTestItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly HashSet<string> SeenMeasureItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public bool HasErrors;
@@ -42,16 +45,22 @@ namespace BmwIstaBridge
             public bool HasPositiveCompletion => HasRunPositiveCompletion;
             public bool EcusTruncated;
             public bool DtcsTruncated;
+            public bool InfoEntriesTruncated;
+            // Set by the vehicle report of ISTA only (see IstaOperationBridge.VehicleReport.cs)
+            public bool HasVehicleReport;
+            public string VehicleReportVin = "";
+            public bool AnyEcuAnswered;
             public bool TestPlanTruncated;
             public bool MeasurePlanTruncated;
             public bool DepthTruncated;
             public bool JsonDepthTruncated;
             public bool TextScanTruncated;
 
-            public int TotalItems => Ecus.Count + Dtcs.Count + TestPlanItems.Count + MeasurePlanItems.Count;
+            public int TotalItems => Ecus.Count + Dtcs.Count + InfoEntries.Count + TestPlanItems.Count + MeasurePlanItems.Count;
 
             public void AddEcu(string key, Dictionary<string, object> item) => TryAdd(key, item, SeenEcus, Ecus, 300, ref EcusTruncated);
             public void AddDtc(string key, Dictionary<string, object> item) => TryAdd(key, item, SeenDtcs, Dtcs, 500, ref DtcsTruncated);
+            public void AddInfoEntry(string key, Dictionary<string, object> item) => TryAdd(key, item, SeenInfoEntries, InfoEntries, 500, ref InfoEntriesTruncated);
             public void AddTestPlanItem(string key, Dictionary<string, object> item) => TryAdd(key, item, SeenTestItems, TestPlanItems, 300, ref TestPlanTruncated);
             public void AddMeasurePlanItem(string key, Dictionary<string, object> item) => TryAdd(key, item, SeenMeasureItems, MeasurePlanItems, 300, ref MeasurePlanTruncated);
 
@@ -61,6 +70,7 @@ namespace BmwIstaBridge
             {
                 foreach (var row in file.Ecus) AddEcu(file.keys[row], row);
                 foreach (var row in file.Dtcs) AddDtc(file.keys[row], row);
+                foreach (var row in file.InfoEntries) AddInfoEntry(file.keys[row], row);
                 foreach (var row in file.TestPlanItems) AddTestPlanItem(file.keys[row], row);
                 foreach (var row in file.MeasurePlanItems) AddMeasurePlanItem(file.keys[row], row);
                 HasErrors |= file.HasErrors;
@@ -72,6 +82,8 @@ namespace BmwIstaBridge
                 HasEcuPositiveCompletion |= file.HasEcuPositiveCompletion;
                 EcusTruncated |= file.EcusTruncated;
                 DtcsTruncated |= file.DtcsTruncated;
+                InfoEntriesTruncated |= file.InfoEntriesTruncated;
+                HasVehicleReport |= file.HasVehicleReport;
                 TestPlanTruncated |= file.TestPlanTruncated;
                 MeasurePlanTruncated |= file.MeasurePlanTruncated;
                 foreach (string s in file.UnrecognizedStepStatuses) AddUnrecognizedStepStatus(s);

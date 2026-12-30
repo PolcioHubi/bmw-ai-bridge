@@ -113,6 +113,24 @@ namespace BmwIstaBridge
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool FindClose(IntPtr hFindFile);
 
+        // Windows refuses a plain path from 260 characters on (248 for a folder), whatever the system setting says, because this program
+        // has no longPathAware manifest. ISTA adds two folders with GUIDs to the result directory and gets past that easily.
+        private const int MaxPlainPathLength = 240;
+        private const string ExtendedPathPrefix = @"\\?\";
+
+        /// <summary>The path in the form that Windows opens at any length. Only for calls into the file system, never for output.</summary>
+        private static string LongPath(string path)
+        {
+            return path != null && path.Length >= MaxPlainPathLength && IsDriveRootedPath(path)
+                ? ExtendedPathPrefix + path.Replace('/', '\\')
+                : path;
+        }
+
+        private static string PlainPath(string path)
+        {
+            return path != null && path.StartsWith(ExtendedPathPrefix, StringComparison.Ordinal) ? path.Substring(ExtendedPathPrefix.Length) : path;
+        }
+
         private static bool IsBenignCloudReparseTag(uint tag)
         {
             // Windows Cloud Files / OneDrive placeholders (IO_REPARSE_TAG_CLOUD = 0x9000001A..0x9000F01A,
@@ -127,7 +145,7 @@ namespace BmwIstaBridge
             string query = (path ?? "").TrimEnd('\\', '/');
             if (string.IsNullOrEmpty(query) || (query.Length == 2 && query[1] == ':'))
                 return true; // fail-closed on unexpected root reparse point
-            IntPtr h = FindFirstFileW(query, out WIN32_FIND_DATAW data);
+            IntPtr h = FindFirstFileW(LongPath(query), out WIN32_FIND_DATAW data);
             if (h == InvalidHandleValue)
                 return true; // fail-closed if tag cannot be inspected
             try
@@ -158,7 +176,7 @@ namespace BmwIstaBridge
                     {
                         // Call File.GetAttributes directly instead of Directory.Exists/File.Exists so
                         // UnauthorizedAccessException is NOT silently swallowed as "non-existent" (fail-closed!)
-                        attrs = File.GetAttributes(cur);
+                        attrs = File.GetAttributes(LongPath(cur));
                     }
                     catch (FileNotFoundException)
                     {
@@ -189,7 +207,7 @@ namespace BmwIstaBridge
                 {
                     try
                     {
-                        var attrs = File.GetAttributes(cur);
+                        var attrs = File.GetAttributes(LongPath(cur));
                         if (IsUnsafeReparsePointEntry(cur, attrs))
                             return true;
                     }
@@ -408,7 +426,7 @@ namespace BmwIstaBridge
             int localErrorCount = 0;
             const int maxErrorSamples = 50;
             var results = new List<string>();
-            if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) return results;
+            if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(LongPath(rootDir))) return results;
 
             void RecordWalkError(string scope, string path, Exception ex)
             {
@@ -427,7 +445,7 @@ namespace BmwIstaBridge
                 IEnumerator<string> fileEnum = null;
                 try
                 {
-                    fileEnum = Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly).GetEnumerator();
+                    fileEnum = Directory.EnumerateFiles(LongPath(dir), pattern, SearchOption.TopDirectoryOnly).GetEnumerator();
                 }
                 catch (Exception ex)
                 {
@@ -443,7 +461,7 @@ namespace BmwIstaBridge
                             try
                             {
                                 if (!fileEnum.MoveNext()) break;
-                                f = fileEnum.Current;
+                                f = PlainPath(fileEnum.Current);
                             }
                             catch (Exception ex)
                             {
@@ -452,9 +470,9 @@ namespace BmwIstaBridge
                             }
                             try
                             {
-                                if (IsUnsafeReparsePointEntry(f, File.GetAttributes(f)))
+                                if (IsUnsafeReparsePointEntry(f, File.GetAttributes(LongPath(f))))
                                     continue;
-                                if (minModifiedUtc.HasValue && File.GetLastWriteTimeUtc(f) < minModifiedUtc.Value)
+                                if (minModifiedUtc.HasValue && File.GetLastWriteTimeUtc(LongPath(f)) < minModifiedUtc.Value)
                                     continue;
                             }
                             catch (Exception ex)
@@ -477,7 +495,7 @@ namespace BmwIstaBridge
                     IEnumerator<string> dirEnum = null;
                     try
                     {
-                        dirEnum = Directory.EnumerateDirectories(dir).GetEnumerator();
+                        dirEnum = Directory.EnumerateDirectories(LongPath(dir)).GetEnumerator();
                     }
                     catch (Exception ex)
                     {
@@ -493,7 +511,7 @@ namespace BmwIstaBridge
                                 try
                                 {
                                     if (!dirEnum.MoveNext()) break;
-                                    sd = dirEnum.Current;
+                                    sd = PlainPath(dirEnum.Current);
                                 }
                                 catch (Exception ex)
                                 {
@@ -502,7 +520,7 @@ namespace BmwIstaBridge
                                 }
                                 try
                                 {
-                                    if (IsUnsafeReparsePointEntry(sd, File.GetAttributes(sd)))
+                                    if (IsUnsafeReparsePointEntry(sd, File.GetAttributes(LongPath(sd))))
                                         continue;
                                 }
                                 catch (Exception ex)
@@ -540,13 +558,13 @@ namespace BmwIstaBridge
                 {
                     try
                     {
-                        var f = new FileInfo(p);
-                        if (!f.Exists || !seenFiles.Add(f.FullName)) continue;
+                        var f = new FileInfo(LongPath(p));
+                        if (!f.Exists || !seenFiles.Add(PlainPath(f.FullName))) continue;
                         DateTime mtime = f.LastWriteTimeUtc;
                         long len = f.Length;
                         items.Add(Tuple.Create(mtime, new Dictionary<string, object>
                         {
-                            ["file"] = f.FullName,
+                            ["file"] = PlainPath(f.FullName),
                             ["name"] = f.Name,
                             ["size_kb"] = Math.Round(len / 1024.0, 1),
                             ["modified_utc"] = mtime.ToString("o")
@@ -629,7 +647,7 @@ namespace BmwIstaBridge
 
         private static string ReadFileTailText(string path, int maxBytes)
         {
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var fs = new FileStream(LongPath(path), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
                 long len = fs.Length;
                 if (len <= 0) return "";

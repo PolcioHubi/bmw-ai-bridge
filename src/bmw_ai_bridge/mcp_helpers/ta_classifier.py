@@ -54,6 +54,8 @@ _TA_ALLOWED_RO_CONFIG_KEYS = frozenset({
     "bmw.rheingold.apimode.defaultdirectoryforsavingfiles",
     "bmw.rheingold.apimode.vehiclesavepath",
 })
+# Texts of the InteractionData rules: compared with, or shown in, a dialog of ISTA and never used as a path.
+_TA_DIALOG_TEXT_KEYS = frozenset({"containstext", "question", "answer"})
 _TA_FORBIDDEN_CONFIG_TOKENS = (
     "restart",
     "programming",
@@ -212,6 +214,11 @@ def _has_unsafe_ro_parameter_value(val: Any, current_key: str = "", depth: int =
             if _has_unsafe_ro_parameter_value(item, current_key, depth + 1):
                 return True
     return False
+
+
+def _has_unsafe_dialog_text(text: str) -> bool:
+    """Dialog text is what a person reads on the screen, so ':' and '..' are normal there. A UNC path or NUL is still refused."""
+    return "\x00" in text or text.strip().replace("/", "\\").startswith("\\\\")
 
 
 def _is_safe_ro_config_change_action(obj: dict[str, Any]) -> bool:
@@ -484,10 +491,14 @@ def validate_test_automation_target_binding(
     observed_vins: list[tuple[str, str]] = []
     empty_vin_keys: list[str] = []
 
-    def _check_kv(key_raw: Any, val_raw: Any) -> None:
+    def _check_kv(key_raw: Any, val_raw: Any, in_dialog: bool = False) -> None:
         ks = str(key_raw or "").strip()
         kl = ks.lower()
         if not kl:
+            return
+        if in_dialog and kl in _TA_DIALOG_TEXT_KEYS and isinstance(val_raw, str):
+            if _has_unsafe_dialog_text(val_raw):
+                violations.append(f"Config key '{ks}' contains a UNC path or NUL in dialog text '{val_raw}'.")
             return
         is_vin_key = kl.split(".")[-1] in _TA_TARGET_VIN_KEYS
         if is_vin_key:
@@ -629,7 +640,7 @@ def validate_test_automation_target_binding(
         elif _has_unsafe_ro_parameter_value(vs, ks):
             violations.append(f"Config key '{ks}' contains unsafe path/parameter value '{vs}'.")
 
-    def _walk(node: Any, depth: int = 0) -> None:
+    def _walk(node: Any, depth: int = 0, in_dialog: bool = False) -> None:
         if len(violations) >= 12:
             return
         if depth > 16:
@@ -650,15 +661,15 @@ def validate_test_automation_target_binding(
                 _check_kv(low.get("key"), low.get("value"))
             for k, v in node.items():
                 if isinstance(v, (dict, list)):
-                    _walk(v, depth + 1)
+                    _walk(v, depth + 1, isinstance(v, list) and str(k).strip().lower() == "interactiondata")
                 elif has_kv_pair and str(k).strip().lower() == "value":
                     continue
                 else:
-                    _check_kv(k, v)
+                    _check_kv(k, v, in_dialog)
         elif isinstance(node, list):
             for item in node:
                 if isinstance(item, (dict, list)):
-                    _walk(item, depth + 1)
+                    _walk(item, depth + 1, in_dialog and isinstance(item, dict))
                 elif isinstance(item, str):
                     vs = item.strip()
                     if _has_unsafe_ro_parameter_value(vs):

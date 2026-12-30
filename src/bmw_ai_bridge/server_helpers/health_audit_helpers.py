@@ -546,6 +546,13 @@ def parse_dde_operating_hours(
         )
 
 
+# Reads of live_ecu_health that the audit does not use and that many cars cannot answer. All other read errors, also
+# unknown ones, keep the audit from PASS.
+_OPTIONAL_PSDZ_READS = frozenset({
+    "bat_haf_switch1", "bat_haf_switch1_failures", "msm_status", "secoc_state", "secoc_state_failures",
+})
+
+
 def evaluate_psdz_forensics_result(
     ph: dict[str, Any],
     *,
@@ -561,11 +568,17 @@ def evaluate_psdz_forensics_result(
     has_odo = isinstance(odo, dict) and odo.get("ok") is not False and not odo.get("error") and any(
         type(odo.get(k)) in (int, float) and 0 <= odo[k] < 2_000_000 for k in ("ram_km", "eeprom_km", "kombi_display_km")
     )
-    if ph.get("partial_errors") or ph_errs or not has_odo:
+    blocking_errs = {k: v for k, v in ph_errs.items() if k not in _OPTIONAL_PSDZ_READS}
+    if blocking_errs or (ph.get("partial_errors") and not ph_errs) or not has_odo:
         vb.unavailable(
             "psdz_forensics_complete",
-            f"PSdZ live forensics reported partial_errors={ph.get('partial_errors')} ({ph_errs or 'sub-read failure'}); "
+            f"PSdZ live forensics reported partial_errors={ph.get('partial_errors')} ({blocking_errs or 'sub-read failure'}); "
             "GWSZ odometer, VCM backup VIN, or ECU programming counters could NOT be completely verified.",
+        )
+    elif ph_errs:
+        vb.ok(
+            "psdz_forensics_complete",
+            f"PSdZ live forensics read everything this audit needs. Optional reads that failed: {', '.join(sorted(ph_errs))}.",
         )
     else:
         vb.ok("psdz_forensics_complete", "PSdZ live forensics completed without partial errors.")
@@ -622,6 +635,11 @@ def evaluate_psdz_forensics_result(
             vb.ok("psdz_vcm_backup_vin", f"VCM Backup VIN matches vehicle ({vcm_bkp_vin}).")
     else:
         vb.unavailable("psdz_vcm_backup_vin", "Vehicle VIN unavailable to cross-check against VCM Backup VIN.")
+    # The FA in the backup has its own VIN, which can name another car although the VIN entry was corrected.
+    vcm_bkp_fa = vcm_bkp_obj.get("fa") if isinstance(vcm_bkp_obj, dict) else None
+    vcm_bkp_fa_vin = _normalize_ecu_vin(vcm_bkp_fa.get("vin")) if isinstance(vcm_bkp_fa, dict) else ""
+    if audit["vin"] and is_valid_vin(vcm_bkp_fa_vin) and not document_vin_matches(vcm_bkp_fa_vin, audit["vin"]):
+        vb.fail("psdz_vcm_backup_fa_vin", f"VCM BACKUP FA VIN MISMATCH: Backup FA={vcm_bkp_fa_vin} vs Vehicle={audit['vin']}")
 
     ecu_ctx_raw = ph.get("ecu_context")
     ecu_ctx_err = ph.get("ecu_context_error") or ph_errs.get("ecu_context")

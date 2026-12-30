@@ -92,7 +92,8 @@ namespace BmwIstaBridge
             bool preRunSnapshotComplete = true,
             List<string> preRunSnapshotErrors = null,
             List<string> preRunSnapshotOmissions = null,
-            bool dedicatedRunDir = false)
+            bool dedicatedRunDir = false,
+            VehicleReportProof vehicleReportProof = null)
         {
             string targetDir = (resultDir ?? "").Trim();
             bool explicitDir = !string.IsNullOrWhiteSpace(targetDir);
@@ -124,11 +125,11 @@ namespace BmwIstaBridge
             }
             if (!explicitDir)
                 targetDir = Path.Combine(_releaseDir, "TestAutomationResult");
-            if (Directory.Exists(targetDir))
+            if (Directory.Exists(LongPath(targetDir)))
             {
                 try
                 {
-                    var attrs = File.GetAttributes(targetDir);
+                    var attrs = File.GetAttributes(LongPath(targetDir));
                     if (IsUnsafeReparsePointEntry(targetDir, attrs))
                     {
                         return new Dictionary<string, object>
@@ -162,7 +163,7 @@ namespace BmwIstaBridge
             var acc = new ReportAccumulator();
             var parseErrors = new List<string>();
 
-            bool targetExists = Directory.Exists(targetDir);
+            bool targetExists = Directory.Exists(LongPath(targetDir));
             if (explicitDir && !targetExists)
             {
                 return new Dictionary<string, object>
@@ -194,6 +195,7 @@ namespace BmwIstaBridge
             var correlatedReportFiles = new List<string>();
             var confirmingFiles = new List<string>();
             var completionOnlyInLogs = new List<string>();
+            var vehicleReportObjections = new List<string>();
 
             if (targetExists)
             {
@@ -232,7 +234,7 @@ namespace BmwIstaBridge
                         try
                         {
                             string fullP = Path.GetFullPath(p);
-                            var fi = new FileInfo(fullP);
+                            var fi = new FileInfo(LongPath(fullP));
                             if (!fi.Exists) return false;
                             if (preRunSnapshot != null)
                             {
@@ -268,7 +270,7 @@ namespace BmwIstaBridge
                         }
                         catch { return 0; }
                     })
-                    .ThenByDescending(p => { try { return File.GetLastWriteTimeUtc(p); } catch { return DateTime.MinValue; } })
+                    .ThenByDescending(p => { try { return File.GetLastWriteTimeUtc(LongPath(p)); } catch { return DateTime.MinValue; } })
                     .ToList();
                 if (filtered.Count > 100)
                 {
@@ -323,14 +325,14 @@ namespace BmwIstaBridge
                     }
                 }
                 candidatePaths.AddRange(fallbackFiles
-                    .OrderByDescending(p => { try { return File.GetLastWriteTimeUtc(p); } catch { return DateTime.MinValue; } })
+                    .OrderByDescending(p => { try { return File.GetLastWriteTimeUtc(LongPath(p)); } catch { return DateTime.MinValue; } })
                     .Take(5));
             }
 
             foreach (var filePath in candidatePaths)
             {
                 FileInfo fi;
-                try { fi = new FileInfo(filePath); }
+                try { fi = new FileInfo(LongPath(filePath)); }
                 catch (Exception ex)
                 {
                     postWalkErrorCount++;
@@ -355,7 +357,7 @@ namespace BmwIstaBridge
                 scannedFiles.Add(new Dictionary<string, object>
                 {
                     ["name"] = fi.Name,
-                    ["path"] = fi.FullName,
+                    ["path"] = PlainPath(fi.FullName),
                     ["ext"] = ext.TrimStart('.'),
                     ["size_kb"] = Math.Round(fi.Length / 1024.0, 1),
                     ["modified_utc"] = fi.LastWriteTimeUtc.ToString("o")
@@ -368,7 +370,7 @@ namespace BmwIstaBridge
                 if (fi.Length > 15 * 1024 * 1024)
                 {
                     filesTruncated = true;
-                    skippedOversizedFiles.Add(fi.FullName);
+                    skippedOversizedFiles.Add(PlainPath(fi.FullName));
                     skippedSourceFiles++;
                     skippedSourceReasons.Add($"oversized_file({fi.Name})");
                     continue;
@@ -397,12 +399,18 @@ namespace BmwIstaBridge
                     if (parsedThisFile)
                     {
                         parsedReportCount++;
-                        correlatedReportFiles.Add(fi.FullName);
+                        correlatedReportFiles.Add(PlainPath(fi.FullName));
+                        if (candidate.HasVehicleReport && vehicleReportProof != null)
+                        {
+                            string objection = VehicleReportObjection(vehicleReportProof, candidate);
+                            if (objection.Length > 0) vehicleReportObjections.Add($"{fi.Name}: {objection}");
+                            else candidate.HasRunPositiveCompletion = true;
+                        }
                         if (candidate.HasRunPositiveCompletion)
                         {
                             // A log may veto a run but not confirm it; ista_live_helpers.py accepts the same report types only.
                             bool mayConfirm = ConfirmingReportExtensions.Contains(ext);
-                            (mayConfirm ? confirmingFiles : completionOnlyInLogs).Add(fi.FullName);
+                            (mayConfirm ? confirmingFiles : completionOnlyInLogs).Add(PlainPath(fi.FullName));
                             candidate.HasRunPositiveCompletion = mayConfirm;
                         }
                         acc.Merge(candidate);
@@ -444,11 +452,12 @@ namespace BmwIstaBridge
             bool snapshotUncertain = !preRunSnapshotComplete || !postSnapshotComplete;
             bool reportCorrelated = !string.IsNullOrEmpty(finalReportFile) && correlatedReportFiles.Count > 0;
             bool isPartial = skippedSourceFiles > 0;
-            bool displayListTruncated = acc.EcusTruncated || acc.DtcsTruncated || acc.TestPlanTruncated || acc.MeasurePlanTruncated;
-            bool positiveCompletion = acc.HasRunPositiveCompletion && !acc.HasErrors && !acc.HasCancelled && !acc.HasIncomplete && acc.UnrecognizedStepStatuses.Count == 0 && parseErrors.Count == 0 && !isPartial && !snapshotUncertain && reportCorrelated;
+            bool displayListTruncated = acc.EcusTruncated || acc.DtcsTruncated || acc.InfoEntriesTruncated || acc.TestPlanTruncated || acc.MeasurePlanTruncated;
+            bool positiveCompletion = acc.HasRunPositiveCompletion && !acc.HasErrors && !acc.HasCancelled && !acc.HasIncomplete && acc.UnrecognizedStepStatuses.Count == 0 && parseErrors.Count == 0 && !isPartial && !snapshotUncertain && reportCorrelated
+                && vehicleReportObjections.Count == 0; // one report of another car or without an answering ECU spoils the others
 
             string status;
-            if (!Directory.Exists(targetDir) && scannedFiles.Count == 0)
+            if (!Directory.Exists(LongPath(targetDir)) && scannedFiles.Count == 0)
                 status = "not_found";
             else if (scannedFiles.Count == 0 && !isPartial)
                 status = "empty";
@@ -478,7 +487,7 @@ namespace BmwIstaBridge
             {
                 ["ok"] = parseOk,
                 ["result_dir"] = targetDir,
-                ["exists"] = Directory.Exists(targetDir),
+                ["exists"] = Directory.Exists(LongPath(targetDir)),
                 ["status"] = status,
                 ["partial"] = isPartial || snapshotUncertain,
                 ["skipped_source_files"] = skippedSourceFiles,
@@ -508,9 +517,14 @@ namespace BmwIstaBridge
                 ["files"] = scannedFiles,
                 ["ecus"] = acc.Ecus,
                 ["dtcs"] = acc.Dtcs,
+                ["info_memory"] = acc.InfoEntries,
+                ["info_memory_truncated"] = acc.InfoEntriesTruncated,
+                ["vehicle_report_found"] = acc.HasVehicleReport,
                 ["test_plan_items"] = acc.TestPlanItems,
                 ["measure_plan_items"] = acc.MeasurePlanItems
             };
+            if (vehicleReportObjections.Count > 0)
+                outDict["vehicle_report_objections"] = vehicleReportObjections;
             if (completionOnlyInLogs.Count > 0)
                 outDict["completion_only_in_logs"] = completionOnlyInLogs;
             if (acc.UnrecognizedStepStatuses.Count > 0)
@@ -545,12 +559,18 @@ namespace BmwIstaBridge
                 DtdProcessing = DtdProcessing.Ignore,
                 XmlResolver = null
             };
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var fs = new FileStream(LongPath(path), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (var xr = XmlReader.Create(fs, xmlSettings))
             {
                 doc = XDocument.Load(xr);
             }
             if (doc.Root == null) return false;
+            bool vehicleReport = IsVehicleReport(doc.Root, path);
+            if (vehicleReport)
+            {
+                acc.HasVehicleReport = true;
+                acc.VehicleReportVin = GetXmlField(doc.Root, "VIN17");
+            }
 
             // Strict diagnostic root name check — do not match unrelated words like <contest> (#427, #612)
             string rootLower = doc.Root.Name.LocalName.ToLowerInvariant();
@@ -588,9 +608,11 @@ namespace BmwIstaBridge
                 {
                     recognized = true;
                     string name = GetXmlField(el, "TITLE", "NAME", "ECU_SGBD", "SGBD", "VARIANTE", "IDENT_ECU", "BaseVariant");
-                    string addr = GetXmlField(el, "ID_SG_ADR", "ADDRESS", "DIAG_ADDR", "BUS_ADDR");
+                    string addr = GetXmlEcuAddress(el, vehicleReport);
                     string sgbd = GetXmlField(el, "ECU_SGBD", "SGBD", "VARIANTE");
-                    string state = GetXmlField(el, "COMMUNICATION_SUCCESSFUL", "STATUS", "STATE");
+                    string state = GetXmlField(el, "COMMUNICATION_SUCCESSFULLY", "COMMUNICATION_SUCCESSFUL", "STATUS", "STATE");
+                    if (GetXmlField(el, "COMMUNICATION_SUCCESSFULLY").Equals("true", StringComparison.OrdinalIgnoreCase))
+                        acc.AnyEcuAnswered = true;
                     if (!string.IsNullOrEmpty(name) || !string.IsNullOrEmpty(sgbd) || !string.IsNullOrEmpty(addr))
                     {
                         acc.AddEcu($"{name}|{addr}|{sgbd}", new Dictionary<string, object>
@@ -606,7 +628,9 @@ namespace BmwIstaBridge
                 else if (lower == "dtc" || lower == "fault" || lower == "faultentry" || lower == "fehler")
                 {
                     recognized = true;
-                    string code = GetXmlField(el, "CODE", "ID", "HEX", "DTC_CODE", "FEHLER_ORT", "F_ORT_NR");
+                    // ISTA repeats the ECU selected on its screen, with all of its entries, next to the list of ECUs.
+                    if (vehicleReport && HasAncestor(el, "SelectedECU")) continue;
+                    string code = GetXmlDtcCode(el);
                     string text = GetXmlField(el, "TEXT", "DESCRIPTION", "MESSAGE", "F_ORT_TEXT", "TITLE");
                     // Honor direct element text like <DTC>2AAF</DTC> when no CODE attribute/child exists (#433)
                     if (string.IsNullOrEmpty(code) && !el.HasElements && !string.IsNullOrWhiteSpace(el.Value))
@@ -614,7 +638,7 @@ namespace BmwIstaBridge
                         code = el.Value.Trim();
                     }
                     string ecu = GetXmlField(el, "ECU", "SGBD", "CONTROLUNIT", "ECU_NAME");
-                    string ecuAddr = GetXmlField(el, "ID_SG_ADR", "ADDRESS", "DIAG_ADDR", "BUS_ADDR");
+                    string ecuAddr = GetXmlEcuAddress(el, vehicleReport);
                     if (string.IsNullOrEmpty(ecu) || string.IsNullOrEmpty(ecuAddr))
                     {
                         // Walk ancestor elements to inherit BOTH enclosing <ECU> name/SGBD AND diagnostic address (#39, #616)
@@ -626,7 +650,7 @@ namespace BmwIstaBridge
                                 if (string.IsNullOrEmpty(ecu))
                                     ecu = GetXmlField(anc, "ECU_SGBD", "SGBD", "VARIANTE", "NAME", "TITLE", "IDENT_ECU", "BaseVariant", "ID_SG_ADR", "ADDRESS", "DIAG_ADDR", "BUS_ADDR");
                                 if (string.IsNullOrEmpty(ecuAddr))
-                                    ecuAddr = GetXmlField(anc, "ID_SG_ADR", "ADDRESS", "DIAG_ADDR", "BUS_ADDR");
+                                    ecuAddr = GetXmlEcuAddress(anc, vehicleReport);
                                 if (!string.IsNullOrEmpty(ecu) && !string.IsNullOrEmpty(ecuAddr)) break;
                             }
                         }
@@ -644,7 +668,9 @@ namespace BmwIstaBridge
                         };
                         if (!string.IsNullOrEmpty(ecuAddr))
                             dtcObj["ecu_address"] = ecuAddr;
-                        acc.AddDtc($"{code}|{ecu}|{ecuAddr}|{text}|{mileage}|{path}", dtcObj);
+                        string dtcKey = $"{code}|{ecu}|{ecuAddr}|{text}|{mileage}|{path}";
+                        if (vehicleReport && HasAncestor(el, "INFO")) acc.AddInfoEntry(dtcKey, dtcObj);
+                        else acc.AddDtc(dtcKey, dtcObj);
                     }
                 }
                 else if (lower == "testplanitem" || lower == "testmodule" || lower == "diagnosisobject" || lower == "abl" || lower == "teststep")
@@ -796,7 +822,7 @@ namespace BmwIstaBridge
         private static bool ParseJsonReport(string path, ReportAccumulator acc)
         {
             string raw;
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var fs = new FileStream(LongPath(path), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (var sr = new StreamReader(fs, Encoding.UTF8))
             {
                 raw = sr.ReadToEnd();
@@ -1413,7 +1439,7 @@ namespace BmwIstaBridge
             // Do NOT auto-recognize arbitrary HTML without diagnostic content (#426)
             bool sawReportMarker = false;
 
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var fs = new FileStream(LongPath(path), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
             {
                 if (!isHtml)

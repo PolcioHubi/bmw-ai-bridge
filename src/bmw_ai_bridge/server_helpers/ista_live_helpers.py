@@ -144,6 +144,23 @@ def _is_ta_report_artifact_path(norm_path: str) -> bool:
     return Path(norm_path).suffix.lower() in _TA_REPORT_EXTENSIONS
 
 
+_EXTENDED_PATH_PREFIX = "\\\\?\\"
+
+
+def _extended_path(path: Path) -> Path:
+    """Returns the form that Windows opens at any length; ISTA nests reports in GUID folders beyond 260 characters.
+
+    Only for file system calls. Keep in line with LongPath in IstaOperationBridge.Core.cs, or both sides see different files.
+    """
+    text = os.path.abspath(path) if os.name == "nt" else str(path)
+    return Path(_EXTENDED_PATH_PREFIX + text) if re.match(r"[A-Za-z]:\\", text) else path
+
+
+def _path_key(path: Path) -> str:
+    """Normalized key of a path, without the prefix from _extended_path, so that it matches the paths the worker reports."""
+    return os.path.normcase(str(path).removeprefix(_EXTENDED_PATH_PREFIX))
+
+
 def _snapshot_result_dir_detailed(result_dir: Path, *, max_files: int = 10000) -> dict[str, Any]:
     """Captures a read-only file snapshot with explicit completeness & error tracking (audit #20).
 
@@ -203,7 +220,7 @@ def _snapshot_result_dir_detailed(result_dir: Path, *, max_files: int = 10000) -
             errors.append(f"walk:{exc}")
 
     count = 0
-    for root, _dirs, files in os.walk(result_dir, followlinks=False, onerror=_on_walk_error):
+    for root, _dirs, files in os.walk(_extended_path(result_dir), followlinks=False, onerror=_on_walk_error):
         root_p = Path(root)
         for fname in files:
             if count >= max_files:
@@ -217,7 +234,7 @@ def _snapshot_result_dir_detailed(result_dir: Path, *, max_files: int = 10000) -
                     skipped_symlinks += 1
                     continue
                 st = fp.stat()
-                norm_key = os.path.normcase(str(fp.resolve()))
+                norm_key = _path_key(fp.resolve())
                 snap[norm_key] = (int(st.st_mtime_ns), int(st.st_size))
                 count += 1
             except OSError as exc:
@@ -278,9 +295,9 @@ def _normalize_bound_report_path(raw: str, result_dir: Path | None = None) -> st
     if not p.is_absolute() and result_dir is not None:
         p = result_dir / p
     try:
-        return os.path.normcase(str(p.resolve()))
+        return _path_key(_extended_path(p).resolve())
     except OSError:
-        return os.path.normcase(str(p))
+        return _path_key(p)
 
 
 def _extract_final_report_paths(run_res: dict[str, Any], result_dir: Path | None = None) -> list[str]:
@@ -470,7 +487,7 @@ def _enforce_new_ta_report_artifact(
 
     report_set = set(report_artifacts)
     if final_report_paths:
-        missing_or_stale_final = [p for p in final_report_paths if p not in report_set or not Path(p).exists()]
+        missing_or_stale_final = [p for p in final_report_paths if p not in report_set or not _extended_path(Path(p)).exists()]
         if missing_or_stale_final:
             out["ok"] = False
             out["execution_confirmed"] = False

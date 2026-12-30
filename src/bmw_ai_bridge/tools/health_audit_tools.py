@@ -39,6 +39,7 @@ from ..presets import (
     resolve_bmw_platform,
 )
 from ..safety import is_valid_vin
+from ..server_helpers.transport import bind_opened_dcan_port
 from ..server_helpers import (
     _build_psdz_live_params,
     _fresh_vehicle_ctx,
@@ -232,6 +233,10 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
             if not init_res.get("ok"):
                 return err_response("ERR_EDIABAS_FAULT", f"EDIABAS init failed: {init_res.get('error_text')}", extra={"init": init_res})
+            eff_ip, port_note = bind_opened_dcan_port(interface, eff_ip, init_res)
+            if port_note:
+                resolved_com = eff_ip
+                transport_notes.append(port_note)
 
             # Probe live bus whenever caller gave no explicit series/VIN hint (even if ctx_prev had a prior car on same IP/COM port),
             # falling back to inferred_arch if no functional PRG responds.
@@ -773,6 +778,12 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     hr_psdz = {"ok": False, "error": f"{type(psdz_exc).__name__}: {psdz_exc}"}
                     report["warnings"].append(f"Optional PSdZ live ECU health failed ({hr_psdz['error']}); EDIABAS results preserved.")
                 report["psdz_ecu_health"] = hr_psdz
+                vcm_backup = hr_psdz.get("vcm_backup") if isinstance(hr_psdz, dict) else None
+                if isinstance(vcm_backup, dict) and (vcm_backup.get("vin_mismatch") or vcm_backup.get("fa_vin_mismatch")):
+                    report["warnings"].append(
+                        "The VCM backup in this car belongs to another VIN (see psdz_ecu_health.vcm_backup). "
+                        "An ECU may come from another car. Do not restore the FA or the I-Steps from this backup."
+                    )
                 if isinstance(hr_psdz, dict) and _detect_unresolved_execution(hr_psdz) is not None:
                     return _bounded(
                         {
@@ -954,6 +965,10 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
             if not init_res.get("ok"):
                 return err_response("ERR_EDIABAS_FAULT", f"EDIABAS init failed: {init_res.get('error_text')}", extra={"init": init_res})
+            eff_ip, port_note = bind_opened_dcan_port(interface, eff_ip, init_res)
+            if port_note:
+                resolved_com = eff_ip
+                transport_notes.append(port_note)
 
             # Decoupled architecture resolution: if caller passed no explicit series_hint/vin_hint, probe live bus
             # first (falling back to cached inferred_arch only if no functional PRG responds) so swapping cars on

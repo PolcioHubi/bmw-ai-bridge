@@ -198,6 +198,20 @@ def _resolve_live_ctx(
     eff_ip = (enet_ip or cached_ip).strip()
     return eff_vin, eff_v, eff_rpm, eff_ip
 
+def bind_opened_dcan_port(interface: str, target: str, init_res: dict[str, Any]) -> tuple[str, str]:
+    """Names the port of a D-CAN session that was opened without one. Returns `(target, note)`; the note is "" when nothing changed.
+
+    EDIABAS chooses such a port itself (EdiabasLib.config / OBD.INI). It has to be named from then on: the worker refuses a
+    write without a named port while a session is open, and the freshness checks compare the recorded channel.
+    """
+    if target or interface.strip().upper() not in _DCAN_INTERFACES:
+        return target, ""
+    opened = normalize_com_port(str(init_res.get("remote_host") or ""))
+    if opened:
+        return opened, f"EDIABAS opened its own configured port {opened}; this session is bound to it."
+    return "", "EDIABAS did not report which COM port it opened. Pass com_port, or later writes on this session will be refused."
+
+
 def resolve_dcan_com_binding(
     *,
     requested_com_port: str = "",

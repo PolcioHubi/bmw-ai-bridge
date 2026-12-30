@@ -226,9 +226,17 @@ namespace BmwIstaBridge
                   || a.Equals("RunTestModuleAction", StringComparison.OrdinalIgnoreCase));
             bool supportsGenerateReport = SupportsTaAction(supportedTaActions, "GenerateReportAction", true);
             bool supportsGenerateVehicleReport = SupportsTaAction(supportedTaActions, "GenerateVehicleReportAction", false);
+            // GenerateReportAction reads this page. Without it the action fails, and TestAutomation drops every action after it.
+            bool reportPageMissing = supportedTaActions != null && supportsGenerateReport
+                && !File.Exists(Path.Combine(_releaseDir, "XmlComparers", "TemplatePage.html"));
             string reportActionName = supportsGenerateReport
-                ? "GenerateReportAction"
+                ? (reportPageMissing ? null : "GenerateReportAction")
                 : (supportsGenerateVehicleReport ? "GenerateVehicleReportAction" : null);
+
+            if (reportPageMissing && extraActions != null)
+                extraActions = extraActions.Where(a => !IsGenerateReportExtraAction(a)).ToList();
+            if (reportPageMissing)
+                buildWarnings.Add("This ISTA installation has no XmlComparers\\TemplatePage.html, which GenerateReportAction needs; left GenerateReportAction out so that the following actions still run.");
 
             bool needsVci = wf != "vin_lookup_offline" && wf != "zip_results";
             if (needsVci)
@@ -417,7 +425,7 @@ namespace BmwIstaBridge
                     {
                         vehicleActions.Add(MakeAction(reportActionName, null));
                     }
-                    else
+                    else if (!reportPageMissing)
                     {
                         buildWarnings.Add("Installed TestAutomation.exe supports neither GenerateReportAction nor GenerateVehicleReportAction; omitted report generation action.");
                     }
@@ -561,19 +569,22 @@ namespace BmwIstaBridge
             };
         }
 
+        private static string ExtraActionName(object rawObj)
+        {
+            if (rawObj is Dictionary<string, object> d)
+                return d.Where(kv => kv.Key.Equals("Name", StringComparison.OrdinalIgnoreCase) && kv.Value != null)
+                    .Select(kv => kv.Value.ToString().Trim()).FirstOrDefault() ?? "";
+            return rawObj == null ? "" : rawObj.ToString().Trim();
+        }
+
         private static bool IsPostFinalizeExtraAction(object rawObj)
         {
-            if (rawObj == null) return false;
-            if (rawObj is Dictionary<string, object> d)
-            {
-                foreach (var kv in d)
-                {
-                    if (kv.Key.Equals("Name", StringComparison.OrdinalIgnoreCase) && kv.Value != null)
-                        return PostFinalizeActions.Contains(kv.Value.ToString().Trim());
-                }
-                return false;
-            }
-            return PostFinalizeActions.Contains(rawObj.ToString().Trim());
+            return PostFinalizeActions.Contains(ExtraActionName(rawObj));
+        }
+
+        private static bool IsGenerateReportExtraAction(object rawObj)
+        {
+            return ExtraActionName(rawObj).Equals("GenerateReportAction", StringComparison.OrdinalIgnoreCase);
         }
 
         private static void SplitExtraActions(List<object> extraActions, out List<object> preFinalize, out List<object> postFinalize)

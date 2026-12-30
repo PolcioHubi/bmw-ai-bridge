@@ -7,8 +7,11 @@ from typing import Any
 
 import pytest
 
+import bmw_ai_bridge
+
 from bmw_ai_bridge.cheatsheets.catalog import CheatsheetCatalog
 from bmw_ai_bridge.opencafdmap.store import OpenCafdMapStore
+from bmw_ai_bridge.server_helpers.transport import bind_opened_dcan_port
 from bmw_ai_bridge.server_helpers.svt_fa import _validate_idr_backup_vin_shared
 from bmw_ai_bridge.tools.esys_coding_flash_tools import _finalize_tal_idr_backup
 
@@ -55,3 +58,25 @@ def test_custom_names_saved_by_excel_or_powershell_stay_editable(tmp_path: Path,
     store.save_custom_names("00001234", [entry])
     text = store.my_names_path.read_text(encoding="utf-8")
     assert "# my notes" in text and "NAME" in text and "\tX\t" in text
+
+
+@pytest.mark.parametrize(
+    ("interface", "asked", "opened", "target", "noted"),
+    [
+        ("DCAN", "", "COM3", "COM3", True),
+        ("STD:OBD", "", "com7", "COM7", True),
+        ("DCAN", "", "FTDI0", "", True),
+        ("DCAN", "COM4", "COM4", "COM4", False),
+        ("ENET", "", "169.254.1.1", "", False),
+    ],
+)
+def test_a_dcan_session_is_bound_to_the_port_that_was_opened(interface: str, asked: str, opened: str, target: str, noted: bool) -> None:
+    bound, note = bind_opened_dcan_port(interface, asked, {"ok": True, "remote_host": opened})
+    assert (bound, bool(note)) == (target, noted)
+
+
+def test_every_tool_that_opens_a_session_names_its_dcan_port() -> None:
+    tools = Path(bmw_ai_bridge.__file__).parent / "tools"
+    for name in ("setup_tools.py", "health_audit_tools.py"):
+        text = (tools / name).read_text(encoding="utf-8")
+        assert text.count('"ediabas_init", {"interface": interface, "remote_host": eff_ip}') == text.count("= bind_opened_dcan_port("), name

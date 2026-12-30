@@ -473,7 +473,7 @@ class TestAudit3F28PreLaunchSnapshotGate:
         assert 'bool preLaunchSnapshotComplete = true' in runner
         assert 'if (isMutating && !preSnapshotComplete)' in runner
         assert '"ERR_TA_SNAPSHOT_INCOMPLETE"' in runner
-        assert 'File.Exists(rootDir)' in runner
+        assert 'File.Exists(LongPath(rootDir))' in runner
 
 
 # =============================================================================

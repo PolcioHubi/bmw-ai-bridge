@@ -34,7 +34,7 @@ namespace BmwIstaBridge
             try
             {
                 string raw;
-                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var fs = new FileStream(LongPath(path), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (var sr = new StreamReader(fs, Encoding.UTF8))
                 {
                     raw = sr.ReadToEnd();

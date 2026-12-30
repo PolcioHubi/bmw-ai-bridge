@@ -47,6 +47,7 @@ from ..safety.backup_assessment import operation_requirement, select_protecting_
 from ..safety.standstill import is_auto_transmission_sa
 from ..safety.validators import master_ecu_hex
 from ..vin_policy import vins_agree, vins_conflict
+from ..server_helpers.transport import bind_opened_dcan_port
 from ..server_helpers import (
     _normalize_ecu_vin,
     _select_discovered_enet_vehicle,
@@ -239,6 +240,11 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     "external_bmw_processes": ext_procs,
                     "detail": init_res,
                 })
+
+            eff_ip, port_note = bind_opened_dcan_port(interface, eff_ip, init_res)
+            if port_note:
+                resolved_com = eff_ip
+                transport_notes.append(port_note)
 
             # 1. Dynamic architecture & functional probe — decoupled from adapter type!
             # Always probe BN2020 (f01) AND E-series/Motorrad/RR cleanly, prioritizing explicit series/VIN hint first.
