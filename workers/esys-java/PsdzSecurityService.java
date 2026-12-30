@@ -58,6 +58,21 @@ import java.util.regex.Pattern;
 final class PsdzSecurityService {
     private PsdzSecurityService() {}
 
+    /** ECUs that did not answer the FSC request. They have no entry in {@link #parseSwtAction}, so they are listed apart. */
+    static List<Map<String, Object>> swtNonResponders(SWTAction swt) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        if (swt == null || swt.getNonRespondedECUs() == null) return rows;
+        for (ECUIdentifier id : swt.getNonRespondedECUs()) {
+            if (id == null) continue;
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("diag_addr", id.getDiagAddress() != null
+                ? PsdzPathXmlUtils.normalizeEcuHex(id.getDiagAddress().getOffsetAsHex()) : null);
+            row.put("base_variant", id.getBaseVariant());
+            rows.add(row);
+        }
+        return rows;
+    }
+
     static List<Map<String, Object>> parseSwtAction(SWTAction swt) {
         List<Map<String, Object>> entries = new ArrayList<>();
         if (swt == null || swt.getSWTECUs() == null) return entries;
@@ -112,6 +127,45 @@ final class PsdzSecurityService {
         "secoc", "ipsec", "macsec", "acl", "features", "token_import", "ecu_uid", "cert_ca", "cert_crl", "ecu_mode", "sfa", "ncd_qual"
     );
 
+    /**
+     * Runs one state-changing PSdZ SecureDiagnostics call and records what is known about its outcome.
+     * PSdZ sends the certificate up to three times and hides the cause of a failed attempt, so once the call has started
+     * only the missing certificate callback proves that nothing was sent. Every other failure is UNKNOWN.
+     */
+    static boolean runSecurityStep(
+            Object secDiag, String method, Connection conn, String step, String errorKey, String label,
+            Map<String, Object> out, Map<String, String> errors) {
+        Class<?>[] signature = new Class<?>[] { Connection.class };
+        if (!PsdzPathXmlUtils.hasMethod(secDiag, method, signature)) {
+            errors.put(errorKey, "Requires E-Sys 24+/25+ PSdZ SecureDiagnostics API (method not available in installed E-Sys version).");
+            return false;
+        }
+        try {
+            PsdzPathXmlUtils.invokeMethod(secDiag, method, signature, conn);
+        } catch (Throwable t) {
+            String msg = PsdzPathXmlUtils.compactErrorMessage(t);
+            String full = String.valueOf(t.getMessage()).toLowerCase(Locale.ROOT);
+            // The challenge callback has the same wording but is reached only after the certificate was sent.
+            if (full.contains("callback handler must not be null") && !full.contains("challenge")) {
+                errors.put(errorKey, label + " requires a registered BMW Service 0x29 client certificate callback handler "
+                    + "(not configured in headless PSdZ worker). PSdZ: " + msg);
+                return false;
+            }
+            errors.put(errorKey, msg);
+            out.put("unresolved", true);
+            out.put("execution_state", "UNKNOWN");
+            out.put("error_code", "ERR_EXECUTION_STATE_UNKNOWN");
+            out.put("unresolved_step", step);
+            out.put("do_not_retry_vehicle_operation", true);
+            return false;
+        }
+        List<Object> done = new ArrayList<>();
+        if (out.get("completed_steps") instanceof List<?>) done.addAll((List<?>) out.get("completed_steps"));
+        done.add(step);
+        out.put("completed_steps", done);
+        return true;
+    }
+
     static Map<String, Object> handleLiveSecureDiagnostics(JsonObject req) throws Exception {
         List<String> reqSections = PsdzPathXmlUtils.optStringList(req, "sections");
         Set<String> sections = new LinkedHashSet<>();
@@ -152,7 +206,7 @@ final class PsdzSecurityService {
         Map<String, String> errors = new LinkedHashMap<>();
         out.put("gateway_uri", ctx.gatewayUri);
         out.put("interface", ctx.iface);
-        Exception primaryErr = null;
+        Throwable primaryErr = null;
 
         try {
             MessageLocalizer localizer = PsdzSessionManager.tryLocateLocalizer();
@@ -179,47 +233,18 @@ final class PsdzSecurityService {
                     throw new IllegalStateException("PSdZ SecureDiagnostics service is unavailable.");
                 }
                 if (performAuth29) {
-                    try {
-                        PsdzPathXmlUtils.invokeMethod(
-                            secDiag, "checkAndPerformAuthService29IfNeeded", new Class<?>[] { Connection.class }, conn
-                        );
-                        out.put("auth_service29_checked", true);
-                    } catch (NoSuchMethodException nsme) {
-                        authOk = false;
-                        errors.put(
-                            "secure_diagnostics_auth",
-                            "Requires E-Sys 24+/25+ PSdZ SecureDiagnostics API (method not available in installed E-Sys version)."
-                        );
-                    } catch (Throwable t) {
-                        authOk = false;
-                        String msg = PsdzPathXmlUtils.compactErrorMessage(t);
-                        if (msg.toLowerCase(Locale.ROOT).contains("callback handler must not be null")) {
-                            msg = "Auth Service 0x29 requires a registered BMW Service 0x29 client certificate callback handler (not configured in headless PSdZ worker). PSdZ: " + msg;
-                        }
-                        errors.put("secure_diagnostics_auth", msg);
-                    }
+                    authOk = runSecurityStep(
+                        secDiag, "checkAndPerformAuthService29IfNeeded", conn, "auth_service29",
+                        "secure_diagnostics_auth", "Auth Service 0x29", out, errors
+                    );
+                    if (authOk) out.put("auth_service29_checked", true);
                 }
                 if (doUnlockGw && authOk) {
-                    try {
-                        PsdzPathXmlUtils.invokeMethod(
-                            secDiag, "unlockGateway", new Class<?>[] { Connection.class }, conn
-                        );
-                        out.put("gateway_unlock_requested", true);
-                        unlockOk = true;
-                    } catch (NoSuchMethodException nsme) {
-                        unlockOk = false;
-                        errors.put(
-                            "secure_diagnostics_unlock",
-                            "Requires E-Sys 24+/25+ PSdZ SecureDiagnostics API (method not available in installed E-Sys version)."
-                        );
-                    } catch (Throwable t) {
-                        unlockOk = false;
-                        String msg = PsdzPathXmlUtils.compactErrorMessage(t);
-                        if (msg.toLowerCase(Locale.ROOT).contains("callback handler must not be null")) {
-                            msg = "Gateway unlock via Auth Service 0x29 requires a registered BMW Service 0x29 client certificate callback handler (not configured in headless PSdZ worker). PSdZ: " + msg;
-                        }
-                        errors.put("secure_diagnostics_unlock", msg);
-                    }
+                    unlockOk = runSecurityStep(
+                        secDiag, "unlockGateway", conn, "unlock_gateway",
+                        "secure_diagnostics_unlock", "Gateway unlock via Auth Service 0x29", out, errors
+                    );
+                    if (unlockOk) out.put("gateway_unlock_requested", true);
                 }
                 if (!authOk || !unlockOk) {
                     out.put("auth_ok", authOk);
@@ -892,12 +917,18 @@ final class PsdzSecurityService {
                 }
             }
             out.put("errors", errors);
-        } catch (Exception ex) {
+        } catch (Throwable ex) {
+            // Keep the completed steps in the reply: without them a later read error looks like a failed unlock.
+            if (ex instanceof Error && !out.containsKey("completed_steps")) throw (Error) ex;
             primaryErr = ex;
         } finally {
             PsdzLiveVehicleService.CloseResult closeRes = PsdzLiveVehicleService.closeOwnedConnection(conn, true);
             if (primaryErr != null) {
                 out = PsdzLiveVehicleService.buildOwnedConnectionErrorResponse(out, primaryErr, closeRes);
+                if (out.containsKey("completed_steps")) {
+                    out.put("do_not_retry_vehicle_operation", true);
+                    out.put("error", "Completed: " + out.get("completed_steps") + ". The status read after it failed: " + out.get("error"));
+                }
             } else {
                 closeRes.applyTo(out);
             }
@@ -1047,12 +1078,8 @@ final class PsdzSecurityService {
                     errors.putIfAbsent(qErrKey, "action_error_code=" + ((String) errCodeObj).trim());
                     continue;
                 }
-                Object statusObj = qm.get("action_status");
-                String stUpper = statusObj != null ? statusObj.toString().trim().toUpperCase(Locale.ROOT) : "";
-                if (stUpper.contains("FAIL") || stUpper.contains("ERROR") || stUpper.contains("ABORT")
-                    || stUpper.contains("TIMEOUT") || stUpper.contains("CANCEL") || stUpper.contains("NOK")
-                    || stUpper.contains("INVALID")) {
-                    errors.putIfAbsent(qErrKey, "action_status=" + statusObj);
+                if (!isKdsActionComplete(qm.get("action_status"))) {
+                    errors.putIfAbsent(qErrKey, "action_status=" + qm.get("action_status"));
                     continue;
                 }
                 Object qcrObj = qm.get("quick_check_results");
@@ -1312,6 +1339,11 @@ final class PsdzSecurityService {
             }
         }
         return out;
+    }
+
+    /** PSdZ also reports IN_PROGRESS, PARTIAL and FORBIDDEN here, so only SUCCESS counts as a finished check. */
+    static boolean isKdsActionComplete(Object actionStatus) {
+        return actionStatus != null && "SUCCESS".equalsIgnoreCase(actionStatus.toString().trim());
     }
 
     private static Map<String, Object> formatKdsDataRecord(

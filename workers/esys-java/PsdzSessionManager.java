@@ -141,6 +141,7 @@ final class PsdzSessionManager {
                 if (faRes != null && faRes.getResultObject() != null) {
                     StandardFA faObj = faRes.getResultObject().getResultObject();
                     if (faObj != null) {
+                        PsdzFaService.requireCompleteFa(faObj);
                         String faVin = faObj.getVIN();
                         if (faVin != null && !faVin.isBlank()) {
                             String candFa = faVin.trim().toUpperCase(Locale.ROOT);

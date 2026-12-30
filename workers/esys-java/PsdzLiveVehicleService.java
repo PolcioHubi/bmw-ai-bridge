@@ -297,7 +297,7 @@ final class PsdzLiveVehicleService {
                     List<Map<String, Object>> fails = PsdzSessionManager.formatEcuFailures(faRes.getResultObject().getFailures(), localizer);
                     if (!fails.isEmpty()) out.put("fa_failures", fails);
                     if (faRes.getResultObject().getResultObject() != null) {
-                        StandardFA sfaObj = faRes.getResultObject().getResultObject();
+                        StandardFA sfaObj = PsdzFaService.requireCompleteFa(faRes.getResultObject().getResultObject());
                         String sfaVin = PsdzSessionManager.isUsableRealVin(sfaObj.getVIN()) ? sfaObj.getVIN().trim().toUpperCase(Locale.ROOT) : null;
                         String effLiveVin = PsdzSessionManager.isUsableRealVin(vin) ? vin : sfaVin;
                         if (vin == null && PsdzSessionManager.isUsableRealVin(effLiveVin)) {
@@ -362,6 +362,7 @@ final class PsdzLiveVehicleService {
                         out.put("swt_ecu_count", swt.getSWTECUs() != null ? swt.getSWTECUs().size() : 0);
                         out.put("swt_entry_count", swtEntries.size());
                         out.put("swt_entries", swtEntries);
+                        out.put("swt_non_responded_ecus", PsdzSecurityService.swtNonResponders(swt));
                         if (includeXml) {
                             out.put("swt_xml", swt.getAsXML());
                         }
@@ -754,7 +755,7 @@ final class PsdzLiveVehicleService {
                         errors.add(err);
                         continue;
                     }
-                    PsdzCafdInspector.verifyNcdIdentityForExport(ncd, s, "requestNCD");
+                    PsdzNcdBlocks.verifyNcdIdentityForExport(ncd, s, "requestNCD");
                     PsdzCafdInspector.writeNcdToFileExclusive(ncd, outFile.getAbsolutePath());
                     seenIdentities.add(identityKey);
                     seenNamesLower.add(nameKey);
@@ -975,7 +976,7 @@ final class PsdzLiveVehicleService {
                         errors.put("vcm_backup_fa_failures", fails.size() + " ECU failure(s)");
                     }
                     if (bFa.getResultObject().getResultObject() != null) {
-                        StandardFA bSfa = bFa.getResultObject().getResultObject();
+                        StandardFA bSfa = PsdzFaService.requireCompleteFa(bFa.getResultObject().getResultObject());
                         String bVin = (String) vcmBackup.get("vin");
                         if (bVin == null || bVin.isBlank()) bVin = bSfa.getVIN();
                         PsdzFaService.requireConsistentVin(reqVin, bVin);
@@ -1183,6 +1184,9 @@ final class PsdzLiveVehicleService {
                     swtOut.put("ecu_count", swt.getSWTECUs() != null ? swt.getSWTECUs().size() : 0);
                     swtOut.put("entry_count", swtEntries.size());
                     swtOut.put("entries", swtEntries);
+                    List<Map<String, Object>> silent = PsdzSecurityService.swtNonResponders(swt);
+                    swtOut.put("non_responded_ecus", silent);
+                    if (!silent.isEmpty()) errors.put("swt_status_non_responded", silent.size() + " ECU(s) did not answer");
                     out.put("swt_status", swtOut);
                 }
             } catch (Throwable t) {
@@ -1380,7 +1384,7 @@ final class PsdzLiveVehicleService {
         return vins;
     }
 
-    private static void validateIdrDirForRestore(java.nio.file.Path backupDirReal, String verifiedLiveVin, String backupDirStr) throws Exception {
+    static void validateIdrDirForRestore(java.nio.file.Path backupDirReal, String verifiedLiveVin, String backupDirStr) throws Exception {
         String boundDirVin = null;
         for (String manName : IDR_MANIFEST_NAMES) {
             java.nio.file.Path mfPath = backupDirReal.resolve(manName);
@@ -1512,7 +1516,7 @@ final class PsdzLiveVehicleService {
         }
 
         // Walk backup directory (NOFOLLOW_LINKS): reject symlinks, reject conflicting/foreign VINs in XML files, and require non-empty data files!
-        final int[] totalFiles = new int[] { 0 };
+        final int[] dataFiles = new int[] { 0 };
         final int[] xmlCount = new int[] { 0 };
         final int[] nonManifestDataFiles = new int[] { 0 };
         final List<String> foreignXmlVins = new ArrayList<>();
@@ -1532,13 +1536,16 @@ final class PsdzLiveVehicleService {
                 if (attrs.isSymbolicLink() || (attrs.isOther() && PsdzPathXmlUtils.isRedirectingReparsePoint(file, file, attrs))) {
                     throw new SecurityException("Refusing symlink/non-regular file inside IDR backup directory: " + file);
                 }
-                totalFiles[0]++;
-                if (totalFiles[0] > IDR_MAX_SCAN_FILES) {
-                    throw new SecurityException("IDR backup directory '" + backupDirStr + "' contains >" + IDR_MAX_SCAN_FILES + " files; refusing unverified directory.");
-                }
                 String fn = file.getFileName() != null ? file.getFileName().toString() : "";
-                boolean isTopManifest = backupDirReal.equals(file.getParent()) && IDR_MANIFEST_NAMES_LOWER.contains(fn.toLowerCase(Locale.ROOT));
-                if (!isTopManifest && attrs.isRegularFile() && attrs.size() > 0L) {
+                // Same definition of a data file as Python's _walk_idr_backup_dir: a set it accepted at backup must pass here.
+                if (backupDirReal.equals(file.getParent()) && IDR_MANIFEST_NAMES_LOWER.contains(fn.toLowerCase(Locale.ROOT))) {
+                    return FileVisitResult.CONTINUE;
+                }
+                dataFiles[0]++;
+                if (dataFiles[0] > IDR_MAX_SCAN_FILES) {
+                    throw new SecurityException("IDR backup directory '" + backupDirStr + "' contains >" + IDR_MAX_SCAN_FILES + " data files; refusing unverified directory.");
+                }
+                if (attrs.isRegularFile() && attrs.size() > 0L) {
                     nonManifestDataFiles[0]++;
                 }
                 if (fn.toLowerCase(Locale.ROOT).endsWith(".xml")) {

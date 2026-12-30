@@ -60,9 +60,13 @@ final class PsdzFdlDiffHelper {
         }
         pnEl.setTextContent((resolvedOptName != null && !resolvedOptName.isBlank()) ? resolvedOptName : "WERTE");
 
+        // Exactly one encoding of the value may remain: <value> for Coding 2/3, <values><unitVal> for Coding 1.
+        String staleEncoding = fnIsCoding23 ? "values" : "value";
+        for (Element stale = PsdzPathXmlUtils.firstChildElement(interpEl, staleEncoding); stale != null;
+                stale = PsdzPathXmlUtils.firstChildElement(interpEl, staleEncoding)) {
+            interpEl.removeChild(stale);
+        }
         if (fnIsCoding23) {
-            Element oldVals = PsdzPathXmlUtils.firstChildElement(interpEl, "values");
-            if (oldVals != null) interpEl.removeChild(oldVals);
             Element valEl = PsdzPathXmlUtils.firstChildElement(interpEl, "value");
             if (valEl == null) {
                 valEl = nsUri != null ? doc.createElementNS(nsUri, "value") : doc.createElement("value");
@@ -104,7 +108,15 @@ final class PsdzFdlDiffHelper {
         }
 
         String afterHex = PsdzCafdInspector.extractCondOrInterpHex(interpEl, fnIsCoding23, fdlUnitHexWidth);
-        if (afterHex == null || afterHex.isBlank()) afterHex = resolvedHex;
+        byte[] wantBytes = PsdzPathXmlUtils.hexToBytes(resolvedHex);
+        if (!fnIsCoding23 && isWordLayout && (wantBytes.length & 1) != 0) {
+            wantBytes = PsdzPathXmlUtils.hexToBytes("00" + resolvedHex.replaceFirst("(?i)^0x", ""));
+        }
+        if (afterHex == null || !afterHex.equalsIgnoreCase(PsdzPathXmlUtils.bytesToHex(wantBytes))) {
+            throw new IllegalStateException(
+                "FDL function '" + matchedFn.getAttribute("name") + "' reads back as " + afterHex + " after writing " + resolvedHex
+            );
+        }
 
         Element recSi = PsdzPathXmlUtils.firstChildElement(matchedFn, "storageInfo");
         Integer recStart = null;
@@ -603,14 +615,9 @@ final class PsdzFdlDiffHelper {
         for (String k : allKeys) {
             if (rawDidFilter != null) {
                 String kl = k.toLowerCase(Locale.ROOT);
-                int slashIdx = kl.indexOf('/');
-                int dotIdx = kl.indexOf('.');
-                int colonIdx = kl.indexOf(':');
-                int sepIdx = -1;
-                for (int cand : new int[]{slashIdx, dotIdx, colonIdx}) {
-                    if (cand >= 0 && (sepIdx < 0 || cand < sepIdx)) sepIdx = cand;
-                }
-                String kGroup = (sepIdx > 0) ? kl.substring(0, sepIdx) : "";
+                String[] keyMeta = metaByKey != null ? metaByKey.get(k) : null;
+                String kGroup = (keyMeta != null && keyMeta.length > 2 && keyMeta[2] != null)
+                    ? keyMeta[2].toLowerCase(Locale.ROOT) : fdlKeyGroup(kl);
                 String kGroupBare = kGroup.startsWith("0x") ? kGroup.substring(2) : kGroup;
                 String kGroupNoZero = kGroupBare.replaceFirst("^0+(?!$)", "");
                 boolean hit = (!kGroup.isEmpty() && (
@@ -709,6 +716,14 @@ final class PsdzFdlDiffHelper {
         return out;
     }
 
+    /** Group part of a "group/function" key; "group.function" and "group:function" only while the split is unambiguous. */
+    private static String fdlKeyGroup(String key) {
+        int slash = key.indexOf('/');
+        if (slash >= 0) return key.substring(0, slash);
+        String[] parts = key.split("[.:]", -1);
+        return parts.length == 2 ? parts[0] : "";
+    }
+
     static Map<String, String> extractFdlFunctionValues(String fdlXml, Map<String, String[]> metaOut) throws Exception {
         Map<String, String> values = new LinkedHashMap<>();
         Document doc = PsdzPathXmlUtils.parseXmlSafely(PsdzPathXmlUtils.stripBom(fdlXml));
@@ -796,7 +811,7 @@ final class PsdzFdlDiffHelper {
                     String effDt = (fnDt != null && !fnDt.isBlank())
                         ? fnDt.trim()
                         : (inDg ? (isWordLayout ? "WORD" : "BYTE") : "UNKNOWN");
-                    metaOut.put(uniqueKey, new String[]{fnSchema, effDt});
+                    metaOut.put(uniqueKey, new String[]{fnSchema, effDt, groupCtx.isEmpty() ? "" : groupCtx.substring(0, groupCtx.length() - 1)});
                 }
             }
         }

@@ -568,11 +568,11 @@ final class PsdzNcdDiffService {
 
         SGBMID sgbmId = PsdzSessionManager.resolveSgbmId(cafTarget);
         NCD ncdA = PsdzCafdInspector.loadNcdFromFile(ncdFileA);
-        PsdzCafdInspector.verifyNcdMatchesCafSgbmId(ncdA, sgbmId, "diff_ncd:ncd_file_a");
+        PsdzNcdBlocks.verifyNcdMatchesCafSgbmId(ncdA, sgbmId, "diff_ncd:ncd_file_a");
         NCD ncdB;
         if (ncdFileB != null && !ncdFileB.isBlank()) {
             ncdB = PsdzCafdInspector.loadNcdFromFile(ncdFileB);
-            PsdzCafdInspector.verifyNcdMatchesCafSgbmId(ncdB, sgbmId, "diff_ncd:ncd_file_b");
+            PsdzNcdBlocks.verifyNcdMatchesCafSgbmId(ncdB, sgbmId, "diff_ncd:ncd_file_b");
         } else if (faFileB != null && !faFileB.isBlank()) {
             FA faB = PsdzFaService.loadFaFromXml(PsdzPathXmlUtils.readXmlFileSafely(faFileB));
             PsdzFaService.applyFaMutations(faB, req);
@@ -582,6 +582,7 @@ final class PsdzNcdDiffService {
                 throw new IllegalStateException("PSdZ generateNoVehicleNCD returned empty result for " + sgbmId);
             }
             ncdB = ncdsB[0];
+            PsdzNcdBlocks.verifyNcdMatchesCafSgbmId(ncdB, sgbmId, "diff_ncd:fa_file_b");
         } else {
             throw new IllegalArgumentException("Missing required parameter: ncd_file_b or fa_file_b");
         }
@@ -704,11 +705,14 @@ final class PsdzNcdDiffService {
     private static void attachDiffNcdIntegrity(Map<String, Object> out, NCD ncdA, NCD ncdB) {
         if (out == null) return;
         Map<String, Object> integrity = new LinkedHashMap<>();
-        integrity.put("ncd_a_valid_flag", ncdA != null && ncdA.isValid());
-        integrity.put("ncd_b_valid_flag", ncdB != null && ncdB.isValid());
+        integrity.put("ncd_a_valid_flag", ncdA != null ? ncdA.isValid() : null);
+        integrity.put("ncd_b_valid_flag", ncdB != null ? ncdB.isValid() : null);
         integrity.put("ncd_a_obd_crc32", ncdA != null ? ncdA.getOBDCRC32() : null);
         integrity.put("ncd_b_obd_crc32", ncdB != null ? ncdB.getOBDCRC32() : null);
-        integrity.put("signature_verified", false);
+        integrity.put("ncd_a_identity", PsdzNcdBlocks.embeddedIdentity(ncdA));
+        integrity.put("ncd_b_identity", PsdzNcdBlocks.embeddedIdentity(ncdB));
+        // Not checked here; false would read as a signature that failed.
+        integrity.put("signature_verified", null);
         integrity.put("integrity_status", "unverified");
         out.put("integrity_status", "unverified");
         out.put("integrity", integrity);

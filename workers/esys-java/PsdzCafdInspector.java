@@ -208,34 +208,6 @@ final class PsdzCafdInspector {
         }
     }
 
-    static NCD buildNcdFromBlocks(SGBMID sgbmId, Document cafDoc, Map<String, byte[]> blocks) {
-        List<NCD.Coding1NcdEntry> entries = new ArrayList<>();
-        for (Map.Entry<String, byte[]> e : blocks.entrySet()) {
-            int addr = Integer.parseInt(e.getKey().replace("0x", "").replace("0X", ""), 16);
-            entries.add(new NCD.Coding1NcdEntry(addr, e.getValue(), true));
-        }
-        String codingVersion = extractCafCodingVersion(cafDoc);
-        byte[] cafIdBytes = buildCafIdBytes(sgbmId);
-        int signBlockAddr = extractCafSignBlockAddress(cafDoc);
-        int tlidBlockAddr = extractCafTlidBlockAddress(cafDoc);
-        String motorolaS = PsdzNcdPatcher.buildMotorolaSString(sgbmId, entries);
-        // Exact PSdZ 10-arg NCD constructor order verified via javap:
-        // (entries, codingVersion, obdCrc32, obdRelevantBytes, cafIdBytes,
-        //  motorolaS, signatureBlockAddress, isValid, tlidBlockAddress, isSigned)
-        return new NCD(
-            entries,
-            codingVersion,
-            null,
-            null,
-            cafIdBytes,
-            motorolaS,
-            signBlockAddr,
-            true,
-            tlidBlockAddr,
-            false
-        );
-    }
-
     static void writeNcdToFile(NCD ncd, String outPath) throws Exception {
         writeNcdToFile(ncd, outPath, false, null);
     }
@@ -257,6 +229,9 @@ final class PsdzCafdInspector {
         }
         if (PsdzSessionManager.secureCoding == null) {
             throw new IllegalStateException("PSdZ SecureCoding service is not available for NCD serialization");
+        }
+        if (!isAdvancedCodingNcd(ncd)) {
+            PsdzNcdBlocks.requireSerializableBlocks(ncd.getUserDataCoding1(), ncd.getSignatureBlockAddress());
         }
         String serialized = PsdzSessionManager.secureCoding.serializeNcd(ncd);
         if (serialized == null) {
@@ -301,48 +276,9 @@ final class PsdzCafdInspector {
         }
         String blocksSpec = PsdzPathXmlUtils.optString(req, "blocks_spec");
         if (blocksSpec != null && !blocksSpec.isBlank()) {
-            return buildNcdFromBlocks(sgbmId, cafDoc, parseBlocksSpec(blocksSpec));
+            return PsdzNcdBlocks.buildNcdFromBlocks(sgbmId, cafDoc, PsdzNcdBlocks.parseBlocksSpec(blocksSpec));
         }
         throw new IllegalArgumentException("Missing required parameter: ncd_file or blocks_spec");
-    }
-
-    static void verifyNcdMatchesCafSgbmId(NCD ncd, SGBMID expected, String label) {
-        if (ncd == null || expected == null) return;
-        byte[] embedded = ncd.getCafId();
-        if (embedded == null || embedded.length == 0) return;
-        byte[] expFull = buildCafIdBytes(expected);
-        if (expFull == null || expFull.length == 0) return;
-
-        boolean matched = false;
-        if (embedded.length == expFull.length) {
-            matched = Arrays.equals(embedded, expFull);
-        } else if (embedded.length == 7 && expFull.length == 8) {
-            // S0 payload format: 4-byte ID + 3-byte version (without leading processClass byte)
-            matched = Arrays.equals(embedded, Arrays.copyOfRange(expFull, 1, 8));
-        } else if (embedded.length == 8 && expFull.length == 7) {
-            matched = Arrays.equals(Arrays.copyOfRange(embedded, 1, 8), expFull);
-        } else if (embedded.length == 4 && expFull.length >= 5) {
-            // Legacy 4-byte ID-only header
-            byte[] expId4 = (expFull.length == 8) ? Arrays.copyOfRange(expFull, 1, 5) : Arrays.copyOfRange(expFull, 0, 4);
-            matched = Arrays.equals(embedded, expId4);
-        }
-        if (!matched) {
-            throw new IllegalArgumentException(
-                "NCD CAFD SGBMID mismatch (" + label + "): embedded NCD CAFD '" + PsdzPathXmlUtils.bytesToHex(embedded)
-                + "' does NOT match selected CAF '" + expected.toFileName("caf")
-                + "' (expected '" + PsdzPathXmlUtils.bytesToHex(expFull) + "'). Refusing to decode/patch/diff with mismatched CAFD version."
-            );
-        }
-    }
-
-    static void verifyNcdIdentityForExport(NCD ncd, SGBMID expected, String label) {
-        if (ncd == null || ncd.getCafId() == null || ncd.getCafId().length == 0) {
-            throw new IllegalArgumentException(label + ": NCD CAFD identity missing");
-        }
-        if (expected == null || buildCafIdBytes(expected).length == 0) {
-            throw new IllegalArgumentException(label + ": requested CAFD identity missing");
-        }
-        verifyNcdMatchesCafSgbmId(ncd, expected, label);
     }
 
     static Map<String, NCD.Coding1NcdEntry> indexCoding1Entries(NCD ncd) {
@@ -410,19 +346,21 @@ final class PsdzCafdInspector {
         String target = PsdzPathXmlUtils.reqString(req, "target");
         Document doc = loadCafDoc(target);
         Map<String, byte[]> liveBlocks;
+        String sourceIdentity = PsdzNcdBlocks.IDENTITY_CALLER_SUPPLIED;
         String ncdFile = PsdzPathXmlUtils.optString(req, "ncd_file");
         if (ncdFile != null && !ncdFile.isBlank()) {
             SGBMID targetSgbm = resolveCafSgbmIdWithDocFallback(target, doc);
             NCD ncd = loadNcdFromFile(ncdFile);
-            verifyNcdMatchesCafSgbmId(ncd, targetSgbm, "decode_blocks");
+            PsdzNcdBlocks.verifyNcdMatchesCafSgbmId(ncd, targetSgbm, "decode_blocks");
             if (isAdvancedCodingNcd(ncd)) {
                 throw new UnsupportedOperationException(
                     "Coding 2/3 advanced-coding NCD byte-block decoding is not supported; use FWL/FDL workflow"
                 );
             }
             liveBlocks = ncdToBlockMap(ncd);
+            sourceIdentity = PsdzNcdBlocks.embeddedIdentity(ncd);
         } else {
-            liveBlocks = parseBlocksSpec(PsdzPathXmlUtils.reqString(req, "blocks_spec"));
+            liveBlocks = PsdzNcdBlocks.parseBlocksSpec(PsdzPathXmlUtils.reqString(req, "blocks_spec"));
         }
 
         Map<String, Object> parsed = extractCafStructure(doc, null);
@@ -539,6 +477,7 @@ final class PsdzCafdInspector {
         out.put("target", target);
         out.put("caf_id", parsed.get("caf_id"));
         out.put("caf_version", parsed.get("caf_version"));
+        out.put("source_identity", sourceIdentity);
         out.put("is_trimmed", parsed.get("is_trimmed"));
         out.put("decoded_blocks", decodedGroups.size());
         out.put("unrecognized_blocks", unrecognizedBlocks);
@@ -588,6 +527,29 @@ final class PsdzCafdInspector {
         return out;
     }
 
+    /** Why the generated factory NCD cannot serve as a reference for this CAF, or null when it can. */
+    static String factoryReferenceGap(NCD factory, String cafGeneration, int signAddr, int tlidAddr) {
+        if (factory == null) return "generateNoVehicleNCD returned empty result";
+        boolean advanced = "coding2".equals(cafGeneration) || "coding3".equals(cafGeneration)
+            || (!"coding1".equals(cafGeneration) && isAdvancedCodingNcd(factory));
+        if (advanced) {
+            return isAdvancedCodingNcd(factory) ? null : "factory NCD carries no Coding 2/3 data";
+        }
+        boolean hasConfig = false;
+        if (factory.getUserDataCoding1() != null) {
+            for (NCD.Coding1NcdEntry entry : factory.getUserDataCoding1()) {
+                boolean empty = entry == null || entry.getUserData() == null || entry.getUserData().length == 0;
+                if (empty && entry != null && signAddr != 0 && entry.getBlockAddress() == signAddr) continue; // unsigned
+                if (empty) {
+                    return "factory NCD block " + (entry == null ? "entry" : String.format("0x%04X", entry.getBlockAddress())) + " carries no data";
+                }
+                int addr = entry.getBlockAddress();
+                hasConfig |= !(signAddr != 0 && addr == signAddr) && !(tlidAddr != 0 && addr == tlidAddr);
+            }
+        }
+        return hasConfig ? null : "factory NCD carries no Coding 1 configuration blocks";
+    }
+
     static Map<String, Object> handleVerifyNcd(JsonObject req) throws Exception {
         String faFile = PsdzPathXmlUtils.reqString(req, "fa_file");
         String cafTarget = PsdzPathXmlUtils.reqString(req, "caf");
@@ -599,7 +561,7 @@ final class PsdzCafdInspector {
         Document cafDoc = loadCafDoc(cafTarget);
 
         NCD ncd = loadNcd(req, sgbmId, cafDoc);
-        verifyNcdIdentityForExport(ncd, sgbmId, "verify_ncd");
+        PsdzNcdBlocks.verifyNcdIdentityForExport(ncd, sgbmId, "verify_ncd");
         Map<String, byte[]> blocks = ncdToBlockMap(ncd);
         boolean verified = PsdzSessionManager.logic.verifyNcdAgainstCafAndFp(ncd, PsdzSessionManager.toSgbmIdCto(sgbmId), fp);
 
@@ -611,7 +573,12 @@ final class PsdzCafdInspector {
         String factoryDiffError = null;
         try {
             NCD[] factoryNcds = PsdzNcdPatcher.generateNoVehicleNcdSafe(new SGBMID[]{sgbmId}, fa, fp);
-            if (factoryNcds != null && factoryNcds.length > 0 && factoryNcds[0] != null) {
+            int signAddr = extractCafSignBlockAddress(cafDoc);
+            int tlidAddr = extractCafTlidBlockAddress(cafDoc);
+            factoryDiffError = factoryReferenceGap(
+                factoryNcds != null && factoryNcds.length > 0 ? factoryNcds[0] : null, detectCafCodingGeneration(cafDoc), signAddr, tlidAddr
+            );
+            if (factoryDiffError == null) {
                 if (isAdvancedCodingNcd(ncd) || isAdvancedCodingNcd(factoryNcds[0])) {
                     byte[] facAdv = factoryNcds[0].getUserDataAdvancedCoding();
                     byte[] candAdv = ncd.getUserDataAdvancedCoding();
@@ -625,14 +592,12 @@ final class PsdzCafdInspector {
                         diff.put("candidate_len", candAdv != null ? candAdv.length : 0);
                         factoryDiffs.add(diff);
                     }
-                } else if (factoryNcds[0].getUserDataCoding1() != null) {
-                    int signAddr = extractCafSignBlockAddress(cafDoc);
-                    int tlidAddr = extractCafTlidBlockAddress(cafDoc);
+                } else {
                     String signDidHex = signAddr != 0 ? String.format("0x%04X", signAddr) : null;
                     String tlidDidHex = tlidAddr != 0 ? String.format("0x%04X", tlidAddr) : null;
                     Set<String> seenFactoryDids = new LinkedHashSet<>();
                     for (NCD.Coding1NcdEntry fe : factoryNcds[0].getUserDataCoding1()) {
-                        if (fe == null || fe.getUserData() == null) continue;
+                        if (fe.getUserData() == null) continue;
                         int blkAddr = fe.getBlockAddress();
                         String didHex = String.format("0x%04X", blkAddr);
                         seenFactoryDids.add(didHex);
@@ -702,15 +667,16 @@ final class PsdzCafdInspector {
                         }
                     }
                 }
-            } else {
-                factoryDiffError = "generateNoVehicleNCD returned empty result";
             }
         } catch (Throwable t) {
             factoryDiffError = PsdzPathXmlUtils.compactErrorMessage(t);
         }
 
         boolean factoryReferenceOk = (factoryDiffError == null);
-        boolean ncdValidFlag = ncd.isValid();
+        // Blocks typed in by the caller have no NCD of their own whose origin or validity could be confirmed.
+        boolean fromNcdFile = PsdzPathXmlUtils.optString(req, "ncd_file") != null && !PsdzPathXmlUtils.optString(req, "ncd_file").isBlank();
+        String sourceIdentity = fromNcdFile ? PsdzNcdBlocks.embeddedIdentity(ncd) : PsdzNcdBlocks.IDENTITY_CALLER_SUPPLIED;
+        boolean ncdValidFlag = !fromNcdFile || ncd.isValid();
         boolean verifyOk = verified && ncdValidFlag && factoryReferenceOk;
         boolean configEqual = factoryReferenceOk && (configBlocksChecked > 0) && factoryDiffs.isEmpty();
         boolean metadataOnlyDiffs = configEqual && !metadataDiffBlocks.isEmpty();
@@ -719,7 +685,7 @@ final class PsdzCafdInspector {
             integrityStatus = "rejected";
         } else if (!ncdValidFlag) {
             integrityStatus = "invalid";
-        } else if (!factoryReferenceOk) {
+        } else if (!factoryReferenceOk || !PsdzNcdBlocks.IDENTITY_VERSIONED.equals(sourceIdentity)) {
             integrityStatus = "unverified";
         } else {
             integrityStatus = "verified";
@@ -728,7 +694,8 @@ final class PsdzCafdInspector {
         out.put("ok", verifyOk);
         out.put("caf", sgbmId.toString());
         out.put("verified_against_caf_and_fp", verified);
-        out.put("ncd_valid_flag", ncdValidFlag);
+        out.put("ncd_valid_flag", fromNcdFile ? ncdValidFlag : null);
+        out.put("source_identity", sourceIdentity);
         out.put("factory_reference_ok", factoryReferenceOk);
         out.put("signature_verified", null);
         out.put("integrity_scope", "caf_fp_and_factory_reference");
@@ -939,6 +906,8 @@ final class PsdzCafdInspector {
                 Map<String, Object> fm = new LinkedHashMap<>();
                 fm.put("index", fns.size());
                 fm.put("name", fnName);
+                String coding1FnId = child.getAttribute("id").trim();
+                if (!coding1FnId.isEmpty()) fm.put("id", coding1FnId);
                 fm.put("coding_schema", "coding1");
                 String ncdDt1 = child.getAttribute("ncdDataType");
                 fm.put("ncd_data_type", (ncdDt1 != null && !ncdDt1.isBlank()) ? ncdDt1.trim() : (isWordCaf ? "WORD" : "BYTE"));
@@ -1100,24 +1069,6 @@ final class PsdzCafdInspector {
         res.put("is_trimmed", dottedNames > readableNames);
         res.put("datagroups", datagroups);
         return res;
-    }
-
-    static Map<String, byte[]> parseBlocksSpec(String blocksSpec) {
-        Map<String, byte[]> map = new LinkedHashMap<>();
-        for (String part : blocksSpec.split(",")) {
-            String p = part.trim();
-            if (p.isEmpty()) continue;
-            String[] kv = p.split(":");
-            if (kv.length != 2) throw new IllegalArgumentException("Expected DID:HEX, got: " + p);
-            String did = PsdzPathXmlUtils.normalizeDidHex(kv[0]);
-            byte[] val = PsdzPathXmlUtils.hexToBytes(kv[1].trim());
-            byte[] prev = map.get(did);
-            if (prev != null && !Arrays.equals(prev, val)) {
-                throw new IllegalArgumentException("Duplicate conflicting block DID " + did + " in blocks_spec");
-            }
-            map.put(did, val);
-        }
-        return map;
     }
 
     static Map<String, Object> serializeNcd(NCD ncd) {

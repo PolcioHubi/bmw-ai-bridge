@@ -545,6 +545,26 @@ final class PsdzPathXmlUtils {
         return fnIdx != null ? fnIdx : idx;
     }
 
+    /** One function id out of its accepted spellings; two different ids in one patch select nothing. */
+    static String resolvePatchFunctionIdAlias(JsonObject po, int patchIdx) {
+        String firstKey = null;
+        String first = null;
+        for (String key : new String[]{"function_id", "functionId", "id"}) {
+            String raw = optString(po, key);
+            if (raw == null || raw.isBlank()) continue;
+            if (first == null) {
+                firstKey = key;
+                first = raw.trim();
+            } else if (!first.equalsIgnoreCase(raw.trim())) {
+                throw new IllegalArgumentException(
+                    "Patch[" + patchIdx + "] has conflicting function id aliases: "
+                    + firstKey + "='" + first + "' vs " + key + "='" + raw.trim() + "'"
+                );
+            }
+        }
+        return first;
+    }
+
     static String resolvePatchGroupAlias(JsonObject po, boolean allowNonHexGroup, int patchIdx) {
         if (po == null) return null;
         String[] keys = new String[]{"did_hex", "group_id", "group", "did", "storage_did"};

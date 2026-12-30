@@ -842,7 +842,7 @@ final class PsdzFaService {
         return updated;
     }
 
-    private static String normalizeSalapaCode(String code) {
+    static String normalizeSalapaCode(String code) {
         if (code == null) return "";
         String c = code.trim().toUpperCase(Locale.ROOT).replaceFirst("^[$+-]+", "");
         if (c.length() == 6 && c.startsWith("S0") && c.endsWith("A")) {
@@ -851,6 +851,8 @@ final class PsdzFaService {
             c = c.substring(3);
         } else if (c.length() == 5 && (c.startsWith("S0") || c.startsWith("SA"))) {
             c = c.substring(2);
+        } else if (c.length() == 5 && c.startsWith("S") && c.endsWith("A")) {
+            c = c.substring(1, 4);
         } else if (c.length() == 4 && (c.startsWith("S") || c.startsWith("0"))) {
             c = c.substring(1);
         }
@@ -1284,6 +1286,14 @@ final class PsdzFaService {
     static void requireConsistentVin(String first, String second) {
         if (PsdzSessionManager.isUsableRealVin(first) && PsdzSessionManager.isUsableRealVin(second)
                 && !first.trim().equalsIgnoreCase(second.trim())) throw new VinConflict();
+    }
+
+    /** PSdZ returns an empty StandardFA object when the VCM did not deliver one; that is a failed read, not an FA. */
+    static StandardFA requireCompleteFa(StandardFA sfa) {
+        if (sfa == null || !sfa.isValid()) {
+            throw new IllegalStateException("The VCM returned an empty or incomplete FA; it was not used.");
+        }
+        return sfa;
     }
 
     static FA standardFaToFa(StandardFA sfa, String vin) {

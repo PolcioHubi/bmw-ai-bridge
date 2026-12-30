@@ -491,6 +491,44 @@ final class PsdzSvtTalKisService {
         return java.util.Arrays.asList(idx.baseKeys.get(key), row.get("base_variant"), row.get("svk_version"), software);
     }
 
+    /** Pairs the rows of one address: equal rows first, then rows of the same ECU, then rows without a partner (null). */
+    private static List<String[]> pairSvtRows(SvtIndexResult idxA, SvtIndexResult idxB, List<String> keysA, List<String> keysB) {
+        List<String[]> pairs = new ArrayList<>();
+        if (keysA.size() <= 1 && keysB.size() <= 1) {
+            pairs.add(new String[] { keysA.isEmpty() ? null : keysA.get(0), keysB.isEmpty() ? null : keysB.get(0) });
+            return pairs;
+        }
+        // Occurrence suffixes (#1, #2) are local to each snapshot, so they must never decide about a pair.
+        Map<List<Object>, java.util.Deque<String>> exact = new LinkedHashMap<>();
+        for (String key : keysB) {
+            exact.computeIfAbsent(svtIdentity(idxB, key), k -> new java.util.ArrayDeque<>()).add(key);
+        }
+        List<String> unmatchedA = new ArrayList<>();
+        Set<String> unmatchedB = new LinkedHashSet<>(keysB);
+        for (String key : keysA) {
+            java.util.Deque<String> matches = exact.get(svtIdentity(idxA, key));
+            if (matches == null || matches.isEmpty()) {
+                unmatchedA.add(key);
+            } else {
+                String match = matches.remove();
+                unmatchedB.remove(match);
+                pairs.add(new String[] { key, match });
+            }
+        }
+        Map<String, java.util.Deque<String>> remaining = new LinkedHashMap<>();
+        for (String key : unmatchedB) {
+            remaining.computeIfAbsent(idxB.baseKeys.get(key), k -> new java.util.ArrayDeque<>()).add(key);
+        }
+        for (String key : unmatchedA) {
+            java.util.Deque<String> matches = remaining.get(idxA.baseKeys.get(key));
+            String match = matches == null ? null : matches.poll();
+            if (match != null) unmatchedB.remove(match);
+            pairs.add(new String[] { key, match });
+        }
+        for (String key : unmatchedB) pairs.add(new String[] { null, key });
+        return pairs;
+    }
+
     private static String extractOptionalEcuName(ECU ecu) {
         if (ecu == null) return null;
         for (String mname : new String[] { "getEcuName", "getECUName", "getBNTNName", "getBntnName", "getName" }) {
@@ -506,9 +544,32 @@ final class PsdzSvtTalKisService {
         return null;
     }
 
-    private static List<Map<String, Object>> extractSvtRows(SVT svt) {
+    private static void addTaggedSgbmids(List<String> ids, String tag, Object svk) {
+        Object list = PsdzPathXmlUtils.invokeOptionalNoArg(svk, "getSGBMIDs");
+        if (list instanceof Iterable<?>) {
+            for (Object s : (Iterable<?>) list) ids.add(tag + ":" + s);
+        }
+    }
+
+    /** ECUs of an SVT followed by the smart actuators, which PSdZ keeps inside their master ECU. */
+    private static List<ECU> withSmartActuators(SVT svt) {
+        List<ECU> top = getSvtEcuList(svt);
+        List<ECU> all = new ArrayList<>(top);
+        Set<Object> known = new LinkedHashSet<>();
+        for (ECU ecu : top) known.add(ecu.getPrimaryKey());
+        for (ECU ecu : top) {
+            Object nested = PsdzPathXmlUtils.invokeOptionalNoArg(ecu, "getSmartActuatorECUs");
+            if (!(nested instanceof Iterable<?>)) continue;
+            for (Object a : (Iterable<?>) nested) {
+                if (a instanceof ECU && known.add(((ECU) a).getPrimaryKey())) all.add((ECU) a);
+            }
+        }
+        return all;
+    }
+
+    static List<Map<String, Object>> extractSvtRows(SVT svt) {
         List<Map<String, Object>> rows = new ArrayList<>();
-        for (ECU ecu : getSvtEcuList(svt)) {
+        for (ECU ecu : withSmartActuators(svt)) {
             if (ecu.getPrimaryKey() == null || ecu.getPrimaryKey().getDiagAddress() == null) continue;
             String da = PsdzPathXmlUtils.normalizeEcuHex(ecu.getPrimaryKey().getDiagAddress().getOffsetAsHex());
             String bv = ecu.getPrimaryKey().getBaseVariant();
@@ -516,6 +577,12 @@ final class PsdzSvtTalKisService {
             List<String> ids = new ArrayList<>();
             for (SGBMID s : getEcuSgbms(svt, ecu)) {
                 ids.add(s.toString());
+            }
+            // Software that differs only here is still different software.
+            addTaggedSgbmids(ids, "SMACMASTER", PsdzPathXmlUtils.invokeOptionalNoArg(ecu, "getSmAcMasterSVK"));
+            Object pdx = PsdzPathXmlUtils.invokeOptionalNoArg(ecu, "getPdxInfos");
+            if (Boolean.TRUE.equals(PsdzPathXmlUtils.invokeOptionalNoArg(pdx, "isMirrorProtocolSupported"))) {
+                addTaggedSgbmids(ids, "MIRROR", PsdzPathXmlUtils.invokeOptionalNoArg(ecu, "getMirrorSVK"));
             }
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("diag_addr", da);
@@ -594,50 +661,15 @@ final class PsdzSvtTalKisService {
         for (String addr : allAddrs) {
             List<String> keysA = idxA.keysByAddr.getOrDefault(addr, List.of());
             List<String> keysB = idxB.keysByAddr.getOrDefault(addr, List.of());
-            boolean ambiguousAddr = keysA.size() > 1 || keysB.size() > 1;
-            if (!ambiguousAddr) {
-                Map<String, Object> ea = keysA.isEmpty() ? null : idxA.byKey.get(keysA.get(0));
-                Map<String, Object> eb = keysB.isEmpty() ? null : idxB.byKey.get(keysB.get(0));
+            for (String[] pair : pairSvtRows(idxA, idxB, keysA, keysB)) {
+                Map<String, Object> ea = pair[0] != null ? idxA.byKey.get(pair[0]) : null;
+                Map<String, Object> eb = pair[1] != null ? idxB.byKey.get(pair[1]) : null;
                 int rc = compareSvtEcuPair(addr, ea, eb, addedEcus, removedEcus, changedEcus, metadataChangedEcus);
                 if (rc == 0) unchangedCount++;
                 else {
                     if ((rc & 1) != 0) softwareChangedCount++;
                     if ((rc & 2) != 0) metadataChangedCount++;
                 }
-            } else {
-                // Match equal records before pairing leftovers. Occurrence suffixes are local to each snapshot.
-                Map<List<Object>, java.util.Deque<String>> exact = new LinkedHashMap<>();
-                for (String key : keysB) {
-                    exact.computeIfAbsent(svtIdentity(idxB, key), k -> new java.util.ArrayDeque<>()).add(key);
-                }
-                List<String> unmatchedA = new ArrayList<>();
-                Set<String> unmatchedB = new LinkedHashSet<>(keysB);
-                for (String key : keysA) {
-                    java.util.Deque<String> matches = exact.get(svtIdentity(idxA, key));
-                    if (matches == null || matches.isEmpty()) unmatchedA.add(key);
-                    else {
-                        unmatchedB.remove(matches.remove());
-                        unchangedCount++;
-                    }
-                }
-                Map<String, java.util.Deque<String>> remaining = new LinkedHashMap<>();
-                for (String key : unmatchedB) {
-                    remaining.computeIfAbsent(idxB.baseKeys.get(key), k -> new java.util.ArrayDeque<>()).add(key);
-                }
-                for (String key : unmatchedA) {
-                    Map<String, Object> ea = idxA.byKey.get(key);
-                    java.util.Deque<String> matches = remaining.get(idxA.baseKeys.get(key));
-                    String match = matches == null ? null : matches.poll();
-                    if (match != null) unmatchedB.remove(match);
-                    Map<String, Object> eb = idxB.byKey.get(match);
-                    int rc = compareSvtEcuPair(addr, ea, eb, addedEcus, removedEcus, changedEcus, metadataChangedEcus);
-                    if (rc == 0) unchangedCount++;
-                    else {
-                        if ((rc & 1) != 0) softwareChangedCount++;
-                        if ((rc & 2) != 0) metadataChangedCount++;
-                    }
-                }
-                for (String key : unmatchedB) addedEcus.add(idxB.byKey.get(key));
             }
         }
 
@@ -833,17 +865,24 @@ final class PsdzSvtTalKisService {
 
         String ship = istepShipment;
         String targ = istepTarget;
+        // An I-Step that was not requested is a guess from the FA, never the value stored in this car.
+        String targSource = "requested";
+        String shipSource = "requested";
         if ((targ == null || targ.isBlank()) && possibleIsteps != null && possibleIsteps.length > 0) {
             targ = possibleIsteps[possibleIsteps.length - 1];
+            targSource = "assumed_latest_possible_for_fa";
         }
         if ((ship == null || ship.isBlank()) && possibleIsteps != null && possibleIsteps.length > 0) {
             ship = possibleIsteps[0];
+            shipSource = "assumed_oldest_possible_for_fa";
         }
         if (targ == null || targ.isBlank()) {
             targ = PsdzKisService.inferLatestIstepFromTargets(ship, fa.getEntwicklungsbaureihe());
+            targSource = "assumed_latest_installed_for_series";
         }
         if (ship == null || ship.isBlank()) {
             ship = targ;
+            shipSource = "assumed_same_as_target";
         }
         if (targ == null || targ.isBlank()) {
             throw new IllegalArgumentException(
@@ -907,7 +946,9 @@ final class PsdzSvtTalKisService {
             }
         }
         out.put("istep_shipment", ship);
+        out.put("istep_shipment_source", shipSource);
         out.put("istep_target", targ);
+        out.put("istep_target_source", targSource);
         List<ECU> sollEcuList = getSvtEcuList(svtSoll);
         out.put("svt_soll_ecu_count", sollEcuList.size());
         if (svtSoll == null || sollEcuList.isEmpty()) {
@@ -951,19 +992,7 @@ final class PsdzSvtTalKisService {
         for (String addr : allAddrs) {
             List<String> istKeys = idxIst.keysByAddr.getOrDefault(addr, List.of());
             List<String> sollKeys = idxSoll.keysByAddr.getOrDefault(addr, List.of());
-            boolean ambiguousAddr = istKeys.size() > 1 || sollKeys.size() > 1;
-            List<String[]> pairs = new ArrayList<>();
-            if (!ambiguousAddr) {
-                pairs.add(new String[] { istKeys.isEmpty() ? null : istKeys.get(0), sollKeys.isEmpty() ? null : sollKeys.get(0) });
-            } else {
-                Set<String> keys = new LinkedHashSet<>();
-                keys.addAll(sollKeys);
-                keys.addAll(istKeys);
-                for (String k : keys) {
-                    pairs.add(new String[] { idxIst.byKey.containsKey(k) ? k : null, idxSoll.byKey.containsKey(k) ? k : null });
-                }
-            }
-            for (String[] pair : pairs) {
+            for (String[] pair : pairSvtRows(idxIst, idxSoll, istKeys, sollKeys)) {
                 Map<String, Object> ea = pair[0] != null ? idxIst.byKey.get(pair[0]) : null;
                 Map<String, Object> eb = pair[1] != null ? idxSoll.byKey.get(pair[1]) : null;
                 if (ea == null && eb != null) {
