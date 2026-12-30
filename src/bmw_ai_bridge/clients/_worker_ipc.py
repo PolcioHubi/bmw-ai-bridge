@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from ..operation_outcome import is_unresolved_response, not_sent, unknown_reply
+from ..worker_contract import (
+    COMMANDS,
+    ERR_HANDSHAKE_FAILED,
+    HANDSHAKE_COMMAND,
+    PROTOCOL_VERSION,
+    WorkerAgreement,
+    build_request,
+    not_sent_reply,
+    read_handshake,
+    read_reply_line,
+)
 
 MAX_WORKER_LOG_BYTES = 5 * 1024 * 1024  # 5 MB rotation threshold
 
@@ -359,6 +372,100 @@ def unconfirmed_child_process_fields(
         "child_process_name": child_name,
         "child_pid": child_pid,
     }
+
+
+class WorkerHandshakeError(RuntimeError):
+    """A worker process ended before it was ready, so no command that reaches the vehicle was handed to it."""
+
+
+class WorkerHandshakeTimeout(WorkerHandshakeError, TimeoutError):
+    """A worker process was not ready in time, so no command that reaches the vehicle was handed to it."""
+
+
+# A worker answers `hello` at once. This much is for an old Java build, which starts PSdZ before it reads its first line.
+HANDSHAKE_TIMEOUT_S = 60.0
+
+
+def ask_starting_worker(
+    proc: Any, q: queue.Queue[str | None], command: str, *, worker: str, deadline: float, version: int | None
+) -> dict[str, Any]:
+    """One question to a worker that has not run any vehicle command yet; `deadline` is a monotonic time.
+
+    Only for commands without vehicle contact. They are not counted by `note_request_sent`: an unchanged count keeps proving
+    that no operation left this process.
+    """
+    req_id = uuid.uuid4().hex[:12]
+    request = build_request(worker, command, {}, request_id=req_id, protocol_version=version)
+    try:
+        proc.stdin.write(json.dumps(request) + "\n")
+        proc.stdin.flush()
+    except (OSError, ValueError) as exc:
+        raise WorkerHandshakeError(f"The {worker} worker closed its input during start-up: {exc}") from exc
+    exited = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorkerHandshakeTimeout(f"The {worker} worker did not answer '{command}' in time")
+        try:
+            line = q.get(timeout=0.2 if exited else min(remaining, 1.0))
+        except queue.Empty:
+            if exited:
+                line = None
+            else:
+                exited = proc.poll() is not None  # one more short wait for a line that was already on its way
+                continue
+        if line is None:
+            raise WorkerHandshakeError(f"The {worker} worker exited ({proc.poll()}) during start-up")
+        kind, msg = read_reply_line(worker, line, req_id)
+        if kind == "reply":
+            return msg
+
+
+def negotiate_worker(proc: Any, q: queue.Queue[str | None], *, worker: str, deadline: float) -> WorkerAgreement:
+    """Asks a freshly started worker which protocol versions and commands it knows; the question starts nothing in it."""
+    deadline = min(deadline, time.monotonic() + HANDSHAKE_TIMEOUT_S)
+    reply = ask_starting_worker(proc, q, HANDSHAKE_COMMAND, worker=worker, deadline=deadline, version=PROTOCOL_VERSION)
+    return read_handshake(worker, reply)
+
+
+class WorkerContractMixin:
+    """Asks every worker process for its version once, before its first command, and refuses what the version does not allow."""
+
+    _worker_name: str
+
+    def _agreement_or_refusal(
+        self,
+        proc: Any,
+        q: queue.Queue[str | None],
+        cmd: str,
+        *,
+        deadline: float,
+        live: bool,
+        log_path: Path,
+        drop_worker: Callable[[], Any],
+        channel: str = "main",
+    ) -> tuple[WorkerAgreement | None, dict[str, Any] | None]:
+        """The agreement with this very process, or the NOT_SENT reply for the caller.
+
+        An offline command gets the handshake error as an exception, because its caller may start a new worker and try again.
+        """
+        command_class = COMMANDS[self._worker_name].get(cmd, "mutating")
+        if command_class == "lifecycle":
+            return None, None
+        known: dict[str, tuple[Any, WorkerAgreement]] = self.__dict__.setdefault("_worker_agreements", {})
+        asked, agreement = known.get(channel, (None, None))
+        if asked is not proc or agreement is None:
+            try:
+                agreement = negotiate_worker(proc, q, worker=self._worker_name, deadline=deadline)
+            except WorkerHandshakeError as exc:
+                # Only `hello` reached this process, so ending it cannot interrupt anything on the vehicle.
+                drop_worker()
+                tail = read_log_tail(log_path, 2048)[-800:]
+                if live or command_class in ("live_read", "mutating"):
+                    return None, not_sent_reply(ERR_HANDSHAKE_FAILED, f"{exc} before '{cmd}'. stderr={tail}")
+                raise type(exc)(f"{exc} before '{cmd}'. stderr={tail}") from exc
+            known[channel] = (proc, agreement)
+        return agreement, agreement.refusal(cmd)
 
 
 class BusGuardMixin:

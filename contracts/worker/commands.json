@@ -1,0 +1,103 @@
+{
+  "description": "Every command of the native workers with its strongest effect. Without an agreed protocol version a worker serves only 'lifecycle' and 'offline_read'. 'unlock_gateway' and 'perform_auth_service29' turn a 'live_read' of esys-java into a write.",
+  "protocol_version": 1,
+  "protocol_min": 1,
+  "contract_marker": "bmw-ai-bridge-worker-contract/1",
+  "classes_without_version": [
+    "lifecycle",
+    "offline_read"
+  ],
+  "workers": {
+    "esys-java": {
+      "transport": {
+        "request_id": "_req_id",
+        "command": "cmd",
+        "params": null,
+        "protocol_version": "_protocol_version",
+        "command_echo": "_cmd"
+      },
+      "write_evidence": {
+        "*": [
+          "connection_close_ok"
+        ],
+        "live_secure_diagnostics": [
+          "auth_ok",
+          "connection_close_ok"
+        ]
+      },
+      "commands": {
+        "hello": "lifecycle",
+        "quit": "lifecycle",
+        "exit": "lifecycle",
+        "info": "offline_read",
+        "list_targets": "offline_read",
+        "decrypt_caf": "offline_read",
+        "inspect_caf": "offline_read",
+        "decode_blocks": "offline_read",
+        "ncd_to_fdl": "offline_read",
+        "detect_caf_for_swe": "offline_read",
+        "verify_ncd": "offline_read",
+        "diff_ncd": "offline_read",
+        "odx_inspect": "offline_read",
+        "parse_fa_stream": "offline_read",
+        "decode_fa_fp": "offline_read",
+        "diff_fa_coding": "offline_read",
+        "inspect_tal": "offline_read",
+        "diff_svt": "offline_read",
+        "kis_lookup": "offline_read",
+        "programming_protection": "offline_read",
+        "find_swe_files": "offline_read",
+        "generate_ncd": "offline_write",
+        "fwl_to_ncd": "offline_write",
+        "sign_ncd": "offline_write",
+        "patch_ncd": "offline_write",
+        "patch_fdl": "offline_write",
+        "calculate_svt_tal": "offline_write",
+        "live_discover_vehicles": "live_read",
+        "live_read_vcm": "live_read",
+        "live_read_ncds": "live_read",
+        "live_ecu_health": "live_read",
+        "live_kds_check": "live_read",
+        "live_programming_token_request": "live_read",
+        "live_secure_diagnostics": "mutating",
+        "idr_tal": "mutating"
+      }
+    },
+    "ista-dotnet": {
+      "transport": {
+        "request_id": "id",
+        "command": "cmd",
+        "params": "params",
+        "protocol_version": "protocol_version",
+        "command_echo": "cmd"
+      },
+      "write_evidence": {
+        "*": [
+          "execution_outcome"
+        ]
+      },
+      "commands": {
+        "hello": "lifecycle",
+        "shutdown": "lifecycle",
+        "ediabas_end": "lifecycle",
+        "ping": "offline_read",
+        "db_health": "offline_read",
+        "db_query": "offline_read",
+        "sgbd_catalog": "offline_read",
+        "sgbd_inspect_job": "offline_read",
+        "sgbd_inspect_table": "offline_read",
+        "ediabas_lookup_dtc": "offline_read",
+        "abl_catalog": "offline_read",
+        "abl_inspect": "offline_read",
+        "ista_op_inspect": "offline_read",
+        "ista_read_sessions": "offline_read",
+        "ista_parse_ta_result": "offline_read",
+        "ista_build_ta_config": "offline_write",
+        "enet_discover": "live_read",
+        "ediabas_init": "live_read",
+        "ediabas_job": "mutating",
+        "ista_test_automation": "mutating"
+      }
+    }
+  }
+}

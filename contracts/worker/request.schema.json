@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Request to a native worker",
+  "description": "Transport-neutral form. commands.json names the fields as each worker expects them on the wire: esys-java puts the parameters next to the envelope, ista-dotnet into 'params'. protocol_version may be missing only for the classes listed in commands.json/classes_without_version. Lifecycle commands need neither request_id nor protocol_version. The HMAC fields of ista-dotnet writes are parameters and are checked by the worker after this contract.",
+  "type": "object",
+  "required": ["request_id", "command"],
+  "properties": {
+    "protocol_version": { "type": "integer" },
+    "request_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+    "command": { "type": "string", "minLength": 1 },
+    "params": { "type": "object" }
+  }
+}

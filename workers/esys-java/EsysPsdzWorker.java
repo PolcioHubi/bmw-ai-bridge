@@ -16,6 +16,7 @@ import java.util.Map;
  *
  * Slim entrypoint responsible for CLI flag parsing, stdio JSON-RPC loop, command routing,
  * and clean PSdZ shutdown. Domain logic is modularized across:
+ *   - PsdzWorkerContract
  *   - PsdzPathXmlUtils
  *   - PsdzSessionManager
  *   - PsdzCafdInspector
@@ -77,10 +78,12 @@ public final class EsysPsdzWorker {
 
         int exitCode = 0;
         try {
-            PsdzSessionManager.initPsdz(psdzRoot, dealerId, plantId, testerSerial, testerUsageCode, programmingUseCase);
+            final String[] id = {psdzRoot, dealerId, plantId, testerSerial, testerUsageCode, programmingUseCase};
+            PsdzStart startPsdz = () -> PsdzSessionManager.initPsdz(id[0], id[1], id[2], id[3], id[4], id[5]);
             if (serverMode) {
-                runStdioLoop();
+                runStdioLoop(startPsdz);
             } else {
+                startPsdz.run();
                 if (cmd == null) {
                     cmd = "info";
                 }
@@ -121,8 +124,14 @@ public final class EsysPsdzWorker {
         return last;
     }
 
-    private static void runStdioLoop() throws Exception {
+    private interface PsdzStart {
+        void run() throws Exception;
+    }
+
+    /** PSdZ starts with the first command that needs it: `hello` and refused requests must have no side effects. */
+    private static void runStdioLoop(PsdzStart startPsdz) throws Exception {
         BufferedReader br = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        boolean psdzStarted = false;
         String line;
         while ((line = br.readLine()) != null) {
             String trimmed = line.trim();
@@ -132,11 +141,19 @@ public final class EsysPsdzWorker {
             Map<String, Object> resp = new LinkedHashMap<>();
             String reqId = extractReqIdFallback(trimmed);
             try {
-                JsonObject obj = PsdzPathXmlUtils.parseJsonCompat(trimmed).getAsJsonObject();
-                String parsedReqId = PsdzPathXmlUtils.optString(obj, "_req_id");
-                reqId = (parsedReqId != null && !parsedReqId.isBlank()) ? parsedReqId : null;
-                String cmd = PsdzPathXmlUtils.optString(obj, "cmd");
-                if (cmd == null) cmd = "";
+                JsonObject obj = null;
+                String badRequest = null;
+                try {
+                    obj = PsdzPathXmlUtils.parseJsonCompat(trimmed).getAsJsonObject();
+                } catch (RuntimeException ex) {
+                    badRequest = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+                }
+                String cmd = "";
+                if (obj != null) {
+                    String parsedReqId = PsdzWorkerContract.asString(obj.get("_req_id"));
+                    reqId = (parsedReqId != null && !parsedReqId.isBlank()) ? parsedReqId : null;
+                    cmd = PsdzWorkerContract.asString(obj.get("cmd"));
+                }
                 if ("quit".equals(cmd) || "exit".equals(cmd)) {
                     resp.put("ok", true);
                     resp.put("bye", true);
@@ -144,7 +161,30 @@ public final class EsysPsdzWorker {
                     PROTO_OUT.println(PsdzPathXmlUtils.GSON.toJson(resp));
                     break;
                 }
-                resp = dispatchJson(cmd, obj);
+                Map<String, Object> refusal = obj == null
+                    ? PsdzWorkerContract.refusal("ERR_WORKER_REQUEST_INVALID", "Invalid JSON request: " + badRequest)
+                    : PsdzWorkerContract.refuse(obj);
+                if (refusal != null) {
+                    resp = refusal;
+                } else if ("hello".equals(cmd)) {
+                    resp = PsdzWorkerContract.hello();
+                } else {
+                    Throwable startError = null;
+                    if (!psdzStarted) {
+                        try {
+                            startPsdz.run();
+                            psdzStarted = true;
+                        } catch (Exception | LinkageError ex) {
+                            startError = ex;
+                            ex.printStackTrace(System.err);
+                        }
+                    }
+                    resp = startError == null
+                        ? dispatchJson(cmd, obj)
+                        : PsdzWorkerContract.refusal("ERR_PSDZ_INIT_FAILED",
+                            "PSdZ did not start: " + startError.getClass().getSimpleName() + ": " + startError.getMessage());
+                    PsdzWorkerContract.stamp(resp, obj);
+                }
                 if (reqId != null && !resp.containsKey("_req_id")) {
                     resp.put("_req_id", reqId);
                 }

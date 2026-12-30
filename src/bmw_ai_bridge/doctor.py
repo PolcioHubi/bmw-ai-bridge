@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import BridgeConfig
+from .worker_contract import CONTRACT_MARKER, PROTOCOL_VERSION, REBUILD_REMEDIATION
 
 # The bridge targets Windows (E-Sys, ISTA+ and EDIABAS are Windows-only), but this module-scope
 # import was the single reason nothing that reaches `server.py` could even be *imported* elsewhere --
@@ -42,7 +43,16 @@ _REQUIRED_JAVA_WORKER_CLASSES: tuple[str, ...] = (
     "PsdzSecurityService.class",
     "PsdzSessionManager.class",
     "PsdzSvtTalKisService.class",
+    "PsdzWorkerContract.class",
 )
+
+
+def _speaks_current_contract(path: Path, encoding: str) -> bool:
+    """True when a compiled worker carries the marker of the current message contract; an older build lacks it."""
+    try:
+        return CONTRACT_MARKER.encode(encoding) in path.read_bytes()
+    except OSError:
+        return False
 
 
 def _require_winreg(action: str) -> dict[str, Any] | None:
@@ -1142,6 +1152,19 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         unusable_workers.append("Java PSdZ worker (E-Sys/PSdZ tools)")
     if not unusable_workers and not dotnet_built and not java_built:
         unusable_workers.append("both native workers")
+    # The clients send nothing to the vehicle through a worker that does not speak the current contract.
+    outdated_workers: list[str] = []
+    if dotnet_built and not _speaks_current_contract(cfg.workers.ista_dotnet_exe, "utf-16-le"):
+        outdated_workers.append("BmwIstaBridge.exe")
+    if java_built and not _speaks_current_contract(cfg.workers.esys_java_classes / "PsdzWorkerContract.class", "utf-8"):
+        outdated_workers.append("Java PSdZ worker")
+    compiled_workers_detail["protocol_version"] = PROTOCOL_VERSION
+    compiled_workers_detail["outdated_workers"] = outdated_workers
+    if outdated_workers and not bitness_mismatch:
+        compiled_workers_detail["error"] = (
+            f"Outdated build without message contract version {PROTOCOL_VERSION}: {', '.join(outdated_workers)}. "
+            f"Every command that reaches the vehicle is refused. {REBUILD_REMEDIATION}"
+        )
     if unusable_workers and not bitness_mismatch:
         compiled_workers_detail["unusable_workers"] = unusable_workers
         compiled_workers_detail["error"] = (
@@ -1150,9 +1173,9 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
         )
     add(
         "compiled_workers",
-        dotnet_built and java_built and class_compat and (not bitness_mismatch),
+        dotnet_built and java_built and class_compat and (not bitness_mismatch) and not outdated_workers,
         compiled_workers_detail,
-        severity="error" if bitness_mismatch or unusable_workers else "warning",
+        severity="error" if bitness_mismatch or unusable_workers or outdated_workers else "warning",
     )
 
     # 7. Dynamic Disk Space across all configured drives / mount points

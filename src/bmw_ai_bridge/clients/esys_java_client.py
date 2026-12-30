@@ -12,10 +12,15 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from ..config import BridgeConfig
+from ..operation_outcome import unknown_fields
+from ..worker_contract import ERR_PSDZ_INIT_FAILED, ESYS_JAVA, build_request, check_reply, not_sent_reply, read_reply_line
 from ._worker_ipc import (
     BusGuardMixin,
     GuardedStdinWrite,
+    WorkerContractMixin,
+    WorkerHandshakeError,
     WorkerNotStartedError,
+    ask_starting_worker,
     close_proc_streams,
     make_unknown_state_result,
     read_log_tail as _read_log_tail,
@@ -25,15 +30,22 @@ from ._worker_ipc import (
 )
 
 
-class EsysJavaWorkerClient(BusGuardMixin):
+# The first command of a Java process starts PSdZ, which took 17 to 22 s here: longer than a measurement may be old.
+PSDZ_START_TIMEOUT_S = 90.0
+
+
+class EsysJavaWorkerClient(WorkerContractMixin, BusGuardMixin):
     """Persistent stdio NDJSON client for our Java 11/17/21 PSdZ worker (`EsysPsdzWorker`).
 
     Features:
       - Real wall-clock timeouts via dedicated stdout reader thread + Queue
       - `_req_id` request/response correlation preventing desynchronization
+      - Version handshake before the first command of every worker process
       - Automatic zombie reaping, log rotation, and single crash-recovery restart
       - Complete E-Sys 23.10–26.10+ classpath (`PsdZ`, `3rd-party`, `UUID`, `environment`, `xml`, `estcm`, `fs`, `odxchecker`, `txCheck`)
     """
+
+    _worker_name = ESYS_JAVA
 
     def __init__(self, cfg: BridgeConfig) -> None:
         self.cfg = cfg
@@ -48,6 +60,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
         self._detached_cleanup_threads: list[threading.Thread] = []
         self._pre_live_guard: Callable[[str, dict[str, Any]], None] | None = None
         self._on_unresolved_hook: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
+        self._psdz_ready_in: subprocess.Popen[str] | None = None  # the process in which PSdZ is known to run
         self._closed = False
         atexit.register(self.close)
 
@@ -345,9 +358,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                             or f"PSdZ connection close for '{cmd}' ended in unknown state."
                         )
                         latch_probe: dict[str, Any] = {
-                            "ok": False,
-                            "execution_state": "UNKNOWN",
-                            "error_code": "ERR_PSDZ_CONNECTION_CLOSE_UNKNOWN",
+                            **unknown_fields("ERR_PSDZ_CONNECTION_CLOSE_UNKNOWN"),
                             "error": close_err_msg,
                             "pid": res.get("pid"),
                             "process_name": res.get("process_name", "java.exe"),
@@ -393,6 +404,27 @@ class EsysJavaWorkerClient(BusGuardMixin):
         "decode_ncd",
     })
 
+    def _start_psdz(self, proc: Any, q: queue.Queue[str | None], cmd: str, *, version: int | None, deadline: float) -> dict[str, Any] | None:
+        """Starts PSdZ with an offline question, so that the freshness check of `cmd` comes after the slow part of the start.
+
+        Returns None when PSdZ runs, otherwise the NOT_SENT reply for `cmd`.
+        """
+        deadline = min(deadline, time.monotonic() + PSDZ_START_TIMEOUT_S)
+        try:
+            reply = ask_starting_worker(proc, q, "info", worker=ESYS_JAVA, deadline=deadline, version=version)
+            if reply.get("ok") is True:
+                self._psdz_ready_in = proc
+                return None
+            code, why = str(reply.get("error_code") or ERR_PSDZ_INIT_FAILED), str(reply.get("error") or "'info' failed")
+        except WorkerHandshakeError as exc:
+            code, why = ERR_PSDZ_INIT_FAILED, f"{exc}. stderr={_read_log_tail(self._stderr_log_path, 2048)[-800:]}"
+        # This process has never run a vehicle command, so it can be ended; the next call starts a new one.
+        self._cleanup_handles(kill_if_alive=True)
+        return {
+            **not_sent_reply(code, f"PSdZ was not ready for '{cmd}': {why}"),
+            "remediation": "Check the PSdZ and E-Sys paths with `bmw-bridge doctor`, then measure again and create a new plan.",
+        }
+
     def _call_unlocked(
         self,
         cmd: str,
@@ -426,6 +458,23 @@ class EsysJavaWorkerClient(BusGuardMixin):
                         f"E-Sys Java worker startup exceeded timeout ({timeout_s}s) before sending '{cmd}'."
                     )
                 assert proc.stdin is not None
+                try:
+                    agreement, refusal = self._agreement_or_refusal(
+                        proc, q, cmd, deadline=total_deadline, live=is_live_cmd, log_path=self._stderr_log_path,
+                        drop_worker=lambda: self._cleanup_handles(kill_if_alive=True),
+                    )
+                except WorkerHandshakeError as hs_err:
+                    if attempt == 0 and can_auto_retry:
+                        last_err = hs_err
+                        continue
+                    raise
+                if refusal is not None:
+                    return refusal
+                version = agreement.version if agreement is not None else None
+                if is_live_cmd and self._psdz_ready_in is not proc:
+                    not_ready = self._start_psdz(proc, q, cmd, version=version, deadline=total_deadline)
+                    if not_ready is not None:
+                        return not_ready
                 req_id = uuid.uuid4().hex[:10]
                 worker_pid = getattr(proc, "pid", None)
                 # Resolve relative file/directory paths against Python CWD before sending to Java worker (whose CWD is E-Sys lib\environment)
@@ -461,8 +510,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                     norm_params[pk] = str(p_cand.resolve())
                                 except OSError:
                                     pass
-                # Construct with `cmd` and `_req_id` last so params cannot overwrite them
-                payload = {**norm_params, "cmd": cmd, "_req_id": req_id}
+                payload = build_request(ESYS_JAVA, cmd, norm_params, request_id=req_id, protocol_version=version)
                 line_out = json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
                 write_err: list[BaseException] = []
 
@@ -531,9 +579,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                         self._cleanup_handles(kill_if_alive=not mutating)
                         if mutating:
                             return {
-                                "ok": False,
-                                "execution_state": "UNKNOWN",
-                                "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                                **unknown_fields(),
                                 "process_left_running": alive,
                                 "pid": worker_pid,
                                 "process_name": "java.exe",
@@ -638,9 +684,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                             else ""
                                         )
                                         return {
-                                            "ok": False,
-                                            "execution_state": "UNKNOWN",
-                                            "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                                            **unknown_fields(),
                                             "process_left_running": False,
                                             "pid": worker_pid,
                                             "process_name": "java.exe",
@@ -666,9 +710,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                     else ""
                                 )
                                 return {
-                                    "ok": False,
-                                    "execution_state": "UNKNOWN",
-                                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
+                                    **unknown_fields(),
                                     "process_left_running": still_alive,
                                     "pid": worker_pid,
                                     "process_name": "java.exe",
@@ -688,24 +730,25 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                 break  # retry once for allowlisted read-only commands
                             raise RuntimeError(f"EsysPsdzWorker exited during '{cmd}'. stderr={err_tail[-1000:]}")
 
-                        s = line.strip()
-                        if not s.startswith("{"):
-                            continue
-                        try:
-                            msg = json.loads(s)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(msg, dict):
-                            continue
-                        resp_id = msg.get("_req_id")
-                        if resp_id == req_id:
+                        kind, msg = read_reply_line(ESYS_JAVA, line, req_id)
+                        if kind == "reply":
                             msg.pop("_req_id", None)
-                            if self._has_unresolved_connection_close(msg):
+                            msg = check_reply(ESYS_JAVA, cmd, msg, live=is_live_cmd, mutating=mutating, version=version)
+                            if msg.get("error_code") == ERR_PSDZ_INIT_FAILED:
+                                # Nothing ran in this worker. A new process starts from the then current files and settings.
+                                self._cleanup_handles(kill_if_alive=True)
+                            elif msg.get("blocked_by_worker_guard") is not True:
+                                self._psdz_ready_in = proc  # every command that was not refused has started PSdZ
+                            unresolved = is_live_cmd and self._is_unresolved_result(msg)
+                            if unresolved or self._has_unresolved_connection_close(msg):
                                 if isinstance(worker_pid, int) and worker_pid > 0:
                                     msg.setdefault("pid", worker_pid)
                                 msg.setdefault("process_name", "java.exe")
+                            if unresolved and "protocol_error" in msg:
+                                self._cleanup_handles(kill_if_alive=False)
+                                msg["worker_channel_retired"] = True
                             return msg
-                        if resp_id is None and msg.get("ok") is False:
+                        if kind == "unmatched_error":
                             # Record unmatched protocol/process error and allow a brief grace window
                             # for any already-queued matching req_id or EOF before returning/latching.
                             if unmatched_err is None:

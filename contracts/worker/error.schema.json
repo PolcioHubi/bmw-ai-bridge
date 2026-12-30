@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Refusal of a request that breaks the contract",
+  "description": "Sent by a worker before the command had any effect. request_id is missing only when the request had no readable one.",
+  "type": "object",
+  "required": ["ok", "error_code", "execution_outcome", "error"],
+  "properties": {
+    "request_id": { "type": "string" },
+    "ok": { "const": false },
+    "error_code": {
+      "enum": ["ERR_WORKER_REQUEST_INVALID", "ERR_WORKER_COMMAND_UNKNOWN", "ERR_WORKER_PROTOCOL_INCOMPATIBLE", "ERR_PSDZ_INIT_FAILED"]
+    },
+    "execution_outcome": { "const": "NOT_SENT" },
+    "error": { "type": "string", "minLength": 1 }
+  }
+}

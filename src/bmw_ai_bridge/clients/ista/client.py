@@ -19,9 +19,12 @@ from ...config import BridgeConfig
 from ...doctor import _read_pe_arch
 from ...operation_outcome import is_unresolved_response, unknown_fields
 from ...operation_outcome import not_sent as not_sent_reply
+from ...worker_contract import ISTA_DOTNET, build_request, check_reply, read_reply_line
 from .._worker_ipc import (
     BusGuardMixin,
     GuardedStdinWrite,
+    WorkerContractMixin,
+    WorkerHandshakeError,
     WorkerNotStartedError,
     close_proc_streams,
     make_unknown_state_result,
@@ -80,15 +83,17 @@ def read_ta_config_text_bounded(
     return raw, text
 
 
-class IstaDotNetClient(BusGuardMixin):
+class IstaDotNetClient(WorkerContractMixin, BusGuardMixin):
     """Persistent NDJSON client for BmwIstaBridge.exe (.NET Framework 4.8.1).
 
     Features:
       - Real wall-clock timeouts via dedicated stdout reader thread + Queue
-      - Validated startup `ready` banner with timeout
+      - Validated startup `ready` banner with timeout, then a version handshake per worker process (primary and D-CAN)
       - Request ID correlation + immediate abort on protocol errors
       - Automatic zombie reaping, log rotation, and single crash-recovery restart for offline commands
     """
+
+    _worker_name = ISTA_DOTNET
 
     def __init__(self, cfg: BridgeConfig) -> None:
         self.cfg = cfg
@@ -718,12 +723,26 @@ class IstaDotNetClient(BusGuardMixin):
                     proc, q = self._ensure_started(dcan=dcan)
                     # Start command timeout budget AFTER cold worker startup succeeds
                     total_deadline = time.monotonic() + eff_timeout_s
+                log_path = self._dcan_stderr_log_path if dcan else self._stderr_log_path
+                try:
+                    agreement, refusal = self._agreement_or_refusal(
+                        proc, q, cmd, deadline=total_deadline, live=is_live_cmd, log_path=log_path,
+                        drop_worker=lambda: self._cleanup_handles(kill_if_alive=True, dcan=dcan),
+                        channel="dcan" if dcan else "main",
+                    )
+                except WorkerHandshakeError as hs_err:
+                    if attempt == 0 and is_idempotent:
+                        last_err = hs_err
+                        continue
+                    raise
+                if refusal is not None:
+                    return refusal
+                version = agreement.version if agreement is not None else None
                 # P0-03: Re-check original telemetry freshness AFTER worker startup/restart and BEFORE sending!
                 if assert_fresh is not None:
                     stale_pre_send = assert_fresh()
                     if stale_pre_send is not None:
                         return dict(stale_pre_send)
-                log_path = self._dcan_stderr_log_path if dcan else self._stderr_log_path
                 auth_tok = self._dcan_worker_auth_token if dcan else self._worker_auth_token
                 assert proc.stdin is not None
                 req_id = uuid.uuid4().hex[:12]
@@ -832,7 +851,7 @@ class IstaDotNetClient(BusGuardMixin):
                         req_params["allow_dme_write"] = True
                     if allow_mutating_ta:
                         req_params["allow_mutating_ta"] = True
-                payload = {"id": req_id, "cmd": cmd, "params": req_params}
+                payload = build_request(ISTA_DOTNET, cmd, req_params, request_id=req_id, protocol_version=version)
                 worker_pid = getattr(proc, "pid", None)
                 line_out = json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
                 write_err: list[BaseException] = []
@@ -1064,23 +1083,13 @@ class IstaDotNetClient(BusGuardMixin):
                                 break
                             raise RuntimeError(f"BmwIstaBridge exited unexpectedly during '{cmd}'.{read_err_note} stderr={err_tail[-1000:]}")
 
-                        s = line.strip()
-                        if not s.startswith("{"):
-                            continue
-                        try:
-                            msg = json.loads(s)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(msg, dict):
-                            continue
-                        msg_id = msg.get("id")
-                        if msg_id == req_id:
-                            # #766: Validate boolean type of 'ok' so non-bool string "false" never passes bool() as True
-                            if "ok" in msg and not isinstance(msg["ok"], bool):
-                                raw_ok = msg["ok"]
-                                msg["ok"] = False
-                                msg["protocol_error"] = f"Invalid non-boolean 'ok' field from worker: {raw_ok!r}"
-                                msg.setdefault("error", msg["protocol_error"])
+                        kind, msg = read_reply_line(ISTA_DOTNET, line, req_id)
+                        if kind == "reply":
+                            # A TestAutomation dry run carries the write authorisation of its caller, but starts nothing.
+                            is_dry_ta = cmd == "ista_test_automation" and bool(req_params.get("dry_run", True))
+                            msg = check_reply(
+                                ISTA_DOTNET, cmd, msg, live=is_live_cmd, mutating=authorize_write and not is_dry_ta, version=version,
+                            )
                             if explicit_iface and (msg.get("ok") is True or msg.get("api_ok") is True):
                                 self._last_ediabas_dcan = dcan
                             elif dcan and cmd == "ediabas_end" and msg.get("ok") is True:

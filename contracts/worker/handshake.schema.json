@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Reply to the command 'hello'",
+  "description": "The client sends 'hello' once per worker process, before its first command. It starts neither PSdZ nor EDIABAS. The highest version that both sides support is used. An older worker answers ok=false and then serves only the classes listed in commands.json/classes_without_version.",
+  "type": "object",
+  "required": ["request_id", "ok", "contract", "worker", "build", "protocol_min", "protocol_max", "commands"],
+  "properties": {
+    "request_id": { "type": "string", "minLength": 1 },
+    "ok": { "const": true },
+    "contract": { "type": "string", "minLength": 1 },
+    "worker": { "enum": ["esys-java", "ista-dotnet"] },
+    "build": { "type": "string", "minLength": 1 },
+    "protocol_min": { "type": "integer", "minimum": 1 },
+    "protocol_max": { "type": "integer", "minimum": 1 },
+    "commands": { "type": "object" }
+  }
+}

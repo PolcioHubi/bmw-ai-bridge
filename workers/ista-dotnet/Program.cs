@@ -322,15 +322,18 @@ namespace BmwIstaBridge
                         reqId = idMatch.Groups[1].Value;
                     try
                     {
-                        var req = ser.Deserialize<Dictionary<string, object>>(line);
-                        if (req == null)
+                        Dictionary<string, object> req = null;
+                        string parseError = "null or non-object";
+                        try { req = ser.Deserialize<Dictionary<string, object>>(line); }
+                        catch (Exception parseEx) { parseError = parseEx.Message; }
+                        // Checked before anything else looks at the request, so that a refused one has no effect at all.
+                        var refusal = req == null
+                            ? WorkerContract.Refusal("ERR_WORKER_REQUEST_INVALID", $"Invalid JSON request ({parseError})")
+                            : WorkerContract.Refuse(req);
+                        if (refusal != null)
                         {
-                            if (!TryWriteProto(protoOut, ser, new Dictionary<string, object>
-                            {
-                                ["id"] = reqId,
-                                ["ok"] = false,
-                                ["error"] = "Invalid JSON request (null or non-object)"
-                            }))
+                            refusal["id"] = req != null ? GetStr(req, "id") : reqId;
+                            if (!TryWriteProto(protoOut, ser, refusal))
                                 break;
                             continue;
                         }
@@ -345,6 +348,9 @@ namespace BmwIstaBridge
                         Dictionary<string, object> res;
                         switch (cmd)
                         {
+                            case "hello":
+                                res = WorkerContract.Hello(isDcanWorker);
+                                break;
                             case "ping":
                                 res = new Dictionary<string, object> { ["ok"] = true, ["pong"] = true };
                                 break;
@@ -535,6 +541,7 @@ namespace BmwIstaBridge
                         }
 
                         res["id"] = reqId;
+                        WorkerContract.Stamp(res, req);
                         bool mutatingResultExecuted =
                             (mutatingEdiabasCmd && (res.ContainsKey("api_ok") || res.ContainsKey("elapsed_ms"))) ||
                             (mutatingTaCmd && (res.ContainsKey("exit_code") || (res.TryGetValue("ta_process_launched", out object tpl) && tpl is bool tplb && tplb)));

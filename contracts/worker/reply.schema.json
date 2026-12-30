@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Reply of a native worker",
+  "description": "Transport-neutral form. A worker echoes protocol_version and command when the request stated a version. A write with ok=true also needs the evidence fields listed for its worker in commands.json/write_evidence. ok=false without execution_outcome says nothing about effects; operation_outcome.py decides.",
+  "type": "object",
+  "required": ["request_id", "ok"],
+  "properties": {
+    "request_id": { "type": "string", "minLength": 1 },
+    "protocol_version": { "type": "integer" },
+    "command": { "type": "string", "minLength": 1 },
+    "ok": { "type": "boolean" },
+    "execution_outcome": {
+      "type": "string",
+      "enum": ["NOT_SENT", "CONFIRMED_REJECTED", "CONFIRMED_OK", "CONFIRMED_FAILED", "PARTIAL", "INCOMPLETE", "UNKNOWN"]
+    }
+  },
+  "allOf": [
+    {
+      "if": { "required": ["ok"], "properties": { "ok": { "const": true } } },
+      "then": {
+        "properties": {
+          "execution_outcome": { "const": "CONFIRMED_OK" },
+          "blocked_by_safety": { "const": false }
+        }
+      }
+    },
+    {
+      "if": { "required": ["execution_outcome"], "properties": { "execution_outcome": { "const": "NOT_SENT" } } },
+      "then": {
+        "properties": {
+          "job_sent": { "const": false },
+          "ta_process_launched": { "const": false }
+        }
+      }
+    }
+  ]
+}
