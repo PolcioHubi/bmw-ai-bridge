@@ -974,12 +974,12 @@ class OpenCafdMapStore:
 
         if strict:
             try:
-                raw_text = raw_bytes.decode("utf-8")
+                raw_text = raw_bytes.decode("utf-8-sig")  # Excel and PowerShell 5.1 write a BOM
             except UnicodeDecodeError as exc:
                 line_no = raw_bytes[: exc.start].count(b"\n") + 1
                 raise ValueError(f"my_names.tsv line {line_no}: invalid UTF-8 byte sequence: {exc}") from exc
         else:
-            raw_text = raw_bytes.decode("utf-8", errors="replace")
+            raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
 
         header_lines = {ln.rstrip("\r\n") for ln in _MY_NAMES_HEADER.splitlines()}
         preserved_comments: list[str] = []

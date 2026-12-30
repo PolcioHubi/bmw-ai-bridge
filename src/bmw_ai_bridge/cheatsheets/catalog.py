@@ -274,7 +274,7 @@ class CheatsheetCatalog:
         )
 
         remaining = sum(1 for el in root.iter() if _local_tag(el.tag) == "code")
-        if remaining == 0:
+        if remaining == 0 and not any(el.tag is ET.Comment for el in root.iter()):  # comments may hold disabled codes
             xml_path.unlink(missing_ok=True)
             return {
                 "ok": True,

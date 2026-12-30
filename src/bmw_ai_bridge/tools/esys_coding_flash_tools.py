@@ -101,18 +101,33 @@ def _finalize_tal_idr_backup(
 ) -> tuple[dict[str, Any], str | None, str | None]:
     """Evaluates post-TAL IDR backup output and atomically publishes `idr_manifest.json` only when verified files exist."""
     if not exec_ok:
+        # E-Sys saves individual data before it flashes, so a run that failed later may have left the only copy of it here.
+        # No manifest: nobody proves that the file is complete, and with a manifest the restore would accept it.
+        found: dict[str, str] = {}
+        sizes: dict[str, int] = {}
+        scan_failed: dict[str, Any] | None = None
+        if eff_idr_dir and Path(eff_idr_dir).is_dir():
+            found, sizes, scan_failed = _collect_idr_backup_files(Path(eff_idr_dir), target_vin=target_vin)
+        present = bool(found) or scan_failed is not None
+        note = (
+            f"The run did not succeed, but '{eff_idr_dir}' holds individual data that E-Sys saved before the error. Keep this "
+            "folder. It is not certified as complete, so this program will not restore it by itself; check it in E-Sys first."
+        )
         return (
             {
                 "idr_backup_created": False,
-                "status": "execution_failed",
+                "status": "execution_failed_files_present" if present else "execution_failed",
                 "tal_has_id_backup": tal_has_id_backup,
                 "id_backup_ecus": id_backup_ecus,
                 "backup_dir": eff_idr_dir or None,
-                "files": [],
-                "sha256": {},
+                "files": sorted(found),
+                "sha256": found,
+                **({"file_sizes": sizes} if sizes else {}),
+                **({"note": note} if present else {}),
+                **({"scan_error": scan_failed.get("error")} if scan_failed is not None else {}),
             },
             None,
-            None,
+            note if present else None,
         )
     if not tal_has_id_backup:
         return (
