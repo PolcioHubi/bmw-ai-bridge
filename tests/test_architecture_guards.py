@@ -12,8 +12,8 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "bmw_ai_bridge"
 
 # Imports at module level may only point to a lower number. A new package must be placed here on purpose.
 LAYERS: dict[str, int] = {
-    # 0: leaves and pure rules
-    "cafd_norm": 0, "config": 0, "file_io": 0, "measurement_policy": 0, "operation_outcome": 0, "presets": 0,
+    # -1: limits and the outcome rule, which other pure rules build on; 0: the other leaves and pure rules
+    "config": -1, "operation_outcome": -1, "cafd_norm": 0, "file_io": 0, "measurement_policy": 0, "ncd_header": 0, "presets": 0,
     "telemetry_completeness": 0, "vin_policy": 0, "worker_contract": 0, "xml_namespaces": 0,
     # 1: safety, bus and local tools without vehicle access
     "safety": 1, "doctor": 1, "arbiter": 2, "bmw_dictionaries": 2, "mcp_helpers": 3, "cheatsheets": 4, "diagnostics": 4,
@@ -90,7 +90,7 @@ def test_every_import_points_to_a_lower_layer() -> None:
 def test_pure_rules_depend_on_nothing_above_them(rule: str) -> None:
     lazy_ok = {("operation_outcome", "mcp_helpers")}  # the job classifier is looked up at call time so tests can replace it
     for target in _imports(rule, include_lazy=True):
-        assert LAYERS[_unit(target)] == 0 or (rule, _unit(target)) in lazy_ok, f"{rule} -> {target}"
+        assert LAYERS[_unit(target)] <= 0 or (rule, _unit(target)) in lazy_ok, f"{rule} -> {target}"
     for node in ast.walk(TREES[rule]):
         if isinstance(node, ast.Call):
             assert ast.unparse(node.func) not in ("open", "subprocess.run", "subprocess.Popen"), rule

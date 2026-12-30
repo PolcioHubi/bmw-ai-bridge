@@ -19,6 +19,8 @@ from typing import Any
 
 import pytest
 
+from tests._helpers import with_protocol_version
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKER_DIR = REPO_ROOT / "workers" / "ista-dotnet"
 WORKER_EXE = WORKER_DIR / "bin" / "Release" / "net48" / "BmwIstaBridge.exe"
@@ -158,7 +160,8 @@ class _WorkerSession:
     def call(self, cmd: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         req_id = uuid.uuid4().hex[:12]
         assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(json.dumps({"id": req_id, "cmd": cmd, "params": params or {}}) + "\n")
+        request = with_protocol_version("ista-dotnet", {"id": req_id, "cmd": cmd, "params": params or {}})
+        self.proc.stdin.write(json.dumps(request) + "\n")
         self.proc.stdin.flush()
         line = self.proc.stdout.readline()
         assert line, f"BmwIstaBridge.exe closed stdout before answering {cmd}"
@@ -194,7 +197,8 @@ class _WorkerSession:
         if expected_vin is not None:
             params["expected_vin"] = expected_vin
         assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(json.dumps({"id": req_id, "cmd": "ista_test_automation", "params": params}) + "\n")
+        request = with_protocol_version("ista-dotnet", {"id": req_id, "cmd": "ista_test_automation", "params": params})
+        self.proc.stdin.write(json.dumps(request) + "\n")
         self.proc.stdin.flush()
         line = self.proc.stdout.readline()
         assert line, "BmwIstaBridge.exe closed stdout before answering ista_test_automation"

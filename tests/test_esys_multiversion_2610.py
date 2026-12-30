@@ -56,6 +56,7 @@ from bmw_ai_bridge.doctor import _REQUIRED_JAVA_WORKER_CLASSES, _inspect_psdz_ap
 from bmw_ai_bridge.orchestrator import ExecutionOrchestrator  # noqa: E402
 from bmw_ai_bridge.safety import SafetyGate, sha256_file  # noqa: E402
 from bmw_ai_bridge.server import create_server  # noqa: E402
+from tests._helpers import CURRENT_CONTRACT_MARK  # noqa: E402
 
 VIN_SYNTH = "WBA5R1C07LFH12345"
 IP_SYNTH = "169.254.1.10"
@@ -1016,7 +1017,9 @@ def test_doctor_psdz_api_class_major_61_fails_java_11_and_passes_java_17(
 
     # Create valid compiled worker .class files (bytecode major 55 = Java 11)
     for cls_name in _REQUIRED_JAVA_WORKER_CLASSES:
-        (cfg.workers.esys_java_classes / cls_name).write_bytes(_make_valid_class_bytes(55))
+        (cfg.workers.esys_java_classes / cls_name).write_bytes(_make_valid_class_bytes(55) + CURRENT_CONTRACT_MARK)
+    exe = cfg.workers.ista_dotnet_exe
+    exe.write_bytes(exe.read_bytes() + CURRENT_CONTRACT_MARK)
     # Create dummy java.exe so java_home_exists is deterministic
     java_bin = cfg.paths.java_home / "bin" / ("java.exe" if sys.platform == "win32" else "java")
     java_bin.parent.mkdir(parents=True, exist_ok=True)

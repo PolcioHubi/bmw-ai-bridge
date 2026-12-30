@@ -481,7 +481,7 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path, request)
             "--ediabas-bin", str(cfg.paths.ediabas_bin),
             "--ecu-dir", str(cfg.paths.ediabas_ecu),
         ],
-        input='{"id":"1","cmd":"ping"}\n{"id":"2","cmd":"ediabas_job","params":{"sgbd":"bdc","job":"ENERGIESPARMODE"}}\n{"id":"3","cmd":"shutdown"}\n',
+        input='{"id":"1","cmd":"ping"}\n{"id":"2","cmd":"ediabas_job","protocol_version":1,"params":{"sgbd":"bdc","job":"ENERGIESPARMODE"}}\n{"id":"3","cmd":"shutdown"}\n',
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -938,7 +938,7 @@ def test_redteam_audit_fixes_p0_p1_p2(cfg, tmp_path):
             scope_safe = f"ediabas_job|dme_bx8|EEPROM_SCHREIBEN|{safe_sha}|{tr_sha}|0"
             sig_safe = hmac.new(tok.encode(), f"req_tamper|{scope_safe}|{ph_hex}".encode(), hashlib.sha256).hexdigest()
             proc.stdin.write(json.dumps({
-                "id": "req_tamper", "cmd": "ediabas_job",
+                "id": "req_tamper", "cmd": "ediabas_job", "protocol_version": 1,
                 "params": {"sgbd": "dme_bx8", "job": "EEPROM_SCHREIBEN", "args": "EVIL",
                            "_worker_auth_sig": sig_safe, "_worker_plan_hash": ph_hex},
             }) + "\n")
@@ -951,7 +951,7 @@ def test_redteam_audit_fixes_p0_p1_p2(cfg, tmp_path):
             scope_rep = f"ediabas_job|dme_bx8|EEPROM_SCHREIBEN|{safe_sha}|{tr_sha}|0"
             sig_rep = hmac.new(tok.encode(), f"req_replay|{scope_rep}|{ph_hex}".encode(), hashlib.sha256).hexdigest()
             rep_payload = json.dumps({
-                "id": "req_replay", "cmd": "ediabas_job",
+                "id": "req_replay", "cmd": "ediabas_job", "protocol_version": 1,
                 "params": {"sgbd": "dme_bx8", "job": "EEPROM_SCHREIBEN", "args": "SAFE",
                            "_worker_auth_sig": sig_rep, "_worker_plan_hash": ph_hex},
             }) + "\n"
@@ -1148,7 +1148,7 @@ def test_external_audit_findings_regressions(cfg, tmp_path, monkeypatch):
         scope = f"ediabas_job|bdc|ENERGIESPARMODE|{args_sha}|{signed_tr}|0"
         ph = "0011223344556677"
         sig = hmac_mod.new(tok_secret.encode(), f"req_tr|{scope}|{ph}".encode(), hashlib.sha256).hexdigest()
-        proc.stdin.write(json.dumps({"id": "req_tr", "cmd": "ediabas_job", "params": {
+        proc.stdin.write(json.dumps({"id": "req_tr", "cmd": "ediabas_job", "protocol_version": 1, "params": {
             "sgbd": "bdc", "job": "ENERGIESPARMODE", "args": "0x00", "interface": "ENET", "remote_host": "10.66.66.66",
             "_worker_auth_sig": sig, "_worker_plan_hash": ph}}) + "\n")
         proc.stdin.flush()
@@ -1165,7 +1165,7 @@ def test_external_audit_findings_regressions(cfg, tmp_path, monkeypatch):
     env_no_tok = {k: v for k, v in os.environ.items() if k != "BMW_BRIDGE_WORKER_TOKEN"}
     direct = subprocess.run(
         base_cmd + ["--allow-direct-writes"],
-        input='{"id":"1","cmd":"ediabas_job","params":{"sgbd":"bdc","job":"ENERGIESPARMODE"}}\n{"id":"2","cmd":"shutdown"}\n',
+        input='{"id":"1","cmd":"ediabas_job","protocol_version":1,"params":{"sgbd":"bdc","job":"ENERGIESPARMODE"}}\n{"id":"2","cmd":"shutdown"}\n',
         capture_output=True, text=True, encoding="utf-8", timeout=20, env=env_no_tok,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )

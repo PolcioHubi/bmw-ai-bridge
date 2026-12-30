@@ -395,11 +395,7 @@ def test_a_short_or_placeholder_vin_never_authorises_a_write(tmp_path: Path, vin
 
 GUARDED = ("tools", "server_helpers", "diagnostics", "arbiter", "mcp_helpers", "safety", "clients", "orchestrator")
 # (file, function): why a seven or seventeen there is no VIN rule.
-ALLOWED = {
-    ("server_helpers/coding_readback.py", "_extract_header_cafd_info"): "7 bytes of a CAFD SGBMID in an NCD S0 line",
-    ("server_helpers/ncd_staging.py", "_extract_ncd_cafd_sgbmid_from_bytes"): "7 bytes of a CAFD SGBMID",
-    ("server_helpers/ncd_staging.py", "_validate_ncd_files_for_ecu"): "7 bytes of a CAFD SGBMID in an NCD S0 line",
-}
+ALLOWED: dict[tuple[str, str], str] = {}
 
 
 def _const(node: ast.AST | None) -> Any:

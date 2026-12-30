@@ -8,6 +8,49 @@ from pathlib import Path
 
 from bmw_ai_bridge.config import BridgeConfig
 from bmw_ai_bridge.safety import SafetyGate, sha256_file
+from bmw_ai_bridge.worker_contract import CONTRACT_MARKER, PROTOCOL_VERSION, TRANSPORTS, WorkerAgreement
+
+# Appended to a stub worker binary, it makes doctor take the stub for a build of the current message contract.
+CURRENT_CONTRACT_MARK = CONTRACT_MARKER.encode("utf-8") + CONTRACT_MARKER.encode("utf-16-le")
+
+
+class _EveryCommand(frozenset):  # type: ignore[type-arg]
+    def __contains__(self, _command: object) -> bool:
+        return True
+
+
+def _is_real_worker(proc: object) -> bool:
+    argv = getattr(proc, "args", None)
+    return isinstance(argv, list) and bool(argv) and Path(str(argv[0])).name.lower() in ("bmwistabridge.exe", "java.exe")
+
+
+def agree_for_fake_workers(real_negotiate):  # type: ignore[no-untyped-def]
+    """Answers the version handshake for the stand-ins of a worker process; a real worker is always asked itself.
+
+    The stand-ins of the older tests answer exactly one scripted command. tests/test_policy_ipc.py covers the handshake with
+    stand-ins that do speak it and switches this off.
+    """
+
+    def _negotiate(proc, q, *, worker, deadline):  # type: ignore[no-untyped-def]
+        if _is_real_worker(proc):
+            return real_negotiate(proc, q, worker=worker, deadline=deadline)
+        return WorkerAgreement(worker, PROTOCOL_VERSION, _EveryCommand())
+
+    return _negotiate
+
+
+def psdz_runs_in_fake_workers(real_start):  # type: ignore[no-untyped-def]
+    """The same for the PSdZ start before the first live command."""
+
+    def _start(self, proc, q, cmd, **kw):  # type: ignore[no-untyped-def]
+        return real_start(self, proc, q, cmd, **kw) if _is_real_worker(proc) else None
+
+    return _start
+
+
+def with_protocol_version(worker: str, request: dict) -> dict:  # type: ignore[type-arg]
+    """Adds the current protocol version to a raw request that a test writes to a real worker by itself."""
+    return {**request, TRANSPORTS[worker].protocol_version: PROTOCOL_VERSION}
 
 
 def _sample_f48_fa_xml(

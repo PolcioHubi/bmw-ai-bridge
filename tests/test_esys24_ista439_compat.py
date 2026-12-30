@@ -53,6 +53,8 @@ from bmw_ai_bridge.config import (  # noqa: E402
 )
 from bmw_ai_bridge.doctor import _REQUIRED_JAVA_WORKER_CLASSES, _read_pe_arch, run_doctor  # noqa: E402
 from bmw_ai_bridge.mcp_helpers.ta_classifier import classify_test_automation_config  # noqa: E402
+from bmw_ai_bridge.worker_contract import CONTRACT_MARKER  # noqa: E402
+from tests._helpers import CURRENT_CONTRACT_MARK  # noqa: E402
 
 VIN_SYNTH = "WBA5R1C07LFH12345"
 IP_SYNTH = "169.254.1.10"
@@ -243,6 +245,7 @@ def _populate_synthetic_ista_439_layout(
     worker_machine = 0x014C if worker_arch == "x86" else 0x8664
     worker_exe = tmp_path / "workers" / worker_arch / "BmwIstaBridge.exe"
     _write_pe_binary(worker_exe, worker_machine)
+    worker_exe.write_bytes(worker_exe.read_bytes() + CURRENT_CONTRACT_MARK)
 
     cfg = _make_bridge_config(tmp_path, ista_worker_exe=worker_exe)
 
@@ -255,7 +258,7 @@ def _populate_synthetic_ista_439_layout(
 
     # Java worker classes
     for cls_name in _REQUIRED_JAVA_WORKER_CLASSES:
-        (cfg.workers.esys_java_classes / cls_name).write_bytes(_make_jvm_class_bytes((cls_name,), major=52))
+        (cfg.workers.esys_java_classes / cls_name).write_bytes(_make_jvm_class_bytes((cls_name, CONTRACT_MARKER), major=52))
 
     # ISTA+ 4.39.20 x86 binaries (SQLiteConnector only — NO RheingoldConWoyDataConnector.dll!)
     rel = cfg.paths.ista_release_bin

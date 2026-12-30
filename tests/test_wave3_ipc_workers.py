@@ -161,6 +161,7 @@ class _ResponsiveProc:
             msg = json.loads(data.strip())
             self.commands_received.append(msg)
             resp: dict[str, Any] = {"ok": True, "channel": "new", "echo_cmd": msg.get("cmd")}
+            resp.update(execution_outcome="CONFIRMED_OK", auth_ok=True, connection_close_ok=True)
             resp[id_key] = msg.get(id_key)
             self.q.put(json.dumps(resp) + "\n")
             return n

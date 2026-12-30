@@ -8,12 +8,12 @@ This repository (`bmw-ai-bridge`, v0.3.9) is a native **Windows x64 AI MCP serve
 
 The repository follows strict Single Responsibility Principle (SRP) boundaries established during the Wave 1–4 enterprise modularization:
 
-- **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, 129 modular `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
+- **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, 135 modular `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
 - **Zero-Write Web UI Cockpit** (`src/bmw_ai_bridge/ui/`, thin facades `ui_server.py` / `ui_events.py`, `ui_static/`): Local `127.0.0.1:8765` bilingual (PL / EN) SSE read-only companion dashboard with 8 backend Python modules, 9 modular CSP-safe JS files (`ui_static/js/`), and 4 modular CSS stylesheets (`ui_static/css/`).
 - **Native Windows x64 Workers**:
-  - **C# `.NET Framework 4.8` x64** (`workers/ista-dotnet/`, 17 `.cs` files): `Program.cs` + modular `Safety/` (`WorkerSafetyGuard`, `WorkerAuthHmac`, `TestAutomationClassifier`), `Ediabas/` (`EdiabasBridge.*.cs` partial classes), `Ista/` (`IstaOperationBridge.*.cs` partial classes), and `Db/ConWoyDbBridge.cs`.
-  - **Java 11 PSdZ** (`workers/esys-java/`, 13 `.java` files): Default-package `EsysPsdzWorker.java` dispatcher + cohesive `Psdz*.java` service classes (`PsdzSessionManager`, `PsdzSecurityService`, `PsdzPathXmlUtils`, `PsdzFaService`, `PsdzSvtTalKisService`, `PsdzCafdInspector`, `PsdzNcdBlocks`, `PsdzNcdDiffService`, `PsdzFdlDiffHelper`, `PsdzNcdPatcher`, `PsdzLiveVehicleService`).
-- **Automated Test & E2E Suites** (`tests/`, 78 Python test modules + `tests/e2e/`): Modular domain `pytest` suites (40-tool safety invariant contracts, wave audits, E-Sys/OCM, UI/HIL, PL/EN i18n structural guards, platform portability) and Go + Playwright browser E2E tests.
+  - **C# `.NET Framework 4.8` x64** (`workers/ista-dotnet/`, 18 `.cs` files): `Program.cs` + modular `Safety/` (`WorkerSafetyGuard`, `WorkerAuthHmac`, `TestAutomationClassifier`), `Ediabas/` (`EdiabasBridge.*.cs` partial classes), `Ista/` (`IstaOperationBridge.*.cs` partial classes), and `Db/ConWoyDbBridge.cs`.
+  - **Java 11 PSdZ** (`workers/esys-java/`, 14 `.java` files): Default-package `EsysPsdzWorker.java` dispatcher + cohesive `Psdz*.java` service classes (`PsdzSessionManager`, `PsdzSecurityService`, `PsdzPathXmlUtils`, `PsdzFaService`, `PsdzSvtTalKisService`, `PsdzCafdInspector`, `PsdzNcdBlocks`, `PsdzNcdDiffService`, `PsdzFdlDiffHelper`, `PsdzNcdPatcher`, `PsdzLiveVehicleService`).
+- **Automated Test & E2E Suites** (`tests/`, 84 Python test modules + `tests/e2e/`): Modular domain `pytest` suites (40-tool safety invariant contracts, wave audits, E-Sys/OCM, UI/HIL, PL/EN i18n structural guards, platform portability) and Go + Playwright browser E2E tests.
 
 Workspace rules and repeatable audit runbooks live alongside this file:
 - SRP & modular architecture rule (`always_on`): `.agents/rules/srp-architecture.md`
@@ -27,8 +27,9 @@ Workspace rules and repeatable audit runbooks live alongside this file:
 
 ```text
 src/bmw_ai_bridge/
-  config.py, file_io.py, cafd_norm.py, telemetry_completeness.py, operation_outcome.py, bmw_dictionaries.py, presets.py  # Layer 0: leaf foundation
-  safety/          (gate, validators, backups, plans)                    # Layer 1: fail-closed SafetyGate
+  config.py, file_io.py, cafd_norm.py, ncd_header.py, xml_namespaces.py, bmw_dictionaries.py, presets.py  # Layer 0: leaf foundation
+  operation_outcome.py, vin_policy.py, measurement_policy.py, telemetry_completeness.py, worker_contract.py  # Layer 0: one owner per safety rule
+  safety/          (gate, validators, backups, backup_assessment, plans)               # Layer 1: fail-closed SafetyGate
   arbiter/         (bus_arbiter, processes, state_store, win32_sync)     # Layer 1: cross-process bus lock
   diagnostics/     (scanner, dtc, completeness, verdict)                 # Layer 1: DTC & verdict engine
   mcp_helpers/     (responses, observer, ediabas_classifier, ta_classifier)
@@ -48,7 +49,9 @@ src/bmw_ai_bridge/
 
 workers/
   ista-dotnet/     (Program.cs, BmwIstaBridge.csproj, App.config, Safety/, Ediabas/, Ista/, Db/)
-  esys-java/       (EsysPsdzWorker.java + 12 Psdz*.java classes)
+  esys-java/       (EsysPsdzWorker.java + 13 Psdz*.java classes)
+
+contracts/worker/  (commands.json, examples.json, *.schema.json: the message contract of both workers)
 
 tests/
   conftest.py, _helpers.py, _matrix_fixtures.py, test_config_validation.py, test_esys_coding_ocm.py,
@@ -205,6 +208,23 @@ All contributions **must** comply with `.agents/rules/srp-architecture.md` (enfo
 - **Thin Facades & Monkeypatch-Safe Re-exports**: Keep `__init__.py` and root facades (`server.py`, `ui_server.py`, `ui_events.py`, `clients/*_client.py`) thin and resolve patchable hooks dynamically via `sys.modules.get(__package__ or "")` (or facade lookup) so `pytest` `monkeypatch.setattr` stays intact.
 - **Acyclic Layers & Zero-Write UI Isolation**: Imports flow strictly downward (`Layer 0 -> Layer 6`); `ui/` is a strictly read-only side-car that **never** imports `server.py`, `tools/`, `server_helpers/`, `orchestrator/`, or any mutating worker/tool callback.
 - **Clean Refactor Discipline**: Separate pure structural splits from behavioral changes and update static AST/i18n/contract guards in the same change set.
+
+---
+
+### Who decides what
+
+Ask the owner; never repeat its rule in a tool, helper or client. `tests/test_architecture_guards.py` and the architecture tests in `tests/test_policy_*.py` fail when a second copy appears; an exception needs an allow-list entry with a reason. After changing a rule run `python tests/mutation_check.py`.
+
+| Question | Owner |
+|---|---|
+| What did the operation do to the vehicle? | `operation_outcome.py` |
+| Which car is this VIN, and do several readings agree? | `vin_policy.py` |
+| Is this measurement usable, fresh and within limits? | `measurement_policy.py` (completeness of a reply: `telemetry_completeness.py`; standstill: `safety/standstill.py`; limits: `config.py`) |
+| May this Golden Backup protect the write? | `safety/backup_assessment.py` on top of `BackupVerifier` |
+| Is this plan still valid and unused? | `PlanLedger` in `safety/plans.py` |
+| May this message go to this worker, and what does its reply mean? | `worker_contract.py`, repeated on purpose in `PsdzWorkerContract.java`, `Safety/WorkerContract.cs` and `contracts/worker/` |
+
+Both workers keep their own right to refuse. Changing a message means changing all four copies of the contract and raising the protocol version.
 
 ---
 

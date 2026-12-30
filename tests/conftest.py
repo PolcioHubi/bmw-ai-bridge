@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from bmw_ai_bridge.config import BridgeConfig, load_config
-from tests._helpers import _create_verified_backup, _sample_f48_fa_xml
+from tests._helpers import _create_verified_backup, _sample_f48_fa_xml, agree_for_fake_workers, psdz_runs_in_fake_workers
 
 __all__ = ["cfg", "_create_verified_backup", "_sample_f48_fa_xml"]
 
@@ -69,6 +69,16 @@ def _ignore_host_bmw_processes(monkeypatch: pytest.MonkeyPatch) -> None:
         return {"state": "clear", "processes": [], "error": ""}
 
     monkeypatch.setattr(bus_arbiter_mod, "detect_external_bus_state", _external)
+
+
+@pytest.fixture(autouse=True)
+def _fake_workers_speak_the_contract(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    if not getattr(request.module, "TESTS_THE_HANDSHAKE", False):
+        from bmw_ai_bridge.clients import _worker_ipc
+        from bmw_ai_bridge.clients.esys_java_client import EsysJavaWorkerClient
+
+        monkeypatch.setattr(_worker_ipc, "negotiate_worker", agree_for_fake_workers(_worker_ipc.negotiate_worker))
+        monkeypatch.setattr(EsysJavaWorkerClient, "_start_psdz", psdz_runs_in_fake_workers(EsysJavaWorkerClient._start_psdz))
 
 
 @pytest.fixture(scope="function")
