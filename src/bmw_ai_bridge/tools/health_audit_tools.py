@@ -33,6 +33,7 @@ from ..mcp_helpers import (
 from ..mcp_helpers.responses import SNAPSHOT_WRITE_LOCAL_ANN
 from ..measurement_policy import is_dead_supply_line, is_unproven_dual_dme_zero, missing_signals
 from ..operation_outcome import latched_fields, unknown_fields
+from ..enet_link import EnetLinkWatch
 from ..orchestrator import _detect_unresolved_execution
 from ..presets import (
     F48_ECU_MAP,
@@ -274,12 +275,14 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             # Every VIN seen on this vehicle, verified or not; only a full VIN from a complete read verifies.
             hr_ecu_vins: dict[str, str] = {}
             hr_probe_vins = VinObservations()
+            hr_link = EnetLinkWatch(interface, eff_ip)
             for cand_gw in gw_candidates:
                 for v_job in ("STATUS_FAHRGESTELLNUMMER", "CPS_LESEN", "C_FG_LESEN", "IDENT"):
                     gw_vin = ista_net.call("ediabas_job", {"sgbd": cand_gw, "job": v_job, "interface": interface, "remote_host": eff_ip})
                     lt_gv = _latch_if_unresolved(gw_vin, owner="ediabas", operation=f"hr_vin_{cand_gw}_{v_job}", default_proc="BmwIstaBridge.exe")
                     if lt_gv is not None:
                         return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN VIN probe '{cand_gw}.{v_job}'; bus latched.", extra={**latched_fields(lt_gv)})
+                    hr_link.check(gw_vin)
                     if gw_vin.get("ok"):
                         if gw_grp == gw_candidates[0] and cand_gw != gw_candidates[0]:
                             gw_grp = cand_gw
@@ -949,6 +952,8 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             )
         )
         with _ediabas_bus_lease("ediabas", "vehicle_pre_purchase_audit", interface=interface, target_ip=eff_ip, vin=vin_hint):
+            aud_link = EnetLinkWatch(interface, eff_ip)
+
             def _aud_job(op_tag: str, params: dict[str, Any]) -> dict[str, Any]:
                 r = ista_net.call("ediabas_job", params)
                 lt = _latch_if_unresolved(
@@ -960,6 +965,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
                 if lt is not None:
                     raise _UnresolvedExecutionAbort(r if isinstance(r, dict) else {"raw": r}, lt, f"pre_purchase_{op_tag}")
+                aud_link.check(r)
                 return r
 
             init_res = ista_net.call("ediabas_init", {"interface": interface, "remote_host": eff_ip})

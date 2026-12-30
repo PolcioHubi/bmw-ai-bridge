@@ -15,6 +15,7 @@ from typing import Any
 
 from ..arbiter import BusOwner, UnresolvedExecutionError, VehicleBusArbiter
 from ..config import BridgeConfig
+from ..enet_link import EnetLinkWatch
 from ..mcp_helpers import json_bounded, set_tool_observer
 from ..mcp_helpers import wrap_tool_errors as _base_wrap_tool_errors
 from ..opencafdmap import OpenCafdMapStore
@@ -997,6 +998,7 @@ class ServerContext:
         """Probes functional SGBDs (BN2020 f01 vs BN2000 E-series vs Motorrad) and returns `(arch, matched_func_prg)`."""
         if hint_arch:
             return hint_arch, ""
+        link = EnetLinkWatch(interface, target)
         for fprg, arch_name in (
             ("f01", "BN2020_F_G_I"),
             ("e89x", "BN2000_E_SERIES"),
@@ -1019,6 +1021,7 @@ class ServerContext:
                     result=pr,
                     operation=f"probe_arch_{fprg}",
                 )
+            link.check(pr)
             if pr.get("ok"):
                 return arch_name, fprg
             if _is_hard_ediabas_init_error(pr):

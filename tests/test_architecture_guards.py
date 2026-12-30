@@ -13,7 +13,7 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "bmw_ai_bridge"
 # Imports at module level may only point to a lower number. A new package must be placed here on purpose.
 LAYERS: dict[str, int] = {
     # -1: limits and the outcome rule, which other pure rules build on; 0: the other leaves and pure rules
-    "config": -1, "operation_outcome": -1, "cafd_norm": 0, "file_io": 0, "measurement_policy": 0, "ncd_header": 0, "presets": 0,
+    "config": -1, "operation_outcome": -1, "cafd_norm": 0, "enet_link": 0, "file_io": 0, "measurement_policy": 0, "ncd_header": 0, "presets": 0,
     "telemetry_completeness": 0, "vin_policy": 0, "worker_contract": 0, "xml_namespaces": 0,
     # 1: safety, bus and local tools without vehicle access
     "safety": 1, "doctor": 1, "arbiter": 2, "bmw_dictionaries": 2, "mcp_helpers": 3, "cheatsheets": 4, "diagnostics": 4,

@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Callable
 
 from ..arbiter import BusConflictError, UnresolvedExecutionError
+from ..enet_link import VehicleUnreachableError
 from .responses import err_response
 
 _ACTIVE_TOOL_OBSERVER: Any = None
@@ -81,6 +82,9 @@ def _exception_response(exc: Exception) -> str:
     if isinstance(exc, BusConflictError):
         code, text = "ERR_BUS_CONFLICT", str(exc)
         remediation = "Wait for the active bus operation to finish or close persistent E-Sys server connection via esys_ecu_advanced(batch_command='server_close')."
+    elif isinstance(exc, VehicleUnreachableError):
+        code, text = "ERR_VEHICLE_UNREACHABLE", str(exc)
+        remediation = "Switch the ignition on, check the ENET cable and the address (vehicle_discover_enet), then retry."
     elif isinstance(exc, TimeoutError):
         code, text = "ERR_WORKER_TIMEOUT", str(exc)
         remediation = "Verify vehicle ignition (KL15) and ENET/ICOM link; check worker status before retrying."

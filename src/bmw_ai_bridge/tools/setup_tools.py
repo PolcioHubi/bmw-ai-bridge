@@ -23,6 +23,7 @@ from ..doctor import (
     run_doctor,
     run_setup,
 )
+from ..enet_link import EnetLinkWatch
 from ..mcp_helpers import (
     RO_LIVE_ANN,
     RO_OFFLINE_ANN,
@@ -276,6 +277,8 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 ("mrk24", "MOTORRAD"),
             ]
 
+            link = EnetLinkWatch(interface, eff_ip)
+
             def _vc_job(op_tag: str, params: dict[str, Any]) -> dict[str, Any]:
                 r = ista_net.call("ediabas_job", params)
                 lt = _latch_if_unresolved(
@@ -287,6 +290,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
                 if lt is not None:
                     raise _UnresolvedExecutionAbort(r if isinstance(r, dict) else {"raw": r}, lt, f"vehicle_connect_{op_tag}")
+                link.check(r)
                 return r
 
             try:
