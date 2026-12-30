@@ -20,6 +20,7 @@ from bmw_ai_bridge.server_helpers.ncd_staging import (
     _stage_ncd_files_for_esys,
     _validate_ncd_files_for_ecu,
 )
+from tests._helpers import write_generated_tal
 
 VIN_A = "WBA5R1C07LFH12345"
 VIN_B = "WBXHT3C30G5E48324"
@@ -169,20 +170,6 @@ def _setup_env(
     return orch, tools, {"work": work, "fa": fa_file, "svt_ist": svt_ist_file}
 
 
-def _write_generated_tal_if_calc(args: list[str], *, dry_run: bool, ecu: str = "40", vin: str = VIN_A) -> None:
-    if dry_run or len(args) < 2 or args[0] != "-talcalculation":
-        return
-    tc_txt = Path(args[1]).read_text(encoding="ascii")
-    for line in tc_txt.splitlines():
-        if line.startswith("GENERATED_TAL = "):
-            gen_p = Path(line.split("=", 1)[1].strip())
-            gen_p.parent.mkdir(parents=True, exist_ok=True)
-            gen_p.write_text(
-                f'<tal vin="{vin}"><talLine diagAddress="{ecu}"><cdDeploy/></talLine></tal>',
-                encoding="utf-8",
-            )
-
-
 def _record_fresh_telemetry(orch: ExecutionOrchestrator) -> None:
     orch.arbiter.record_vehicle_context(
         vin=VIN_A,
@@ -227,6 +214,8 @@ class TestA01FinalTelemetryFreshness:
             live_writes: list[list[str]] = []
 
             def _fake_batch(args: list[str], **kw: Any) -> dict[str, Any]:
+                if not kw.get("dry_run"):
+                    write_generated_tal(args, vin=VIN_A)
                 if not kw.get("dry_run") and args and args[0] == "-talexecution":
                     live_writes.append(list(args))
                 return {"ok": True, "exit_code": 0, "args": list(args)}
@@ -293,7 +282,7 @@ class TestA01FinalTelemetryFreshness:
         finally:
             orch.close()
 
-    def test_clock_shift_during_tal_calculation_aborts_before_talexecution(
+    def test_slow_tal_calculation_runs_in_dry_run_and_does_not_expire_telemetry(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         clock = [2000.0]
@@ -312,8 +301,8 @@ class TestA01FinalTelemetryFreshness:
                 if not kw.get("dry_run") and args:
                     if args[0] == "-talcalculation":
                         live_calcs.append(list(args))
-                        _write_generated_tal_if_calc(args, dry_run=False)
-                        # Simulate slow -talcalculation exceeding telemetry TTL!
+                        write_generated_tal(args, vin=VIN_A)
+                        # A real -talcalculation takes longer than live telemetry stays valid
                         clock[0] += 30.0
                     elif args[0] == "-talexecution":
                         live_writes.append(list(args))
@@ -340,6 +329,7 @@ class TestA01FinalTelemetryFreshness:
             )
             assert dry["ok"] is True and dry.get("plan_hash"), dry
 
+            _record_fresh_telemetry(orch)  # the user reconnects before confirming, as the live limits require
             live = json.loads(
                 tools["esys_coding_execute"].fn(
                     vin=VIN_A,
@@ -358,9 +348,9 @@ class TestA01FinalTelemetryFreshness:
                     dry_run=False,
                 )
             )
-            assert len(live_calcs) == 1
-            assert live["ok"] is False and live.get("error_code") == "ERR_TELEMETRY_STALE", live
-            assert live_writes == [], f"-talexecution must NOT run after TTL expired during -talcalculation: {live_writes}"
+            assert len(live_calcs) == 1, "Only the dry run calculates"
+            assert live["ok"] is True, live
+            assert len(live_writes) == 1
             assert orch.arbiter.get_unresolved_operation() is None
         finally:
             orch.close()
@@ -499,10 +489,9 @@ class TestA02PositiveParsedSvtMatch:
             monkeypatch.setattr(
                 orch.esys_cli,
                 "run_batch",
-                lambda args, **kw: (
-                    _write_generated_tal_if_calc(args, dry_run=bool(kw.get("dry_run", True)))
-                    or {"ok": True, "exit_code": 0}
-                ),
+                lambda args, **kw: {
+                    "ok": True, "exit_code": 0, "calculated": not kw.get("dry_run", True) and write_generated_tal(args, vin=VIN_A),
+                },
             )
             r_min_dry = json.loads(
                 tools["esys_coding_execute"].fn(
@@ -594,10 +583,9 @@ class TestA03SeparateIstBackupVsSollTarget:
             monkeypatch.setattr(
                 orch.esys_cli,
                 "run_batch",
-                lambda args, **kw: (
-                    _write_generated_tal_if_calc(args, dry_run=bool(kw.get("dry_run", True)))
-                    or {"ok": True, "exit_code": 0}
-                ),
+                lambda args, **kw: {
+                    "ok": True, "exit_code": 0, "calculated": not kw.get("dry_run", True) and write_generated_tal(args, vin=VIN_A),
+                },
             )
 
             svt_soll_v2 = files["work"] / "SVT_soll_v2.xml"
@@ -868,7 +856,7 @@ class TestA04DeterministicEcuBtldMapping:
                 "00002222_000017be.caf.062_010_112.ncd",
             ], staged_names
 
-            # 2. Both 0x40 & 0x63 allowed with uncanonical NCD -> MUST fail closed with ERR_AMBIGUOUS_NCD_ECU in BOTH XML orders!
+            # 2. Both 0x40 & 0x63 allowed -> refused in BOTH XML orders, because E-Sys codes one ECU per TAL with given NCDs (C546).
             for svt_p in (svt_fwd, svt_rev):
                 r_amb = json.loads(
                     tools["esys_tal_execute"].fn(
@@ -886,7 +874,7 @@ class TestA04DeterministicEcuBtldMapping:
                         dry_run=True,
                     )
                 )
-                assert r_amb["ok"] is False and r_amb.get("error_code") == "ERR_AMBIGUOUS_NCD_ECU", r_amb
+                assert r_amb["ok"] is False and r_amb.get("error_code") == "ERR_NCD_MULTIPLE_ECUS", r_amb
                 assert not r_amb.get("plan_hash"), r_amb
 
             # 3. Direct _stage_ncd_files_for_esys also detects ambiguity and respects allowed_ecus_hex deterministically

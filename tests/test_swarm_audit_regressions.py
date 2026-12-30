@@ -45,6 +45,7 @@ from bmw_ai_bridge.server import (  # noqa: E402
     _validate_properties_target_binding,
     create_server,
 )
+from tests._helpers import write_generated_tal
 
 VIN_SYNTH = "WBA5R1C07LFH12345"
 IP_SYNTH = "169.254.1.10"
@@ -496,7 +497,9 @@ def test_server_coding_live_and_tal_live_revalidate_snapshotted_ncds(
         monkeypatch.setattr(
             orch.esys_cli,
             "run_batch",
-            lambda args, **kw: (esys_live_calls.append(list(args)) if not kw.get("dry_run") else None) or {"ok": True},
+            lambda args, **kw: (
+                esys_live_calls.append(list(args)) if not kw.get("dry_run") and not write_generated_tal(args) else None
+            ) or {"ok": True},
         )
         monkeypatch.setattr(orch.esys_java, "call", lambda cmd, p=None, **kw: {"ok": True, "valid": True})
 
@@ -811,13 +814,14 @@ def test_java_worker_strict_optbool_auth29_vin_and_patch_fdl_mask_hex(tmp_path: 
     if not cls_file.is_file() or not (esys_lib / "PsdZ" / "psdz-core.jar").is_file() or not shutil.which("java"):
         pytest.skip(f"Java worker class or E-Sys PSdZ jars not present ({cls_file})")
 
+    cold_start_s = 120.0  # argument checks are under test, not PSdZ start-up speed on a busy PC
     client = EsysJavaWorkerClient(cfg)
     try:
         # 1. live_secure_diagnostics: perform_auth_service29=1 (no vin) must require VIN (not silently false!)
         r_int_bool = client.call(
             "live_secure_diagnostics",
             {"perform_auth_service29": 1, "uri": f"tcp://{IP_SYNTH}:6801"},
-            timeout_s=30.0,
+            timeout_s=cold_start_s,
         )
         assert r_int_bool.get("ok") is False
         assert "vin" in str(r_int_bool.get("error") or "").lower(), r_int_bool
@@ -826,7 +830,7 @@ def test_java_worker_strict_optbool_auth29_vin_and_patch_fdl_mask_hex(tmp_path: 
         r_bad_bool = client.call(
             "live_secure_diagnostics",
             {"perform_auth_service29": "not_a_bool", "vin": VIN_SYNTH, "uri": f"tcp://{IP_SYNTH}:6801"},
-            timeout_s=30.0,
+            timeout_s=cold_start_s,
         )
         assert r_bad_bool.get("ok") is False
         assert "boolean" in str(r_bad_bool.get("error") or "").lower(), r_bad_bool
@@ -835,7 +839,7 @@ def test_java_worker_strict_optbool_auth29_vin_and_patch_fdl_mask_hex(tmp_path: 
         r_vcm_novin = client.call(
             "live_read_vcm",
             {"perform_auth_service29": True, "uri": f"tcp://{IP_SYNTH}:6801"},
-            timeout_s=30.0,
+            timeout_s=cold_start_s,
         )
         assert r_vcm_novin.get("ok") is False
         assert "vin" in str(r_vcm_novin.get("error") or "").lower(), r_vcm_novin
@@ -843,7 +847,7 @@ def test_java_worker_strict_optbool_auth29_vin_and_patch_fdl_mask_hex(tmp_path: 
         r_vcm_zero = client.call(
             "live_read_vcm",
             {"unlock_gateway": 1, "vin": "0" * 17, "uri": f"tcp://{IP_SYNTH}:6801"},
-            timeout_s=30.0,
+            timeout_s=cold_start_s,
         )
         assert r_vcm_zero.get("ok") is False
         assert "vin" in str(r_vcm_zero.get("error") or "").lower(), r_vcm_zero

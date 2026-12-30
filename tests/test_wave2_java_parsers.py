@@ -506,7 +506,7 @@ class TestJavaWorkerInvariants:
 
     def test_all_java_files_within_1800_line_srp_cap(self) -> None:
         java_files = sorted(ESYS_JAVA_DIR.glob("*.java"))
-        assert len(java_files) == 12, f"Expected 12 Java worker source files, found {len(java_files)}"
+        assert len(java_files) == 13, f"Expected 13 Java worker source files, found {len(java_files)}"
         over_cap = {}
         for jf in java_files:
             line_count = len(jf.read_text(encoding="utf-8").splitlines())
@@ -523,7 +523,7 @@ class TestJavaWorkerInvariants:
             "PsdzCafdInspector.class",
         )
         for cls_name in required_classes:
-            cls_path = ESYS_JAVA_DIR / cls_name
+            cls_path = ESYS_JAVA_DIR / "build" / cls_name
             assert cls_path.is_file(), f"Missing compiled class: {cls_path}"
             raw = cls_path.read_bytes()
             assert raw[:4] == b"\xca\xfe\xba\xbe", f"Invalid class magic in {cls_name}"

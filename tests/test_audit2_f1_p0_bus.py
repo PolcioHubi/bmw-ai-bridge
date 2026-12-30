@@ -306,7 +306,7 @@ def test_01_documented_rejection_not_sent_and_ok_do_not_latch_unknown(
         dry_run_fn=lambda _c, _p: {"ok": True},
         live_fn=lambda _c, _p, _g: dict(payload),
     )
-    assert res["ok"] is expected_ok
+    assert res["ok"] is expected_ok, res
     assert res.get("execution_state") != "UNKNOWN"
     assert res.get("unresolved") is not True
     assert arbiter.get_unresolved_operation() is None

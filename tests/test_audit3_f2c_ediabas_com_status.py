@@ -736,6 +736,7 @@ class TestAudit35SingleEcuVsBroadcastJobStatus:
         ecu_dir = tmp_path / "ecu35"
         bin_dir.mkdir(parents=True, exist_ok=True)
         ecu_dir.mkdir(parents=True, exist_ok=True)
+        (ecu_dir / "d_motor.grp").touch()  # the worker refuses a job of an SGBD that is not installed
 
         # 1. Single-ECU SGBD (d_motor): Set 0 has JOB_STATUS=OKAY, Set 1 has data WITHOUT JOB_STATUS
         r_single = _run_harness(

@@ -25,6 +25,7 @@ from bmw_ai_bridge.server_helpers.coding_validation import (
 )
 from bmw_ai_bridge.server_helpers.svt_fa import _tal_has_id_backup_step
 from bmw_ai_bridge.tools import esys_coding_flash_tools as _cft
+from tests._helpers import write_generated_tal
 
 VIN_SYNTH = "WBA5R1C07LFH99001"
 
@@ -151,7 +152,7 @@ class TestP112GeneratedTalValidation:
     @pytest.mark.parametrize(
         "mode,expected_code",
         [
-            ("missing_file", "ERR_FILE_NOT_FOUND"),
+            ("missing_file", "ERR_INVALID_TAL"),
             ("malformed_xml", "ERR_INVALID_TAL"),
             ("wrong_ecu", "ERR_EMPTY_TAL_SCOPE"),
             ("wrong_vin", "ERR_VIN_MISMATCH"),
@@ -178,22 +179,9 @@ class TestP112GeneratedTalValidation:
         fn = mcp._tool_manager._tools["esys_coding_execute"].fn
 
         batch_calls: list[list[str]] = []
-        calc_done = False
-        freshness_after_calc: list[int] = []
-        orig_fresh = orch.assert_telemetry_fresh_before_mutation
-
-        def _spy_fresh(spec: Any, ctx: Any) -> Any:
-            if calc_done:
-                freshness_after_calc.append(1)
-            return orig_fresh(spec, ctx)
-
-        monkeypatch.setattr(orch, "assert_telemetry_fresh_before_mutation", _spy_fresh)
-
         def _fake_batch(args: list[str], *, dry_run: bool = False, **_kw: Any) -> dict[str, Any]:
-            nonlocal calc_done
             batch_calls.append(list(args))
             if not dry_run and args and args[0] == "-talcalculation":
-                calc_done = True
                 tal_p = _extract_generated_tal_path_from_tc_cfg(args[1])
                 tal_p.parent.mkdir(parents=True, exist_ok=True)
                 if mode == "missing_file":
@@ -217,24 +205,48 @@ class TestP112GeneratedTalValidation:
         monkeypatch.setattr(orch.esys_cli, "run_batch", _fake_batch)
 
         dry = json.loads(fn(dry_run=True, **_common_coding_kwargs(fa, svt)))
+        if expected_code is not None:
+            assert (dry["ok"], dry["error_code"]) == (False, expected_code), dry
+            assert not dry.get("plan_hash"), "An unusable TAL must never get an executable plan"
+            return
         assert dry["ok"] is True and dry.get("plan_hash"), dry
+        assert dry["tal_inspection"]["effective_tal_lines"] == 1
         batch_calls.clear()
-        freshness_after_calc.clear()
-        calc_done = False
 
         live = json.loads(fn(dry_run=False, confirm_plan_hash=dry["plan_hash"], **_common_coding_kwargs(fa, svt)))
-        exec_calls = [c for c in batch_calls if c and c[0] == "-talexecution"]
-        if expected_code is not None:
-            assert live["ok"] is False, live
-            assert live["error_code"] == expected_code, live
-            assert len(exec_calls) == 0, "Must never execute -talexecution after invalid generated TAL"
-            assert len(freshness_after_calc) == 0, "TAL validation must happen BEFORE post-calc freshness check"
-        else:
-            assert live["ok"] is True, live
-            assert len(exec_calls) == 1
-            assert len(freshness_after_calc) == 1
-            assert live.get("tal_inspection", {}).get("effective_tal_lines") == 1
-            assert live.get("generated_tal_path")
+        assert live["ok"] is True, live
+        assert [c[0] for c in batch_calls] == ["-talexecution"], "The live phase only sends the TAL prepared by the dry run"
+        assert live["tal_inspection"]["effective_tal_lines"] == 1
+        assert live["generated_tal_path"] == dry["generated_tal_path"]
+
+    @pytest.mark.parametrize("change", ["tal", "svt"])
+    def test_prepared_tal_is_bound_to_the_plan(
+        self, cfg: BridgeConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+    ) -> None:
+        work = tmp_path / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        fa = _write_fa(work / "FA.xml")
+        svt = work / "SVT_ist.xml"
+        svt.write_text(_make_svt_xml(_ecu_xml("40", btlds=["00002418"], cafds=[("000017BE", 62, 10, 112)])), encoding="utf-8")
+        orch, mcp = _setup_backup_and_orch(cfg, tmp_path, monkeypatch, fa=fa, svt=svt)
+        fn = mcp._tool_manager._tools["esys_coding_execute"].fn
+        sent: list[str] = []
+
+        def _fake_batch(args: list[str], *, dry_run: bool = False, **_kw: Any) -> dict[str, Any]:
+            if not dry_run:
+                sent.append(args[0])
+                write_generated_tal(args, vin=VIN_SYNTH)
+            return {"ok": True, "exit_code": 0, "args": list(args)}
+
+        monkeypatch.setattr(orch.esys_cli, "run_batch", _fake_batch)
+        dry = json.loads(fn(dry_run=True, **_common_coding_kwargs(fa, svt)))
+        assert dry["ok"] is True, dry
+        changed = Path(dry["generated_tal_path"]) if change == "tal" else svt
+        changed.write_text(changed.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        sent.clear()
+        live = json.loads(fn(dry_run=False, confirm_plan_hash=dry["plan_hash"], **_common_coding_kwargs(fa, svt)))
+        assert (live["ok"], live["error_code"]) == (False, "ERR_PLAN_HASH_MISMATCH"), live
+        assert sent == []
 
 
 # ---------------------------------------------------------------------------
@@ -475,7 +487,10 @@ class TestP115VoReadbackMetadataVsConfig:
                 if cmd == "generate_ncd":
                     out_p = Path(params["out_ncd_file"])
                     out_p.write_bytes(b"EXPECTED_FA_BYTES_V2")
-                    return {"ok": True, "out_ncd_file": str(out_p)}
+                    return {
+                        "ok": True, "out_ncd_file": str(out_p), "vin_bound": True, "cps_verified": True, "draft_only": False,
+                        "target_vin": VIN_SYNTH, "ncds": [{"valid": True}],
+                    }
                 if cmd == "diff_ncd":
                     return dict(diff_payload)
                 if cmd == "verify_ncd":

@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._helpers import hide_host_processes
+
 
 def test_wave9_p0_motion_interlock_and_ai_ux_fixes(cfg, tmp_path, monkeypatch):
     """P0 standstill interlock across ALL mutating risks (incl. flash with RPM=0 at 45 km/h in D) + AI-UX fixes."""
@@ -810,7 +812,7 @@ def test_wave15_audit_22_findings_regressions(cfg, tmp_path, monkeypatch):
 
         def _reset_latch():
             monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
-            monkeypatch.setattr(_arb_mod, "_has_live_process_by_name", lambda _img: False)
+            hide_host_processes(monkeypatch)
             monkeypatch.setattr(_arb_mod, "_is_pid_alive", lambda *_a, **_kw: False)
             if (orch.arbiter.status().get("unresolved_operation") or {}).get("active"):
                 r = orch.arbiter.clear_unresolved_operation(operator_verified_ecu_state=True)
@@ -1047,9 +1049,11 @@ def test_wave15_audit_22_findings_regressions(cfg, tmp_path, monkeypatch):
         assert r15["ok"] is False and r15["error_code"] == "ERR_INVALID_INPUT", r15
 
         # #16 [P1] ista_abl_session(reboot_ecus) aborts on first UNKNOWN and latches bus
+        # (this VIN answered on g_motor2 in the audit above, so 0 RPM needs a reading from both banks)
         orch.arbiter.record_vehicle_context(
             vin=vin, interface="ENET", target_ip="169.254.1.10",
             voltage_v=13.8, rpm=0.0, vehicle_speed_kmh=0.0, gear_position="P", telemetry_source="live_ediabas",
+            rpm_bank1_measured_mono=time.monotonic(), rpm_bank2_measured_mono=time.monotonic(),
         )
         rb_dry = json.loads(tools["ista_abl_session"].fn(
             action="reboot_ecus", ecu_sgbds=["bdc", "g_kombi"], vin=vin, interface="ENET", enet_ip="169.254.1.10",
@@ -1240,7 +1244,7 @@ def test_wave16_structural_invariants_across_all_tools(cfg, tmp_path, monkeypatc
 
         def _clear_latch() -> None:
             monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
-            monkeypatch.setattr(_arb_mod, "_has_live_process_by_name", lambda _img: False)
+            hide_host_processes(monkeypatch)
             monkeypatch.setattr(_arb_mod, "_is_pid_alive", lambda *_a, **_kw: False)
             if (orch.arbiter.status().get("unresolved_operation") or {}).get("active"):
                 clr = orch.arbiter.clear_unresolved_operation(operator_verified_ecu_state=True)
@@ -1725,7 +1729,7 @@ def test_wave18_findings_23_to_31_regressions(cfg, tmp_path, monkeypatch):
 
         def _clear_latch() -> None:
             monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
-            monkeypatch.setattr(_arb_mod, "_has_live_process_by_name", lambda _img: False)
+            hide_host_processes(monkeypatch)
             monkeypatch.setattr(_arb_mod, "_is_pid_alive", lambda *_a, **_kw: False)
             if (orch.arbiter.status().get("unresolved_operation") or {}).get("active"):
                 clr = orch.arbiter.clear_unresolved_operation(operator_verified_ecu_state=True)
@@ -2594,6 +2598,7 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
         abort_ok = orch.esys_cli.run_batch(["-aborttalexecution"], use_server=True, dry_run=False)
         assert abort_ok["ok"] is True, abort_ok
         # Once PID dies, operator verification clears cleanly
+        hide_host_processes(monkeypatch)
         monkeypatch.setattr(_arb_mod, "_is_pid_alive", lambda *_a, **_kw: False)
         assert orch.arbiter.clear_unresolved_operation(operator_verified_ecu_state=True)["cleared"] is True
 

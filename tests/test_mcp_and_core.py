@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._helpers import _create_verified_backup
+from tests._helpers import _create_verified_backup, write_generated_tal
 
 from bmw_ai_bridge.arbiter import BusConflictError, VehicleBusArbiter
 from bmw_ai_bridge.cli import main as cli_main
@@ -387,7 +387,7 @@ def test_doctor_runs_cleanly(cfg):
 #     + HMAC-SHA256 Operation-Scoped C# WorkerSafetyGuard
 # =============================================================================
 
-def test_unified_orchestrator_and_complete_plan_authorization(cfg, tmp_path):
+def test_unified_orchestrator_and_complete_plan_authorization(cfg, tmp_path, monkeypatch):
     from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
     from bmw_ai_bridge.safety import sha256_file
 
@@ -478,6 +478,11 @@ def test_unified_orchestrator_and_complete_plan_authorization(cfg, tmp_path):
             '<mainVersion>85</mainVersion><subVersion>10</subVersion><patchVersion>28</patchVersion>'
             '</standardSGBMID></ecu></svt>',
             encoding="utf-8",
+        )
+        real_batch = orch.esys_cli.run_batch
+        monkeypatch.setattr(
+            orch.esys_cli, "run_batch",
+            lambda args, **kw: {"ok": True} if not kw.get("dry_run") and write_generated_tal(args) else real_batch(args, **kw),
         )
         code_dry = json.loads(tools["esys_coding_execute"].fn(
             vin=vin, fa_xml_path=str(bdir / "FA.xml"), svt_xml_path=str(svt_code),

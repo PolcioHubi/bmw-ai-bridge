@@ -188,7 +188,7 @@ class TestEsysCodingReadbackVerification:
         finally:
             orch.close()
 
-    def test_fdl_readback_different_bytes_but_verified_diff_ncd_succeeds(
+    def test_fdl_readback_different_bytes_with_equal_settings_is_not_fully_verified(
         self, cfg: BridgeConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         fn, fa, svt, ncd, orch = _prepare_coding_env(cfg, tmp_path, monkeypatch)
@@ -223,8 +223,9 @@ class TestEsysCodingReadbackVerification:
         try:
             res = _run_two_step(fn, **_common_kwargs(fa, svt, ncd_paths=[str(ncd)], coding_type="ncd"))
             assert res["ok"] is True, res
-            assert res["readback_verified"] is True
-            assert res["compliance_status"] == "verified"
+            # Equal decoded settings in a different file do not prove its signature or integrity.
+            assert res["readback_verified"] is False
+            assert res["compliance_status"] == "config_matched_integrity_unverified"
             assert res["readback_verification"]["comparisons"][0]["method"] == "diff_ncd"
             assert res["readback_verification"]["comparisons"][0]["diff_count"] == 0
         finally:
@@ -458,7 +459,10 @@ class TestEsysCodingReadbackVerification:
                 assert Path(str(params["fa_file"])).is_file()
                 out_p = Path(str(params["out_ncd_file"]))
                 out_p.write_bytes(_make_s0_ncd_bytes("000017be", 62, 10, 112, b"VO_EXPECTED_PAYLOAD"))
-                return {"ok": True, "out_ncd_file": str(out_p), "sgbmid": "cafd_000017be.caf.062_010_112"}
+                return {
+                    "ok": True, "out_ncd_file": str(out_p), "sgbmid": "cafd_000017be.caf.062_010_112",
+                    "vin_bound": True, "cps_verified": True, "draft_only": False, "target_vin": VIN_SYNTH, "ncds": [{"valid": True}],
+                }
             raise AssertionError(f"Unexpected java command: {cmd}")
 
         monkeypatch.setattr(orch.esys_java, "call", _fake_java)
@@ -853,8 +857,9 @@ class TestEsysCodingReadbackVerification:
         try:
             res = _run_two_step(fn, **_common_kwargs(fa, svt, ncd_paths=[str(ncd)], coding_type="ncd"))
             assert res["ok"] is True, res
-            assert res["readback_verified"] is True
-            assert res["compliance_status"] == "verified"
+            # Equal decoded settings in a different file do not prove its signature or integrity.
+            assert res["readback_verified"] is False
+            assert res["compliance_status"] == "config_matched_integrity_unverified"
         finally:
             orch.close()
 

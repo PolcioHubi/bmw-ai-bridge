@@ -109,7 +109,7 @@ class _DummyCtx:
     def _normalize_versioned_caf_id(self, c: str) -> str:
         return c
 
-    def _resolve_short_caf_id(self, c: str) -> tuple[str, dict[str, Any]]:
+    def _resolve_short_caf_id(self, c: str, *, strict: bool = False) -> tuple[str, dict[str, Any]]:
         return c, {}
 
     def _get_ocm_caf_struct(self, *_args: Any, **_kwargs: Any) -> Any:

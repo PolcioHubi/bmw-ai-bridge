@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -167,7 +168,7 @@ def test_wave21_findings_39_to_59_regressions(cfg, tmp_path, monkeypatch):
             },
         )
         r37b = json.loads(tools["vehicle_pre_purchase_audit"].fn(enet_ip="169.254.1.10", include_psdz_forensics=True))
-        assert r37b["verdict"] != "PASS", r37b
+        assert r37b.get("verdict", "PASS") != "PASS", r37b
         assert any(ck["name"] == "psdz_vcm_backup_vin" and ck["status"] == "UNAVAILABLE" for ck in r37b["audit_checks"]), r37b["audit_checks"]
 
         # #44: esys_ecu_advanced blocks attach_connection_config=False for live readVcmMaster when use_server=False
@@ -235,9 +236,11 @@ def test_wave21_findings_39_to_59_regressions(cfg, tmp_path, monkeypatch):
         monkeypatch.setattr(_arb_mod, "_is_pid_alive", lambda *_a, **_kw: False)
 
         # #52: esys_tal_execute uses immutable verified snapshot — post-verify TOCTOU tamper NEVER reaches E-Sys!
+        # The audit above answered on g_motor2 too, so this VIN is a known dual-DME car and 0 RPM needs both banks.
         orch.arbiter.record_vehicle_context(
             vin=vin_a, interface="ENET", target_ip="169.254.1.10",
             voltage_v=13.8, rpm=0.0, vehicle_speed_kmh=0.0, gear_position="P", telemetry_source="live_ediabas",
+            rpm_bank1_measured_mono=time.monotonic(), rpm_bank2_measured_mono=time.monotonic(),
         )
         tal_f = tmp_path / "tal_52.xml"
         tal_f.write_text('<?xml version="1.0"?><tal><talLine diagAddress="40"/></tal>', encoding="utf-8")
@@ -1593,6 +1596,8 @@ def test_wave29_6_agent_adversarial_audit_regressions(cfg, tmp_path, monkeypatch
     import bmw_ai_bridge.arbiter as _arb_mod2
     from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
 
+    # The mocked car has no DME, only EME/SME: that is a complete drivetrain solely for a VIN whose typekey is a BEV.
+    vin = "WBY11CF03PCH12345"
     cfg_w29 = copy.deepcopy(cfg)
     cfg_w29.paths.data_dir = tmp_path / "data_w29"
     cfg_w29.ensure_data_dirs()
@@ -1649,6 +1654,7 @@ def test_wave29_6_agent_adversarial_audit_regressions(cfg, tmp_path, monkeypatch
             return {"ok": False, "error_text": "SYS-0012: IDENTIFICATION ERROR"}
 
         monkeypatch.setattr(orch.ista_net, "call", _sp21_call)
+        orch.ista_kb._ocm_store = OpenCafdMapStore(Path(__file__).resolve().parents[1] / "data" / "opencafdmap")
         pa_sp21 = json.loads(tools["vehicle_pre_purchase_audit"].fn(
             interface="ENET", enet_ip="169.254.1.21", include_psdz_forensics=False,
         ))

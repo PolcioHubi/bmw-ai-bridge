@@ -928,7 +928,11 @@ class TestA17VinPropagationAndValidation:
     ) -> None:
         mcp, calls = _make_server_with_fake_java(
             cfg,
-            lambda _cmd, p: {"ok": True, "out_ncd_file": p.get("out_ncd_file"), "ncds": []},
+            # The real worker confirms the CPS it wrote; without that proof the tool refuses an explicit VIN.
+            lambda _cmd, p: {
+                "ok": True, "out_ncd_file": p.get("out_ncd_file"), "ncds": [],
+                "cps_verified": bool(p.get("vin")), "vin_bound": bool(p.get("vin")),
+            },
         )
         fa_p = _write_fa_xml(tmp_path / "fa.xml", vin=_VIN_A)
         fwl_1 = tmp_path / "cafd_000017be.fwl"

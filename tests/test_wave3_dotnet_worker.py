@@ -58,7 +58,7 @@ def _compile_cs(csc: Path, src_path: Path, out_exe: Path, extra_refs: list[Path]
     for ref in extra_refs or []:
         cmd.append(f"/r:{ref}")
     cmd.append(str(src_path))
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=30)
     assert proc.returncode == 0, f"csc.exe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
@@ -321,6 +321,7 @@ internal static class B10Harness
 
     private static int Main()
     {
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         var results = new Dictionary<string, object>();
 
         // 1. Pre-start rejections remain resolved ok=false (not UNKNOWN, no apiJob dispatch)
@@ -464,7 +465,7 @@ def test_b10_ediabas_post_start_result_loss_emits_unknown_and_never_calls_api_en
     # Copy BmwIstaBridge.exe alongside harness so .NET assembly probing resolves it immediately
     (tmp_path / "BmwIstaBridge.exe").write_bytes(worker_exe.read_bytes())
 
-    proc = subprocess.run([str(harness_exe)], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run([str(harness_exe)], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert proc.returncode == 0, f"B10Harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     data = json.loads(proc.stdout.strip())
 
@@ -532,7 +533,7 @@ def test_c08_c09_mutating_ta_preflight_blocks_before_launch(tmp_path: Path) -> N
     behavior_path = release_dir / "ta_stub_behavior.json"
     behavior_path.write_text(
         json.dumps({
-            "write_file": str(res_dir / "report.txt"),
+            "write_file": str(res_dir / "report.html"),
             "content": "VehicleTestResult\nStatus=completed\n",
             "exit_code": 0,
         }),
@@ -701,7 +702,7 @@ def test_c10_strict_post_start_report_freshness_snapshot(tmp_path: Path) -> None
     )
 
     # Pre-existing valid report written 1 second BEFORE launch (would have fooled old startUtc.AddSeconds(-2)!)
-    stale_report = res_dir / "prior_attempt.txt"
+    stale_report = res_dir / "prior_attempt.html"
     stale_report.write_text("VehicleTestResult\nStatus=completed\n", encoding="utf-8")
     stale_ts = time.time() - 1.0
     os.utime(stale_report, (stale_ts, stale_ts))
@@ -716,7 +717,7 @@ def test_c10_strict_post_start_report_freshness_snapshot(tmp_path: Path) -> None
         assert (r_stale.get("parsed_results") or {}).get("status") == "empty", r_stale
 
         # 2. Stub creates a NEW report file whose mtime is backdated 1s (simulating coarse FS clock granularity) -> ACCEPTED!
-        new_report = res_dir / "new_attempt.txt"
+        new_report = res_dir / "new_attempt.html"
         behavior_path.write_text(
             json.dumps({
                 "write_file": str(new_report),
@@ -801,6 +802,7 @@ def test_c11_unified_status_detection_across_txt_html_xml_json_and_mutating_proo
                 d.mkdir(parents=True, exist_ok=True)
                 fname, body = _render_report(fmt, status_val)
                 (d / fname).write_text(body, encoding="utf-8")
+                exp_pos = exp_pos and fmt != "txt"  # D08: Python accepts no .txt/.log as proof, so the worker must not either
                 r = session.call("ista_parse_ta_result", {"result_dir": str(d)})
                 assert r.get("status") == exp_status, (fmt, status_val, r)
                 assert r.get("positive_completion") is exp_pos, (fmt, status_val, r)
@@ -814,8 +816,8 @@ def test_c11_unified_status_detection_across_txt_html_xml_json_and_mutating_proo
             r_dtc = session.call("ista_parse_ta_result", {"result_dir": str(d_dtc)})
             assert r_dtc.get("ok") is True, (fmt, r_dtc)
             assert r_dtc.get("status") == "completed_with_faults", (fmt, r_dtc)
-            assert r_dtc.get("positive_completion") is True, (fmt, r_dtc)
-            assert r_dtc.get("execution_confirmed") is True, (fmt, r_dtc)
+            assert r_dtc.get("positive_completion") is (fmt != "txt"), (fmt, r_dtc)
+            assert r_dtc.get("execution_confirmed") is (fmt != "txt"), (fmt, r_dtc)
             assert any(x.get("code") == "8041B6" for x in (r_dtc.get("dtcs") or [])), (fmt, r_dtc)
 
         # 2. Inline structured TXT failure forms ("VehicleTestResult ... Status=failed", "Status: aborted", "Result=timeout", "State=running")
@@ -835,7 +837,7 @@ def test_c11_unified_status_detection_across_txt_html_xml_json_and_mutating_proo
         # 3. Live mutating TA with exit code 0:
         #    (a) TXT Status=failed -> ok=False
         #    (b) TXT without positive completion proof (no crash keywords, no Status=completed) -> ok=False
-        #    (c) TXT with Status=completed -> ok=True, execution_confirmed=True
+        #    (c) HTML with Status=completed -> ok=True, execution_confirmed=True (a .txt alone never confirms, D08)
         res_mut = exports_dir / "c11_mut_run"
         cfg_mut = exports_dir / "c11_mut.json"
         cfg_mut.write_text(
@@ -879,7 +881,7 @@ def test_c11_unified_status_detection_across_txt_html_xml_json_and_mutating_proo
         # (c) Positive completion proof with exit code 0
         behavior_path.write_text(
             json.dumps({
-                "write_file": str(res_mut / "c_ok.txt"),
+                "write_file": str(res_mut / "c_ok.html"),
                 "content": f"VehicleTestResult\nVIN: {SYNTH_VIN_A}\nStatus=completed\n",
                 "exit_code": 0,
             }),
@@ -907,7 +909,7 @@ def test_c12_skipped_source_files_prevent_false_success_vs_display_list_truncati
         # 1. 1 valid report + 1 oversized (>15 MiB) error report -> partial=True, skipped_source_files=1, ok=False, execution_confirmed=False
         d_over = exports_dir / "c12_oversized"
         d_over.mkdir(parents=True, exist_ok=True)
-        (d_over / "good.txt").write_text("VehicleTestResult\nStatus=completed\n", encoding="utf-8")
+        (d_over / "good.html").write_text("VehicleTestResult\nStatus=completed\n", encoding="utf-8")
         big_file = d_over / "huge_error.txt"
         with big_file.open("wb") as fh:
             fh.write(b"VehicleTestResult\nStatus=failed\n")
@@ -927,7 +929,7 @@ def test_c12_skipped_source_files_prevent_false_success_vs_display_list_truncati
         old_ts = time.time() - 3600
         os.utime(evicted_err, (old_ts, old_ts))
         for idx in range(100):
-            (d_cap / f"ok_{idx:03d}.txt").write_text("VehicleTestResult\nStatus=completed\n", encoding="utf-8")
+            (d_cap / f"ok_{idx:03d}.html").write_text("VehicleTestResult\nStatus=completed\n", encoding="utf-8")
         r_cap = session.call("ista_parse_ta_result", {"result_dir": str(d_cap)})
         assert r_cap["ok"] is False, r_cap
         assert r_cap.get("partial") is True, r_cap
@@ -938,7 +940,7 @@ def test_c12_skipped_source_files_prevent_false_success_vs_display_list_truncati
         # 3. Directory depth > 16 cap (1 valid report at root + 1 error report at depth 18) -> partial=True, skipped_source_files>=1, ok=False
         d_depth = exports_dir / "c12_depth"
         d_depth.mkdir(parents=True, exist_ok=True)
-        (d_depth / "good.txt").write_text("VehicleTestResult\nStatus=completed\n", encoding="utf-8")
+        (d_depth / "good.html").write_text("VehicleTestResult\nStatus=completed\n", encoding="utf-8")
         cur = d_depth
         for lv in range(18):
             cur = cur / f"d{lv}"
@@ -956,7 +958,7 @@ def test_c12_skipped_source_files_prevent_false_success_vs_display_list_truncati
         d_disp.mkdir(parents=True, exist_ok=True)
         dtc_lines = ["VehicleTestResult", "Status=completed"]
         dtc_lines.extend(f"DTC: {0x100000 + i:06X} - Synthetic fault item {i}" for i in range(550))
-        (d_disp / "many_dtcs.txt").write_text("\n".join(dtc_lines) + "\n", encoding="utf-8")
+        (d_disp / "many_dtcs.html").write_text("".join(f"<p>{ln}</p>" for ln in dtc_lines), encoding="utf-8")
         r_disp = session.call("ista_parse_ta_result", {"result_dir": str(d_disp)})
         assert r_disp["ok"] is True, r_disp
         assert r_disp.get("dtcs_truncated") is True, r_disp
@@ -983,7 +985,7 @@ def test_c12_skipped_source_files_prevent_false_success_vs_display_list_truncati
         )
         behavior_path.write_text(
             json.dumps({
-                "write_file": str(res_mut / "good.txt"),
+                "write_file": str(res_mut / "good.html"),
                 "content": "VehicleTestResult\nStatus=completed\n",
                 "extra_oversized_file": str(res_mut / "skipped_huge.txt"),
                 "extra_oversized_mb": 16,

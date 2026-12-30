@@ -50,6 +50,7 @@ from bmw_ai_bridge.safety import (
     sha256_file,
 )
 from bmw_ai_bridge.server import create_server
+from tests._helpers import hide_host_processes
 
 
 def test_wave2_safety_helpers_and_presets_regressions(cfg, tmp_path):
@@ -1555,6 +1556,7 @@ def test_grok_and_chatgpt_combined_hardening_regressions(cfg, tmp_path, monkeypa
             pass
     # Only legitimate clear_unresolved_operation resets both kernel event and disk latch
     monkeypatch.setattr(arb_acc_a, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
+    hide_host_processes(monkeypatch)
     clr_ok = arb_acc_a.clear_unresolved_operation(operator_verified_ecu_state=True)
     assert clr_ok["ok"] is True and clr_ok["cleared"] is True, clr_ok
     with arb_acc_b.acquire("ediabas", "account_b_after_legit_clear"):
@@ -2584,7 +2586,7 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
         adv_desync = json.loads(tools["esys_ecu_advanced"].fn(batch_command="-readfa", extra_args=["-out", "-out", r"C:\Windows\Temp\evil.xml"], vin=vin, dry_run=True))
         assert adv_desync["ok"] is False and adv_desync["error_code"] == "ERR_INVALID_INPUT", adv_desync
 
-        ncd_out = json.loads(tools["esys_fdl_patch_ncd"].fn(caf_id="000017BE", patches=[{"function_name": "X", "value_hex": "01"}], fa_xml_path=str(svt_modern), out_ncd_file=r"C:\outside.ncd"))
+        ncd_out = json.loads(tools["esys_fdl_patch_ncd"].fn(caf_id="cafd_000017be.caf.062_010_112", patches=[{"function_name": "X", "value_hex": "01"}], fa_xml_path=str(svt_modern), out_ncd_file=r"C:\outside.ncd"))
         assert ncd_out["ok"] is False and ncd_out["error_code"] == "ERR_INVALID_INPUT", ncd_out
 
         # use_batch_talcalc=True must block tal_type=idrBackup/idrRestore (directing to guarded idr_mode)

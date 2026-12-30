@@ -871,7 +871,8 @@ def test_vcm_psdz_vpc_discover_and_programming_protection_forwarding(
 
     def _fake_java_call(cmd: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
         java_calls.append((cmd, dict(params) if params is not None else None))
-        return {"ok": True, "cmd": cmd}
+        sections = {"fa": {"series": "G020"}, "vpc": {"supported": True, "vpc_version": 1, "vpc_crc_hex": "AB"}}
+        return {"ok": True, "cmd": cmd, **(sections if cmd == "live_read_vcm" else {})}
 
     monkeypatch.setattr(orch.esys_java, "call", _fake_java_call)
 

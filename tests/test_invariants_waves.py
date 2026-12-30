@@ -1306,15 +1306,7 @@ def test_coding_happy_path_esys2510_contract(tmp_path: Path, monkeypatch: pytest
         ))
         assert r_ambig["ok"] is False and r_ambig.get("error_code") == "ERR_INVALID_NCD_FILENAME", r_ambig
 
-        # 4. Failing -talcalculation in _coding_live must NOT falsely latch bus UNKNOWN
-        r_dry_failcalc = json.loads(tools["esys_coding_execute"].fn(
-            vin=ece_vin, fa_xml_path=str(fa_p), svt_xml_path=str(svt_p),
-            ecu_diag_hex="0x40", coding_type="ncd", ncd_paths=[str(patched_ncd_path)],
-            interface="ENET", enet_ip=IP_A, project="F056", vehicle_info="F056",
-            confirm_vehicle_stationary_pn_brake=True, dry_run=True,
-        ))
-        assert r_dry_failcalc["ok"] is True, r_dry_failcalc
-
+        # 4. A failing -talcalculation gives no plan and must NOT falsely latch the bus UNKNOWN
         def _fake_fail_talcalc(args: list[str], **kw: Any) -> dict[str, Any]:
             if not kw.get("dry_run") and args and args[0] == "-talcalculation":
                 assert kw.get("mutating") is False
@@ -1322,14 +1314,14 @@ def test_coding_happy_path_esys2510_contract(tmp_path: Path, monkeypatch: pytest
             raise AssertionError(f"-talexecution must never run after -talcalculation fails: {args}")
 
         monkeypatch.setattr(orch.esys_cli, "_run_batch_inner", _fake_fail_talcalc)
-        r_live_failcalc = json.loads(tools["esys_coding_execute"].fn(
+        r_failcalc = json.loads(tools["esys_coding_execute"].fn(
             vin=ece_vin, fa_xml_path=str(fa_p), svt_xml_path=str(svt_p),
             ecu_diag_hex="0x40", coding_type="ncd", ncd_paths=[str(patched_ncd_path)],
             interface="ENET", enet_ip=IP_A, project="F056", vehicle_info="F056",
-            confirm_vehicle_stationary_pn_brake=True, dry_run=False,
-            confirm_plan_hash=r_dry_failcalc["plan_hash"],
+            confirm_vehicle_stationary_pn_brake=True, dry_run=True,
         ))
-        assert r_live_failcalc["ok"] is False and r_live_failcalc.get("error_code") == "ERR_ESYS_EXIT", r_live_failcalc
+        assert r_failcalc["ok"] is False and r_failcalc.get("error_code") == "ERR_ESYS_EXIT", r_failcalc
+        assert not r_failcalc.get("plan_hash"), r_failcalc
         assert orch.arbiter.get_unresolved_operation() is None, "Failed -talcalculation must NOT latch UNKNOWN!"
 
         # 5. Live BMW E-Sys 25.10 esysCore.jar verification on every observed NCD_LIST basename

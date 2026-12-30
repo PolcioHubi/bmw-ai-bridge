@@ -1,4 +1,17 @@
+import com.bmw.psdz.api.data.FA;
+import com.bmw.psdz.api.data.ProcessClass;
+import com.bmw.psdz.api.data.SGBMID;
+import com.bmw.psdz.api.data.SVT;
+import com.bmw.psdz.api.data.StandardFA;
+import com.bmw.psdz.api.data.VIN;
 import com.bmw.psdz.api.data.caf.NCD;
+import com.bmw.psdz.api.data.ecu.DiagAddress;
+import com.bmw.psdz.api.data.ecu.ECU;
+import com.bmw.psdz.api.data.ecu.ECUIdentifier;
+import com.bmw.psdz.api.data.ecu.ECUPdxInfos;
+import com.bmw.psdz.api.data.ecu.smac.SmartActuatorECU;
+import com.bmw.psdz.api.data.ecu.smac.SmartActuatorMasterECU;
+import com.bmw.psdz.api.data.swt.SWTAction;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -55,6 +68,82 @@ public final class OfflineProbe {
         assert ((List<?>) missing.get("removed_ecus")).size() == 1 : missing;
     }
 
+    private static SGBMID software(int version) {
+        return new SGBMID(ProcessClass.PC_SWFL, 2L, version, 0, 0);
+    }
+
+    private static ECU ecu(int address, String variant, int version) {
+        ECU ecu = address > 0xFF ? new SmartActuatorECU() : new ECU();
+        ecu.addDiagAddress(new DiagAddress(address));
+        ecu.setBaseVariant(variant);
+        ecu.getSVK().getSGBMIDs().add(software(version));
+        return ecu;
+    }
+
+    private static SVT svtWithActuator(int actuatorVersion, int masterVersion, int mirrorVersion) throws Exception {
+        ECU base = ecu(0x78, "IHKA", 1);
+        base.setPdxInfos(new ECUPdxInfos(parse("<pdxInfos isSmartActuatorMaster='true' mirrorProtocolSupported='true'/>")));
+        SmartActuatorMasterECU master = new SmartActuatorMasterECU(base);
+        master.getSmAcMasterSVK().getSGBMIDs().add(software(masterVersion));
+        master.getMirrorSVK().getSGBMIDs().add(software(mirrorVersion));
+        master.setSmartActuatorECUs(new ArrayList<>(List.of(ecu(0x78000B, "KLAPPE", actuatorVersion))));
+        SVT svt = new SVT();
+        svt.getECUs().add(master);
+        return svt;
+    }
+
+    private static void testSmartActuatorSoftware() throws Exception {
+        var rows = PsdzSvtTalKisService.extractSvtRows(svtWithActuator(1, 1, 1));
+        assert rows.size() == 2 && "0x78000B".equals(rows.get(1).get("diag_addr")) : rows;
+        assert PsdzSvtTalKisService.diffSvtRowLists(rows, rows).get("unchanged_count").equals(2) : rows;
+        for (SVT other : List.of(svtWithActuator(2, 1, 1), svtWithActuator(1, 2, 1), svtWithActuator(1, 1, 2))) {
+            var diff = PsdzSvtTalKisService.diffSvtRowLists(rows, PsdzSvtTalKisService.extractSvtRows(other));
+            assert diff.get("software_changed_count").equals(1) && diff.get("unchanged_count").equals(1) : diff;
+        }
+    }
+
+    private static void testIncompleteVehicleReplies() {
+        for (String status : List.of("FORBIDDEN", "PARTIAL", "IN_PROGRESS", "ERROR", "TIMEOUT", "")) {
+            assert !PsdzSecurityService.isKdsActionComplete(status) : status;
+        }
+        assert !PsdzSecurityService.isKdsActionComplete(null) && PsdzSecurityService.isKdsActionComplete("SUCCESS");
+
+        SWTAction swt = new SWTAction();
+        assert PsdzSecurityService.swtNonResponders(swt).isEmpty();
+        swt.addNonRespondedECU(new ECUIdentifier(new DiagAddress(0x63), "HU_NBT"));
+        assert PsdzSecurityService.parseSwtAction(swt).isEmpty();
+        var silent = PsdzSecurityService.swtNonResponders(swt);
+        assert silent.size() == 1 && "0x63".equals(silent.get(0).get("diag_addr")) : silent;
+
+        FA empty = new FA();
+        for (StandardFA fa : new StandardFA[] {null, empty}) {
+            try {
+                PsdzFaService.requireCompleteFa(fa);
+            } catch (IllegalStateException expected) {
+                continue;
+            }
+            throw new AssertionError("An empty FA was accepted");
+        }
+    }
+
+    private static void testCodingContextOfAnotherCar() throws Exception {
+        String own = "WBA00000XAA000001";
+        String other = "WBA000001AA000002";
+        NCD ncd = syntheticNcd(List.of());
+        ncd.setCodingProofStamp(new int[7]);
+        assert !PsdzNcdPatcher.stampBelongsToOtherVin(ncd, other) : "an unstamped NCD belongs to nobody";
+        ncd.setCodingProofStamp(PsdzPathXmlUtils.byteArrayToIntArray(new VIN(own).getCPS()));
+        assert !PsdzNcdPatcher.stampBelongsToOtherVin(ncd, own);
+        assert PsdzNcdPatcher.stampBelongsToOtherVin(ncd, other);
+        assert !PsdzNcdPatcher.stampBelongsToOtherVin(ncd, null) : "an FA without a VIN restamps nothing";
+    }
+
+    private static void testSalapaSpellings() {
+        for (String raw : List.of("205", "0205", "S205", "S205A", "S0205A", "SA205", "SA0205", "$205", " s205a ")) {
+            assert "205".equals(PsdzFaService.normalizeSalapaCode(raw)) : raw;
+        }
+    }
+
     private static NCD syntheticNcd(List<NCD.Coding1NcdEntry> entries) {
         return new NCD(new ArrayList<>(entries), "01.00.00", null, null, new byte[8], "", 0, true, 0, false);
     }
@@ -77,5 +166,9 @@ public final class OfflineProbe {
         testFdlXml();
         testDuplicateAddresses();
         testDuplicateDid();
+        testSmartActuatorSoftware();
+        testIncompleteVehicleReplies();
+        testCodingContextOfAnotherCar();
+        testSalapaSpellings();
     }
 }

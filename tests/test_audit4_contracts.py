@@ -11,7 +11,7 @@ import pytest
 from bmw_ai_bridge.diagnostics.scanner import EdiabasScanner
 from bmw_ai_bridge.server_helpers.coding_readback import _build_written_ncd_metas, capture_vo_targets
 from bmw_ai_bridge.server_helpers.coding_validation import NcdEcuBinding, resolve_ncd_paths_once
-from bmw_ai_bridge.server_helpers.health_audit_helpers import has_battery_measurement
+from bmw_ai_bridge.server_helpers.health_audit_helpers import battery_history_count, has_battery_measurement
 from bmw_ai_bridge.server_helpers.ncd_staging import build_verified_ncd_handoff
 from bmw_ai_bridge.tools.context import audit_completed
 from bmw_ai_bridge.tools.esys_coding_flash_tools import _resolve_coding_type
@@ -80,11 +80,25 @@ def test_coding_mode_never_silently_switches_explicit_source(mode, files, expect
     ("STAT_SOH", "%", "isolation", False), ("STAT_ISOLATION_STATUS", "", "isolation", False),
     ("STAT_SOH", "%", "soh", True), ("STAT_SOH", "V", "soh", False),
     ("STAT_ISO", "kOhm", "soh", False), ("STAT_BATT_HIST", "", "history", True),
+    # Result names found in BMW's own SGBDs.
+    ("STAT_ANZAHL_ERGEBNISSAETZE", "", "history", True), ("STAT_IBS_USFG_HAEUFIGKEITSZAEHLER", "", "history", True),
+    ("STAT_ISOWIDERSTAND", "kOhm", "isolation", True), ("STAT_ISOWIDERSTAND_EXT_TRG", "kOhm", "isolation", True),
+    ("STAT_ISOWIDERSTAND_GESAMT", "kOhm", "isolation", True), ("STAT_ISOWIDERSTAND_INTERN", "kOhm", "isolation", True),
+    ("STAT_ISOWIDERSTAND_EXT_TRG_PLAUS", "", "isolation", False), ("STAT_ISOWIDERSTAND", "%", "isolation", False),
+    ("STAT_ALTERUNG_KAPA_MIN_HVS", "%", "soh", True), ("STAT_ALTERUNG_KAPA_MEAN_HVS", "%", "soh", True),
+    ("STAT_ALTERUNG_KAPA_MAX_HVS", "%", "soh", True), ("STAT_ALTERUNG_KAPA_MIN_HVS", "kOhm", "soh", False),
+    ("STAT_ALTERUNG_KAPA_MIN_HVS", "%", "isolation", False),
 ])
 def test_battery_read_requires_the_requested_measurement(signal, unit, probe, valid):
     row = {signal + "_WERT": 85, signal + "_EINH": unit}
     assert has_battery_measurement([{"JOB_STATUS": "OKAY"}, row], probe) is valid
     assert not has_battery_measurement([{signal + "_TEXT": "85"}], probe)
+
+
+def test_battery_history_counts_events_and_ignores_unrelated_values():
+    assert battery_history_count([{"STAT_ANZAHL_ERGEBNISSAETZE_WERT": 0}]) == 0
+    assert battery_history_count([{"STAT_ANZAHL_ERGEBNISSAETZE_WERT": 3}, {"STAT_SPANNUNG_WERT": 12}]) == 3
+    assert battery_history_count(None) == 0
 
 
 def test_scan_deadline_reserves_time_for_cancellation_and_blocks_late_probes(monkeypatch):

@@ -66,3 +66,23 @@ def _create_verified_backup(cfg: BridgeConfig, vin: str) -> Path:
     SafetyGate(cfg).sign_backup_manifest(manifest)
     (bdir / "golden_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return bdir
+
+
+def hide_host_processes(monkeypatch) -> None:
+    """Makes latch-clearing tests independent of real java/BmwIstaBridge processes running on this PC."""
+    import bmw_ai_bridge.arbiter as arbiter_mod
+
+    for name in ("_has_live_process_by_name", "_has_orphaned_process_by_name", "_has_live_esys_java_process"):
+        monkeypatch.setattr(arbiter_mod, name, lambda *_a, **_kw: False)
+
+
+def write_generated_tal(args: list[str], *, ecu: str = "40", vin: str = "") -> bool:
+    """Does what a real `E-Sys -talcalculation` does for a coding plan: writes the TAL named in its config file."""
+    if len(args) < 2 or args[0] != "-talcalculation":
+        return False
+    line = next(ln for ln in Path(args[1]).read_text(encoding="ascii").splitlines() if ln.startswith("GENERATED_TAL = "))
+    target = Path(line.split("=", 1)[1].strip())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    vin_attr = f' vin="{vin}"' if vin else ""
+    target.write_text(f'<tal{vin_attr}><talLine diagAddress="{ecu}"><cdDeploy/></talLine></tal>', encoding="utf-8")
+    return True

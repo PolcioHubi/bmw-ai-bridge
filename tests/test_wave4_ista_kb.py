@@ -543,7 +543,7 @@ def test_d08_multi_source_aggregators_component_torques_fluids_fault(
         # 3. lookup_component partial failure: FUB & EBO fail, SSP/PIB/CON succeed with 0 hits -> partial=True
         orig_search = kb.search_documents
 
-        def _partial_comp(query: str, *, info_type: str = "", model_filter: str = "", limit: int = 20) -> dict[str, Any]:
+        def _partial_comp(query: str, *, info_type: str = "", model_filter: str = "", limit: int = 20, **_kw: Any) -> dict[str, Any]:
             if info_type in ("EBO", "FUB"):
                 return {"ok": False, "error": f"{info_type} query failed", "count": 0, "results": []}
             return orig_search(query, info_type=info_type, model_filter=model_filter, limit=limit)
@@ -559,7 +559,7 @@ def test_d08_multi_source_aggregators_component_torques_fluids_fault(
         assert comp_part["warnings"]
 
         # 4. lookup_fault_in_kb partial failure: FEB fails, general succeeds with 0 hits -> partial=True
-        def _partial_fault(query: str, *, info_type: str = "", model_filter: str = "", limit: int = 20) -> dict[str, Any]:
+        def _partial_fault(query: str, *, info_type: str = "", model_filter: str = "", limit: int = 20, **_kw: Any) -> dict[str, Any]:
             if info_type == "FEB":
                 return {"ok": False, "error": "FEB table unreadable", "count": 0, "results": []}
             return {"ok": True, "count": 0, "results": [], "partial": False, "model_filter_relaxed": False, "warnings": []}
