@@ -8,12 +8,12 @@ This repository (`bmw-ai-bridge`, v0.3.8) is a native **Windows x64 AI MCP serve
 
 The repository follows strict Single Responsibility Principle (SRP) boundaries established during the Wave 1–4 enterprise modularization:
 
-- **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, 128 modular `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
+- **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, 129 modular `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
 - **Zero-Write Web UI Cockpit** (`src/bmw_ai_bridge/ui/`, thin facades `ui_server.py` / `ui_events.py`, `ui_static/`): Local `127.0.0.1:8765` bilingual (PL / EN) SSE read-only companion dashboard with 8 backend Python modules, 9 modular CSP-safe JS files (`ui_static/js/`), and 4 modular CSS stylesheets (`ui_static/css/`).
 - **Native Windows x64 Workers**:
   - **C# `.NET Framework 4.8` x64** (`workers/ista-dotnet/`, 17 `.cs` files): `Program.cs` + modular `Safety/` (`WorkerSafetyGuard`, `WorkerAuthHmac`, `TestAutomationClassifier`), `Ediabas/` (`EdiabasBridge.*.cs` partial classes), `Ista/` (`IstaOperationBridge.*.cs` partial classes), and `Db/ConWoyDbBridge.cs`.
   - **Java 11 PSdZ** (`workers/esys-java/`, 13 `.java` files): Default-package `EsysPsdzWorker.java` dispatcher + cohesive `Psdz*.java` service classes (`PsdzSessionManager`, `PsdzSecurityService`, `PsdzPathXmlUtils`, `PsdzFaService`, `PsdzSvtTalKisService`, `PsdzCafdInspector`, `PsdzNcdBlocks`, `PsdzNcdDiffService`, `PsdzFdlDiffHelper`, `PsdzNcdPatcher`, `PsdzLiveVehicleService`).
-- **Automated Test & E2E Suites** (`tests/`, 77 Python test modules + `tests/e2e/`): Modular domain `pytest` suites (40-tool safety invariant contracts, wave audits, E-Sys/OCM, UI/HIL, PL/EN i18n structural guards, platform portability) and Go + Playwright browser E2E tests.
+- **Automated Test & E2E Suites** (`tests/`, 78 Python test modules + `tests/e2e/`): Modular domain `pytest` suites (40-tool safety invariant contracts, wave audits, E-Sys/OCM, UI/HIL, PL/EN i18n structural guards, platform portability) and Go + Playwright browser E2E tests.
 
 Workspace rules and repeatable audit runbooks live alongside this file:
 - SRP & modular architecture rule (`always_on`): `.agents/rules/srp-architecture.md`
@@ -27,7 +27,7 @@ Workspace rules and repeatable audit runbooks live alongside this file:
 
 ```text
 src/bmw_ai_bridge/
-  config.py, file_io.py, cafd_norm.py, telemetry_completeness.py, bmw_dictionaries.py, presets.py  # Layer 0: leaf foundation
+  config.py, file_io.py, cafd_norm.py, telemetry_completeness.py, operation_outcome.py, bmw_dictionaries.py, presets.py  # Layer 0: leaf foundation
   safety/          (gate, validators, backups, plans)                    # Layer 1: fail-closed SafetyGate
   arbiter/         (bus_arbiter, processes, state_store, win32_sync)     # Layer 1: cross-process bus lock
   diagnostics/     (scanner, dtc, completeness, verdict)                 # Layer 1: DTC & verdict engine

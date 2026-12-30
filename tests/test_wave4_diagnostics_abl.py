@@ -764,6 +764,7 @@ class TestC07ExecuteAblLimitationAndProof:
             })
             assert result["ok"] is proven, result
             assert result["abl_executed"] is proven
+            assert result["operation_outcome"]["state"] == ("CONFIRMED_OK" if proven else "UNKNOWN")
             if proven:
                 assert result["abl_execution_proof"]["evidence_count"] == 1
                 assert result["execution_outcome"] == "CONFIRMED_OK"

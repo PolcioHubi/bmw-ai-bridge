@@ -17,6 +17,7 @@ from ..clients.ista_client import IstaDotNetClient
 from ..clients.ista_kb import IstaKnowledgeBase
 from ..config import BridgeConfig, MAX_SAFE_VOLTAGE_V, effective_min_voltage_v, resolve_voltage_bounds
 from ..diagnostics import EdiabasScanner
+from ..operation_outcome import classify_operation_outcome
 from ..presets import resolve_bmw_platform
 from ..safety import OperationRisk, PreflightResult, SafetyGate, _extract_sgbd_stem, normalize_ecu_hex
 from ..safety.standstill import evaluate_standstill, resolve_has_egs
@@ -35,7 +36,6 @@ from .post_exec import (
     attach_session_close_to_result,
     bus_guard_on_unresolved,
     detach_active_worker_for_latch,
-    detect_unresolved_mutating_result as _detect_unresolved_mutating_result,
     handle_clear_in_flight_failure,
     handle_dry_run_unresolved_result,
     handle_live_unresolved_result,
@@ -1477,12 +1477,13 @@ class ExecutionOrchestrator:
                     # If a live operation ended in UNKNOWN state (e.g. TestAutomation/E-Sys left running after timeout,
                     # or EDIABAS post-send read loss / missing JOB_STATUS / unresolved=True),
                     # latch the vehicle bus persistently BEFORE releasing the lease and preserve the in-flight marker!
-                    unres_hit = _detect_unresolved_mutating_result(res, bus_owner=spec.bus_owner)
-                    if unres_hit is not None:
+                    outcome = classify_operation_outcome(res, bus_owner=spec.bus_owner)
+                    res["operation_outcome"] = outcome.to_dict()
+                    if outcome.keeps_bus_locked:
                         keep_stage_dir = True
                         handle_live_unresolved_result(
                             res,
-                            unres_hit,
+                            outcome.evidence or res,
                             self.arbiter,
                             spec=spec,
                             ctx=ctx,

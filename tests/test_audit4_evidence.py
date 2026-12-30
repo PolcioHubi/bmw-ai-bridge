@@ -80,7 +80,7 @@ def test_post_exec_audit_preserves_status_without_raw_worker_data(outcome, disk_
     )
     assert result["execution_outcome"] == outcome
     assert result["error_code"] == "ERR_TEST"
-    sink.mark_plan_outcome.assert_called_once_with("test-token", ok=False)
+    sink.mark_plan_outcome.assert_called_once_with("test-token", ok=False, outcome=outcome)
     sink.write_audit.assert_called_once()
     if disk_error:
         assert result["audit_write_ok"] is False
@@ -89,6 +89,7 @@ def test_post_exec_audit_preserves_status_without_raw_worker_data(outcome, disk_
         audit = sink.write_audit.call_args.args[1]
         assert audit["execution_outcome"] == outcome
         assert audit["error_code"] == "ERR_TEST"
+        assert audit["operation_outcome"]["state"] == outcome
         assert "must-not-be-persisted" not in json.dumps(audit)
         if outcome == "UNKNOWN":
             assert audit["do_not_retry_vehicle_operation"] is True

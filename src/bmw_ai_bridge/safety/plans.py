@@ -24,6 +24,7 @@ class ExecutionPlanRecord:
     status: Literal["pending", "consumed", "revoked", "expired"] = "pending"
     consumed_utc: str = ""
     execution_ok: bool | None = None
+    execution_outcome: str = ""  # OutcomeState of the one execution, from operation_outcome.py
     payload: dict[str, Any] = field(default_factory=dict)
     content_hash: str = ""
 
@@ -43,6 +44,7 @@ class ExecutionPlanRecord:
             "ttl_remaining_s": rem_s,
             "consumed_utc": self.consumed_utc or None,
             "execution_ok": self.execution_ok,
+            "execution_outcome": self.execution_outcome or None,
         }
 
 
@@ -220,7 +222,7 @@ class PlanLedger:
                 rec.consumed_utc = datetime.now(timezone.utc).isoformat()
         return True, supplied, ""
 
-    def mark_plan_outcome(self, plan_hash: str, *, ok: bool) -> None:
+    def mark_plan_outcome(self, plan_hash: str, *, ok: bool, outcome: str = "") -> None:
         ph = (plan_hash or "").strip().lower()
         if not ph:
             return
@@ -228,6 +230,7 @@ class PlanLedger:
             rec = self._plans.get(ph)
             if rec is not None:
                 rec.execution_ok = bool(ok)
+                rec.execution_outcome = outcome
 
     def list_plans(self, *, include_finished: bool = False) -> list[dict[str, Any]]:
         with self._plan_lock:

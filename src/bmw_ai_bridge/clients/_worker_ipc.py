@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
+from ..operation_outcome import is_unresolved_response
+
 MAX_WORKER_LOG_BYTES = 5 * 1024 * 1024  # 5 MB rotation threshold
 
 _requests_sent_lock = threading.Lock()
@@ -392,12 +394,4 @@ class BusGuardMixin:
 
     @staticmethod
     def _is_unresolved_result(res: dict[str, Any]) -> bool:
-        ec = str(res.get("error_code") or "").strip().upper()
-        return (
-            res.get("unresolved") is True
-            or res.get("process_left_running") is True
-            or res.get("detach_worker") is True
-            or str(res.get("execution_state") or "").strip().upper() == "UNKNOWN"
-            or str(res.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
-            or ec in ("ERR_EXECUTION_STATE_UNKNOWN", "ERR_EDIABAS_RESULT_UNKNOWN")
-        )
+        return is_unresolved_response(res)

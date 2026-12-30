@@ -9,7 +9,7 @@ from ..arbiter import BusOwner, UnresolvedExecutionError, VehicleBusArbiter
 from ..clients._worker_ipc import WorkerNotStartedError, requests_sent_count
 from ..operation_outcome import _AMBIGUOUS_MUTATING_JOB_STATUS_TOKENS as _AMBIGUOUS_MUTATING_JOB_STATUS_TOKENS
 from ..operation_outcome import detect_unresolved_mutating_result as detect_unresolved_mutating_result
-from ..operation_outcome import require_definite_outcome
+from ..operation_outcome import classify_operation_outcome, require_definite_outcome
 from ..safety import SafetyGate
 from .models import (
     GuardedPlanSpec,
@@ -463,7 +463,12 @@ def record_live_post_exec_audit(
     exc: BaseException | None = None,
 ) -> None:
     """Writes structured post-execution audit record including session close and arbiter persistence state."""
-    safety.mark_plan_outcome(consumed_hash, ok=exec_ok)
+    decided: dict[str, Any] | None = None
+    if exc is None and isinstance(res, dict):
+        # A refusal inside the lease returns before the engine classifies the reply; the plan and the log still need its state.
+        decided = res.setdefault("operation_outcome", classify_operation_outcome(res, bus_owner=spec.bus_owner).to_dict())
+    state = decided["state"] if decided is not None else _exception_outcome_fields(exc).get("execution_outcome", "")
+    safety.mark_plan_outcome(consumed_hash, ok=exec_ok, outcome=str(state))
     try:
         audit_payload: dict[str, Any] = {
             "phase": "live",
@@ -475,6 +480,7 @@ def record_live_post_exec_audit(
             "duration_ms": dur_ms,
             **({"error": err_msg} if err_msg else {}),
             **_exception_outcome_fields(exc),
+            **({"operation_outcome": dict(decided)} if decided is not None else {}),
         }
         if exc is None and isinstance(res, dict):
             execution = res.get("execution")

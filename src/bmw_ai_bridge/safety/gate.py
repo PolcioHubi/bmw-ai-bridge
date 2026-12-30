@@ -92,8 +92,8 @@ class SafetyGate:
             expected_vin=expected_vin,
         )
 
-    def mark_plan_outcome(self, plan_hash: str, *, ok: bool) -> None:
-        self._plan_ledger.mark_plan_outcome(plan_hash, ok=ok)
+    def mark_plan_outcome(self, plan_hash: str, *, ok: bool, outcome: str = "") -> None:
+        self._plan_ledger.mark_plan_outcome(plan_hash, ok=ok, outcome=outcome)
 
     def list_plans(self, *, include_finished: bool = False) -> list[dict[str, Any]]:
         return self._plan_ledger.list_plans(include_finished=include_finished)

@@ -25,6 +25,7 @@ from ..mcp_helpers import (
     safe_filename_slug,
     unique_tag,
 )
+from ..operation_outcome import detect_unresolved_mutating_result
 from ..orchestrator import (
     GuardedPlanSpec,
     LiveExecutionGrant,
@@ -868,13 +869,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 return resp
 
             def _is_unresolved_mutating_ediabas(resp: Any) -> bool:
-                if not isinstance(resp, dict):
-                    return False
-                from ..orchestrator.post_exec import detect_unresolved_mutating_result
-
-                if detect_unresolved_mutating_result(resp, bus_owner="ediabas") is not None or resp.get("timed_out"):
-                    return True
-                return False
+                return isinstance(resp, dict) and detect_unresolved_mutating_result(resp, bus_owner="ediabas") is not None
 
             fresh_checker = orch.make_freshness_checker(spec, ctx)
 

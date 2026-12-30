@@ -29,6 +29,7 @@ from ..safety import (
     _extract_sgbd_stem,
     is_dme_sgbd,
 )
+from ..operation_outcome import classify_test_automation_outcome
 from ..telemetry_completeness import assess_ediabas_telemetry_completeness
 from .esys_properties import _resolve_safe_export_path
 
@@ -369,53 +370,15 @@ def _classify_mutating_ta_outcome(run_res: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(run_res, dict):
         return run_res
     out = dict(run_res)
-    if (
-        _detect_unresolved_execution(out) is not None
-        or out.get("timed_out") is True
-        or out.get("unresolved") is True
-        or str(out.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
-    ):
+    state = classify_test_automation_outcome(out).state
+    if state == "UNKNOWN":
         return _promote_mutating_ta_unknown(out)
-
-    eo = str(out.get("execution_outcome") or "").strip().upper()
-    launched = out.get("ta_process_launched")
-    err_code = str(out.get("error_code") or "").strip().upper()
-    has_post_launch_evidence = (
-        launched is True
-        or "exit_code" in out
-        or "parsed_results" in out
-        or "log_scan_status" in out
-        or "stdout_tail" in out
-    )
-
-    if not has_post_launch_evidence and (
-        eo == "NOT_SENT" or launched is False or out.get("blocked_by_safety") is True
-        or err_code in ("ERR_TELEMETRY_STALE", "ERR_SAFETY_BLOCKED", "ERR_TA_SNAPSHOT_INCOMPLETE", "ERR_INVALID_INPUT", "ERR_FILE_NOT_FOUND")
-    ):
-        out["ta_process_launched"] = False
-        out["execution_outcome"] = "NOT_SENT"
-        out["unresolved"] = False
-        return out
-
-    if (out.get("ok") is True and out.get("execution_confirmed") is True
-            and out.get("pre_snapshot_complete") is True and out.get("post_snapshot_complete") is True):
-        out["ta_process_launched"] = True
-        out["execution_outcome"] = "CONFIRMED_OK"
-        out["execution_confirmed"] = True
-        out["unresolved"] = False
-        return out
-
-    # A failed report step cannot exclude effects of earlier steps.
-    if (eo == "CONFIRMED_REJECTED" and out.get("no_effects_confirmed") is True
-            and out.get("ok") is False and out.get("pre_snapshot_complete") is True
-            and out.get("post_snapshot_complete") is True):
-        out["ta_process_launched"] = True
-        out["execution_outcome"] = "CONFIRMED_REJECTED"
-        out["execution_confirmed"] = False
-        out["unresolved"] = False
-        return out
-
-    return _promote_mutating_ta_unknown(out)
+    out["ta_process_launched"] = state != "NOT_SENT"
+    out["execution_outcome"] = state
+    out["unresolved"] = False
+    if state != "NOT_SENT":
+        out["execution_confirmed"] = state == "CONFIRMED_OK"
+    return out
 
 
 def _enforce_new_ta_report_artifact(

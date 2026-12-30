@@ -15,6 +15,7 @@ from pydantic import Field
 from ..arbiter.telemetry_context import interface_family
 from ..diagnostics import VehicleFacts, is_ecu_not_fitted_response, is_ecu_transport_error
 from ..diagnostics.completeness import OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS
+from ..operation_outcome import classify_test_automation_outcome
 from ..telemetry_completeness import assess_ediabas_telemetry_completeness
 from ..diagnostics.scanner import project_decoded_dtc
 from ..mcp_helpers import (
@@ -953,36 +954,21 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         out_live["ta_process_launched"] = bool(run_res["ta_process_launched"])
                     if run_res.get("execution_outcome"):
                         out_live["execution_outcome"] = run_res["execution_outcome"]
-                if (
-                    _detect_unresolved_execution(run_res) is not None
-                    or run_res.get("timed_out")
-                    or run_res.get("unresolved") is True
-                    or str(run_res.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
-                ):
-                    out_live["execution_state"] = "UNKNOWN"
-                    out_live["execution_outcome"] = "UNKNOWN"
-                    out_live["unresolved"] = True
-                    out_live["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
-                    if run_res.get("error"):
-                        out_live["error"] = run_res["error"]
-                    return out_live
-                if run_res.get("ok") is True:
-                    proof = _verify_abl_execution_evidence(run_res, abl_real_name)
+                proof = _verify_abl_execution_evidence(run_res, abl_real_name) if run_res.get("ok") is True else None
+                if proof is not None:
                     out_live["abl_execution_proof"] = proof
-                    if proof.get("abl_executed") is True:
-                        out_live["ok"] = True
-                        out_live["abl_executed"] = True
-                        out_live["execution_outcome"] = "CONFIRMED_OK"
-                    else:
-                        out_live.update(execution_outcome="UNKNOWN", execution_state="UNKNOWN", unresolved=True,
-                                        do_not_retry_vehicle_operation=True)
-                        out_live["error_code"] = "ERR_ABL_EXECUTION_UNPROVEN"
-                        out_live["error"] = str(proof.get("reason") or f"Execution of ABL '{abl_real_name}' was not proven by parsed report.")
-                else:
-                    if run_res.get("error_code"):
-                        out_live["error_code"] = run_res["error_code"]
-                    if run_res.get("error"):
-                        out_live["error"] = run_res["error"]
+                abl_outcome = classify_test_automation_outcome(run_res, abl_proof=proof)
+                out_live["execution_outcome"] = abl_outcome.state
+                if abl_outcome.state == "CONFIRMED_OK":
+                    out_live["ok"] = True
+                    out_live["abl_executed"] = True
+                    return out_live
+                if abl_outcome.state == "UNKNOWN":
+                    out_live.update(execution_state="UNKNOWN", unresolved=True, do_not_retry_vehicle_operation=True)
+                if abl_outcome.reason_code:
+                    out_live["error_code"] = abl_outcome.reason_code
+                if abl_outcome.reason:
+                    out_live["error"] = abl_outcome.reason
                 return out_live
 
             abl_artifacts: dict[str, str] = {"ta_config": str(cfg_out_path)}

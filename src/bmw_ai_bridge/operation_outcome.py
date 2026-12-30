@@ -1,4 +1,4 @@
-"""The one decision on whether the effect of a live operation on the vehicle is known.
+"""The one decision on what a live operation did to the vehicle: what was sent, what is proven, what must happen next.
 
 Pure functions over a worker or tool reply. Nothing here starts a process, touches the bus lock or writes a file: the
 orchestrator applies the decision, the arbiter keeps the lock and the tools show it.
@@ -6,7 +6,11 @@ orchestrator applies the decision, the arbiter keeps the lock and the tools show
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
+
+OutcomeState = Literal["NOT_SENT", "CONFIRMED_REJECTED", "CONFIRMED_OK", "CONFIRMED_FAILED", "PARTIAL", "UNKNOWN"]
 
 # Reply parts that describe checks made before the operation, not steps of it.
 _NON_STEP_KEYS = frozenset({"preflight", "abl_inspection", "previous_unresolved_operation"})
@@ -32,6 +36,9 @@ _AMBIGUOUS_MUTATING_JOB_STATUS_TOKENS = (
     "NO_RESPONSE", "RESPONSE_PENDING", "INCORRECT_LEN", "INCORRECT_RESPONSE_ID",
     "RESPONSE_NOT_", "ERROR_ECU_RESPONSE_", "PROGRAMMING_FAILURE", "ERROR_VERIFY",
 )
+_TA_PRE_LAUNCH_ERROR_CODES = frozenset({
+    "ERR_TELEMETRY_STALE", "ERR_SAFETY_BLOCKED", "ERR_TA_SNAPSHOT_INCOMPLETE", "ERR_INVALID_INPUT", "ERR_FILE_NOT_FOUND",
+})
 _EDIABAS_PRE_SEND_ERROR_CODES = frozenset({92, 95, 110})
 _EDIABAS_PRE_SEND_TEXT_MARKERS = (
     "SYS-0002",
@@ -97,6 +104,15 @@ def detect_unresolved_execution(res: dict[str, Any], *, max_depth: int = 12) -> 
         return None
 
     return _walk(res, 0)
+
+
+def _outcome_text(obj: Mapping[str, Any]) -> str:
+    return str(obj.get("execution_outcome") or "").strip().upper()
+
+
+def _contradicts_not_sent(obj: dict[str, Any]) -> bool:
+    """True when one reply says both that nothing left and that the job was sent; neither statement can be trusted."""
+    return _outcome_text(obj) == "NOT_SENT" and (obj.get("job_sent") is True or obj.get("ta_process_launched") is True)
 
 
 def _is_undocumented_post_dispatch_ediabas_error(obj: dict[str, Any]) -> bool:
@@ -219,6 +235,11 @@ def detect_unresolved_mutating_result(
                 or obj.get("broadcast_mutating_missing_status") is True
             ):
                 return obj
+            if not ro and _contradicts_not_sent(obj):
+                return obj
+            # A write that ran out of time may still have reached the ECU, even when its process is gone by now.
+            if not ro and obj.get("timed_out") is True and _outcome_text(obj) != "NOT_SENT":
+                return obj
             if not ro:
                 ec = str(obj.get("error_code") or "").strip().upper()
                 js = str(obj.get("job_status") or "").strip().upper()
@@ -269,3 +290,113 @@ def require_definite_outcome(res: dict[str, Any]) -> dict[str, Any]:
     res.setdefault("error_code", "ERR_EXECUTION_STATE_UNKNOWN")
     res.setdefault("error", "The live operation returned no boolean 'ok', so its effect on the vehicle is unknown.")
     return res
+
+
+@dataclass(frozen=True)
+class OperationOutcome:
+    """What is known about one live operation. The same object feeds the reply, the audit log, the plan and the bus lock."""
+
+    state: OutcomeState
+    reason_code: str = ""
+    reason: str = ""
+    completed_steps: tuple[str, ...] = ()
+    attempted_targets: tuple[str, ...] = ()
+    unexecuted_targets: tuple[str, ...] = ()
+    # The reply part that made the state UNKNOWN; it names the process that may still be running.
+    evidence: dict[str, Any] | None = None
+
+    @property
+    def keeps_bus_locked(self) -> bool:
+        return self.state == "UNKNOWN"
+
+    @property
+    def requires_verification(self) -> bool:
+        """The vehicle may have changed in a way the reply does not fully describe, so read it before writing again."""
+        return self.state in ("UNKNOWN", "PARTIAL", "CONFIRMED_FAILED")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Reply form without raw evidence, which may hold worker output."""
+        return {
+            "state": self.state,
+            **({"reason_code": self.reason_code} if self.reason_code else {}),
+            **({"completed_steps": list(self.completed_steps)} if self.completed_steps else {}),
+            **({"attempted_targets": list(self.attempted_targets)} if self.attempted_targets else {}),
+            **({"unexecuted_targets": list(self.unexecuted_targets)} if self.unexecuted_targets else {}),
+            "requires_verification": self.requires_verification,
+            "keeps_bus_locked": self.keeps_bus_locked,
+        }
+
+
+def _step_names(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(str(v.get("sgbd") or v.get("step") or v.get("name") or "step") if isinstance(v, dict) else str(v) for v in value)
+
+
+def classify_operation_outcome(res: dict[str, Any], *, bus_owner: str = "") -> OperationOutcome:
+    """Decides the outcome of a mutating operation from its reply.
+
+    The order is the rule: any unresolved step makes the whole operation UNKNOWN, NOT_SENT needs an empty list of sent steps,
+    and only a reply without open targets confirms success.
+    """
+    inner = res.get("execution")
+    primary: Mapping[str, Any] = inner if isinstance(inner, dict) else {}
+
+    def _field(name: str) -> Any:
+        return res.get(name, primary.get(name))
+
+    raw_code = _field("error_code")
+    code = str(raw_code).strip() if raw_code is not None and not isinstance(raw_code, bool) else ""
+    text = str(_field("error") or _field("error_text") or "")
+    completed = _step_names(_field("completed_steps"))
+    attempted = _step_names(_field("attempted_targets")) or _step_names(_field("executed_steps"))
+    open_targets = _step_names(_field("unexecuted_targets"))
+
+    def _outcome(state: OutcomeState, reason_code: str = code, evidence: dict[str, Any] | None = None) -> OperationOutcome:
+        return OperationOutcome(state, reason_code, text, completed, attempted, open_targets, evidence)
+
+    hit = detect_unresolved_mutating_result(res, bus_owner=bus_owner)
+    if hit is not None:
+        return _outcome("UNKNOWN", code or "ERR_EXECUTION_STATE_UNKNOWN", hit)
+    stated = str(_field("execution_outcome") or "").strip().upper()
+    sent = bool(completed or attempted)
+    if res.get("ok") is True:
+        return _outcome("PARTIAL" if open_targets or _field("partial_ok") is True else "CONFIRMED_OK")
+    if stated == "NOT_SENT" or res.get("blocked_by_safety") is True:
+        return _outcome("PARTIAL" if sent else "NOT_SENT")
+    if stated.startswith("PARTIAL") or completed or (sent and open_targets):
+        return _outcome("PARTIAL")
+    if stated == "CONFIRMED_REJECTED":
+        return _outcome("CONFIRMED_REJECTED")
+    # A final error that says neither "refused without effect" nor "never sent": the effects are not described.
+    return _outcome("CONFIRMED_FAILED", code or "ERR_OPERATION_FAILED")
+
+
+def classify_test_automation_outcome(run_res: dict[str, Any], *, abl_proof: Mapping[str, Any] | None = None) -> OperationOutcome:
+    """Decides the outcome of a mutating TestAutomation run (#27).
+
+    The exit code and a clean report prove that the run ended, not that a requested ABL ran: with `abl_proof` the report must
+    also name that ABL as completed.
+    """
+    code = str(run_res.get("error_code") or "").strip().upper()
+    text = str(run_res.get("error") or "")
+    stated = _outcome_text(run_res)
+    launched = run_res.get("ta_process_launched")
+    hit = detect_unresolved_mutating_result(run_res, bus_owner="ista_operation")
+    if hit is not None:
+        return OperationOutcome("UNKNOWN", code or "ERR_EXECUTION_STATE_UNKNOWN", text, evidence=hit)
+    ran = launched is True or any(k in run_res for k in ("exit_code", "parsed_results", "log_scan_status", "stdout_tail"))
+    if not ran and (
+        stated == "NOT_SENT" or launched is False or run_res.get("blocked_by_safety") is True or code in _TA_PRE_LAUNCH_ERROR_CODES
+    ):
+        return OperationOutcome("NOT_SENT", code, text)
+    snapshots_complete = run_res.get("pre_snapshot_complete") is True and run_res.get("post_snapshot_complete") is True
+    if run_res.get("ok") is True and run_res.get("execution_confirmed") is True and snapshots_complete:
+        if abl_proof is not None and abl_proof.get("abl_executed") is not True:
+            why = str(abl_proof.get("reason") or "The report does not prove that the requested ABL was executed.")
+            return OperationOutcome("UNKNOWN", "ERR_ABL_EXECUTION_UNPROVEN", why, evidence=run_res)
+        return OperationOutcome("CONFIRMED_OK")
+    # A failed report step cannot exclude effects of earlier steps, so a rejection needs an explicit statement of no effects.
+    if stated == "CONFIRMED_REJECTED" and run_res.get("no_effects_confirmed") is True and run_res.get("ok") is False and snapshots_complete:
+        return OperationOutcome("CONFIRMED_REJECTED", code, text)
+    return OperationOutcome("UNKNOWN", code or "ERR_EXECUTION_STATE_UNKNOWN", text, evidence=run_res)
