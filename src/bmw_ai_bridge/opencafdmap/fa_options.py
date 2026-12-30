@@ -8,6 +8,8 @@ import threading
 from typing import Any
 import zlib
 
+from ..safety.standstill import normalize_sa_code as _norm_opt_code
+
 FLAG_LABELS: dict[str, str] = {
     "O": "optional",
     "S": "standard",
@@ -21,22 +23,6 @@ def flag_label(flag: str) -> str:
     """Returns a human-readable label for an OpenCAFDMap FA option flag (fallback to raw flag)."""
     normalized = (flag or "").strip().upper()
     return FLAG_LABELS.get(normalized, normalized)
-
-
-def _norm_opt_code(code: str) -> str:
-    """Normalizes BMW SA/option codes to canonical 3-char form (matching `esys_fa_svt_tools._norm_sa`)."""
-    c = (code or "").strip().upper().lstrip("$+-")
-    if len(c) == 6 and c.startswith("S0") and c.endswith("A"):
-        c = c[2:-1]
-    elif len(c) == 6 and c.startswith("SA0"):
-        c = c[3:]
-    elif len(c) == 5 and c.startswith("S0"):
-        c = c[2:]
-    elif len(c) == 5 and c.startswith("SA"):
-        c = c[2:]
-    elif len(c) == 4 and c[0] in ("S", "0"):
-        c = c[1:]
-    return c
 
 
 def parse_zeitkriterium_yyyymm(raw: str) -> int | None:

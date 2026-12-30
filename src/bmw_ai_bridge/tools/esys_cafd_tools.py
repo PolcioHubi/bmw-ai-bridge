@@ -16,6 +16,7 @@ from ..cheatsheets import (
     merge_cheatsheet_entries,
     verify_cheatsheet_cafd_match,
 )
+from ..cheatsheets.patch_targets import patch_ncd_needs_fdl_backend
 from ..cheatsheets.validator import (
     detect_and_merge_patch_conflicts,
     resolve_patches_against_caf_struct,
@@ -63,6 +64,8 @@ from ..server_helpers.cafd_tool_helpers import (
     _validate_cheatsheet_patches_with_psdz,
     _validate_ocm_save_entries_with_psdz,
     normalize_fa_e_ho_word_lists,
+    annotate_missing_fa_codes,
+    missing_fa_remove_codes,
     normalize_fa_sa_code_lists,
 )
 from .context import audit_completed
@@ -90,6 +93,36 @@ from .param_types import (
 )
 
 
+def _with_caf_version_basis(meta: dict[str, Any]) -> dict[str, Any]:
+    """Adds how a short CAFD ID became the reported version, so a guessed version is visible in every response."""
+    if meta.get("resolved_from_short_id") and meta.get("resolved_caf_id"):
+        return {
+            **meta,
+            "caf_version_basis": "highest_installed_version" if meta.get("ambiguous_versions") else "only_installed_version",
+        }
+    return meta
+
+
+def _caf_version_unresolved_error(caf_id: str, meta: dict[str, Any]) -> str | None:
+    """Refuses to create an artefact when a short CAFD ID does not name exactly one installed version."""
+    reason = meta.get("unresolved_reason")
+    candidates = list(meta.get("available_versions") or [])
+    if reason == "ambiguous_multiple_versions":
+        code = "ERR_CAFD_VERSION_AMBIGUOUS"
+        msg = f"Short CAFD ID '{caf_id}' matches {len(candidates)} installed versions; no file was created."
+    elif reason == "not_found_in_psdzdata":
+        code = "ERR_CAFD_NOT_FOUND"
+        msg = f"Short CAFD ID '{caf_id}' matches no installed CAFD version; no file was created."
+    else:
+        return None  # Other forms (paths, malformed ids) are not a version choice; the worker checks them
+    return err_response(
+        code,
+        msg,
+        remediation="Pass the exact versioned caf_id (e.g. from the ECU's SVT), such as 'cafd_000017be.caf.085_010_028'.",
+        extra={"caf_id": caf_id, "available_versions": candidates, "available_versions_count": len(candidates)},
+    )
+
+
 def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
     cfg = ctx.cfg
     orch = ctx.orch
@@ -101,8 +134,11 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
     wrap_tool_errors = ctx.wrap_tool_errors
     _bounded = ctx._bounded
     _bounded_ro = ctx._bounded_ro
-    _normalize_versioned_caf_id = ctx._normalize_versioned_caf_id
-    _resolve_short_caf_id = ctx._resolve_short_caf_id
+
+    def _resolve_short_caf_id(raw_caf: str, *, strict: bool = False) -> tuple[str, dict[str, Any]]:
+        eff, meta = ctx._resolve_short_caf_id(raw_caf, strict=strict)
+        return eff, _with_caf_version_basis(meta)
+
     _get_ocm_caf_struct = ctx._get_ocm_caf_struct
 
     @mcp.tool(annotations=MIXED_LOCAL_VEHICLE_RO_ANN)
@@ -312,7 +348,11 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 res["connection_config"] = str(conn_cfg)
             return _json(res)
         if m in ("decode_blocks", "generate_ncd", "ncd_to_fdl", "verify_ncd", "sign_ncd") and caf_id:
-            caf_id, _short_caf_meta = _resolve_short_caf_id(caf_id)
+            # Modes that produce a file must not guess the version; decode/verify may, and report their choice
+            caf_id, _short_caf_meta = _resolve_short_caf_id(caf_id, strict=m in ("generate_ncd", "ncd_to_fdl", "sign_ncd"))
+            unresolved_err = _caf_version_unresolved_error(caf_id, _short_caf_meta)
+            if unresolved_err is not None:
+                return unresolved_err
         else:
             _short_caf_meta = {}
         if m == "decode_blocks":
@@ -355,6 +395,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             if norm_gen_rem_e:
                 p["remove_e_words"] = norm_gen_rem_e
             gen_res = esys_java.call("generate_ncd", p)
+            annotate_missing_fa_codes(gen_res, missing_fa_remove_codes(fa_xml_path, sa=norm_gen_rem_sa, e_words=norm_gen_rem_e))
             _canonicalize_generated_ncd_file(gen_res, out_ncd, caf_id_fallback=caf_id, btld=btld)
             _annotate_ncd_vin_binding_status(gen_res, requested_vin=val_vin, fa_had_vin=fa_had_vin)
             if not include_blocks:
@@ -376,6 +417,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 atomic_write_text(fdl_p, str(res["fdl_xml"]), encoding="utf-8")
                 res.pop("fdl_xml", None)
                 res["saved_fdl_xml"] = str(fdl_p)
+            res.update(_short_caf_meta)
             return _bounded(res, prefix="ncd_to_fdl")
         if m == "verify_ncd":
             if not fa_xml_path or not caf_id or (not blocks_spec and not ncd_file_path):
@@ -385,7 +427,9 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 p["ncd_file"] = ncd_file_path
             else:
                 p["blocks_spec"] = blocks_spec
-            return _bounded(esys_java.call("verify_ncd", p), prefix="verify_ncd")
+            ver_res = esys_java.call("verify_ncd", p)
+            ver_res.update(_short_caf_meta)
+            return _bounded(ver_res, prefix="verify_ncd")
         if m == "sign_ncd":
             if not caf_id or (not blocks_spec and not ncd_file_path):
                 return err_response("ERR_INVALID_INPUT", "caf_id and (blocks_spec or ncd_file_path) are required for mode='sign_ncd'")
@@ -411,6 +455,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 p["ecu_addr"] = normalized_addr
             sign_res = esys_java.call("sign_ncd", p)
             _canonicalize_generated_ncd_file(sign_res, out_ncd, caf_id_fallback=caf_id, btld=btld, prefer_res_btld=True)
+            sign_res.update(_short_caf_meta)
             return _json(sign_res)
         if m == "parse_fa_stream":
             if not raw_fa_hex:
@@ -612,7 +657,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         caf_id: CafIdParam = "",
         patches: Annotated[
             list[dict[str, Any]] | None,
-            Field(description="FDL patch dicts (did_hex/function_name, start/end/mask, value_hex/option_name)."),
+            Field(description="FDL patch dicts (did_hex/function_name/function_id, start/end/mask, value_hex/option_name)."),
         ] = None,
         preset: Annotated[str, Field(description="Curated F48 coding preset key to apply.")] = "",
         list_presets: Annotated[bool, Field(description="Return available coding presets and cheatsheet summary.")] = False,
@@ -662,7 +707,8 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 cs_catalog._resolve_safe_xml_path(cheatsheet_file)
             except ValueError as exc:
                 return err_response("ERR_INVALID_INPUT", str(exc))
-            eff_psdz_caf, save_caf_meta = _resolve_short_caf_id(caf_id, strict=bool(validate_with_psdz)) if caf_id else ("", {})
+            # Strict also for offline drafts: offsets decoded with a guessed version must not enter an unversioned entry
+            eff_psdz_caf, save_caf_meta = _resolve_short_caf_id(caf_id, strict=True) if caf_id else ("", {})
             eff_save_patches = [dict(p) if isinstance(p, dict) else p for p in (patches or [])]
             undo_patches: list[dict[str, Any]] = []
             diff_skipped: list[str] = []
@@ -678,6 +724,9 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
 
             # Mode A: Auto-reverse-engineer cheat code directly from real PSdZ NCD-vs-NCD or NCD-vs-FA diff!
             if not eff_save_patches and (source_before_ncd_path or (ncd_file_path and fa_xml_path)):
+                unresolved_err = _caf_version_unresolved_error(caf_id, save_caf_meta)
+                if unresolved_err is not None:
+                    return unresolved_err
                 eff_save_patches, undo_patches, diff_skipped, caf_struct_for_ocm, diff_err = (
                     _build_cheatsheet_patches_from_diff(
                         esys_java,
@@ -901,7 +950,14 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             saved["offline_draft"] = not psdz_validated
             saved["validation_status"] = "psdz_validated" if psdz_validated else "offline_unvalidated_draft"
             if save_caf_meta:
-                for mk in ("resolved_from_short_id", "resolved_caf_id", "available_versions_count", "available_versions"):
+                for mk in (
+                    "resolved_from_short_id",
+                    "resolved_caf_id",
+                    "caf_version_basis",
+                    "unresolved_reason",
+                    "available_versions_count",
+                    "available_versions",
+                ):
                     if mk in save_caf_meta:
                         saved[mk] = save_caf_meta[mk]
             if save_ocm_resolutions:
@@ -934,6 +990,12 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 saved.setdefault("warnings", []).append(
                     auto_undo_collision_err
                     or f"Auto-UNDO cheat code '{undo_desc}' could not be generated ({saved['undo_status']}); primary cheatsheet was saved (partial result)."
+                )
+
+            if saved.get("stale_undo_cheat_ids"):
+                saved.setdefault("warnings", []).append(
+                    f"Existing '{undo_desc}' does not undo this entry version and is marked stale: {saved['stale_undo_cheat_ids']}. "
+                    "Regenerate it (generate_undo_cheatsheet=True) or delete it by cheat_id."
                 )
 
             # Optionally persist newly discovered parameter/option names into OpenCAFDMap `names/my_names.tsv`
@@ -1074,6 +1136,14 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                         "ERR_INVALID_INPUT",
                         f"Cheat code '{ce.cheat_id}' is marked incomplete ({ce.skipped_functions} skipped/invalid <function> element(s)) and cannot be applied automatically.",
                     )
+                if ce.undo_state == "stale":
+                    return err_response(
+                        "ERR_STALE_UNDO",
+                        f"Cheat code '{ce.cheat_id}' ('{ce.description}') does not undo any current entry: the entry it was "
+                        "made for was replaced, deleted or never paired with it.",
+                        remediation="Regenerate the UNDO, or pass the listed patches explicitly if you still want these exact values.",
+                        extra={"cheat_id": ce.cheat_id, "undo_state": ce.undo_state, "patches": [p.to_worker_dict() for p in ce.patches]},
+                    )
                 caf_mismatch = verify_cheatsheet_cafd_match(ce, caf_id)
                 if caf_mismatch:
                     return err_response("ERR_CAFD_MISMATCH", caf_mismatch)
@@ -1118,7 +1188,11 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
 
         if not caf_id:
             return err_response("ERR_INVALID_INPUT", "caf_id is required (pass exact CAFD from SVT, e.g. 'cafd_000017be.caf.062_010_112').")
-        caf_id = _normalize_versioned_caf_id(caf_id)
+        resolved_patch_caf, patch_caf_meta = _resolve_short_caf_id(caf_id, strict=True)
+        unresolved_err = _caf_version_unresolved_error(caf_id, patch_caf_meta)
+        if unresolved_err is not None:
+            return unresolved_err
+        caf_id = resolved_patch_caf
         if not eff_patches:
             return err_response("ERR_INVALID_INPUT", "Provide `patches` list, `preset`, `cheat_id`, or `cheat_ids` (or pass list_presets=True / list_cheatsheets=True).")
         if not ncd_file_path and not fa_xml_path:
@@ -1264,13 +1338,7 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
                 res = esys_java.call("patch_fdl", req, timeout_s=120.0)
             else:
                 res = esys_java.call("patch_ncd", req, timeout_s=120.0)
-                if m == "auto" and not res.get("ok") and (
-                    res.get("fallback_command") == "patch_fdl"
-                    or any(
-                        kw in str(res.get("error") or "")
-                        for kw in ("Coding 2/3", "ML_WORD", "Word-layout CAF", "use patch_fdl", "advanced-coding")
-                    )
-                ):
+                if m == "auto" and patch_ncd_needs_fdl_backend(res):
                     res = esys_java.call("patch_fdl", req, timeout_s=120.0)
                     res["fallback_from"] = "patch_ncd"
         finally:
@@ -1284,6 +1352,8 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
             if renamed_out:
                 out_path = renamed_out
 
+        if patch_caf_meta.get("resolved_from_short_id"):
+            res.update(patch_caf_meta)
         if ocm_resolutions:
             res["opencafdmap_resolutions"] = ocm_resolutions
         if ocm_store.available and res.get("ok") and isinstance(res.get("applied_patches"), list) and res["applied_patches"]:
@@ -1459,6 +1529,9 @@ def register_esys_cafd_tools(mcp: Any, ctx: ServerContext) -> None:
         if did_filter:
             p["did_filter"] = did_filter
         res = esys_java.call("diff_fa_coding", p)
+        annotate_missing_fa_codes(
+            res, missing_fa_remove_codes(fa_xml_b or fa_xml_a, sa=norm_rem_sa, e_words=norm_rem_e, ho_words=norm_rem_ho)
+        )
         if caf_res_meta and isinstance(res, dict):
             res.update(caf_res_meta)
         if untrim and ocm_store.available and res.get("ok") and (res.get("diff_groups") or res.get("diffs")):

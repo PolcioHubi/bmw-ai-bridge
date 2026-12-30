@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,8 @@ from ..cheatsheets import (
     validate_and_enrich_patches_with_caf,
 )
 from ..cheatsheets.models import _is_word_memory_layout
+from ..cheatsheets.patch_targets import patch_ncd_needs_fdl_backend, protected_datagroup_reason
+from ..file_io import xml_local_tag
 from ..clients.esys.constants import (
     extract_esys_ncd_btld,
     replace_placeholder_btld_in_ncd_filename,
@@ -106,10 +109,9 @@ def _validate_ocm_save_entries_with_psdz(
         if dg is None:
             val_errs.append(f"Entry #{idx_e}: datagroup {dn} does not exist in {eff_caf_target}.")
             continue
-        dg_class = str(dg.get("datagroup_class") or "").strip().upper()
-        dg_name = str(dg.get("name") or "")
-        if dg_class == "SYSTEM" or any(tok in dg_name.upper() for tok in ("SIGNATURE", "TL_ID", "CAF_ID")):
-            val_errs.append(f"Entry #{idx_e}: refusing to annotate protected SYSTEM/signature datagroup {dn} ({dg_name}).")
+        protected = protected_datagroup_reason(dg)
+        if protected:
+            val_errs.append(f"Entry #{idx_e}: refusing to annotate protected SYSTEM/signature datagroup {dn} ({protected}).")
             continue
         if not _normalize_cs_did_hex(dn):
             val_errs.append(
@@ -259,6 +261,40 @@ def normalize_fa_sa_code_lists(
             f"Contradictory {label} request: code(s) {overlap} appear in both add and remove lists after normalization."
         )
     return norm_add, norm_rem
+
+
+def missing_fa_remove_codes(
+    fa_xml_path: str | Path,
+    *,
+    sa: list[str] | None = None,
+    e_words: list[str] | None = None,
+    ho_words: list[str] | None = None,
+) -> list[str]:
+    """Returns the (normalized) codes requested for removal that the FA does not contain, so a no-op removal is visible."""
+    from ..safety.standstill import normalize_sa_code
+
+    wanted = {"sacode": sa or [], "ecode": e_words or [], "hocode": ho_words or []}
+    if not any(wanted.values()):
+        return []
+    try:
+        root = ET.parse(fa_xml_path).getroot()
+    except (OSError, ET.ParseError):
+        return []  # the caller's own FA parsing reports the real problem
+    present: dict[str, set[str]] = {k: set() for k in wanted}
+    for el in root.iter():
+        kind = xml_local_tag(el.tag)
+        if kind in present and el.text:
+            present[kind].add(normalize_sa_code(el.text) if kind == "sacode" else el.text.strip().upper().lstrip("+-"))
+    return [c for kind, codes in wanted.items() for c in codes if c.upper() not in present[kind]]
+
+
+def annotate_missing_fa_codes(res: Any, missing: list[str]) -> None:
+    """Adds `remove_codes_not_in_fa` and a warning to a tool response when a removal had nothing to remove."""
+    if missing and isinstance(res, dict):
+        res["remove_codes_not_in_fa"] = missing
+        res.setdefault("warnings", []).append(
+            f"Code(s) {missing} requested for removal are not in the FA, so removing them changed nothing."
+        )
 
 
 def _extract_nonzero_worker_btld(res: dict[str, Any]) -> str:
@@ -723,13 +759,7 @@ def _derive_undo_patches_via_probe(
         if fa_xml_path:
             probe_req["fa_file"] = fa_xml_path
         probe_res = esys_java.call("patch_ncd", probe_req, timeout_s=120.0)
-        if not probe_res.get("ok") and (
-            probe_res.get("fallback_command") == "patch_fdl"
-            or any(
-                kw in str(probe_res.get("error") or "")
-                for kw in ("Coding 2/3", "ML_WORD", "Word-layout CAF", "use patch_fdl", "advanced-coding")
-            )
-        ):
+        if patch_ncd_needs_fdl_backend(probe_res):
             probe_res = esys_java.call("patch_fdl", probe_req, timeout_s=120.0)
         if not probe_res.get("ok"):
             if generate_undo_cheatsheet is True:

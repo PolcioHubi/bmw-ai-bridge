@@ -4,6 +4,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from ..cafd_norm import extract_canonical_patch_mask, validate_mask_width_against_caf
+from ..cheatsheets.patch_targets import caf_function_id, normalize_patch_function_id_aliases
 from .fa_options import _norm_opt_code
 from .versions import (
     _parse_int_pair,
@@ -214,6 +215,8 @@ def enrich_diff_result(
                 vhit = tbl.resolve_value(addr, lhash, st_i, en_i, mk, str(vh), caf_version=caf_ver)
                 if vhit and vhit.name:
                     row[o_key] = vhit.name
+                    row[f"{o_key}_source"] = vhit.source
+                    row[f"{o_key}_verified"] = vhit.verified
 
     if isinstance(res.get("diffs"), list):
         for row in res["diffs"]:
@@ -328,6 +331,7 @@ def resolve_symbolic_patches(
                 "mask": fn.get("mask"),
                 "mask_bin": mk,
                 "index": fn.get("index"),
+                "id": caf_function_id(fn),
                 "name": eff_name,
                 "source": eff_source,
                 "verified": eff_verified,
@@ -380,6 +384,7 @@ def resolve_symbolic_patches(
         req_idx_v = _parse_int_coord(raw_req_idx) if (raw_req_idx is not None and str(raw_req_idx).strip() != "") else None
         try:
             req_mask_bits, req_mask_int = extract_canonical_patch_mask(p, context=f"Patch #{idx_p}")
+            req_fn_id = normalize_patch_function_id_aliases(p, context=f"Patch #{idx_p}")
         except ValueError as exc_mk:
             errors.append(str(exc_mk))
             resolved_out.append(p)
@@ -396,6 +401,8 @@ def resolve_symbolic_patches(
                         return f"function_index={req_idx_v} conflicts with CAF function index={rec['index']}"
                 except (TypeError, ValueError):
                     pass
+            if req_fn_id and rec["id"] and rec["id"].lower() != req_fn_id.lower():
+                return f"function_id={req_fn_id} conflicts with CAF function id={rec['id']}"
             if req_mask_int is not None:
                 rec_mb = str(rec.get("mask_bin") or "").removesuffix("b").removesuffix("B")
                 if rec_mb:

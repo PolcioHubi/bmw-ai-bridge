@@ -139,7 +139,7 @@ def _annotate_ncd_vin_binding_status(
     worker_unbound = (res.get("vin_bound") is False) or any(
         isinstance(item, dict) and item.get("vin_bound") is False for item in ncds
     )
-    cps_zero = bool(res.get("cps_zero")) or _is_zero_cps(res.get("cps")) or any(
+    cps_zero = bool(res.get("cps_zero")) or res.get("cps_placeholder_zero") is True or _is_zero_cps(res.get("cps")) or any(
         isinstance(item, dict) and (bool(item.get("cps_zero")) or _is_zero_cps(item.get("cps")))
         for item in ncds
     )
@@ -153,11 +153,14 @@ def _annotate_ncd_vin_binding_status(
         )
         for item in ncds
     )
+    # Warning wording is evidence only for older workers that sent no binding fields: a bound NCD that PSdZ
+    # merely marked invalid is a draft too, and its warning says so.
+    has_binding_fields = isinstance(res.get("vin_bound"), bool) and isinstance(res.get("cps_verified"), bool)
     warn_blob = " ".join(
         str(w) for w in (res.get("warnings") or []) if w is not None
     ) + " " + str(res.get("cps_warning") or "") + " " + str(res.get("warning") or "")
     warn_lower = warn_blob.lower()
-    warn_implies_unbound = any(
+    warn_implies_unbound = not has_binding_fields and any(
         tok in warn_lower
         for tok in ("zero cps", "00000000000000000", "cps not updated", "not bound to vin", "draft_only")
     )
@@ -183,7 +186,15 @@ def _annotate_ncd_vin_binding_status(
     # Offline generation cannot grant live SafetyGate authorization.
     res["approved_for_vehicle_write"] = False
     if res["draft_only"] and not res.get("draft_reason"):
-        res["draft_reason"] = "Generated NCD lacks confirmed VIN/CPS binding or validation."
+        causes = [
+            text
+            for applies, text in (
+                (not vin_bound, "Generated NCD lacks confirmed VIN/CPS binding."),
+                (not valid, "PSdZ did not confirm the generated NCD as valid."),
+            )
+            if applies
+        ]
+        res["draft_reason"] = " ".join(causes) or "The worker marked the generated NCD as a draft."
 
 
 def _annotate_diff_equality_metadata(

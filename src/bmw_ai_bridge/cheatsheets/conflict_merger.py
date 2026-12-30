@@ -21,6 +21,7 @@ from .models import (
     normalize_did_hex,
     parse_function_value,
 )
+from .patch_targets import caf_function_id, normalize_patch_function_id_aliases
 
 
 def normalize_patch_did_aliases(patch: dict[str, Any], *, context: str = "") -> str:
@@ -183,6 +184,7 @@ def resolve_patches_against_caf_struct(
         p = dict(raw_p)
         try:
             did_norm = normalize_patch_did_aliases(p, context=f"Patch #{idx_p}")
+            want_fn_id = normalize_patch_function_id_aliases(p, context=f"Patch #{idx_p}")
         except ValueError as exc:
             if errors is not None:
                 errors.append(str(exc))
@@ -234,7 +236,7 @@ def resolve_patches_against_caf_struct(
         opt_name = str(p.get("option_name") or "").strip()
 
         # P1-02 & P1-03 & #11: ALWAYS look up matching CAF function even when full coordinates are supplied,
-        # treating ALL explicit selectors (function_name, function_index/index, start, end, mask) as
+        # treating ALL explicit selectors (function_name, function_index/index, function_id, start, end, mask) as
         # simultaneous constraints; NEVER silently overwrite a conflicting explicit mask/range.
         matches: list[tuple[dict[str, Any], dict[str, Any]]] = []
         selector_conflicts: list[str] = []
@@ -267,11 +269,16 @@ def resolve_patches_against_caf_struct(
                     except (TypeError, ValueError):
                         f_idx_int = None
 
-                # Primary identity hit (index, name, or start coordinate)
+                f_id = caf_function_id(fn)
+
+                # Primary identity hit (index, name, function id, or start coordinate)
                 by_start = req_start is not None and f_st is not None and f_st == req_start
                 by_idx = fn_idx is not None and f_idx_int is not None and f_idx_int == fn_idx
                 by_name = bool(fn_name) and not f_trimmed and f_name.lower() == fn_name.lower()
-                if not (by_start or by_idx or by_name):
+                by_id = bool(want_fn_id) and f_id.lower() == want_fn_id.lower()
+                # A CAF without ids cannot disprove function_id here; it stays in the patch and the worker decides.
+                id_differs = bool(want_fn_id) and bool(f_id) and not by_id
+                if not (by_start or by_idx or by_name or by_id):
                     continue
 
                 # Verify ALL explicit selectors simultaneously against this candidate
@@ -284,6 +291,8 @@ def resolve_patches_against_caf_struct(
                     c_errs.append(f"function_index={fn_idx} != CAF index={f_idx_int}")
                 if fn_name and not f_trimmed and f_name.lower() != fn_name.lower():
                     c_errs.append(f"function_name='{fn_name}' != CAF name='{f_name}'")
+                if id_differs:
+                    c_errs.append(f"function_id='{want_fn_id}' != CAF id='{f_id}'")
                 if req_mask_int is not None and f_mb_cand and f_mask_int > 0:
                     eff_ml_c = str(fn.get("memory_layout") or dg_ml).strip()
                     u_b_c = 2 if _is_word_memory_layout(p.get("memory_layout") or eff_ml_c) else 1
@@ -301,8 +310,8 @@ def resolve_patches_against_caf_struct(
 
                 if not c_errs:
                     matches.append((dg, fn))
-                elif by_idx or by_name:
-                    # Explicit index or name pointed directly at this CAF function, but another explicit selector conflicted!
+                elif by_idx or by_name or by_id or id_differs:
+                    # Explicit index, name or id pointed directly at this CAF function, but another explicit selector conflicted!
                     fn_lbl = f_name if (f_name and f_name != ".") else f"index={f_idx_int}"
                     selector_conflicts.append(
                         f"Patch #{idx_p}: CAF function '{fn_lbl}' ({dg_did}@{f_st}..{f_en} mask={f_mb_cand}b) "
@@ -451,7 +460,9 @@ def _compute_patch_byte_bits(
     p_copy = dict(patch)
     try:
         did_norm = normalize_patch_did_aliases(p_copy)
+        fn_id = normalize_patch_function_id_aliases(p_copy)
     except ValueError:
+        fn_id = str(patch.get("function_id") or patch.get("functionId") or patch.get("id") or "").strip()
         did_norm = str(patch.get("did_hex") or patch.get("group") or patch.get("did") or patch.get("group_id") or patch.get("storage_did") or "").strip()
     did_key = did_norm.upper()
     fn_name = str(patch.get("function_name") or patch.get("name") or "").strip()
@@ -607,7 +618,7 @@ def _compute_patch_byte_bits(
         "mask_int": mask_int,
         "function_name": fn_name,
         "function_index": fn_idx,
-        "function_id": patch.get("function_id", patch.get("functionId")),
+        "function_id": fn_id,
         "value_hex": val_hex,
         "option_name": opt_name,
         "schema_confirmed": schema_confirmed,
@@ -660,6 +671,7 @@ def detect_and_merge_patch_conflicts(
             "end": fp.get("end"),
             "mask": f"{fp['mask_bin']}b" if fp.get("mask_bin") else (fp.get("mask_int") if fp.get("mask_int") is not None else None),
             "function_name": fp.get("function_name") or None,
+            "function_id": fp.get("function_id") or None,
             "value_hex": fp.get("value_hex") or None,
             "option_name": fp.get("option_name") or None,
         }
@@ -768,24 +780,25 @@ def detect_and_merge_patch_conflicts(
             else:
                 # Fallback when concrete coordinates are unavailable (pure symbolic patches)
                 # P1-04: missing group is NEVER proof of identity with another group
-                same_target = False
-                fn_a = (prev_fp.get("function_name") or "").lower()
-                fn_b = (cur_fp.get("function_name") or "").lower()
                 did_a = prev_fp.get("did_key") or ""
                 did_b = cur_fp.get("did_key") or ""
                 if did_a and did_b and did_a != did_b:
                     continue
                 both_have_same_did = bool(did_a) and (did_a == did_b)
-                if (fn_a != fn_b or any(str(prev_fp.get(k)) != str(cur_fp.get(k))
-                                         for k in ("function_index", "function_id"))):
+                selectors = [
+                    tuple("" if fp.get(k) is None else str(fp.get(k)).strip().lower() for fp in (prev_fp, cur_fp))
+                    for k in ("function_name", "function_index", "function_id")
+                ]
+                # Two given selectors that differ prove different functions; one that is missing on either side proves nothing.
+                if any(sel_a and sel_b and sel_a != sel_b for sel_a, sel_b in selectors):
                     continue
-                same_target = both_have_same_did and bool(fn_a or cur_fp.get("function_index") is not None
-                                                          or cur_fp.get("function_id") is not None)
-                if not same_target:
+                if not both_have_same_did or not any(sel_a and sel_a == sel_b for sel_a, sel_b in selectors):
                     continue
                 val_a = f"hex:{prev_fp['value_hex']}" if prev_fp.get("value_hex") else f"opt:{(prev_fp.get('option_name') or '').lower()}"
                 val_b = f"hex:{cur_fp['value_hex']}" if cur_fp.get("value_hex") else f"opt:{(cur_fp.get('option_name') or '').lower()}"
                 if val_a == val_b and val_a not in ("hex:", "opt:"):
+                    if any(sel_a != sel_b for sel_a, sel_b in selectors):
+                        continue  # Same value, but keep both so the worker checks every given selector
                     is_redundant_dup = True
                     break
                 conflicts.append({

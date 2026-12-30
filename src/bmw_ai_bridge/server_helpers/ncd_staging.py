@@ -349,18 +349,12 @@ def _stage_ncd_files_for_esys(
                 )
 
         if resolved is None:
+            # Neither the name nor the binding nor the content gives a CAFD, so there is no logical target to deduplicate.
             warnings.append(
                 f"NCD file '{p.name}' does not match E-Sys 25.10 filename contract "
                 "`<BTLD8>_<CAFD8>.caf.<MMM>_<SSS>_<PPP>.ncd` and no CAFD SGBMID was found in filename, "
                 "NCD header, or SVT XML (real E-Sys 25.10 -talexecution will reject it with C256)."
             )
-            can_cafd = m_can.group(2).lower() if m_can else ""
-            can_ecu = binding.ecu_hex if binding is not None else single_ecu_norm
-            is_dup_can, coll_err_can = _check_logical_target_unique(can_ecu, can_cafd, p)
-            if coll_err_can is not None:
-                return effective, staged, warnings, coll_err_can
-            if is_dup_can:
-                continue
             effective.append(raw_np)
             continue
 

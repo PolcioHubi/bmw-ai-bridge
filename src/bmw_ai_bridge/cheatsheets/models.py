@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -104,6 +105,7 @@ class CheatsheetPatch:
     option_name: str = ""
     raw_value: str = ""
     memory_layout: str = ""
+    function_id: str = ""
 
     def to_worker_dict(self) -> dict[str, Any]:
         """Produces a patch payload compatible with EsysPsdzWorker `patch_ncd` (trimmed & untrimmed CAFD)."""
@@ -112,6 +114,8 @@ class CheatsheetPatch:
             d["did_hex"] = self.did_hex
         if self.function_name:
             d["function_name"] = self.function_name
+        if self.function_id:
+            d["function_id"] = self.function_id
         if self.start is not None:
             d["start"] = self.start
             if self.end is not None:
@@ -138,6 +142,7 @@ class CheatsheetPatch:
             "end": self.end,
             "mask": f"{self.mask_bin}b" if self.mask_bin else None,
             "function_name": self.function_name or None,
+            **({"function_id": self.function_id} if self.function_id else {}),
             "value_hex": self.value_hex or None,
             "option_name": self.option_name or None,
             "trimmed_cafd_ready": bool(self.did_hex and self.start is not None and self.value_hex),
@@ -157,6 +162,12 @@ class CheatsheetEntry:
     incomplete: bool = False
     skipped_functions: int = 0
     cafd_version: str = ""
+    undo_of: str = ""  # content key of the primary entry this UNDO was generated for
+    undo_state: str = ""  # "" (not an UNDO of a listed entry) | "current" | "unverified" | "stale"
+
+    @property
+    def content_key(self) -> str:
+        return cheatsheet_content_key(self.cafd_id, self.cafd_version, self.description, _build_patch_signature(self.patches))
 
     @property
     def trimmed_cafd_ready(self) -> bool:
@@ -179,6 +190,10 @@ class CheatsheetEntry:
             "incomplete": self.incomplete,
             "skipped_functions": self.skipped_functions,
         }
+        if self.undo_state:
+            out["undo_state"] = self.undo_state
+            if self.undo_state != "current":
+                out["undo_note"] = _UNDO_STATE_NOTES[self.undo_state]
         if include_patches:
             out["patches"] = [p.to_summary_dict() for p in self.patches]
         return out
@@ -204,9 +219,52 @@ def _extract_cafd_version(raw: str | None) -> str:
 def _build_patch_signature(patches: list[CheatsheetPatch]) -> str:
     """Canonical patch list signature shared by XML parsing, save round-trip verification, and delete lookup."""
     return "|".join(
-        f"{p.did_hex}:{p.start}:{p.end}:{p.mask_bin}:{p.function_name}:{p.raw_value}"
+        f"{p.did_hex}:{p.start}:{p.end}:{p.mask_bin}:{p.function_name}:{p.raw_value}" + (f":id={p.function_id}" if p.function_id else "")
         for p in patches
     )
+
+
+UNDO_DESCRIPTION_PREFIX = "[UNDO] "
+UNDO_OF_ATTR = "undo_of"
+UNDO_UNPAIRED = "unpaired"
+_UNDO_STATE_NOTES: dict[str, str] = {
+    "stale": "Not the UNDO of the current entry: the entry it was made for was replaced, deleted or never paired.",
+    "unverified": "Older entry without a pairing key; only its name and coordinates match the current entry.",
+}
+
+
+def cheatsheet_content_key(cafd_id: str, cafd_version: str, description: str, patch_signature: str) -> str:
+    """Identifies one exact content version of an entry, so an UNDO stops matching once its primary entry changes."""
+    src = "|".join((cafd_id.upper(), cafd_version, description.strip().lower(), patch_signature))
+    return hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
+
+
+def _patch_coordinates(patches: list[CheatsheetPatch]) -> frozenset[tuple[Any, ...]]:
+    """Coordinates touched by an entry, without values and names (an UNDO may carry other labels than its primary)."""
+    return frozenset(
+        (p.did_hex.upper(), p.start, p.end, p.mask_bin if "0" in p.mask_bin else "")
+        if p.start is not None
+        else (p.did_hex.upper(), p.function_name.lower(), p.function_id.lower())
+        for p in patches
+    )
+
+
+def assign_undo_states(entries: list[CheatsheetEntry]) -> None:
+    """Marks each UNDO entry of one file as current / unverified / stale against the entries that file holds now."""
+    keys = {e.content_key for e in entries}
+    by_name: dict[tuple[str, str, str], list[CheatsheetEntry]] = {}
+    for e in entries:
+        by_name.setdefault((e.cafd_id, e.cafd_version, e.description.lower()), []).append(e)
+    prefix = UNDO_DESCRIPTION_PREFIX.lower()
+    for e in entries:
+        if e.undo_of:
+            e.undo_state = "current" if e.undo_of in keys else "stale"
+        elif e.description.lower().startswith(prefix):
+            primaries = by_name.get((e.cafd_id, e.cafd_version, e.description[len(prefix):].strip().lower()), [])
+            if primaries:
+                own = _patch_coordinates(e.patches)
+                same = any(_patch_coordinates(pr.patches) == own for pr in primaries)
+                e.undo_state = "unverified" if same else "stale"
 
 
 def _parse_int_attr(raw: str | None) -> int | None:
@@ -239,13 +297,19 @@ __all__ = [
     "_MAX_CHEATSHEET_BYTES",
     "CheatsheetEntry",
     "CheatsheetPatch",
+    "UNDO_DESCRIPTION_PREFIX",
+    "UNDO_OF_ATTR",
+    "UNDO_UNPAIRED",
     "_build_patch_signature",
     "_extract_cafd_version",
     "_is_coding23_group_id",
     "_is_word_memory_layout",
     "_normalize_hex_bytes",
     "_parse_int_attr",
+    "_patch_coordinates",
     "_split_series",
+    "assign_undo_states",
+    "cheatsheet_content_key",
     "extract_cafd_prefix",
     "normalize_did_hex",
     "parse_bitmask",

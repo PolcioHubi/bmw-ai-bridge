@@ -20,6 +20,7 @@ from .models import (
     _MAX_CHEATSHEET_BYTES,
     CheatsheetEntry,
     CheatsheetPatch,
+    UNDO_OF_ATTR,
     _build_patch_signature,
     _extract_cafd_version,
     _is_coding23_group_id,
@@ -27,10 +28,12 @@ from .models import (
     _normalize_hex_bytes,
     _parse_int_attr,
     _split_series,
+    assign_undo_states,
     extract_cafd_prefix,
     normalize_did_hex,
     parse_function_value,
 )
+from .patch_targets import normalize_patch_function_id_aliases
 
 
 def _iter_direct_codes_under_cafd(cafd_el: ET.Element) -> Iterator[tuple[ET.Element, ET.Element]]:
@@ -199,7 +202,7 @@ def parse_cheatsheet_xml(xml_path: Path) -> tuple[list[CheatsheetEntry], list[st
 
     for (
         _cafd_el,
-        _code_el,
+        code_el,
         cafd_id,
         cafd_version,
         ecu_name,
@@ -223,8 +226,10 @@ def parse_cheatsheet_xml(xml_path: Path) -> tuple[list[CheatsheetEntry], list[st
                 incomplete=skipped_fn_count > 0,
                 skipped_functions=skipped_fn_count,
                 cafd_version=cafd_version,
+                undo_of=(code_el.attrib.get(UNDO_OF_ATTR) or "").strip().lower(),
             )
         )
+    assign_undo_states(entries)
 
     return entries, warnings
 
@@ -272,7 +277,8 @@ def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str, reject_missin
     raw_val = (fn_el.text or "").strip() or (f_attrs.get("value", "") or f_attrs.get("werte", "")).strip()
     if not raw_val:
         return None
-    if start is None and not fn_name:
+    fn_id = (f_attrs.get("function_id") or "").strip()
+    if start is None and not fn_name and not fn_id:
         return None
 
     unit_span = (end - start + 1) if (start is not None and end is not None and end >= start) else None
@@ -323,6 +329,7 @@ def _parse_function_el(fn_el: ET.Element, *, default_did_hex: str, reject_missin
         option_name=opt_name,
         raw_value=raw_val,
         memory_layout=(mem_layout_attr or ("ML_WORD" if is_word_fn else "")),
+        function_id=fn_id,
     )
 
 
@@ -383,7 +390,9 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
         fn_name = str(raw_p.get("function_name") or raw_p.get("comment") or raw_p.get("name") or "").strip()
         if fn_name == ".":
             fn_name = ""
-        if start_int is None and not fn_name:
+        # Kept in the XML: dropping it would silently widen the target to every function of that name
+        fn_id = normalize_patch_function_id_aliases(dict(raw_p), context=f"Patch #{idx}")
+        if start_int is None and not fn_name and not fn_id:
             raise ValueError(f"Patch #{idx} requires at least `start` (byte offset) or `function_name`.")
 
         raw_ml_str = str(raw_p.get("memory_layout") or "").strip()
@@ -519,6 +528,8 @@ def normalize_patches_for_xml(patches: list[dict[str, Any]]) -> list[tuple[str, 
             fn_attrs["end"] = str(end_int if end_int is not None else start_int)
         if fn_name:
             fn_attrs["comment"] = fn_name
+        if fn_id:
+            fn_attrs["function_id"] = fn_id
         if mask_bin:
             fn_attrs["mask"] = f"{mask_bin}b"
         if is_word_patch:
@@ -577,7 +588,8 @@ def build_code_xml_element(
             en_s = f_attrs_s.get("end")
             mk_s = parse_bitmask(f_attrs_s.get("mask", ""))[0]
             fn_s = f_attrs_s.get("comment", "")
-            expected_sig_parts.append(f"{d_h}:{st_s}:{en_s}:{mk_s}:{fn_s}:{txt_v_s}")
+            id_s = f_attrs_s.get("function_id", "")
+            expected_sig_parts.append(f"{d_h}:{st_s}:{en_s}:{mk_s}:{fn_s}:{txt_v_s}" + (f":id={id_s}" if id_s else ""))
     expected_patch_sig = "|".join(expected_sig_parts)
     return code_el, expected_patch_sig
 

@@ -18,6 +18,7 @@ from ..file_io import (
     atomic_write_bytes,
     atomic_write_text,
     cross_process_file_lock,
+    parse_xml_keep_comments,
     xml_local_tag,
 )
 from .conflict_merger import (
@@ -37,16 +38,27 @@ from .models import (
     _MAX_CHEATSHEET_BYTES,
     CheatsheetEntry,
     CheatsheetPatch,
+    UNDO_DESCRIPTION_PREFIX,
+    UNDO_OF_ATTR,
+    UNDO_UNPAIRED,
     _build_patch_signature,
     _extract_cafd_version,
     _is_word_memory_layout,
     _normalize_hex_bytes,
+    _patch_coordinates,
     _split_series,
+    cheatsheet_content_key,
     extract_cafd_prefix,
     normalize_did_hex,
     parse_function_value,
 )
+from .patch_targets import (
+    caf_function_id,
+    normalize_patch_function_id_aliases,
+    protected_datagroup_reason,
+)
 from .parser import (
+    _iter_cheatsheet_code_nodes,
     _iter_direct_codes_under_cafd,
     build_code_xml_element,
     normalize_patches_for_xml,
@@ -105,11 +117,10 @@ def patches_from_diff_ncd(
         if not isinstance(d, dict):
             continue
         did_hex = normalize_did_hex(str(d.get("did_hex") or ""))
-        dg_name = str(d.get("datagroup") or "").upper()
-        dg_cls = str(d.get("datagroup_class") or "").strip().upper()
         # Never emit cheatsheet patches targeting SYSTEM / SIGNATURE / TL_ID / CAF_ID / CPS blocks
-        if dg_cls == "SYSTEM" or any(tok in dg_name for tok in ("SIGNATURE", "TL_ID", "CAF_ID", "SYSTEM", "CPS")):
-            skipped.append(f"Skipped protected block {did_hex} ({dg_name or dg_cls})")
+        protected = protected_datagroup_reason(d)
+        if protected:
+            skipped.append(f"Skipped protected block {did_hex} ({protected})")
             continue
         start = d.get("start")
         end = d.get("end")
@@ -225,6 +236,7 @@ def validate_and_normalize_patch_inputs(
         # P1-04: normalize group/DID aliases and detect conflicts
         try:
             normalize_patch_did_aliases(p, context=ctx)
+            normalize_patch_function_id_aliases(p, context=ctx)
         except ValueError as exc:
             errors.append(str(exc))
             continue
@@ -342,6 +354,7 @@ def validate_and_enrich_patches_with_caf(
         p = dict(raw_p)
         try:
             did_norm = normalize_patch_did_aliases(p, context=f"Patch #{idx}")
+            req_fn_id = normalize_patch_function_id_aliases(p, context=f"Patch #{idx}")
         except ValueError as exc:
             errors.append(str(exc))
             continue
@@ -357,10 +370,9 @@ def validate_and_enrich_patches_with_caf(
         if dg is None:
             errors.append(f"Patch #{idx}: datagroup {did_norm} does not exist in target CAFD.")
             continue
-        dg_class = str(dg.get("datagroup_class") or "").strip().upper()
-        dg_name = str(dg.get("name") or "")
-        if dg_class == "SYSTEM" or any(tok in dg_name.upper() for tok in ("SIGNATURE", "TL_ID", "CAF_ID")):
-            errors.append(f"Patch #{idx}: refusing to target protected SYSTEM/signature datagroup {did_norm} ({dg_name}).")
+        protected = protected_datagroup_reason(dg)
+        if protected:
+            errors.append(f"Patch #{idx}: refusing to target protected SYSTEM/signature datagroup {did_norm} ({protected}).")
             continue
 
         fns = dg.get("functions") or []
@@ -441,7 +453,11 @@ def validate_and_enrich_patches_with_caf(
                     ok_m = True
             elif req_start is not None and f_start is not None and f_start == req_start:
                 ok_m = True
+            elif req_fn_id and not req_fn and req_start is None:
+                ok_m = True  # function_id is the only selector; compared below
             if not ok_m:
+                continue
+            if req_fn_id and caf_function_id(fn).lower() != req_fn_id.lower():
                 continue
             if req_start is not None and (f_start is None or f_start != req_start):
                 continue
@@ -454,7 +470,7 @@ def validate_and_enrich_patches_with_caf(
         if not matches:
             errors.append(
                 f"Patch #{idx}: no matching function found in {did_norm} for function_name={req_fn!r}, "
-                f"start={req_start}, end={req_end}, mask={req_mask_bin or None}."
+                f"start={req_start}, end={req_end}, mask={req_mask_bin or None}, function_id={req_fn_id or None}."
             )
             continue
         if len(matches) > 1:
@@ -713,6 +729,9 @@ def merge_cheatsheet_entries(
             return f"hex:{p.value_hex.upper()}"
         return f"opt:{p.option_name.strip().lower()}"
 
+    def _ids_differ(a: CheatsheetPatch, b: CheatsheetPatch) -> bool:
+        return bool(a.function_id and b.function_id) and a.function_id.lower() != b.function_id.lower()
+
     def _patches_overlap(a: CheatsheetPatch, b: CheatsheetPatch) -> bool:
         a_did = (a.did_hex or "").upper()
         b_did = (b.did_hex or "").upper()
@@ -737,9 +756,11 @@ def merge_cheatsheet_entries(
             if a.start == a_end == b.start == b_end and a.mask_int is not None and b.mask_int is not None:
                 return (a.mask_int & b.mask_int) != 0
             return True
+        if _ids_differ(a, b):
+            return False
         if a.function_name and b.function_name:
             return a.function_name.strip().lower() == b.function_name.strip().lower()
-        return False
+        return bool(a.function_id and b.function_id)
 
     def _eff_single_byte_mask(p: CheatsheetPatch) -> int | None:
         if p.mask_int is not None:
@@ -796,11 +817,12 @@ def merge_cheatsheet_entries(
                 ):
                     fn_a = (prev_patch.function_name or "").strip().lower()
                     fn_b = (patch.function_name or "").strip().lower()
-                    if fn_a and fn_b and fn_a != fn_b:
-                        # Conflicting function names on identical coordinates/value must surface as a conflict (#642)
+                    names_differ = bool(fn_a and fn_b and fn_a != fn_b)
+                    if names_differ or _ids_differ(prev_patch, patch):
+                        # Conflicting function names or ids on identical coordinates/value must surface as a conflict (#642)
                         conflicts.append({
                             "did_hex": patch.did_hex,
-                            "reason": "conflicting_function_name",
+                            "reason": "conflicting_function_name" if names_differ else "conflicting_function_id",
                             "cheat_a": prev_entry.cheat_id,
                             "description_a": prev_entry.description,
                             "target_a": {
@@ -853,6 +875,33 @@ def merge_cheatsheet_entries(
     return merged, conflicts
 
 
+def _entry_description(code_el: ET.Element) -> str:
+    attrs = {k.lower(): v for k, v in code_el.attrib.items()}
+    return (attrs.get("description") or attrs.get("name") or attrs.get("title") or "").strip()
+
+
+def mark_unpaired_undo_codes(
+    code_els: list[ET.Element],
+    *,
+    description: str,
+    old_key: str = "",
+    old_patches: list[CheatsheetPatch] | None = None,
+    patches_by_code: dict[ET.Element, tuple[str, list[CheatsheetPatch]]],
+) -> None:
+    """Stamps `[UNDO] <description>` codes that carry no pairing key, before their primary entry changes or goes away.
+
+    The name alone does not prove who made the entry, so it is only marked, never removed. It gets the key of the old
+    primary entry when it covers exactly the same coordinates, otherwise the 'unpaired' marker.
+    """
+    undo_desc = f"{UNDO_DESCRIPTION_PREFIX}{description}".lower()
+    old_coords = _patch_coordinates(old_patches or [])
+    for code_el in code_els:
+        if _entry_description(code_el).lower() != undo_desc or (code_el.attrib.get(UNDO_OF_ATTR) or "").strip():
+            continue
+        own = _patch_coordinates(patches_by_code[code_el][1]) if code_el in patches_by_code else frozenset()
+        code_el.set(UNDO_OF_ATTR, old_key if (old_key and own and own == old_coords) else UNDO_UNPAIRED)
+
+
 def save_cheatsheet_entries_atomic(
     catalog: Any,
     *,
@@ -867,6 +916,9 @@ def save_cheatsheet_entries_atomic(
     """Atomically validates, builds, publishes (ONE `atomic_write_text`), and round-trip verifies 1+ cheatsheet entries under a single lock.
 
     If ANY entry collides, fails validation, or fails atomic write/verification, existing XML bytes on disk remain 100% unchanged.
+
+    An entry with role 'undo' is bound to the content version of the batch's primary entry. Replacing a primary entry
+    without a new UNDO leaves the previous `[UNDO]` in the file, marked stale and reported in `stale_undo_cheat_ids`.
     """
     eff_file_mode = (file_mode or "append").strip().lower()
     if eff_file_mode not in ("append", "overwrite_entry", "overwrite_file"):
@@ -922,7 +974,7 @@ def save_cheatsheet_entries_atomic(
 
         if target_path.exists() and eff_file_mode != "overwrite_file":
             try:
-                tree = ET.parse(target_path)
+                tree = parse_xml_keep_comments(target_path)
                 root = tree.getroot()
             except (ET.ParseError, LookupError, UnicodeError) as exc:
                 raise ValueError(f"Existing cheatsheet XML '{target_path.name}' is malformed and cannot be edited: {exc}") from exc
@@ -938,6 +990,13 @@ def save_cheatsheet_entries_atomic(
                 if extract_cafd_prefix(raw_existing_cid) == cafd_hex and _extract_cafd_version(raw_existing_cid) == cafd_ver:
                     matching_cafd_els.append(el)
 
+        # Content of the entries being replaced, read before any element changes
+        old_codes: dict[ET.Element, tuple[str, list[CheatsheetPatch]]] = {}
+        for _cafd, c_el, c_id, c_ver, _ecu, c_desc, _auth, _ser, c_patches, _skip, _cid in _iter_cheatsheet_code_nodes(
+            root, target_path.name, ""
+        ):
+            old_codes[c_el] = (cheatsheet_content_key(c_id, c_ver, c_desc, _build_patch_signature(c_patches)), c_patches)
+
         # Up-front collision check for ALL entries BEFORE modifying any XML element
         existing_hits: list[tuple[ET.Element | None, ET.Element | None, ET.Element | None]] = []
         for item in prepared:
@@ -946,9 +1005,7 @@ def save_cheatsheet_entries_atomic(
             hit_code: ET.Element | None = None
             for cand_cafd in matching_cafd_els:
                 for par_el, child in _iter_direct_codes_under_cafd(cand_cafd):
-                    ch_attrs_l = {k.lower(): v for k, v in child.attrib.items()}
-                    c_desc = (ch_attrs_l.get("description") or ch_attrs_l.get("name") or ch_attrs_l.get("title") or "").strip()
-                    if c_desc.lower() == item["desc_clean"].lower():
+                    if _entry_description(child).lower() == item["desc_clean"].lower():
                         hit_cafd, hit_parent, hit_code = cand_cafd, par_el, child
                         break
                 if hit_code is not None:
@@ -958,6 +1015,21 @@ def save_cheatsheet_entries_atomic(
                     f"A cheat code with description '{item['desc_clean']}' already exists for CAFD {cafd_xml_id} in '{target_path.name}'. "
                     "Pass cheatsheet_overwrite=True (or cheatsheet_mode='overwrite_entry'|'overwrite_file') to replace it."
                 )
+            if hit_code is not None and item["role"] == "undo":
+                # Replacing the primary entry does not entitle us to an entry that merely has the UNDO name
+                primary_hit = next((h[2] for it, h in zip(prepared, existing_hits) if it["role"] == "primary"), None)
+                pair_key = (hit_code.attrib.get(UNDO_OF_ATTR) or "").strip().lower()
+                same_target = (
+                    primary_hit is not None
+                    and primary_hit in old_codes
+                    and hit_code in old_codes
+                    and _patch_coordinates(old_codes[primary_hit][1]) == _patch_coordinates(old_codes[hit_code][1])
+                )
+                if pair_key == UNDO_UNPAIRED or not (pair_key or same_target):
+                    raise FileExistsError(
+                        f"Existing entry '{item['desc_clean']}' for CAFD {cafd_xml_id} in '{target_path.name}' is not proven to be the "
+                        "UNDO of the entry being replaced; it was left unchanged. Delete it by its cheat_id first, or use another description."
+                    )
             existing_hits.append((hit_cafd, hit_parent, hit_code))
 
         # Ensure <cafd> container exists
@@ -992,6 +1064,27 @@ def save_cheatsheet_entries_atomic(
                 norm_patches=item["norm_patches"],
             )
             built_records.append((item, code_el, expected_sig, hit_code is not None))
+
+        primary_key = ""
+        new_code_els = {code_el for _item, code_el, _sig, _upd in built_records}
+        kept_code_els = [
+            c_el for cand_cafd in matching_cafd_els for _par, c_el in _iter_direct_codes_under_cafd(cand_cafd) if c_el not in new_code_els
+        ]
+        for (item, code_el, expected_sig, _upd), (_hc, _hp, hit_code) in zip(built_records, existing_hits):
+            if item["role"] == "undo":
+                if primary_key:
+                    code_el.set(UNDO_OF_ATTR, primary_key)
+                continue
+            primary_key = cheatsheet_content_key(cafd_hex, cafd_ver, item["desc_clean"], expected_sig)
+            old_key, old_patches = old_codes.get(hit_code, ("", [])) if hit_code is not None else ("", [])
+            if old_key != primary_key:
+                mark_unpaired_undo_codes(
+                    kept_code_els,
+                    description=item["desc_clean"],
+                    old_key=old_key,
+                    old_patches=old_patches,
+                    patches_by_code=old_codes,
+                )
 
         ET.indent(tree, space="  ")
         xml_text = ET.tostring(root, encoding="unicode", xml_declaration=True)
@@ -1035,6 +1128,14 @@ def save_cheatsheet_entries_atomic(
                     f"Saved XML to '{target_path.name}', but round-trip verification failed for '{item['desc_clean']}' (reverted)."
                 )
             ET.indent(code_el, space="  ")
+            stale_undo_ids = [
+                e.cheat_id
+                for e in parsed_entries
+                if e.undo_state == "stale"
+                and e.cafd_id == cafd_hex
+                and e.cafd_version == cafd_ver
+                and e.description.lower() == f"{UNDO_DESCRIPTION_PREFIX}{item['desc_clean']}".lower()
+            ]
             results.append({
                 "ok": True,
                 "role": item["role"],
@@ -1046,6 +1147,7 @@ def save_cheatsheet_entries_atomic(
                 "entry": found_entry.to_summary_dict(include_patches=True),
                 "xml_snippet": ET.tostring(code_el, encoding="unicode"),
                 "warnings": parse_warns,
+                **({"stale_undo_cheat_ids": stale_undo_ids} if stale_undo_ids else {}),
             })
 
     return results
@@ -1053,6 +1155,7 @@ def save_cheatsheet_entries_atomic(
 
 __all__ = [
     "detect_and_merge_patch_conflicts",
+    "mark_unpaired_undo_codes",
     "merge_cheatsheet_entries",
     "normalize_patch_did_aliases",
     "patches_from_diff_ncd",
