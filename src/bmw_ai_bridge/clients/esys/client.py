@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterator
 
 from ...arbiter.state_store import cross_process_file_lock
 from ...config import BridgeConfig
+from ...operation_outcome import not_sent, unknown_fields, unknown_reply
 from .._worker_ipc import (
     BusGuardMixin,
     close_proc_streams_nonblocking as _close_proc_streams_nonblocking,
@@ -963,10 +964,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             stale_pre_popen = eff_assert_fresh() if eff_assert_fresh is not None else None
             if stale_pre_popen is None:
                 return None
-            out_stale = dict(stale_pre_popen)
-            out_stale.setdefault("execution_outcome", "NOT_SENT")
-            out_stale.setdefault("completed_steps", [])
-            return out_stale
+            return not_sent(stale_pre_popen)
 
         timed_out = False
         process_left_running = False
@@ -1039,14 +1037,12 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                     self._on_unresolved_hook(
                         str(args[0]).strip().lower() if args else "esys_batch",
                         {"args": list(args), "use_server": use_server, "mutating": True},
-                        {
-                            "ok": False,
-                            "execution_state": "UNKNOWN",
-                            "process_left_running": True,
-                            "pid": eff_pid,
-                            "process_name": eff_proc_name,
-                            "error": f"Interrupted while waiting for mutating E-Sys batch ({type(exc).__name__}: {exc})",
-                        },
+                        unknown_reply(
+                            f"Interrupted while waiting for mutating E-Sys batch ({type(exc).__name__}: {exc})",
+                            process_left_running=True,
+                            pid=eff_pid,
+                            process_name=eff_proc_name,
+                        ),
                     )
                 raise
             if not timed_out:
@@ -1138,14 +1134,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                     self._on_unresolved_hook(
                         str(args[0]).strip().lower() if args else "esys_batch",
                         {"args": list(args), "use_server": use_server, "mutating": False},
-                        {
-                            "ok": False,
-                            "execution_state": "UNKNOWN",
-                            "process_left_running": True,
-                            "pid": eff_pid,
-                            "process_name": eff_proc_name,
-                            "error": err_msg,
-                        },
+                        unknown_reply(err_msg, process_left_running=True, pid=eff_pid, process_name=eff_proc_name),
                     )
                 raise
 
@@ -1177,10 +1166,8 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                     eff_pid = proc.pid
                     eff_proc_name = "E-Sys.bat"
                 res_unk: dict[str, Any] = {
-                    "ok": False,
+                    **unknown_fields(),
                     "timed_out": True,
-                    "execution_state": "UNKNOWN",
-                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
                     "process_left_running": True,
                     "pid": eff_pid,
                     "process_name": eff_proc_name,
@@ -1250,8 +1237,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         # For mutating E-Sys operations, any exit code other than clean success (0, 4) or guaranteed
         # pre-execution refusal (3=server unavailable, 5=action not processed) leaves ECU state indeterminate -> UNKNOWN!
         if is_mut and proc.returncode not in (0, 3, 4, 5):
-            out_res["execution_state"] = "UNKNOWN"
-            out_res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+            out_res.update(unknown_fields())
             out_res["partial_execution"] = proc.returncode == 2
             out_res["requires_ecu_state_verification"] = True
             out_res["error"] = (

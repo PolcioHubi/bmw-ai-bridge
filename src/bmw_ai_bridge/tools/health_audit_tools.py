@@ -32,6 +32,7 @@ from ..mcp_helpers import (
 )
 from ..mcp_helpers.responses import SNAPSHOT_WRITE_LOCAL_ANN
 from ..measurement_policy import is_dead_supply_line, is_unproven_dual_dme_zero, missing_signals
+from ..operation_outcome import latched_fields, unknown_fields
 from ..orchestrator import _detect_unresolved_execution
 from ..presets import (
     F48_ECU_MAP,
@@ -225,9 +226,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     "ERR_EXECUTION_STATE_UNKNOWN",
                     "vehicle_health_report aborted on UNKNOWN ediabas_init; bus latched safely.",
                     extra={
-                        "execution_state": "UNKNOWN",
-                        "bus_latched_unresolved": bool(lt_hi.get("persisted")),
-                        "unresolved_operation": lt_hi,
+                        **latched_fields(lt_hi),
                         "init": init_res,
                     },
                 )
@@ -268,7 +267,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     gw_vin = ista_net.call("ediabas_job", {"sgbd": cand_gw, "job": v_job, "interface": interface, "remote_host": eff_ip})
                     lt_gv = _latch_if_unresolved(gw_vin, owner="ediabas", operation=f"hr_vin_{cand_gw}_{v_job}", default_proc="BmwIstaBridge.exe")
                     if lt_gv is not None:
-                        return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN VIN probe '{cand_gw}.{v_job}'; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_gv})
+                        return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN VIN probe '{cand_gw}.{v_job}'; bus latched.", extra={**latched_fields(lt_gv)})
                     if gw_vin.get("ok"):
                         if gw_grp == gw_candidates[0] and cand_gw != gw_candidates[0]:
                             gw_grp = cand_gw
@@ -301,7 +300,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 vp = ista_net.call("ediabas_job", {"sgbd": v_sgbd, "job": v_job, "args": v_args, "interface": interface, "remote_host": eff_ip})
                 lt_vp = _latch_if_unresolved(vp, owner="ediabas", operation=f"hr_volt_{v_sgbd}_{v_job}", default_proc="BmwIstaBridge.exe")
                 if lt_vp is not None:
-                    return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN voltage probe '{v_sgbd}.{v_job}'; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_vp})
+                    return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN voltage probe '{v_sgbd}.{v_job}'; bus latched.", extra={**latched_fields(lt_vp)})
                 vp_a = assess_ediabas_telemetry_completeness(vp)
                 if vp_a.has_data_loss:
                     hr_telemetry_read_loss["voltage"] = f"{v_sgbd}.{v_job}: {vp_a.reason}"
@@ -355,7 +354,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 rp = ista_net.call("ediabas_job", {"sgbd": motor_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
                 lt_rp = _latch_if_unresolved(rp, owner="ediabas", operation=f"hr_rpm_{r_job}", default_proc="BmwIstaBridge.exe")
                 if lt_rp is not None:
-                    return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN RPM probe '{r_job}'; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_rp})
+                    return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN RPM probe '{r_job}'; bus latched.", extra={**latched_fields(lt_rp)})
                 rp_a = assess_ediabas_telemetry_completeness(rp)
                 if rp_a.has_data_loss:
                     hr_telemetry_read_loss["rpm"] = f"{motor_grp}.{r_job}: {rp_a.reason}"
@@ -381,7 +380,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 m2_id_hr = ista_net.call("ediabas_job", {"sgbd": motor2_grp_hr, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
                 lt_m2 = _latch_if_unresolved(m2_id_hr, owner="ediabas", operation=f"hr_ident_{motor2_grp_hr}", default_proc="BmwIstaBridge.exe")
                 if lt_m2 is not None:
-                    return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN {motor2_grp_hr}.IDENT; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_m2})
+                    return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN {motor2_grp_hr}.IDENT; bus latched.", extra={**latched_fields(lt_m2)})
                 if m2_id_hr.get("ok"):
                     hr_dual_dme = True
                     rpm2_hr: float | None = None
@@ -391,7 +390,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                         rp2 = ista_net.call("ediabas_job", {"sgbd": motor2_grp_hr, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
                         lt_rp2 = _latch_if_unresolved(rp2, owner="ediabas", operation=f"hr_rpm2_{r_job}", default_proc="BmwIstaBridge.exe")
                         if lt_rp2 is not None:
-                            return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN {motor2_grp_hr} RPM probe; bus latched.", extra={"execution_state": "UNKNOWN", "unresolved_operation": lt_rp2})
+                            return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN {motor2_grp_hr} RPM probe; bus latched.", extra={**latched_fields(lt_rp2)})
                         rp2_a = assess_ediabas_telemetry_completeness(rp2)
                         if rp2_a.has_data_loss:
                             hr_telemetry_read_loss["rpm_bank2"] = f"{motor2_grp_hr}.{r_job}: {rp2_a.reason}"
@@ -593,7 +592,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     default_proc="BmwIstaBridge.exe",
                     vin_hint=verified_hr_vin,
                 ) is not None:
-                    snap_unres = res_j if isinstance(res_j, dict) else {"execution_state": "UNKNOWN"}
+                    snap_unres = res_j if isinstance(res_j, dict) else unknown_fields()
                 return res_j
 
             if motor_grp in discovered_map:
@@ -623,7 +622,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             active_latch_hr = arbiter.get_unresolved_operation()
             if snap_unres is not None or (active_latch_hr and active_latch_hr.get("active")):
                 lt_hr = _latch_if_unresolved(
-                    snap_unres or {"execution_state": "UNKNOWN", "error_code": "ERR_EXECUTION_STATE_UNKNOWN"},
+                    snap_unres or unknown_fields(),
                     owner="ediabas",
                     operation="vehicle_health_report_snapshot",
                     default_proc="BmwIstaBridge.exe",
@@ -633,9 +632,8 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     "ERR_EXECUTION_STATE_UNKNOWN",
                     "vehicle_health_report encountered an UNKNOWN/unresolved live EDIABAS call; bus latched safely.",
                     extra={
-                        "execution_state": "UNKNOWN",
+                        **latched_fields(lt_hr),
                         "bus_latched_unresolved": True,
-                        "unresolved_operation": lt_hr,
                         "scan_status": "incomplete",
                     },
                 )
@@ -775,16 +773,15 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     hr_psdz = {"ok": False, "error": f"{type(psdz_exc).__name__}: {psdz_exc}"}
                     report["warnings"].append(f"Optional PSdZ live ECU health failed ({hr_psdz['error']}); EDIABAS results preserved.")
                 report["psdz_ecu_health"] = hr_psdz
-                if isinstance(hr_psdz, dict) and (hr_psdz.get("bus_latched_unresolved") or _detect_unresolved_execution(hr_psdz) is not None):
+                if isinstance(hr_psdz, dict) and _detect_unresolved_execution(hr_psdz) is not None:
                     return _bounded(
                         {
                             "ok": False,
                             "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
                             "error": "vehicle_health_report aborted because PSdZ live_ecu_health ended in UNKNOWN/timeout state; bus latched safely.",
                             "partial": True,
-                            "execution_state": "UNKNOWN",
+                            **latched_fields(hr_psdz.get("unresolved_operation")),
                             "bus_latched_unresolved": bool(hr_psdz.get("bus_latched_unresolved", True)),
-                            "unresolved_operation": hr_psdz.get("unresolved_operation"),
                             "psdz_ecu_health": hr_psdz,
                             "partial_ediabas_report": build_partial_ediabas_snapshot(
                                 report, kind="health_report", missing_stages=["psdz_ecu_health"]
@@ -953,7 +950,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 return err_response(
                     "ERR_EXECUTION_STATE_UNKNOWN",
                     "Pre-purchase audit aborted on UNKNOWN ediabas_init; bus latched safely.",
-                    extra={"execution_state": "UNKNOWN", "bus_latched_unresolved": bool(lt_init.get("persisted")), "unresolved_operation": lt_init, "init": init_res},
+                    extra={**latched_fields(lt_init), "init": init_res},
                 )
             if not init_res.get("ok"):
                 return err_response("ERR_EDIABAS_FAULT", f"EDIABAS init failed: {init_res.get('error_text')}", extra={"init": init_res})
@@ -1337,9 +1334,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     "ERR_EXECUTION_STATE_UNKNOWN",
                     f"Pre-purchase audit aborted immediately because '{ua.operation}' returned UNKNOWN/process_left_running; bus latched safely.",
                     extra={
-                        "execution_state": "UNKNOWN",
-                        "bus_latched_unresolved": bool(ua.latch.get("persisted")),
-                        "unresolved_operation": ua.latch,
+                        **latched_fields(ua.latch),
                         "verdict": "INCOMPLETE",
                         "failed_call": ua.res,
                     },
@@ -1448,7 +1443,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 except Exception as psdz_exc:  # noqa: BLE001
                     ph = {"ok": False, "error": f"{type(psdz_exc).__name__}: {psdz_exc}"}
                 audit["psdz_forensics"] = ph
-                if isinstance(ph, dict) and (ph.get("bus_latched_unresolved") or _detect_unresolved_execution(ph) is not None):
+                if isinstance(ph, dict) and _detect_unresolved_execution(ph) is not None:
                     return _bounded(
                         {
                             "ok": False,
@@ -1456,9 +1451,8 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                             "error": "vehicle_pre_purchase_audit aborted because PSdZ live_ecu_health ended in UNKNOWN/timeout state; bus latched safely.",
                             "verdict": "INCOMPLETE",
                             "partial": True,
-                            "execution_state": "UNKNOWN",
+                            **latched_fields(ph.get("unresolved_operation")),
                             "bus_latched_unresolved": bool(ph.get("bus_latched_unresolved", True)),
-                            "unresolved_operation": ph.get("unresolved_operation"),
                             "psdz_forensics": ph,
                             "partial_ediabas_audit": build_partial_ediabas_snapshot(
                                 audit, kind="pre_purchase_audit", missing_stages=["psdz_forensics"]

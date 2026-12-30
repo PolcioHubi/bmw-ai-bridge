@@ -35,15 +35,16 @@ from .post_exec import (
     attach_session_close_to_result,
     bus_guard_on_unresolved,
     detach_active_worker_for_latch,
+    finish_live_reply,
     handle_clear_in_flight_failure,
     handle_dry_run_unresolved_result,
     handle_live_unresolved_result,
     handle_readonly_unresolved_result,
+    latch_live_exception,
     latch_unresolved_result as _latch_unresolved_result,
     record_live_post_exec_audit,
     release_ediabas_session_and_capture,
     run_live_or_prove_not_sent,
-    surface_new_latch,
 )
 from .snapshots import capture_artifact_snapshots, cleanup_snapshot_dir, safe_file_sha
 
@@ -1376,40 +1377,16 @@ class ExecutionOrchestrator:
                             )
                             if exc_pid is not None:
                                 self.arbiter.register_detached_worker(exc_pid, process_name=exc_proc)
-                            completed_exc = getattr(live_exc, "_bmw_completed_steps", None)
-                            partial_exc = getattr(live_exc, "_bmw_partial_results", None)
-                            reason_exc = f"Live operation '{spec.bus_operation}' aborted with exception {type(live_exc).__name__}: {live_exc}"
-                            if isinstance(completed_exc, list) and completed_exc:
-                                reason_exc = (
-                                    f"{reason_exc} (completed_steps={completed_exc}; do NOT repeat completed steps)"
-                                )
-                            latch_exc = self.arbiter.mark_unresolved_operation(
-                                operation=spec.bus_operation,
-                                owner=spec.bus_owner,
-                                process_name=exc_proc,
-                                pid=exc_pid,
-                                vin=ctx.vin,
-                                error_code="ERR_EXECUTION_STATE_UNKNOWN",
-                                reason=reason_exc,
-                                stage_dir_path=str(stage_dir_path) if stage_dir_path is not None else "",
+                            latch_live_exception(
+                                live_exc, self.arbiter, spec=spec, ctx=ctx, worker=(exc_pid, exc_proc), stage_dir_path=stage_dir_path,
                             )
-                            if isinstance(completed_exc, list) and completed_exc:
-                                latch_exc["completed_steps"] = list(completed_exc)
-                                latch_exc["partial_ok"] = True
-                            if isinstance(partial_exc, dict) and partial_exc:
-                                latch_exc["partial_results"] = dict(partial_exc)
-                            try:
-                                setattr(live_exc, "_bmw_unresolved_latch", latch_exc)
-                                setattr(live_exc, "_bmw_unresolved_op", spec.bus_operation)
-                            except Exception:
-                                pass
                             raise
                     # If a live operation ended in UNKNOWN state (e.g. TestAutomation/E-Sys left running after timeout,
                     # or EDIABAS post-send read loss / missing JOB_STATUS / unresolved=True),
                     # latch the vehicle bus persistently BEFORE releasing the lease and preserve the in-flight marker!
                     outcome = classify_operation_outcome(res, bus_owner=spec.bus_owner)
                     res["operation_outcome"] = outcome.to_dict()
-                    if outcome.keeps_bus_locked:
+                    if outcome.state == "UNKNOWN":
                         keep_stage_dir = True
                         handle_live_unresolved_result(
                             res,
@@ -1451,11 +1428,9 @@ class ExecutionOrchestrator:
                     session_close_info = self._release_ediabas_session_and_capture(
                         owner=spec.bus_owner,
                         vin=audit_vin,
+                        after_write=True,
                     )
-                    if session_close_info is not None:
-                        attach_session_close_to_result(res, session_close_info)
-                    if not spec.emergency_abort:
-                        surface_new_latch(res, self.arbiter)
+                    finish_live_reply(res, session_close_info, self.arbiter, spec=spec, vin=audit_vin)
             exec_ok = bool(res.get("ok"))
             res["dry_run"] = False
             res["risk"] = spec.risk
@@ -1488,6 +1463,7 @@ class ExecutionOrchestrator:
         *,
         owner: BusOwner,
         vin: str = "",
+        after_write: bool = False,
     ) -> dict[str, Any] | None:
         return release_ediabas_session_and_capture(
             self.ista_net,
@@ -1495,6 +1471,7 @@ class ExecutionOrchestrator:
             self.latch_unresolved_result,
             owner=owner,
             vin=vin,
+            after_write=after_write,
         )
 
     def _detach_active_worker_for_latch(

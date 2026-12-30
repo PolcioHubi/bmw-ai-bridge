@@ -18,6 +18,7 @@ from ..mcp_helpers import (
     err_response,
     unique_tag,
 )
+from ..operation_outcome import StepRecorder, is_stale_refusal, not_sent, unknown_fields, unknown_reply, with_step_record
 from ..orchestrator import (
     GuardedPlanSpec,
     LiveExecutionGrant,
@@ -621,7 +622,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 blocked_message="SafetyGate blocked FA VCM write.",
             )
 
-            def _fa_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+            def _fa_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant, steps: StepRecorder) -> dict[str, Any]:
                 snap_fa = grant.verified_snapshots.get("edited_fa", str(out_fa))
                 fa_vin_err = _check_edited_fa_vin_against_ctx(ctx, Path(snap_fa))
                 if fa_vin_err is not None:
@@ -647,41 +648,28 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 fresh_chk_vcm = orch.make_freshness_checker(spec, ctx)
                 stale_before_master = fresh_chk_vcm()
                 if stale_before_master is not None:
-                    return {
-                        **out_l,
-                        **stale_before_master,
-                        "ok": False,
-                        "execution_outcome": "NOT_SENT",
-                        "partial_ok": False,
-                        "completed_steps": [],
-                    }
+                    return not_sent({**out_l, **stale_before_master}, partial_ok=False)
                 args_m = ["-writeVcmMaster", "FA", *conn_args, "-in", vcm_fa_live]
-                m_res = orch.dispatch_with_freshness(
-                    esys_cli.run_batch,
-                    args_m,
-                    use_server=use_server,
-                    dry_run=False,
-                    log_prefix="vcm_write",
-                    assert_fresh=fresh_chk_vcm,
+                m_res = steps.run(
+                    "",
+                    "vcm_write_master",
+                    lambda: orch.dispatch_with_freshness(
+                        esys_cli.run_batch,
+                        args_m,
+                        use_server=use_server,
+                        dry_run=False,
+                        log_prefix="vcm_write",
+                        assert_fresh=fresh_chk_vcm,
+                    ),
                 )
                 out_l["vcm_write_master"] = m_res
-                if m_res.get("error_code") == "ERR_TELEMETRY_STALE":
-                    out_l.update({
-                        **m_res,
-                        "ok": False,
-                        "execution_outcome": "NOT_SENT",
-                        "partial_ok": False,
-                        "completed_steps": [],
-                        "failed_step": "vcm_write_master",
-                    })
-                    out_l["vcm_write_master"] = m_res
+                if is_stale_refusal(m_res):
+                    out_l = not_sent({**out_l, **m_res}, partial_ok=False, failed_step="vcm_write_master", vcm_write_master=m_res)
                     if write_backup_too:
-                        out_l["vcm_write_backup"] = {
-                            "ok": False,
-                            "skipped": True,
-                            "execution_outcome": "NOT_SENT",
-                            "reason": "Aborted backup write because Master VCM write was aborted before dispatch (stale telemetry).",
-                        }
+                        out_l["vcm_write_backup"] = not_sent(
+                            skipped=True,
+                            reason="Aborted backup write because Master VCM write was aborted before dispatch (stale telemetry).",
+                        )
                     return out_l
                 if not m_res.get("ok"):
                     out_l["ok"] = False
@@ -694,67 +682,59 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 if not write_backup_too:
                     out_l["ok"] = True
                     out_l["partial_ok"] = False
-                    out_l["completed_steps"] = ["vcm_write_master"]
+                    out_l["completed_steps"] = steps.confirmed
                     return out_l
-                # P0-03 / #15 / #05: Re-check original telemetry freshness after Master VCM write AND right before Backup VCM Popen!
-                stale_before_backup = fresh_chk_vcm()
-                if stale_before_backup is not None:
-                    out_l["vcm_write_backup"] = {
-                        **stale_before_backup,
-                        "execution_outcome": "NOT_SENT",
-                        "skipped": True,
-                        "reason": "Aborted VCM Backup write because live telemetry expired after VCM Master write.",
-                    }
+
+                def _backup_stopped(refusal: dict[str, Any], when: str, reason: str) -> dict[str, Any]:
+                    why = str(refusal.get("telemetry_failure_reason") or "")
+                    out_l["vcm_write_backup"] = not_sent(refusal, skipped=True, reason=reason)
                     out_l["ok"] = False
                     out_l["partial_ok"] = True
-                    out_l["completed_steps"] = ["vcm_write_master"]
+                    out_l["completed_steps"] = steps.confirmed
                     out_l["failed_step"] = "vcm_write_backup"
                     out_l["blocked_by_safety"] = True
-                    out_l["error_code"] = stale_before_backup["error_code"]
+                    out_l["error_code"] = str(refusal["error_code"])
+                    out_l["telemetry_failure_reason"] = why
                     out_l["error"] = (
-                        f"VCM Master FA write succeeded, but live telemetry expired before VCM Backup write "
-                        f"({stale_before_backup.get('telemetry_failure_reason', 'stale')}). "
+                        f"VCM Master FA write succeeded, but live telemetry expired before VCM Backup {when} ({why or 'stale'}). "
                         "Do NOT repeat VCM Master write; refresh telemetry via vehicle_connect and write ONLY VCM Backup "
                         f"(esys_read_vcm vcm_target='WRITE_BACKUP_FA', mode='batch', write_file_path='{out_fa}')."
                     )
-                    out_l["telemetry_failure_reason"] = stale_before_backup.get("telemetry_failure_reason", "")
                     return out_l
+
+                # P0-03 / #15 / #05: Re-check original telemetry freshness after Master VCM write AND right before Backup VCM Popen!
+                stale_before_backup = fresh_chk_vcm()
+                if stale_before_backup is not None:
+                    return _backup_stopped(
+                        stale_before_backup, "write", "Aborted VCM Backup write because live telemetry expired after VCM Master write.",
+                    )
                 args_b = ["-writeVcmBackup", "FA", *conn_args, "-in", vcm_fa_live]
                 try:
-                    b_res = orch.dispatch_with_freshness(
-                        esys_cli.run_batch,
-                        args_b,
-                        use_server=use_server,
-                        dry_run=False,
-                        log_prefix="vcm_write_bkp",
-                        assert_fresh=fresh_chk_vcm,
+                    b_res = steps.run(
+                        "",
+                        "vcm_write_backup",
+                        lambda: orch.dispatch_with_freshness(
+                            esys_cli.run_batch,
+                            args_b,
+                            use_server=use_server,
+                            dry_run=False,
+                            log_prefix="vcm_write_bkp",
+                            assert_fresh=fresh_chk_vcm,
+                        ),
                     )
                 except Exception as b_exc:  # noqa: BLE001
                     b_err_msg = f"{type(b_exc).__name__}: {b_exc}"
-                    out_l["vcm_write_backup"] = {
-                        "ok": False,
-                        "execution_state": "UNKNOWN",
-                        "execution_outcome": "UNKNOWN",
-                        "unresolved": True,
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "error": b_err_msg,
-                    }
-                    out_l["ok"] = False
+                    out_l["vcm_write_backup"] = unknown_reply(b_err_msg)
                     out_l["partial_ok"] = True
-                    out_l["completed_steps"] = ["vcm_write_master"]
+                    out_l["completed_steps"] = steps.confirmed
                     out_l["failed_step"] = "vcm_write_backup"
-                    out_l["execution_state"] = "UNKNOWN"
-                    out_l["execution_outcome"] = "UNKNOWN"
-                    out_l["unresolved"] = True
-                    out_l["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
-                    out_l["error"] = (
+                    return unknown_reply(
                         f"VCM Master FA write succeeded, but VCM Backup write raised {b_err_msg}. "
-                        "Do NOT repeat VCM Master write; verify VCM Backup state before any recovery."
+                        "Do NOT repeat VCM Master write; verify VCM Backup state before any recovery.",
+                        out_l,
                     )
-                    return out_l
                 except BaseException as b_base_exc:
                     try:
-                        setattr(b_base_exc, "_bmw_completed_steps", ["vcm_write_master"])
                         setattr(b_base_exc, "_bmw_partial_results", {"vcm_write_master": m_res})
                     except Exception:
                         pass
@@ -763,42 +743,18 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 if b_res.get("ok"):
                     out_l["ok"] = True
                     out_l["partial_ok"] = False
-                    out_l["completed_steps"] = ["vcm_write_master", "vcm_write_backup"]
-                elif b_res.get("error_code") == "ERR_TELEMETRY_STALE":
-                    out_l["vcm_write_backup"] = {
-                        **b_res,
-                        "execution_outcome": "NOT_SENT",
-                        "skipped": True,
-                        "reason": "Aborted VCM Backup write before dispatch because live telemetry expired after VCM Master write.",
-                    }
-                    out_l["ok"] = False
-                    out_l["partial_ok"] = True
-                    out_l["completed_steps"] = ["vcm_write_master"]
-                    out_l["failed_step"] = "vcm_write_backup"
-                    out_l["blocked_by_safety"] = True
-                    out_l["error_code"] = str(b_res["error_code"])
-                    out_l["telemetry_failure_reason"] = str(b_res.get("telemetry_failure_reason") or "")
-                    out_l["error"] = (
-                        f"VCM Master FA write succeeded, but live telemetry expired before VCM Backup dispatch "
-                        f"({b_res.get('telemetry_failure_reason', 'stale')}). "
-                        "Do NOT repeat VCM Master write; refresh telemetry via vehicle_connect and write ONLY VCM Backup "
-                        f"(esys_read_vcm vcm_target='WRITE_BACKUP_FA', mode='batch', write_file_path='{out_fa}')."
+                    out_l["completed_steps"] = steps.confirmed
+                elif is_stale_refusal(b_res):
+                    return _backup_stopped(
+                        b_res, "dispatch", "Aborted VCM Backup write before dispatch because live telemetry expired after VCM Master write.",
                     )
                 else:
                     out_l["ok"] = False
                     out_l["partial_ok"] = True
-                    out_l["completed_steps"] = ["vcm_write_master"]
+                    out_l["completed_steps"] = steps.confirmed
                     out_l["failed_step"] = "vcm_write_backup"
-                    b_unres = (
-                        b_res.get("unresolved") is True
-                        or str(b_res.get("execution_state") or "").strip().upper() == "UNKNOWN"
-                        or str(b_res.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
-                    )
-                    if b_unres:
-                        out_l["execution_state"] = "UNKNOWN"
-                        out_l["execution_outcome"] = "UNKNOWN"
-                        out_l["unresolved"] = True
-                        out_l["error_code"] = str(b_res.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN")
+                    if steps.is_unresolved(b_res):
+                        out_l.update(unknown_fields(str(b_res.get("error_code") or "")))
                     elif b_res.get("error_code"):
                         out_l["error_code"] = str(b_res["error_code"])
                     b_err_detail = str(b_res.get("error") or "VCM Backup write failed")
@@ -815,7 +771,7 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                 voltage_v=voltage_v,
                 rpm=rpm,
                 dry_run_fn=_fa_dry,
-                live_fn=_fa_live,
+                live_fn=with_step_record(_fa_live, bus_owner="esys"),
                 extra_block_details=lambda _ctx: res,
             )
             return _bounded(g_res, prefix="fa_edit")

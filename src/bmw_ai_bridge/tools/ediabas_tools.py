@@ -25,7 +25,17 @@ from ..mcp_helpers import (
     safe_filename_slug,
     unique_tag,
 )
-from ..operation_outcome import detect_unresolved_mutating_result
+from ..operation_outcome import (
+    StepRecorder,
+    detect_unanswered,
+    is_stale_refusal,
+    latched_fields,
+    not_sent,
+    process_fields,
+    unknown_fields,
+    unknown_reply,
+    with_step_record,
+)
 from ..orchestrator import (
     GuardedPlanSpec,
     LiveExecutionGrant,
@@ -269,7 +279,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 ed_fresh = orch.make_freshness_checker(spec, ctx)
                 stale_pre_ed = ed_fresh()
                 if stale_pre_ed is not None:
-                    return {**stale_pre_ed, "execution_outcome": "NOT_SENT", "completed_steps": []}
+                    return not_sent(stale_pre_ed)
                 ed_call_kw: dict[str, Any] = {
                     "timeout_s": max(45.0, t_ms / 1000.0 + 15.0),
                     "authorize_write": True,
@@ -615,11 +625,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
             tel_payload["error_code"] = "ERR_LEASE_BUDGET_EXCEEDED"
             tel_payload["error"] = f"Telemetry sampling exceeded the {lease_budget_s:.0f}s vehicle bus lease budget ({elapsed_lease_s:.1f}s)."
         if aborted_unresolved:
-            tel_payload["bus_latched_unresolved"] = bool((tel_latch or {}).get("persisted"))
-            if tel_latch is not None:
-                tel_payload["unresolved_operation"] = tel_latch
-            tel_payload["execution_state"] = "UNKNOWN"
-            tel_payload["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+            tel_payload.update(unknown_fields(), **latched_fields(tel_latch))
         # Trim inline_rows to fit UTF-8 MCP budget BEFORE json_bounded so returned_samples/omitted_samples stay accurate (#582)
         tel_budget = 60_000
         trimmed_for_bytes = False
@@ -722,14 +728,12 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 "note": f"Pass dry_run=False with confirm_plan_hash='{pf.plan_hash}' (and valid VIN) to clear fault memories.",
             }
 
-        def _clr_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+        def _clr_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant, steps: StepRecorder) -> dict[str, Any]:
             report: list[dict[str, Any]] = []
             pre_clear_snaps: dict[str, Any] = {}
             pre_clear_is_snaps: dict[str, Any] = {}
             pre_clear_snap_path = cfg.paths.exports_dir / f"pre_clear_dtc_{safe_filename_slug(ctx.vin or 'vehicle')}_{unique_tag()}.json"
             last_persisted_snap_path = ""
-            # Every FS_LOESCHEN / IS_LOESCHEN that left for the vehicle, whatever the ECU answered.
-            executed_steps: list[dict[str, Any]] = []
 
             def _dispatch_evidence() -> dict[str, Any]:
                 """What was already sent, for replies that end the series early."""
@@ -739,9 +743,9 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     for job, flag in (("FS_LOESCHEN", "fs_verified"), ("IS_LOESCHEN", "is_verified"))
                 }
                 return {
-                    "executed_steps": [{**s, "verified": verified.get((s["sgbd"], s["step"]), False)} for s in executed_steps],
-                    "attempted_targets": list(dict.fromkeys(s["sgbd"] for s in executed_steps)),
-                    "do_not_retry_vehicle_operation": bool(executed_steps),
+                    "executed_steps": [{**s.to_dict(), "verified": verified.get((s.target, s.step), False)} for s in steps.steps],
+                    "attempted_targets": steps.targets,
+                    "do_not_retry_vehicle_operation": steps.dispatched,
                 }
 
             def _persist_pre_clear_snapshot(
@@ -789,27 +793,9 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 unres: dict[str, Any] | None,
                 err_msg: str,
             ) -> dict[str, Any]:
-                out: dict[str, Any] = {
-                    "ok": False,
-                    "execution_state": "UNKNOWN",
-                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                    "error": err_msg,
-                    "results": report,
-                    **_dispatch_evidence(),
-                    "do_not_retry_vehicle_operation": True,
-                }
+                out = unknown_reply(err_msg, _dispatch_evidence(), results=report, do_not_retry_vehicle_operation=True)
                 if isinstance(resp, dict) or unres is not None:
-                    out["process_left_running"] = bool(
-                        (resp.get("process_left_running") if isinstance(resp, dict) else False)
-                        or (unres and unres.get("process_left_running"))
-                    )
-                    out["pid"] = (resp.get("pid") if isinstance(resp, dict) else None) or (
-                        unres.get("pid") if unres else None
-                    )
-                    out["process_name"] = (
-                        (resp.get("process_name") if isinstance(resp, dict) else None)
-                        or "BmwIstaBridge.exe"
-                    )
+                    out.update(process_fields(resp, unres))
                 if last_persisted_snap_path:
                     out["pre_clear_snapshot_path"] = last_persisted_snap_path
                 return out
@@ -827,22 +813,19 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     unexec_targets = list(targets[ab_idx:]) if aborted_step == "FS_LOESCHEN" else list(targets[ab_idx + 1 :])
                 except ValueError:
                     unexec_targets = [t for t in targets if t not in completed_ecus]
-                return {
-                    **stale_err,
-                    "ok": False,
-                    "partial_ok": any_mutated,
-                    # A refused job was sent as well, so NOT_SENT needs an empty list of steps and not just missing successes.
-                    "execution_outcome": "PARTIAL_STALE_ABORT" if executed_steps else "NOT_SENT",
-                    **_dispatch_evidence(),
-                    "cleared_ok": cleared_ok_so_far,
-                    "total": len(targets),
-                    "completed_steps": completed_ecus,
-                    "unexecuted_targets": unexec_targets,
-                    "aborted_before_sgbd": aborted_sgbd,
-                    "aborted_before_step": aborted_step,
-                    "results": report,
+                return steps.stop(
+                    stale_err,
+                    unexec_targets,
+                    partial_ok=any_mutated,
+                    executed_steps=_dispatch_evidence()["executed_steps"],
+                    cleared_ok=cleared_ok_so_far,
+                    total=len(targets),
+                    completed_steps=completed_ecus,
+                    aborted_before_sgbd=aborted_sgbd,
+                    aborted_before_step=aborted_step,
+                    results=report,
                     **({"pre_clear_snapshot_path": last_persisted_snap_path} if last_persisted_snap_path else {}),
-                }
+                )
 
             def _call_mutating_ediabas(params: dict[str, Any], check_fresh: Callable[[], dict[str, Any] | None]) -> dict[str, Any]:
                 kw: dict[str, Any] = {
@@ -858,18 +841,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         kw["assert_fresh"] = check_fresh
                 except (TypeError, ValueError):
                     pass
-                step = {"sgbd": str(params["sgbd"]), "step": str(params["job"]), "outcome": "UNKNOWN"}
-                executed_steps.append(step)  # recorded before the call: after an exception the job may still have left
-                resp = ista_net.call("ediabas_job", params, **kw)
-                if isinstance(resp, dict):
-                    if resp.get("execution_outcome") == "NOT_SENT" or resp.get("error_code") == "ERR_TELEMETRY_STALE":
-                        executed_steps.remove(step)
-                    elif not _is_unresolved_mutating_ediabas(resp):
-                        step["outcome"] = "CONFIRMED_OK" if resp.get("ok") is True else "CONFIRMED_REJECTED"
-                return resp
-
-            def _is_unresolved_mutating_ediabas(resp: Any) -> bool:
-                return isinstance(resp, dict) and detect_unresolved_mutating_result(resp, bus_owner="ediabas") is not None
+                return steps.run(str(params["sgbd"]), str(params["job"]), lambda: ista_net.call("ediabas_job", params, **kw))
 
             fresh_checker = orch.make_freshness_checker(spec, ctx)
 
@@ -877,7 +849,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 try:
                     before = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "FS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip})
                 except (TimeoutError, RuntimeError) as before_exc:
-                    before = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(before_exc).__name__}: {before_exc}"}
+                    before = unknown_reply(f"{type(before_exc).__name__}: {before_exc}")
                     report.append({
                         "sgbd": sgbd,
                         "before": before,
@@ -895,8 +867,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         None,
                         f"Pre-clear FS_LESEN on '{sgbd}' failed ({before_exc}) — aborted remaining targets before any FS_LOESCHEN.",
                     )
-                unres_before = _detect_unresolved_execution(before)
-                if unres_before is not None or (isinstance(before, dict) and before.get("timed_out")):
+                unres_before = detect_unanswered(before)
+                if unres_before is not None:
                     report.append({
                         "sgbd": sgbd,
                         "before": before,
@@ -947,7 +919,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                             {"sgbd": sgbd, "job": "IS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
                         )
                     except (TimeoutError, RuntimeError) as before_is_exc:
-                        before_is = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(before_is_exc).__name__}: {before_is_exc}"}
+                        before_is = unknown_reply(f"{type(before_is_exc).__name__}: {before_is_exc}")
                         report.append({
                             "sgbd": sgbd,
                             "before": before,
@@ -965,8 +937,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                             None,
                             f"Pre-clear IS_LESEN on '{sgbd}' failed ({before_is_exc}) — aborted remaining targets before any clear.",
                         )
-                    unres_before_is = _detect_unresolved_execution(before_is)
-                    if unres_before_is is not None or (isinstance(before_is, dict) and before_is.get("timed_out")):
+                    unres_before_is = detect_unanswered(before_is)
+                    if unres_before_is is not None:
                         report.append({
                             "sgbd": sgbd,
                             "before": before,
@@ -1025,24 +997,22 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         **({"is_skipped_reason": f"Pre-clear IS_LESEN snapshot failed to persist ({snap_err or 'empty path'}); skipped IS_LOESCHEN."} if include_info_memory else {}),
                     })
                     cleared_ok_so_far = sum(1 for item in report if item.get("verified") is True)
-                    return {
-                        "ok": False,
-                        "partial_ok": cleared_ok_so_far > 0,
-                        **({} if executed_steps else {"execution_outcome": "NOT_SENT"}),
-                        **_dispatch_evidence(),
-                        "completed_steps": [str(item.get("sgbd") or "") for item in report if item.get("verified") is True],
-                        "unexecuted_targets": list(targets[targets.index(sgbd) :]),
-                        "cleared_ok": cleared_ok_so_far,
-                        "total": len(targets),
-                        "error_code": "ERR_BACKUP_WRITE_FAILED",
-                        "error": (
+                    return steps.stop(
+                        _dispatch_evidence(),
+                        list(targets[targets.index(sgbd) :]),
+                        partial_ok=cleared_ok_so_far > 0,
+                        completed_steps=[str(item.get("sgbd") or "") for item in report if item.get("verified") is True],
+                        cleared_ok=cleared_ok_so_far,
+                        total=len(targets),
+                        error_code="ERR_BACKUP_WRITE_FAILED",
+                        error=(
                             f"Failed to durably persist pre-clear DTC snapshot before clearing '{sgbd}': "
                             f"{snap_err or 'empty snapshot path'}. Aborted before FS_LOESCHEN and stopped remaining target(s)."
                         ),
-                        "backup_write_error": snap_err or "empty snapshot path",
-                        "results": report,
+                        backup_write_error=snap_err or "empty snapshot path",
+                        results=report,
                         **({"pre_clear_snapshot_path": last_persisted_snap_path} if last_persisted_snap_path else {}),
-                    }
+                    )
                 if include_info_memory and before_is_complete_ok and not is_snapshot_persisted and not is_skipped_reason:
                     is_skipped_reason = (
                         f"Pre-clear IS_LESEN snapshot for '{sgbd}' was not durably persisted; skipped IS_LOESCHEN."
@@ -1072,7 +1042,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         fresh_checker,
                     )
                 except (TimeoutError, RuntimeError) as fs_exc:
-                    clr_fs = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(fs_exc).__name__}: {fs_exc}"}
+                    clr_fs = unknown_reply(f"{type(fs_exc).__name__}: {fs_exc}")
                     report.append({
                         "sgbd": sgbd,
                         "before": before,
@@ -1090,7 +1060,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         None,
                         f"FS_LOESCHEN on '{sgbd}' failed ({fs_exc}) — aborted remaining targets.",
                     )
-                if isinstance(clr_fs, dict) and clr_fs.get("error_code") == "ERR_TELEMETRY_STALE":
+                if is_stale_refusal(clr_fs):
                     report.append({
                         "sgbd": sgbd,
                         "before": before,
@@ -1106,7 +1076,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     })
                     return _stale_abort(clr_fs, aborted_sgbd=sgbd, aborted_step="FS_LOESCHEN")
                 unres_fs = _detect_unresolved_execution(clr_fs)
-                if _is_unresolved_mutating_ediabas(clr_fs):
+                if steps.is_unresolved(clr_fs):
                     report.append({
                         "sgbd": sgbd,
                         "before": before,
@@ -1187,7 +1157,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                             fresh_checker,
                         )
                     except (TimeoutError, RuntimeError) as is_exc:
-                        clr_is = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(is_exc).__name__}: {is_exc}"}
+                        clr_is = unknown_reply(f"{type(is_exc).__name__}: {is_exc}")
                         report.append({
                             "sgbd": sgbd,
                             "before": before,
@@ -1205,7 +1175,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                             None,
                             f"IS_LOESCHEN on '{sgbd}' failed ({is_exc}) — aborted remaining targets.",
                         )
-                    if isinstance(clr_is, dict) and clr_is.get("error_code") == "ERR_TELEMETRY_STALE":
+                    if is_stale_refusal(clr_is):
                         report.append({
                             "sgbd": sgbd,
                             "before": before,
@@ -1221,7 +1191,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         })
                         return _stale_abort(clr_is, aborted_sgbd=sgbd, aborted_step="IS_LOESCHEN")
                     unres_is = _detect_unresolved_execution(clr_is) if isinstance(clr_is, dict) else None
-                    if _is_unresolved_mutating_ediabas(clr_is):
+                    if steps.is_unresolved(clr_is):
                         report.append({
                             "sgbd": sgbd,
                             "before": before,
@@ -1243,7 +1213,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 try:
                     after = ista_net.call("ediabas_job", {"sgbd": sgbd, "job": "FS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip})
                 except (TimeoutError, RuntimeError) as after_exc:
-                    after = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(after_exc).__name__}: {after_exc}"}
+                    after = unknown_reply(f"{type(after_exc).__name__}: {after_exc}")
                     report.append({
                         "sgbd": sgbd,
                         "before": before,
@@ -1262,8 +1232,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         None,
                         f"Post-clear FS_LESEN on '{sgbd}' failed ({after_exc}) — {snap_note}",
                     )
-                unres_after = _detect_unresolved_execution(after)
-                if unres_after is not None or (isinstance(after, dict) and after.get("timed_out")):
+                unres_after = detect_unanswered(after)
+                if unres_after is not None:
                     report.append({
                         "sgbd": sgbd,
                         "before": before,
@@ -1346,7 +1316,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                                 {"sgbd": sgbd, "job": "IS_LESEN", "interface": ctx.interface, "remote_host": ctx.enet_ip},
                             )
                         except (TimeoutError, RuntimeError) as after_is_exc:
-                            after_is = {"ok": False, "execution_state": "UNKNOWN", "error": f"{type(after_is_exc).__name__}: {after_is_exc}"}
+                            after_is = unknown_reply(f"{type(after_is_exc).__name__}: {after_is_exc}")
                             report.append({
                                 "sgbd": sgbd,
                                 "before": before,
@@ -1375,8 +1345,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                                 None,
                                 f"Post-clear IS_LESEN on '{sgbd}' failed ({after_is_exc}) — {snap_note}",
                             )
-                        unres_after_is = _detect_unresolved_execution(after_is)
-                        if unres_after_is is not None or (isinstance(after_is, dict) and after_is.get("timed_out")):
+                        unres_after_is = detect_unanswered(after_is)
+                        if unres_after_is is not None:
                             report.append({
                                 "sgbd": sgbd,
                                 "before": before,
@@ -1501,6 +1471,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 "ok": all_ok,
                 "partial_ok": 0 < cleared_ok < len(targets),
                 "executed_steps": _dispatch_evidence()["executed_steps"],
+                "completed_steps": [str(item.get("sgbd") or "") for item in report if item.get("verified") is True],
                 "cleared_ok": cleared_ok,
                 "total": len(targets),
                 "results": report,
@@ -1533,7 +1504,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                 voltage_v=voltage_v,
                 rpm=rpm,
                 dry_run_fn=_clr_dry,
-                live_fn=_clr_live,
+                live_fn=with_step_record(_clr_live, bus_owner="ediabas"),
             ),
             prefix="clear_faults",
         )

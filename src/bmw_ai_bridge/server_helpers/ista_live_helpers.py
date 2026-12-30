@@ -29,7 +29,7 @@ from ..safety import (
     _extract_sgbd_stem,
     is_dme_sgbd,
 )
-from ..operation_outcome import classify_test_automation_outcome
+from ..operation_outcome import classify_test_automation_outcome, detect_unanswered, unknown_fields
 from ..telemetry_completeness import assess_ediabas_telemetry_completeness
 from .esys_properties import _resolve_safe_export_path
 
@@ -355,13 +355,7 @@ def _promote_mutating_ta_unknown(out: dict[str, Any], *, reason_code: str | None
         out.setdefault("diagnostic_error_code", reason_code)
     elif prev_code and prev_code != "ERR_EXECUTION_STATE_UNKNOWN":
         out.setdefault("diagnostic_error_code", prev_code)
-    out["ok"] = False
-    out["ta_process_launched"] = True
-    out["execution_confirmed"] = False
-    out["execution_state"] = "UNKNOWN"
-    out["execution_outcome"] = "UNKNOWN"
-    out["unresolved"] = True
-    out["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+    out.update(unknown_fields(), ta_process_launched=True, execution_confirmed=False)
     return out
 
 
@@ -392,7 +386,7 @@ def _enforce_new_ta_report_artifact(
     """Fail-closed post-launch C10/#20/#27/#29 check: verifies snapshot completeness AND binds a new/modified final report artifact."""
     if not isinstance(run_res, dict):
         return run_res
-    if _detect_unresolved_execution(run_res) is not None or run_res.get("timed_out"):
+    if detect_unanswered(run_res) is not None:
         return _classify_mutating_ta_outcome(run_res) if is_mutating else run_res
     if run_res.get("ok") is not True:
         return _classify_mutating_ta_outcome(run_res) if is_mutating else run_res
@@ -510,10 +504,8 @@ def _enforce_new_ta_report_artifact(
     out["new_report_artifacts"] = report_artifacts[:50]
     out["new_report_artifact_count"] = len(report_artifacts)
     if is_mutating:
-        out["ta_process_launched"] = True
-        out["execution_outcome"] = "CONFIRMED_OK"
-        out["unresolved"] = False
-    elif worker_outcome is not None:
+        return _classify_mutating_ta_outcome(out)
+    if worker_outcome is not None:
         out["execution_outcome"] = worker_outcome
     return out
 

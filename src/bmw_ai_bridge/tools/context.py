@@ -18,12 +18,14 @@ from ..config import BridgeConfig
 from ..mcp_helpers import json_bounded, set_tool_observer
 from ..mcp_helpers import wrap_tool_errors as _base_wrap_tool_errors
 from ..opencafdmap import OpenCafdMapStore
+from ..operation_outcome import is_session_close_unresolved
 from ..orchestrator import (
     ExecutionOrchestrator,
     GuardedPlanSpec,
     LiveExecutionGrant,
     ResolvedExecutionContext,
 )
+from ..orchestrator.post_exec import attach_session_close_to_result
 from ..presets import resolve_bmw_platform
 from ..safety import SafetyGate, extract_fa_xml_vins, is_valid_vin
 from ..server_helpers import (
@@ -467,14 +469,7 @@ class ServerContext:
 
     @staticmethod
     def _is_session_close_unresolved(close_status: dict[str, Any] | None) -> bool:
-        if not isinstance(close_status, dict):
-            return False
-        return (
-            str(close_status.get("execution_state") or "").strip().upper() == "UNKNOWN"
-            or close_status.get("bus_latched_unresolved") is True
-            or close_status.get("process_left_running") is True
-            or str(close_status.get("error_code") or "") == "ERR_EXECUTION_STATE_UNKNOWN"
-        )
+        return is_session_close_unresolved(close_status)
 
     @classmethod
     def attach_session_close(
@@ -486,23 +481,7 @@ class ServerContext:
         if not isinstance(payload, dict) or not isinstance(close_status, dict):
             return payload
         if cls._is_session_close_unresolved(close_status):
-            payload["session_close"] = close_status
-            payload["session_close_unresolved"] = True
-            payload["do_not_retry_vehicle_operation"] = True
-            payload["bus_latched_unresolved"] = bool(close_status.get("bus_latched_unresolved", False))
-            if close_status.get("bus_latch_persist_failed"):
-                payload["bus_latch_persist_failed"] = True
-                if close_status.get("bus_latch_error"):
-                    payload["bus_latch_error"] = close_status["bus_latch_error"]
-            if isinstance(close_status.get("unresolved_operation"), dict):
-                payload.setdefault("unresolved_operation", close_status["unresolved_operation"])
-            payload.setdefault(
-                "session_close_warning",
-                (
-                    "Primary operation finished, but EDIABAS session close (ediabas_end) ended in UNKNOWN state "
-                    "and the vehicle bus is latched unresolved. Do NOT retry the completed operation."
-                ),
-            )
+            attach_session_close_to_result(payload, close_status)
         else:
             payload.setdefault("session_close", close_status)
         return payload

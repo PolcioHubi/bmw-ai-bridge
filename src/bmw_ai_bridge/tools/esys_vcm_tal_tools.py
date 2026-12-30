@@ -22,6 +22,7 @@ from ..mcp_helpers import (
     safe_filename_slug,
     unique_tag,
 )
+from ..operation_outcome import StepRecorder, not_sent, with_step_record
 from ..orchestrator import (
     GuardedPlanSpec,
     LiveExecutionGrant,
@@ -594,12 +595,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 fresh_chk_vcm = orch.make_freshness_checker(spec, ctx)
                 stale_pre_vcm = fresh_chk_vcm()
                 if stale_pre_vcm is not None:
-                    out_stale: dict[str, Any] = {
-                        **stale_pre_vcm,
-                        "out_dir": str(out_d),
-                        "execution_outcome": "NOT_SENT",
-                        "completed_steps": [],
-                    }
+                    out_stale = not_sent(stale_pre_vcm, out_dir=str(out_d))
                     if c_cfg is not None:
                         out_stale["connection_config"] = str(c_cfg)
                     return out_stale
@@ -1055,7 +1051,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                         "params_preview": _idr_build(ctx),
                     }
 
-                def _idr_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+                def _idr_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant, steps: StepRecorder) -> dict[str, Any]:
                     p_call = _idr_build(ctx)
                     if "tal_xml" in grant.verified_snapshots:
                         p_call["tal_file"] = grant.verified_snapshots["tal_xml"]
@@ -1083,14 +1079,18 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     fresh_chk_idr = orch.make_freshness_checker(idr_spec, ctx)
                     stale_pre_idr = fresh_chk_idr()
                     if stale_pre_idr is not None:
-                        return {**stale_pre_idr, "idr_mode": im, "execution_outcome": "NOT_SENT", "completed_steps": []}
-                    r_idr = orch.dispatch_with_freshness(
-                        esys_java.call,
+                        return not_sent(stale_pre_idr, idr_mode=im)
+                    r_idr = steps.run(
+                        "",
                         "idr_tal",
-                        p_call,
-                        timeout_s=120.0,
-                        mutating=(im == "restore_live"),
-                        assert_fresh=fresh_chk_idr,
+                        lambda: orch.dispatch_with_freshness(
+                            esys_java.call,
+                            "idr_tal",
+                            p_call,
+                            timeout_s=120.0,
+                            mutating=(im == "restore_live"),
+                            assert_fresh=fresh_chk_idr,
+                        ),
                     )
                     if isinstance(r_idr, dict) and r_idr.get("ok"):
                         r_idr.update(generated_only=True, restore_executed=False)
@@ -1232,7 +1232,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                         voltage_v=voltage_v,
                         rpm=rpm,
                         dry_run_fn=_idr_dry,
-                        live_fn=_idr_live,
+                        live_fn=with_step_record(_idr_live, bus_owner="esys"),
                     ),
                     prefix="idr_tal",
                 )

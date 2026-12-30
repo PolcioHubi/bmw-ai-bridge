@@ -13,6 +13,7 @@ from typing import Any
 from ..arbiter import UnresolvedExecutionError
 from ..clients.esys_client import parse_cafd_sgbmid
 from ..mcp_helpers import safe_filename_slug, unique_tag
+from ..operation_outcome import latched_fields, unknown_fields
 from ..orchestrator import ResolvedExecutionContext
 from ..safety import extract_cafd_id_and_version, normalize_ecu_hex, sha256_file
 from .coding_readback_compare import (
@@ -1093,12 +1094,8 @@ def run_coding_readback_verification(
     )
     if lt_rb is not None:
         unk_err = "Post-write live_read_ncds ended in UNKNOWN state; bus latched."
-        out_live["ok"] = False
-        out_live["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+        out_live.update(unknown_fields(), **latched_fields(lt_rb))
         out_live["error"] = unk_err
-        out_live["execution_state"] = "UNKNOWN"
-        out_live["bus_latched_unresolved"] = bool(lt_rb.get("persisted"))
-        out_live["unresolved_operation"] = lt_rb
         out_live["do_not_retry_vehicle_operation"] = True
         out_live["readback_readable"] = False
         out_live["readback_verified"] = False

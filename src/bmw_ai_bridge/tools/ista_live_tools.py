@@ -15,7 +15,21 @@ from pydantic import Field
 from ..arbiter.telemetry_context import interface_family
 from ..diagnostics import VehicleFacts, is_ecu_not_fitted_response, is_ecu_transport_error
 from ..diagnostics.completeness import OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS
-from ..operation_outcome import classify_test_automation_outcome
+from ..operation_outcome import (
+    StepRecorder,
+    classify_test_automation_outcome,
+    detect_unanswered,
+    detect_unresolved_mutating_result,
+    is_missing_sgbd_or_job,
+    is_stale_refusal,
+    latched_fields,
+    mark_surviving_process_tree,
+    not_sent,
+    process_fields,
+    unknown_fields,
+    unknown_reply,
+    with_step_record,
+)
 from ..telemetry_completeness import assess_ediabas_telemetry_completeness
 from ..diagnostics.scanner import project_decoded_dtc
 from ..mcp_helpers import (
@@ -182,7 +196,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     return err_response(
                         "ERR_EXECUTION_STATE_UNKNOWN",
                         f"ista_vehicle_test aborted on UNKNOWN IDENT_FUNKTIONAL ({func_prg}); bus latched safely.",
-                        extra={"execution_state": "UNKNOWN", "bus_latched_unresolved": bool(lt_id.get("persisted")), "unresolved_operation": lt_id, "ident_funktional": id_res},
+                        extra={**latched_fields(lt_id), "ident_funktional": id_res},
                     )
                 fs_res = ista_net.call("ediabas_job", {"sgbd": func_prg, "job": "FS_LESEN_FUNKTIONAL", "interface": interface, "remote_host": eff_ip})
                 lt_fs = _latch_if_unresolved(fs_res, owner="ista_operation", operation=f"vehicle_test_fs_{func_prg}", default_proc="BmwIstaBridge.exe")
@@ -190,7 +204,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     return err_response(
                         "ERR_EXECUTION_STATE_UNKNOWN",
                         f"ista_vehicle_test aborted on UNKNOWN FS_LESEN_FUNKTIONAL ({func_prg}); bus latched safely.",
-                        extra={"execution_state": "UNKNOWN", "bus_latched_unresolved": bool(lt_fs.get("persisted")), "unresolved_operation": lt_fs, "ident_funktional": id_res, "fs_lesen_funktional": fs_res},
+                        extra={**latched_fields(lt_fs), "ident_funktional": id_res, "fs_lesen_funktional": fs_res},
                     )
                 return _bounded_ro(
                     _evaluate_functional_vehicle_test(id_res, fs_res, mode=mode, func_prg=func_prg),
@@ -373,49 +387,38 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     "job": "STEUERGERAETE_RESET",
                 }
 
-            def _reboot_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+            def _reboot_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant, steps: StepRecorder) -> dict[str, Any]:
                 rb_fresh = orch.make_freshness_checker(rb_spec, ctx)
                 init_r = ista_net.call("ediabas_init", {"interface": ctx.interface, "remote_host": ctx.enet_ip})
                 unres_init = _detect_unresolved_execution(init_r)
                 if unres_init is not None:
-                    return {
-                        "ok": False,
-                        "action": "reboot_ecus",
-                        "execution_state": "UNKNOWN",
-                        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                        "process_left_running": bool(unres_init.get("process_left_running")),
-                        "pid": unres_init.get("pid"),
-                        "process_name": unres_init.get("process_name") or "BmwIstaBridge.exe",
-                        "error": str(unres_init.get("error") or "EDIABAS init returned UNKNOWN/process_left_running; bus latched safely."),
-                        "init": init_r,
-                    }
+                    return unknown_reply(
+                        str(unres_init.get("error") or "EDIABAS init returned UNKNOWN/process_left_running; bus latched safely."),
+                        action="reboot_ecus",
+                        **process_fields(unres_init),
+                        init=init_r,
+                    )
                 if not init_r.get("ok"):
                     return {"ok": False, "error_code": "ERR_EDIABAS_FAULT", "error": f"EDIABAS init failed: {init_r.get('error_text')}", "init": init_r}
                 results_rb: list[dict[str, Any]] = []
                 ok_cnt = 0
                 fail_cnt = 0
-                attempted: list[str] = []
 
-                def _rb_stale_abort(stale_err: dict[str, Any], *, idx: int, aborted_sg: str) -> dict[str, Any]:
-                    completed_ecus = [str(item.get("sgbd") or "") for item in results_rb if item.get("ok") is True]
-                    unexec_ecus = list(target_sgbds[idx:])
-                    has_partial = ok_cnt > 0
+                def _rb_progress() -> dict[str, Any]:
+                    """What this series did so far, the same way for every reply that ends it."""
                     return {
-                        **stale_err,
-                        "ok": False,
                         "action": "reboot_ecus",
-                        "partial_ok": has_partial,
-                        "execution_outcome": "PARTIAL_STALE_ABORT" if attempted else "NOT_SENT",
-                        "attempted_targets": list(attempted),
-                        "do_not_retry_vehicle_operation": bool(attempted),
+                        "partial_ok": ok_cnt > 0,
                         "rebooted_ok": ok_cnt,
                         "rebooted_failed": fail_cnt,
-                        "completed_steps": completed_ecus,
-                        "unexecuted_targets": unexec_ecus,
-                        "aborted_before_sgbd": aborted_sg,
+                        "attempted_targets": steps.targets,
+                        "completed_steps": [str(item.get("sgbd") or "") for item in results_rb if item.get("ok") is True],
                         "excluded_dme_sgbds": excluded_dme_sgbds,
                         "results": results_rb,
                     }
+
+                def _rb_stale_abort(stale_err: dict[str, Any], *, idx: int, aborted_sg: str) -> dict[str, Any]:
+                    return steps.stop(stale_err, list(target_sgbds[idx:]), aborted_before_sgbd=aborted_sg, **_rb_progress())
 
                 rb_call_base_kw: dict[str, Any] = {
                     "timeout_s": 45.0,
@@ -447,38 +450,26 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         gw_sg, gw_reply, gw_kind = str(gw_plan["failed"]), gw_plan["reply"], str(gw_plan["error_kind"])
                         gw_err = str(gw_reply.get("error_text") or gw_reply.get("error") or "IDENT failed")
                         gw_unknown = gw_kind == "unknown"
-                        return {
-                            "ok": False,
-                            "action": "reboot_ecus",
-                            "error_code": (
-                                "ERR_EXECUTION_STATE_UNKNOWN"
-                                if gw_unknown
-                                else ("ERR_TRANSPORT_ERROR" if gw_kind == "transport_error" else "ERR_IDENT_FAILED")
-                            ),
-                            "error": (
-                                f"The gateway of this car could not be determined (IDENT on '{gw_sg}': {gw_kind}: {gw_err}); no ECU was reset. "
-                                "Check the connection, or name the ECUs in ecu_sgbds instead of ALL."
-                            ),
-                            **(
-                                {
-                                    "execution_state": "UNKNOWN",
-                                    "process_left_running": bool(gw_reply.get("process_left_running")),
-                                    "pid": gw_reply.get("pid"),
-                                    "process_name": gw_reply.get("process_name") or "BmwIstaBridge.exe",
-                                }
-                                if gw_unknown
-                                else {"execution_outcome": "NOT_SENT"}
-                            ),
-                            "partial_ok": False,
-                            "rebooted_ok": 0,
-                            "rebooted_failed": 0,
-                            "attempted_targets": [],
-                            "completed_steps": [],
-                            "unexecuted_targets": list(target_sgbds),
-                            "aborted_at_sgbd": gw_sg,
-                            "excluded_dme_sgbds": excluded_dme_sgbds,
-                            "results": [{"sgbd": gw_sg, "ok": False, "stage": "IDENT", "error_kind": gw_kind, "error": gw_err}],
-                        }
+                        results_rb.append({"sgbd": gw_sg, "ok": False, "stage": "IDENT", "error_kind": gw_kind, "error": gw_err})
+                        gw_text = (
+                            f"The gateway of this car could not be determined (IDENT on '{gw_sg}': {gw_kind}: {gw_err}); no ECU was reset. "
+                            "Check the connection, or name the ECUs in ecu_sgbds instead of ALL."
+                        )
+                        if gw_unknown:
+                            return unknown_reply(
+                                gw_text,
+                                _rb_progress(),
+                                **process_fields(gw_reply),
+                                unexecuted_targets=list(target_sgbds),
+                                aborted_at_sgbd=gw_sg,
+                            )
+                        return steps.stop(
+                            _rb_progress(),
+                            list(target_sgbds),
+                            error_code="ERR_TRANSPORT_ERROR" if gw_kind == "transport_error" else "ERR_IDENT_FAILED",
+                            error=gw_text,
+                            aborted_at_sgbd=gw_sg,
+                        )
                     absent_gateways = gw_plan["not_fitted"]
 
                 for idx, sg in enumerate(target_sgbds):
@@ -496,25 +487,15 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         id_r = _rb_ident(sg)
                         unres_id = _detect_unresolved_execution(id_r)
                         if unres_id is not None:
-                            results_rb.append({"sgbd": sg, "ok": False, "execution_state": "UNKNOWN", "error": unres_id.get("error_text") or unres_id.get("error")})
-                            return {
-                                "ok": False,
-                                "action": "reboot_ecus",
-                                "execution_state": "UNKNOWN",
-                                "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                                "process_left_running": bool(unres_id.get("process_left_running")),
-                                "pid": unres_id.get("pid"),
-                                "process_name": unres_id.get("process_name") or "BmwIstaBridge.exe",
-                                "error": f"IDENT on '{sg}' returned UNKNOWN/process_left_running; aborted remaining ECU reboots.",
-                                "attempted_targets": list(attempted),
-                                "do_not_retry_vehicle_operation": True,
-                                "completed_steps": [str(i.get("sgbd") or "") for i in results_rb if i.get("ok") is True],
-                                "unexecuted_targets": list(target_sgbds[idx:]),
-                                "rebooted_ok": ok_cnt,
-                                "rebooted_failed": fail_cnt + 1,
-                                "excluded_dme_sgbds": excluded_dme_sgbds,
-                                "results": results_rb,
-                            }
+                            fail_cnt += 1
+                            results_rb.append(unknown_reply(str(unres_id.get("error_text") or unres_id.get("error") or ""), sgbd=sg))
+                            return unknown_reply(
+                                f"IDENT on '{sg}' returned UNKNOWN/process_left_running; aborted remaining ECU reboots.",
+                                _rb_progress(),
+                                **process_fields(unres_id),
+                                do_not_retry_vehicle_operation=True,
+                                unexecuted_targets=list(target_sgbds[idx:]),
+                            )
                         if not id_r.get("ok") or not assess_ediabas_telemetry_completeness(id_r).trusted:
                             if (is_ecu_not_fitted_response(id_r)
                                     and sg.lower() not in {str(k).lower() for k in disc_rb}
@@ -538,79 +519,50 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                                 "error_kind": err_kind,
                                 "error": err_msg,
                             })
-                            completed_ecus = [str(item.get("sgbd") or "") for item in results_rb if item.get("ok") is True]
-                            unexec_ecus = list(target_sgbds[idx + 1 :])
-                            return {
-                                "ok": False,
-                                "action": "reboot_ecus",
-                                "error_code": "ERR_TRANSPORT_ERROR" if is_transport_err else "ERR_IDENT_FAILED",
-                                "error": f"IDENT on '{sg}' failed ({err_kind}: {err_msg}); aborted remaining ECU reboots.",
-                                "partial_ok": ok_cnt > 0,
-                                **({} if attempted else {"execution_outcome": "NOT_SENT"}),
-                                "attempted_targets": list(attempted),
-                                "do_not_retry_vehicle_operation": bool(attempted),
-                                "rebooted_ok": ok_cnt,
-                                "rebooted_failed": fail_cnt,
-                                "completed_steps": completed_ecus,
-                                "unexecuted_targets": unexec_ecus,
-                                "aborted_at_sgbd": sg,
-                                "excluded_dme_sgbds": excluded_dme_sgbds,
-                                "results": results_rb,
-                            }
+                            return steps.stop(
+                                _rb_progress(),
+                                list(target_sgbds[idx + 1 :]),
+                                error_code="ERR_TRANSPORT_ERROR" if is_transport_err else "ERR_IDENT_FAILED",
+                                error=f"IDENT on '{sg}' failed ({err_kind}: {err_msg}); aborted remaining ECU reboots.",
+                                aborted_at_sgbd=sg,
+                            )
                     # #02: Re-check original telemetry freshness AFTER IDENT and right BEFORE each STEUERGERAETE_RESET!
                     stale_pre_rst = rb_fresh()
                     if stale_pre_rst is not None:
                         return _rb_stale_abort(stale_pre_rst, idx=idx, aborted_sg=sg)
-                    r_rst = ista_net.call(
-                        "ediabas_job",
-                        {"sgbd": sg, "job": "STEUERGERAETE_RESET", "args": "", "interface": ctx.interface, "remote_host": ctx.enet_ip, "timeout_ms": 30000},
-                        **rb_call_base_kw,
-                    )
-                    if isinstance(r_rst, dict) and r_rst.get("error_code") == "ERR_TELEMETRY_STALE":
+                    rst_params = {
+                        "sgbd": sg, "job": "STEUERGERAETE_RESET", "args": "", "interface": ctx.interface,
+                        "remote_host": ctx.enet_ip, "timeout_ms": 30000,
+                    }
+                    r_rst = steps.run(sg, "STEUERGERAETE_RESET", lambda: ista_net.call("ediabas_job", rst_params, **rb_call_base_kw))
+                    if is_stale_refusal(r_rst):
                         return _rb_stale_abort(r_rst, idx=idx, aborted_sg=sg)
-                    if r_rst.get("execution_outcome") != "NOT_SENT":
-                        attempted.append(sg)
-                    unres_rst = _detect_unresolved_execution(r_rst)
-                    if unres_rst is not None or r_rst.get("timed_out"):
+                    unres_rst = detect_unresolved_mutating_result(r_rst, bus_owner="ediabas")
+                    if unres_rst is not None:
                         fail_cnt += 1
-                        results_rb.append({
-                            "sgbd": sg,
-                            "ok": False,
-                            "execution_state": "UNKNOWN",
-                            "timed_out": bool(r_rst.get("timed_out")),
-                            "process_left_running": bool(r_rst.get("process_left_running")),
-                            "error": r_rst.get("error_text") or r_rst.get("error"),
-                        })
-                        return {
-                            "ok": False,
-                            "action": "reboot_ecus",
-                            "execution_state": "UNKNOWN",
-                            "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                            "timed_out": bool(r_rst.get("timed_out")),
-                            "process_left_running": bool(r_rst.get("process_left_running") or (unres_rst and unres_rst.get("process_left_running"))),
-                            "pid": r_rst.get("pid") or (unres_rst.get("pid") if unres_rst else None),
-                            "process_name": r_rst.get("process_name") or (unres_rst.get("process_name") if unres_rst else "BmwIstaBridge.exe"),
-                            "error": f"STEUERGERAETE_RESET on '{sg}' ended in UNKNOWN state; aborted remaining ECU reboots.",
-                            "attempted_targets": list(attempted),
-                            "completed_steps": [str(i.get("sgbd") or "") for i in results_rb if i.get("ok") is True],
-                            "unexecuted_targets": list(target_sgbds[idx + 1 :]),
-                            "rebooted_ok": ok_cnt,
-                            "rebooted_failed": fail_cnt,
-                            "excluded_dme_sgbds": excluded_dme_sgbds,
-                            "results": results_rb,
-                        }
+                        rst_process: dict[str, Any] = {"timed_out": bool(r_rst.get("timed_out")), **process_fields(r_rst, unres_rst)}
+                        results_rb.append(unknown_reply(str(r_rst.get("error_text") or r_rst.get("error") or ""), sgbd=sg, **rst_process))
+                        return unknown_reply(
+                            f"STEUERGERAETE_RESET on '{sg}' ended in UNKNOWN state; aborted remaining ECU reboots.",
+                            _rb_progress(),
+                            **rst_process,
+                            do_not_retry_vehicle_operation=True,
+                            unexecuted_targets=list(target_sgbds[idx + 1 :]),
+                        )
                     if r_rst.get("ok"):
                         ok_cnt += 1
                     else:
                         fail_cnt += 1
                     results_rb.append({"sgbd": sg, "ok": bool(r_rst.get("ok")), "job_status": r_rst.get("job_status"), "error": r_rst.get("error_text") or r_rst.get("error")})
+                all_reset = ok_cnt > 0 and fail_cnt == 0
                 return {
-                    "ok": (ok_cnt > 0 and fail_cnt == 0),
-                    "action": "reboot_ecus",
-                    "rebooted_ok": ok_cnt,
-                    "rebooted_failed": fail_cnt,
-                    "excluded_dme_sgbds": excluded_dme_sgbds,
-                    "results": results_rb,
+                    **_rb_progress(),
+                    "ok": all_reset,
+                    "partial_ok": ok_cnt > 0 and not all_reset,
+                    # A reset that never left, for example because its SGBD does not exist.
+                    "unexecuted_targets": [
+                        str(r["sgbd"]) for r in results_rb if not r.get("skipped") and str(r["sgbd"]) not in steps.targets
+                    ],
                 }
 
             rb_spec = GuardedPlanSpec(
@@ -640,7 +592,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     voltage_v=voltage_v,
                     rpm=rpm,
                     dry_run_fn=_reboot_dry,
-                    live_fn=_reboot_live,
+                    live_fn=with_step_record(_reboot_live, bus_owner="ediabas"),
                 ),
                 prefix="reboot_ecus",
             )
@@ -868,29 +820,25 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
                 if snap_err is not None or snap_res_dir is None:
                     return snap_err or {"ok": False, "error_code": "ERR_SAFETY_BLOCKED"}
+                abl_run: dict[str, Any] = {
+                    "abl_executed": False, "abl_name": abl_real_name,
+                    "classified_risk": eff_abl_risk, "detected_actions": t_actions,
+                    "config_path": str(cfg_out_path), "result_dir": snap_res_dir, "attempt_tag": attempt_tag,
+                }
                 pre_snap = _snapshot_result_dir_detailed(Path(snap_res_dir))
                 if not pre_snap.get("complete", False):
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_TA_SNAPSHOT_INCOMPLETE",
-                        "error": (
+                    return not_sent(
+                        abl_run,
+                        error_code="ERR_TA_SNAPSHOT_INCOMPLETE",
+                        error=(
                             f"Pre-launch result directory snapshot is incomplete for '{snap_res_dir}' "
                             f"(truncated={bool(pre_snap.get('truncated'))}, errors={len(pre_snap.get('errors') or [])}); "
                             "refusing to launch mutating TestAutomation."
                         ),
-                        "abl_executed": False,
-                        "abl_name": abl_real_name,
-                        "classified_risk": eff_abl_risk,
-                        "detected_actions": t_actions,
-                        "config_path": str(cfg_out_path),
-                        "result_dir": snap_res_dir,
-                        "attempt_tag": attempt_tag,
-                        "ta_process_launched": False,
-                        "execution_outcome": "NOT_SENT",
-                        "pre_snapshot_complete": False,
-                        "snapshot_errors": list(pre_snap.get("errors") or [])[:50],
-                        "completed_steps": [],
-                    }
+                        ta_process_launched=False,
+                        pre_snapshot_complete=False,
+                        snapshot_errors=list(pre_snap.get("errors") or [])[:50],
+                    )
                 if hasattr(ista_net, "release_enet_session"):
                     try:
                         ista_net.release_enet_session()
@@ -899,18 +847,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 abl_fresh = orch.make_freshness_checker(spec, ctx)
                 stale_pre_abl = abl_fresh()
                 if stale_pre_abl is not None:
-                    return {
-                        **stale_pre_abl,
-                        "abl_executed": False,
-                        "abl_name": abl_real_name,
-                        "classified_risk": eff_abl_risk,
-                        "detected_actions": t_actions,
-                        "config_path": str(cfg_out_path),
-                        "result_dir": snap_res_dir,
-                        "attempt_tag": attempt_tag,
-                        "execution_outcome": "NOT_SENT",
-                        "completed_steps": [],
-                    }
+                    return not_sent(stale_pre_abl, **abl_run)
                 abl_call_kw: dict[str, Any] = {
                     "timeout_s": float(max(60, eff_timeout + 30)),
                     "authorize_write": True,
@@ -937,46 +874,18 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     },
                     **abl_call_kw,
                 )
-                if isinstance(run_res, dict) and run_res.get("error_code") == "ERR_TELEMETRY_STALE":
-                    return {
-                        **run_res,
-                        "abl_executed": False,
-                        "abl_name": abl_real_name,
-                        "classified_risk": eff_abl_risk,
-                        "detected_actions": t_actions,
-                        "config_path": str(cfg_out_path),
-                        "result_dir": snap_res_dir,
-                        "attempt_tag": attempt_tag,
-                        "ta_process_launched": False,
-                        "execution_outcome": "NOT_SENT",
-                        "completed_steps": [],
-                    }
+                if is_stale_refusal(run_res):
+                    return not_sent(run_res, ta_process_launched=False, **abl_run)
                 run_res = _enforce_new_ta_report_artifact(run_res, Path(snap_res_dir), pre_snap, is_mutating=True)
-                out_live: dict[str, Any] = {
-                    "ok": False, "abl_executed": False, "abl_name": abl_real_name,
-                    "classified_risk": eff_abl_risk, "detected_actions": t_actions,
-                    "config_path": str(cfg_out_path), "result_dir": snap_res_dir, "attempt_tag": attempt_tag, "execution": run_res,
-                }
-                if isinstance(run_res, dict):
-                    if "ta_process_launched" in run_res:
-                        out_live["ta_process_launched"] = bool(run_res["ta_process_launched"])
-                    if run_res.get("execution_outcome"):
-                        out_live["execution_outcome"] = run_res["execution_outcome"]
+                out_live: dict[str, Any] = {"ok": False, **abl_run, "execution": run_res}
+                if isinstance(run_res, dict) and "ta_process_launched" in run_res:
+                    out_live["ta_process_launched"] = bool(run_res["ta_process_launched"])
                 proof = _verify_abl_execution_evidence(run_res, abl_real_name) if run_res.get("ok") is True else None
                 if proof is not None:
                     out_live["abl_execution_proof"] = proof
                 abl_outcome = classify_test_automation_outcome(run_res, abl_proof=proof)
-                out_live["execution_outcome"] = abl_outcome.state
-                if abl_outcome.state == "CONFIRMED_OK":
-                    out_live["ok"] = True
-                    out_live["abl_executed"] = True
-                    return out_live
-                if abl_outcome.state == "UNKNOWN":
-                    out_live.update(execution_state="UNKNOWN", unresolved=True, do_not_retry_vehicle_operation=True)
-                if abl_outcome.reason_code:
-                    out_live["error_code"] = abl_outcome.reason_code
-                if abl_outcome.reason:
-                    out_live["error"] = abl_outcome.reason
+                out_live.update(abl_outcome.reply_fields())
+                out_live["abl_executed"] = out_live["ok"]
                 return out_live
 
             abl_artifacts: dict[str, str] = {"ta_config": str(cfg_out_path)}
@@ -1096,13 +1005,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                     if ro_pre_snap is not None and initial_res_dir:
                         res = _enforce_new_ta_report_artifact(res, Path(initial_res_dir), ro_pre_snap)
-                    if isinstance(res, dict) and res.get("tree_terminated") is False:
-                        res["ok"] = False
-                        res["process_left_running"] = True
-                        res["execution_state"] = "UNKNOWN"
-                        res["execution_outcome"] = "UNKNOWN"
-                        res["unresolved"] = True
-                        res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+                    mark_surviving_process_tree(res)
                     lt_ta = _latch_if_unresolved(
                         res,
                         owner="ista_operation",
@@ -1111,11 +1014,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         vin_hint=eff_vin,
                     )
                 if lt_ta is not None:
-                    res["ok"] = False
-                    res["execution_state"] = "UNKNOWN"
-                    res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
-                    res["bus_latched_unresolved"] = bool(lt_ta.get("persisted"))
-                    res["unresolved_operation"] = lt_ta
+                    res.update(unknown_fields(), **latched_fields(lt_ta))
                 res["classified_risk"] = ta_risk
                 res["detected_actions"] = ta_actions
                 audit_completed(safety, res, "ista_test_automation", {"config": str(cfg_p), "risk": ta_risk, "dry_run": False, "ok": res.get("ok")})
@@ -1182,33 +1081,26 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     return snap_err or {"ok": False, "error_code": "ERR_SAFETY_BLOCKED"}
                 pre_snap = _snapshot_result_dir_detailed(Path(snap_res_dir))
                 if not pre_snap.get("complete", False):
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_TA_SNAPSHOT_INCOMPLETE",
-                        "error": (
+                    return not_sent(
+                        error_code="ERR_TA_SNAPSHOT_INCOMPLETE",
+                        error=(
                             f"Pre-launch result directory snapshot is incomplete for '{snap_res_dir}' "
                             f"(truncated={bool(pre_snap.get('truncated'))}, errors={len(pre_snap.get('errors') or [])}); "
                             "refusing to launch mutating TestAutomation."
                         ),
-                        "classified_risk": live_risk,
-                        "detected_actions": live_actions,
-                        "result_dir": snap_res_dir,
-                        "ta_process_launched": False,
-                        "execution_outcome": "NOT_SENT",
-                        "pre_snapshot_complete": False,
-                        "snapshot_errors": list(pre_snap.get("errors") or [])[:50],
-                    }
+                        classified_risk=live_risk,
+                        detected_actions=live_actions,
+                        result_dir=snap_res_dir,
+                        ta_process_launched=False,
+                        pre_snapshot_complete=False,
+                        snapshot_errors=list(pre_snap.get("errors") or [])[:50],
+                    )
                 ta_fresh_chk = orch.make_freshness_checker(spec, ctx)
                 stale_pre_ta = ta_fresh_chk()
                 if stale_pre_ta is not None:
-                    return {
-                        **stale_pre_ta,
-                        "classified_risk": live_risk,
-                        "detected_actions": live_actions,
-                        "result_dir": snap_res_dir,
-                        "ta_process_launched": False,
-                        "execution_outcome": "NOT_SENT",
-                    }
+                    return not_sent(
+                        stale_pre_ta, classified_risk=live_risk, detected_actions=live_actions, result_dir=snap_res_dir, ta_process_launched=False,
+                    )
                 ta_call_kw: dict[str, Any] = {
                     "timeout_s": float(max(60, eff_ta_timeout + 30)),
                     "authorize_write": True, "allow_mutating_ta": grant.allow_mutating_ta,
@@ -1231,15 +1123,10 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     },
                     **ta_call_kw,
                 )
-                if isinstance(r, dict) and r.get("error_code") == "ERR_TELEMETRY_STALE":
-                    return {
-                        **r,
-                        "classified_risk": live_risk,
-                        "detected_actions": live_actions,
-                        "result_dir": snap_res_dir,
-                        "ta_process_launched": False,
-                        "execution_outcome": "NOT_SENT",
-                    }
+                if is_stale_refusal(r):
+                    return not_sent(
+                        r, classified_risk=live_risk, detected_actions=live_actions, result_dir=snap_res_dir, ta_process_launched=False,
+                    )
                 r = _enforce_new_ta_report_artifact(r, Path(snap_res_dir), pre_snap, is_mutating=True)
                 r["classified_risk"] = live_risk
                 r["detected_actions"] = live_actions
@@ -1302,6 +1189,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
             def _run_proc_ediabas(
                 ctx: ResolvedExecutionContext,
                 grant: LiveExecutionGrant | None,
+                steps: StepRecorder,
                 assert_fresh: Callable[[], dict[str, Any] | None] | None = None,
             ) -> dict[str, Any]:
                 call_kw: dict[str, Any] = {
@@ -1317,59 +1205,30 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                             call_kw["assert_fresh"] = assert_fresh
                     except (TypeError, ValueError):
                         pass
-                res = ista_net.call(
-                    "ediabas_job",
-                    {
-                        "sgbd": primary_sgbd, "job": proc["job"], "args": proc["args"],
+                def _send(sgbd: str) -> dict[str, Any]:
+                    params = {
+                        "sgbd": sgbd, "job": proc["job"], "args": proc["args"],
                         "interface": ctx.interface, "remote_host": ctx.enet_ip,
                         "timeout_ms": 60000 if is_mut else 30000,
-                    },
-                    **call_kw,
-                )
-                if isinstance(res, dict) and res.get("error_code") == "ERR_TELEMETRY_STALE":
-                    return {"procedure": proc_key, "completed_steps": [], **res}
+                    }
+                    return steps.run(sgbd, str(proc["job"]), lambda: ista_net.call("ediabas_job", params, **call_kw))
+
+                res = _send(primary_sgbd)
+                if is_stale_refusal(res):
+                    return not_sent(res, procedure=proc_key)
                 # Never invoke fallback SGBD if the primary call ended in UNKNOWN / process_left_running / timed_out!
-                if _detect_unresolved_execution(res) is not None or res.get("timed_out"):
+                if detect_unanswered(res) is not None or (is_mut and steps.is_unresolved(res)):
                     return {"procedure": proc_key, **res}
-                err_txt = str(res.get("error_text") or res.get("error") or "").upper()
-                is_prebus_sgbd_missing = (
-                    (not res.get("timed_out"))
-                    and (not res.get("job_status"))
-                    and (
-                        res.get("error_code") in (92, 95, 98, 110)
-                        or "SYS-0002" in err_txt
-                        or "SYS-0008" in err_txt
-                        or "SYS-0005" in err_txt
-                        or "OBJECT FILE NOT FOUND" in err_txt
-                        or "SGBD FILE NOT FOUND" in err_txt
-                    )
-                )
-                can_fallback = (
-                    (not res.get("ok"))
-                    and bool(fallback_sgbd)
-                    and ((not is_mut) or is_prebus_sgbd_missing)
-                )
-                if can_fallback:
+                # A write goes to the other SGBD only when the first one provably never ran it.
+                if not res.get("ok") and fallback_sgbd and (not is_mut or is_missing_sgbd_or_job(res)):
                     # P0-03: Re-check original telemetry freshness before sending to fallback group!
                     if assert_fresh is not None:
                         stale_fb = assert_fresh()
                         if stale_fb is not None:
-                            return {
-                                "procedure": proc_key,
-                                "primary_attempt": res,
-                                "fallback_skipped_grp": fallback_sgbd,
-                                "completed_steps": [],
-                                **stale_fb,
-                            }
-                    fb = ista_net.call(
-                        "ediabas_job",
-                        {
-                            "sgbd": fallback_sgbd, "job": proc["job"], "args": proc["args"],
-                            "interface": ctx.interface, "remote_host": ctx.enet_ip,
-                            "timeout_ms": 60000 if is_mut else 30000,
-                        },
-                        **call_kw,
-                    )
+                            return not_sent(
+                                stale_fb, steps=steps, procedure=proc_key, primary_attempt=res, fallback_skipped_grp=fallback_sgbd,
+                            )
+                    fb = _send(fallback_sgbd)
                     res = {"primary_attempt": res, "used_fallback_grp": fallback_sgbd, **fb}
                 return {"procedure": proc_key, **res}
 
@@ -1405,7 +1264,12 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                         voltage_v=voltage_v,
                         rpm=rpm,
                         dry_run_fn=lambda _ctx, _pf: {"ok": True, "procedure": proc_key, **proc},
-                        live_fn=lambda ctx, _pf, grant: _run_proc_ediabas(ctx, grant, assert_fresh=orch.make_freshness_checker(spec, ctx)),
+                        live_fn=with_step_record(
+                            lambda ctx, _pf, grant, steps: _run_proc_ediabas(
+                                ctx, grant, steps, assert_fresh=orch.make_freshness_checker(spec, ctx)
+                            ),
+                            bus_owner="ista_operation",
+                        ),
                     )
                 )
 
@@ -1431,7 +1295,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 drivetrain="", telemetry_verified=None, telemetry_source="",
             )
             with _ediabas_bus_lease("ista_operation", f"service_{proc_key}", interface=interface, target_ip=eff_ip, vin=eff_vin):
-                res = _run_proc_ediabas(ro_ctx, None)
+                res = _run_proc_ediabas(ro_ctx, None, StepRecorder())
                 lt_svc = _latch_if_unresolved(
                     res,
                     owner="ista_operation",
@@ -1440,11 +1304,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     vin_hint=eff_vin,
                 )
             if lt_svc is not None:
-                res["ok"] = False
-                res["execution_state"] = "UNKNOWN"
-                res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
-                res["bus_latched_unresolved"] = bool(lt_svc.get("persisted"))
-                res["unresolved_operation"] = lt_svc
+                res.update(unknown_fields(), **latched_fields(lt_svc))
             audit_completed(safety, res, "ista_service_procedure", {"procedure": proc_key, "ok": res.get("ok")})
             return _json(res)
 
@@ -1613,13 +1473,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
                 if wf_pre_snap is not None and out_res_dir:
                     run_res = _enforce_new_ta_report_artifact(run_res, Path(out_res_dir), wf_pre_snap)
-                if isinstance(run_res, dict) and run_res.get("tree_terminated") is False:
-                    run_res["ok"] = False
-                    run_res["process_left_running"] = True
-                    run_res["execution_state"] = "UNKNOWN"
-                    run_res["execution_outcome"] = "UNKNOWN"
-                    run_res["unresolved"] = True
-                    run_res["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+                mark_surviving_process_tree(run_res)
                 lt_ta = _latch_if_unresolved(
                     run_res,
                     owner="ista_operation",
@@ -1630,11 +1484,8 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
             audit_completed(safety, run_res, "ista_test_automation_workflow", {"workflow": workflow, "ok": run_res.get("ok"), "result_dir": out_res_dir or None, "unresolved": bool(lt_ta)})
             if lt_ta is not None:
                 unk_wf: dict[str, Any] = {
-                    "ok": False,
-                    "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                    "execution_state": "UNKNOWN",
-                    "bus_latched_unresolved": bool(lt_ta.get("persisted")),
-                    "unresolved_operation": lt_ta,
+                    **unknown_fields(),
+                    **latched_fields(lt_ta),
                     "workflow": workflow,
                     "config_path": str(cfg_p),
                     "result_dir": out_res_dir or None,

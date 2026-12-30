@@ -28,6 +28,7 @@ from ..mcp_helpers import (
 )
 from ..mcp_helpers.responses import SNAPSHOT_WRITE_LOCAL_ANN
 from ..measurement_policy import live_samples
+from ..operation_outcome import latched_fields
 from ..orchestrator import (
     _assert_no_symlink_or_junction,
     extract_series_from_fa as _extract_series_from_fa,
@@ -332,7 +333,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                                 return err_response(
                                     "ERR_EXECUTION_STATE_UNKNOWN",
                                     "vehicle_snapshot_backup aborted on UNKNOWN live_read_vcm state; bus latched safely.",
-                                    extra={"execution_state": "UNKNOWN", "bus_latched_unresolved": bool(lt_vcm_bkp.get("persisted")), "unresolved_operation": lt_vcm_bkp},
+                                    extra={**latched_fields(lt_vcm_bkp)},
                                 )
                             live_vcm_data = live if isinstance(live, dict) else None
                             need_fa_from_live = "fa_xml" not in manifest["files"]
@@ -479,9 +480,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                                     "ERR_EXECUTION_STATE_UNKNOWN",
                                     "vehicle_snapshot_backup aborted on UNKNOWN live_read_ncds state; bus latched safely and unpublished directory cleanup deferred until JVM exits.",
                                     extra={
-                                        "execution_state": "UNKNOWN",
-                                        "bus_latched_unresolved": bool(lt_ncd_bkp.get("persisted")),
-                                        "unresolved_operation": lt_ncd_bkp,
+                                        **latched_fields(lt_ncd_bkp),
                                         "unpublished_backup_dir": str(out_dir),
                                         "cleanup_deferred": True,
                                     },
@@ -831,9 +830,8 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                         unres_msg,
                         extra={
                             "partial": True,
-                            "execution_state": "UNKNOWN",
+                            **latched_fields(getattr(unres_exc, "latch", None) or arbiter.get_unresolved_operation()),
                             "bus_latched_unresolved": True,
-                            "unresolved_operation": getattr(unres_exc, "latch", None) or arbiter.get_unresolved_operation(),
                             "base_backup_preserved": True,
                             "manifest_path": str(manifest_path),
                             "verification": base_verification,

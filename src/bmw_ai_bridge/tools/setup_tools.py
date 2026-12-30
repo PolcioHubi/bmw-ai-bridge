@@ -41,6 +41,7 @@ from ..measurement_policy import (
     shows_motion,
     voltage_spread_conflict,
 )
+from ..operation_outcome import latched_fields
 from ..presets import resolve_bmw_platform
 from ..safety import is_valid_vin
 from ..safety.standstill import is_auto_transmission_sa
@@ -221,9 +222,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     "ERR_EXECUTION_STATE_UNKNOWN",
                     "vehicle_connect aborted on UNKNOWN ediabas_init; bus latched safely.",
                     extra={
-                        "execution_state": "UNKNOWN",
-                        "bus_latched_unresolved": bool(lt_ci.get("persisted")),
-                        "unresolved_operation": lt_ci,
+                        **latched_fields(lt_ci),
                         "step": "ediabas_init",
                         "detail": init_res,
                     },
@@ -748,9 +747,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     "ERR_EXECUTION_STATE_UNKNOWN",
                     f"vehicle_connect aborted immediately because '{ua.operation}' returned UNKNOWN/process_left_running; bus latched safely.",
                     extra={
-                        "execution_state": "UNKNOWN",
-                        "bus_latched_unresolved": bool(ua.latch.get("persisted")),
-                        "unresolved_operation": ua.latch,
+                        **latched_fields(ua.latch),
                         "failed_probe": ua.res,
                     },
                 )

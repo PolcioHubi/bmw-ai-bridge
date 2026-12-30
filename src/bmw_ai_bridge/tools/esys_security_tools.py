@@ -31,6 +31,7 @@ from ..mcp_helpers import (
     json_dumps as _json,
     unique_tag,
 )
+from ..operation_outcome import detect_unresolved_execution, is_stale_refusal, not_sent, unknown_fields
 from ..orchestrator import (
     GuardedPlanSpec,
     LiveExecutionGrant,
@@ -268,7 +269,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 fresh_chk_swt = orch.make_freshness_checker(spec, ctx)
                 stale_pre_swt = fresh_chk_swt()
                 if stale_pre_swt is not None:
-                    return {**stale_pre_swt, "swt_config": str(s_cfg), "execution_outcome": "NOT_SENT", "completed_steps": []}
+                    return not_sent(stale_pre_swt, swt_config=str(s_cfg))
                 r = orch.dispatch_with_freshness(
                     esys_cli.run_batch,
                     ["-swtaction", str(s_cfg)],
@@ -277,8 +278,8 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     log_prefix=f"swt_{act}",
                     assert_fresh=fresh_chk_swt,
                 )
-                if r.get("error_code") == "ERR_TELEMETRY_STALE":
-                    return {**r, "swt_config": str(s_cfg), "execution_outcome": "NOT_SENT", "completed_steps": []}
+                if is_stale_refusal(r):
+                    return not_sent(r, swt_config=str(s_cfg))
                 return {"ok": bool(r.get("ok")), "swt_config": str(s_cfg), "execution": r}
 
             spec = GuardedPlanSpec(
@@ -569,14 +570,12 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     # do NOT spuriously latch the bus as UNKNOWN unless execution_state is already UNKNOWN or process was left running!
                     if (
                         r.get("exit_code") == 3
-                        and str(r.get("execution_state") or "").upper() != "UNKNOWN"
-                        and not r.get("process_left_running")
+                        and detect_unresolved_execution(r) is None
                     ):
                         out_a["error_code"] = "ERR_ESYS_SERVER_UNAVAILABLE"
                         out_a["error"] = "E-Sys Batch Server is not reachable (exit_code=3); abort command did not reach the server."
                     else:
-                        out_a["execution_state"] = "UNKNOWN"
-                        out_a["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN"
+                        out_a.update(unknown_fields())
                         out_a["error"] = "Emergency TAL abort failed — execution state is UNKNOWN; verify ECU state before any further bus operation."
                 return out_a
 
@@ -646,9 +645,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                         vin_hint=eff_vin_clean,
                     )
                     if lt_so is not None:
-                        res["ok"] = False
-                        res["execution_state"] = "UNKNOWN"
-                        res.setdefault("error_code", "ERR_EXECUTION_STATE_UNKNOWN")
+                        res.update(unknown_fields(str(res.get("error_code") or "")))
                     elif res.get("ok"):
                         persist_ok = False
                         persist_err_msg = ""
@@ -929,7 +926,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 fresh_chk_adv = orch.make_freshness_checker(spec, ctx)
                 stale_pre_adv = fresh_chk_adv()
                 if stale_pre_adv is not None:
-                    return {**stale_pre_adv, "execution_outcome": "NOT_SENT", "completed_steps": []}
+                    return not_sent(stale_pre_adv)
                 with esys_cli.freshness_scope(fresh_chk_adv):
                     return _adv_live(ctx, pf, grant)
 
@@ -1168,7 +1165,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     fresh_chk_29 = orch.make_freshness_checker(auth29_spec, ctx)
                     stale_pre_29 = fresh_chk_29()
                     if stale_pre_29 is not None:
-                        return {**stale_pre_29, "execution_outcome": "NOT_SENT", "completed_steps": []}
+                        return not_sent(stale_pre_29)
                     r29 = orch.dispatch_with_freshness(
                         esys_java.call,
                         "live_secure_diagnostics",
@@ -1381,7 +1378,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     fresh_chk_gw = orch.make_freshness_checker(gw_spec, ctx)
                     stale_pre_gw = fresh_chk_gw()
                     if stale_pre_gw is not None:
-                        return {**stale_pre_gw, "execution_outcome": "NOT_SENT", "completed_steps": []}
+                        return not_sent(stale_pre_gw)
                     return orch.dispatch_with_freshness(
                         esys_java.call,
                         "live_secure_diagnostics",
@@ -1477,7 +1474,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 fresh_chk_life = orch.make_freshness_checker(spec, ctx)
                 stale_pre_life = fresh_chk_life()
                 if stale_pre_life is not None:
-                    return {**stale_pre_life, "execution_outcome": "NOT_SENT", "completed_steps": []}
+                    return not_sent(stale_pre_life)
                 with esys_cli.freshness_scope(fresh_chk_life):
                     return _life_live(ctx, pf, grant)
 

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
-from ..operation_outcome import is_unresolved_response
+from ..operation_outcome import is_unresolved_response, not_sent, unknown_reply
 
 MAX_WORKER_LOG_BYTES = 5 * 1024 * 1024  # 5 MB rotation threshold
 
@@ -83,10 +83,7 @@ class GuardedStdinWrite:
             if self._assert_fresh is not None:
                 stale = self._assert_fresh()
                 if stale is not None:
-                    refusal = dict(stale)
-                    refusal.setdefault("execution_outcome", "NOT_SENT")
-                    refusal.setdefault("completed_steps", [])
-                    return refusal
+                    return not_sent(stale)
             self.thread = threading.Thread(target=self._run, args=(time.monotonic(),), daemon=True, name=self._name)
             self.thread.start()
             self.thread.join(timeout=join_timeout_s())
@@ -96,16 +93,13 @@ class GuardedStdinWrite:
                 break
         if not self.abandon():
             return None
-        return {
-            "ok": False,
-            "blocked_by_safety": True,
+        return not_sent(
+            blocked_by_safety=True,
             # Same code as a stale measurement, because a series of jobs has to stop here for the same reason.
-            "error_code": "ERR_TELEMETRY_STALE",
-            "telemetry_failure_reason": "send_delayed_after_final_check",
-            "execution_outcome": "NOT_SENT",
-            "completed_steps": [],
-            "error": "The computer was too busy to send the command right after the last check; nothing was sent.",
-        }
+            error_code="ERR_TELEMETRY_STALE",
+            telemetry_failure_reason="send_delayed_after_final_check",
+            error="The computer was too busy to send the command right after the last check; nothing was sent.",
+        )
 
 
 def rotate_log_if_large(path: Path, *, max_bytes: int = MAX_WORKER_LOG_BYTES) -> None:
@@ -333,17 +327,7 @@ def make_unknown_state_result(
     **extra: Any,
 ) -> dict[str, Any]:
     """Single Source of Truth for ERR_EXECUTION_STATE_UNKNOWN worker IPC envelopes."""
-    out: dict[str, Any] = {
-        "ok": False,
-        "execution_state": "UNKNOWN",
-        "execution_outcome": "UNKNOWN",
-        "unresolved": True,
-        "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-        "process_left_running": process_left_running,
-        "pid": pid,
-        "process_name": process_name,
-        "error": error,
-    }
+    out = unknown_reply(error, process_left_running=process_left_running, pid=pid, process_name=process_name)
     if timed_out:
         out["timed_out"] = True
     if parent_exited is not None:

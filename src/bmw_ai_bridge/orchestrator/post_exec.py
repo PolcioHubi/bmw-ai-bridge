@@ -9,7 +9,16 @@ from ..arbiter import BusOwner, UnresolvedExecutionError, VehicleBusArbiter
 from ..clients._worker_ipc import WorkerNotStartedError, requests_sent_count
 from ..operation_outcome import _AMBIGUOUS_MUTATING_JOB_STATUS_TOKENS as _AMBIGUOUS_MUTATING_JOB_STATUS_TOKENS
 from ..operation_outcome import detect_unresolved_mutating_result as detect_unresolved_mutating_result
-from ..operation_outcome import classify_operation_outcome, require_definite_outcome
+from ..operation_outcome import is_session_close_unresolved as is_session_close_unresolved
+from ..operation_outcome import (
+    OperationOutcome,
+    classify_exception_outcome,
+    classify_operation_outcome,
+    not_sent,
+    require_definite_outcome,
+    unknown_fields,
+    unknown_reply,
+)
 from ..safety import SafetyGate
 from .models import (
     GuardedPlanSpec,
@@ -18,17 +27,6 @@ from .models import (
     _is_serial_interface,
     _valid_pid,
 )
-
-def is_session_close_unresolved(close_status: dict[str, Any] | None) -> bool:
-    """True when structured EDIABAS session close status ended in UNKNOWN / latched / surviving-worker state."""
-    if not isinstance(close_status, dict):
-        return False
-    return (
-        str(close_status.get("execution_state") or "").strip().upper() == "UNKNOWN"
-        or close_status.get("bus_latched_unresolved") is True
-        or close_status.get("process_left_running") is True
-        or str(close_status.get("error_code") or "") == "ERR_EXECUTION_STATE_UNKNOWN"
-    )
 
 
 def attach_session_close_to_result(res: Any, close_status: dict[str, Any] | None) -> Any:
@@ -76,6 +74,7 @@ def release_ediabas_session_and_capture(
     *,
     owner: BusOwner,
     vin: str = "",
+    after_write: bool = False,
 ) -> dict[str, Any] | None:
     """Releases EDIABAS session after an op using full `ediabas_end()` and preserves error/UNKNOWN status (P1-23).
 
@@ -84,6 +83,9 @@ def release_ediabas_session_and_capture(
       - channel error (`ok=False` even when another channel reported `released=True`)
       - exception during close (never silently dropped even without a bus latch)
       - unresolved close (`execution_state=UNKNOWN`, latches bus fail-closed)
+
+    The client turns every close error it understands into a reply. With `after_write` an exception that still gets out counts
+    as UNKNOWN, because nobody can tell whether the session of that write is closed.
     """
     if owner not in ("ediabas", "ista_operation"):
         return None
@@ -103,6 +105,8 @@ def release_ediabas_session_and_capture(
             rel_res = rel_fn()
     except Exception as rel_exc:  # noqa: BLE001
         rel_exc_msg = f"{type(rel_exc).__name__}: {rel_exc}"
+        if after_write:
+            rel_res = unknown_reply(f"EDIABAS session close raised {rel_exc_msg}")
 
     after_latch = arbiter.get_unresolved_operation()
     if after_latch is None and isinstance(rel_res, dict) and _detect_unresolved_execution(rel_res) is not None:
@@ -202,22 +206,108 @@ def surface_new_latch(res: Any, arbiter: VehicleBusArbiter) -> None:
         res["do_not_retry_vehicle_operation"] = True
 
 
+def finish_live_reply(
+    res: Any,
+    close_status: dict[str, Any] | None,
+    arbiter: VehicleBusArbiter,
+    *,
+    spec: GuardedPlanSpec,
+    vin: str = "",
+) -> None:
+    """Decides the operation first and adds the session close beside it, so that neither rewrites the other one."""
+    if isinstance(res, dict) and "operation_outcome" not in res:
+        res["operation_outcome"] = classify_operation_outcome(res, bus_owner=spec.bus_owner).to_dict()
+    if isinstance(res, dict) and is_session_close_unresolved(res.get("session_close")):
+        close_status = res["session_close"]  # closing again afterwards does not answer what happened the first time
+    if close_status is not None:
+        attach_session_close_to_result(res, close_status)
+    if isinstance(res, dict) and isinstance(res.get("session_close"), dict):
+        decided = classify_operation_outcome(res, bus_owner=spec.bus_owner)
+        res["operation_outcome"]["session_close"] = decided.facts.session_close
+        if decided.facts.session_close == "UNKNOWN":
+            res["operation_outcome"]["keeps_bus_locked"] = True
+            if arbiter.get_unresolved_operation() is None:
+                # A close that a tool ran itself was not latched on the way here.
+                close = res["session_close"]
+                arbiter.mark_unresolved_operation(
+                    operation="ediabas:ediabas_end",
+                    owner=spec.bus_owner,
+                    process_name=str(close.get("process_name") or "BmwIstaBridge.exe"),
+                    pid=_valid_pid(close.get("pid")),
+                    vin=vin,
+                    error_code=str(close.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
+                    reason=str(close.get("error") or "EDIABAS session close ended in UNKNOWN state."),
+                )
+    if not spec.emergency_abort:
+        surface_new_latch(res, arbiter)
+
+
+def latch_live_exception(
+    exc: BaseException,
+    arbiter: VehicleBusArbiter,
+    *,
+    spec: GuardedPlanSpec,
+    ctx: ResolvedExecutionContext,
+    worker: tuple[int | None, str],
+    stage_dir_path: Path | None,
+) -> None:
+    """Latches the bus for a live operation that raised, from the same decision that the plan and the audit log get."""
+    outcome = classify_exception_outcome(exc)
+    completed = list(outcome.completed_steps)
+    reason = f"Live operation '{spec.bus_operation}' aborted with exception {outcome.reason}"
+    if completed:
+        reason = f"{reason} (completed_steps={completed}; do NOT repeat completed steps)"
+    pid, process_name = worker
+    latch = arbiter.mark_unresolved_operation(
+        operation=spec.bus_operation,
+        owner=spec.bus_owner,
+        process_name=process_name,
+        pid=pid,
+        vin=ctx.vin,
+        error_code=outcome.reason_code,
+        reason=reason,
+        stage_dir_path=str(stage_dir_path) if stage_dir_path is not None else "",
+    )
+    if completed:
+        latch["completed_steps"] = completed
+        latch["partial_ok"] = True
+    partial = getattr(exc, "_bmw_partial_results", None)
+    if isinstance(partial, dict) and partial:
+        latch["partial_results"] = dict(partial)
+    try:
+        setattr(exc, "_bmw_operation_outcome", outcome)
+        setattr(exc, "_bmw_unresolved_latch", latch)
+        setattr(exc, "_bmw_unresolved_op", spec.bus_operation)
+    except Exception:
+        pass
+
+
+def _exception_outcome(exc: BaseException | None) -> OperationOutcome | None:
+    """The decision behind a live operation that ended with an exception; None when it failed before the live call."""
+    decided = getattr(exc, "_bmw_operation_outcome", None)
+    if isinstance(decided, OperationOutcome):
+        return decided
+    latch = getattr(exc, "_bmw_unresolved_latch", None)
+    if exc is not None and isinstance(latch, dict):
+        return classify_exception_outcome(exc, latch=latch)
+    if isinstance(exc, UnresolvedExecutionError):
+        return classify_exception_outcome(exc, latch=exc.latch)
+    return None
+
+
 def _exception_outcome_fields(exc: BaseException | None) -> dict[str, Any]:
     """Outcome fields for the audit record of a live operation that ended with an exception instead of a reply."""
-    latch = getattr(exc, "_bmw_unresolved_latch", None)
-    if not isinstance(latch, dict):
-        if not isinstance(exc, UnresolvedExecutionError):
-            return {}
-        latch = exc.latch or {}
+    outcome = _exception_outcome(exc)
+    if outcome is None:
+        return {}
     fields: dict[str, Any] = {
-        "execution_outcome": "UNKNOWN",
-        "execution_state": "UNKNOWN",
-        "error_code": str(latch.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN")[:128],
-        "unresolved": True,
+        **unknown_fields(outcome.reason_code),
         "do_not_retry_vehicle_operation": True,
+        "operation_outcome": outcome.to_dict(),
     }
-    if isinstance(latch.get("completed_steps"), list):
-        fields["completed_steps_count"] = len(latch["completed_steps"])
+    del fields["ok"]
+    if outcome.completed_steps:
+        fields["completed_steps_count"] = len(outcome.completed_steps)
     return fields
 
 
@@ -230,16 +320,14 @@ def run_live_or_prove_not_sent(live_fn: Callable[[], dict[str, Any]]) -> dict[st
     try:
         return require_definite_outcome(dict(live_fn()))
     except WorkerNotStartedError as exc:
-        if requests_sent_count() != sent_before or getattr(exc, "_bmw_completed_steps", None):
+        earlier_steps = getattr(exc, "_bmw_answered_steps", None) or getattr(exc, "_bmw_completed_steps", None)
+        if requests_sent_count() != sent_before or earlier_steps:
             raise
-        return {
-            "ok": False,
-            "execution_outcome": "NOT_SENT",
-            "error_code": "ERR_WORKER_NOT_STARTED",
-            "error": f"Nothing was sent to the vehicle: {exc}",
-            "remediation": "Build or install the missing worker (run `bmw-bridge doctor`), then create a new plan.",
-            "completed_steps": [],
-        }
+        return not_sent(
+            error_code="ERR_WORKER_NOT_STARTED",
+            error=f"Nothing was sent to the vehicle: {exc}",
+            remediation="Build or install the missing worker (run `bmw-bridge doctor`), then create a new plan.",
+        )
 
 
 def detach_active_worker_for_latch(
@@ -352,11 +440,8 @@ def handle_live_unresolved_result(
         and res.get("ediabas_error_code") is None
     ):
         res["ediabas_error_code"] = unres_hit["error_code"]
-    res["execution_state"] = "UNKNOWN"
-    res["execution_outcome"] = "UNKNOWN"
-    res["unresolved"] = True
+    res.update(unknown_fields(), **({"error_code": res["error_code"]} if "error_code" in res else {}))
     res["do_not_retry_vehicle_operation"] = True
-    res["ok"] = False
 
 
 def handle_clear_in_flight_failure(
@@ -467,7 +552,11 @@ def record_live_post_exec_audit(
     if exc is None and isinstance(res, dict):
         # A refusal inside the lease returns before the engine classifies the reply; the plan and the log still need its state.
         decided = res.setdefault("operation_outcome", classify_operation_outcome(res, bus_owner=spec.bus_owner).to_dict())
-    state = decided["state"] if decided is not None else _exception_outcome_fields(exc).get("execution_outcome", "")
+    exc_fields = _exception_outcome_fields(exc)
+    if exc is not None and not exc_fields and isinstance(res, dict) and isinstance(res.get("operation_outcome"), dict):
+        # The operation had already been decided when a later step raised; the plan and the log must not lose that decision.
+        decided = res["operation_outcome"]
+    state = decided["state"] if decided is not None else exc_fields.get("execution_outcome", "")
     safety.mark_plan_outcome(consumed_hash, ok=exec_ok, outcome=str(state))
     try:
         audit_payload: dict[str, Any] = {
@@ -479,7 +568,7 @@ def record_live_post_exec_audit(
             "ok": exec_ok,
             "duration_ms": dur_ms,
             **({"error": err_msg} if err_msg else {}),
-            **_exception_outcome_fields(exc),
+            **exc_fields,
             **({"operation_outcome": dict(decided)} if decided is not None else {}),
         }
         if exc is None and isinstance(res, dict):
@@ -677,8 +766,7 @@ def handle_dry_run_unresolved_result(
     if latch_dry.get("persisted") is False:
         res["bus_latch_persist_failed"] = True
     res["unresolved_operation"] = latch_dry
-    res["execution_state"] = "UNKNOWN"
-    res.setdefault("error_code", "ERR_DRY_RUN_UNRESOLVED")
+    res.update(unknown_fields(str(res.get("error_code") or "ERR_DRY_RUN_UNRESOLVED")))
     res.setdefault(
         "error",
         f"Dry-run for '{spec.op}' timed out or ended in an unresolved state ({unresolved_dry or 'timed_out'}); no executable plan_hash was registered and bus is latched.",

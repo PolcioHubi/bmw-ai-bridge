@@ -17,6 +17,8 @@ from typing import Any, Callable, TextIO
 
 from ...config import BridgeConfig
 from ...doctor import _read_pe_arch
+from ...operation_outcome import is_unresolved_response, unknown_fields
+from ...operation_outcome import not_sent as not_sent_reply
 from .._worker_ipc import (
     BusGuardMixin,
     GuardedStdinWrite,
@@ -701,7 +703,7 @@ class IstaDotNetClient(BusGuardMixin):
                 if total_deadline is not None:
                     rem_startup = total_deadline - time.monotonic()
                     if deadline_mono is not None and rem_startup < 5.0:
-                        return {"ok": False, "error_code": "ERR_SCAN_BUDGET", "execution_outcome": "NOT_SENT"}
+                        return not_sent_reply(error_code="ERR_SCAN_BUDGET")
                     if total_deadline <= time.monotonic():
                         raise TimeoutError(
                             f"BmwIstaBridge timed out after {eff_timeout_s:.1f}s before retry of '{cmd}'"
@@ -729,7 +731,7 @@ class IstaDotNetClient(BusGuardMixin):
                 if deadline_mono is not None and not authorize_write and cmd == "ediabas_job":
                     remaining_ms = int((deadline_mono - time.monotonic() - 2.0) * 1000)
                     if remaining_ms < 1000:
-                        return {"ok": False, "error_code": "ERR_SCAN_BUDGET", "execution_outcome": "NOT_SENT"}
+                        return not_sent_reply(error_code="ERR_SCAN_BUDGET")
                     req_params["timeout_ms"] = min(remaining_ms, int(req_params.get("timeout_ms") or 60000))
                 # Unconditionally strip any caller-injected worker authorization fields
                 for reserved_key in (
@@ -1097,14 +1099,7 @@ class IstaDotNetClient(BusGuardMixin):
                             # #04: Retire this exact worker channel on ANY UNKNOWN / detached / idle-after-unknown
                             # response by closing stdin (EOF) while draining remaining stdout — NEVER force-kill and
                             # NEVER auto-clear the arbiter lock.
-                            is_unknown_resp = (
-                                msg.get("detach_worker") is True
-                                or msg.get("process_left_running") is True
-                                or msg.get("worker_idle_after_unknown") is True
-                                or msg.get("unresolved") is True
-                                or str(msg.get("execution_state") or "").strip().upper() == "UNKNOWN"
-                                or str(msg.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
-                            )
+                            is_unknown_resp = is_unresolved_response(msg) or msg.get("worker_idle_after_unknown") is True
                             if is_unknown_resp:
                                 # A name without a PID (or the reverse) is the worker's own statement; never complete it with ours.
                                 if "pid" not in msg and "process_name" not in msg:
@@ -1144,14 +1139,11 @@ class IstaDotNetClient(BusGuardMixin):
                             self._on_unresolved_hook(
                                 cmd,
                                 flat_params,
-                                {
-                                    "ok": False,
-                                    "execution_state": "UNKNOWN",
-                                    "process_left_running": True,
-                                    "pid": worker_pid,
-                                    "process_name": "BmwIstaBridge.exe",
-                                    "error": f"Interrupted during authorized ISTA/EDIABAS write '{cmd}' ({type(exc).__name__}: {exc})",
-                                },
+                                make_unknown_state_result(
+                                    f"Interrupted during authorized ISTA/EDIABAS write '{cmd}' ({type(exc).__name__}: {exc})",
+                                    process_name="BmwIstaBridge.exe",
+                                    pid=worker_pid,
+                                ),
                             )
                         elif (
                             not authorize_write
@@ -1163,8 +1155,7 @@ class IstaDotNetClient(BusGuardMixin):
                                 cmd,
                                 flat_params,
                                 {
-                                    "ok": False,
-                                    "execution_state": "UNKNOWN",
+                                    **unknown_fields(),
                                     "process_left_running": True,
                                     **(
                                         _ta_process_fields(worker_pid, proc.poll() is not None)
@@ -1217,7 +1208,7 @@ class IstaDotNetClient(BusGuardMixin):
                         "error": str(exc),
                     }
                     if is_unres:
-                        blocked["execution_state"] = "UNKNOWN"
+                        blocked.update(unknown_fields(err_code))
                         blocked["bus_latched_unresolved"] = (
                             bool(latch_obj.get("persisted", True)) if isinstance(latch_obj, dict) else True
                         )
@@ -1241,10 +1232,9 @@ class IstaDotNetClient(BusGuardMixin):
                         if self._on_unresolved_hook is not None:
                             self._on_unresolved_hook("ediabas_end", {}, res)
                         entry: dict[str, Any] = {
-                            "ok": False,
+                            **unknown_fields(),
                             "released": released_any,
                             "not_running": False,
-                            "execution_state": "UNKNOWN",
                             "error_code": str(res.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN"),
                             "error": str(res.get("error") or "BmwIstaBridge ediabas_end ended in UNKNOWN state."),
                             "process_left_running": bool(res.get("process_left_running", proc.poll() is None)),

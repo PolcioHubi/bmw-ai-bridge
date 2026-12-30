@@ -8,6 +8,7 @@ from typing import Any, Callable
 from ..arbiter import UnresolvedExecutionError
 from ..mcp_helpers import extract_first_value, parse_all_dtc_hex_candidates, parse_dtc_hex
 from ..mcp_helpers.responses import collect_ediabas_vin_candidates
+from ..operation_outcome import not_sent
 from ..safety.validators import normalize_ecu_hex
 from ..vin_policy import VinReadings, vins_conflict
 from .completeness import OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS, compute_scan_completeness
@@ -286,7 +287,7 @@ class EdiabasScanner:
         if deadline is not None:
             rem_s = min(60.0, deadline - time.monotonic())
             if rem_s < 5.0:
-                return {"ok": False, "error_code": "ERR_SCAN_BUDGET", "execution_outcome": "NOT_SENT"}
+                return not_sent(error_code="ERR_SCAN_BUDGET")
             if cmd == "ediabas_job":
                 call_params["timeout_ms"] = min(int((rem_s - 2.0) * 1000), int(call_params.get("timeout_ms") or 60000))
             accepts_timeout_s = True

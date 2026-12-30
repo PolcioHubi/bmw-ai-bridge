@@ -15,6 +15,7 @@ from ..mcp_helpers import (
     safe_filename_slug,
     unique_tag,
 )
+from ..operation_outcome import StepRecorder, is_stale_refusal, not_sent, with_step_record
 from ..orchestrator import (
     GuardedPlanSpec,
     LiveExecutionGrant,
@@ -628,7 +629,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
         if svt_ist_parse_err is not None:
             return err_response("ERR_INVALID_INPUT", svt_ist_parse_err, extra={"blocked_by_safety": True})
 
-        def _coding_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+        def _coding_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant, steps: StepRecorder) -> dict[str, Any]:
             snaps = grant.verified_snapshots
             fa_err = _check_coding_fa_vin(
                 ctx,
@@ -687,13 +688,11 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                         "ecu_diag_hex": ecu_diag_hex,
                     }
             if not tal_xml_path:
-                return {
-                    "ok": False,
-                    "blocked_by_safety": True,
-                    "execution_outcome": "NOT_SENT",
-                    "error_code": "ERR_TAL_NOT_PREPARED",
-                    "error": "No TAL calculated by the dry run was found. Run dry_run=True again; nothing was sent.",
-                }
+                return not_sent(
+                    blocked_by_safety=True,
+                    error_code="ERR_TAL_NOT_PREPARED",
+                    error="No TAL calculated by the dry run was found. Run dry_run=True again; nothing was sent.",
+                )
             tal_insp_live, tal_live_err = validate_tal_xml_content(
                 Path(snaps.get("tal_xml") or tal_xml_path),
                 expected_vin=ctx.vin,
@@ -771,38 +770,38 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                         precreated_readback_dir.rmdir()
                     except OSError:
                         pass
-                return {
-                    **stale_pre_exec,
-                    "execution_outcome": "NOT_SENT",
-                    "completed_steps": [],
-                    "tal_filter_xml": str(f_xml),
-                    "tal_calc_config": str(tc_cfg),
-                    "tal_exec_config": str(ex_cfg),
-                    "tal_calculation": calc_res,
-                }
-            exec_res = orch.dispatch_with_freshness(
-                esys_cli.run_batch,
-                ["-talexecution", str(ex_cfg)],
-                use_server=use_server,
-                dry_run=False,
-                log_prefix=f"coding_{ecu_diag_hex}",
-                assert_fresh=fresh_chk,
+                return not_sent(
+                    stale_pre_exec,
+                    tal_filter_xml=str(f_xml),
+                    tal_calc_config=str(tc_cfg),
+                    tal_exec_config=str(ex_cfg),
+                    tal_calculation=calc_res,
+                )
+            exec_res = steps.run(
+                "",
+                "tal_execution",
+                lambda: orch.dispatch_with_freshness(
+                    esys_cli.run_batch,
+                    ["-talexecution", str(ex_cfg)],
+                    use_server=use_server,
+                    dry_run=False,
+                    log_prefix=f"coding_{ecu_diag_hex}",
+                    assert_fresh=fresh_chk,
+                ),
             )
-            if exec_res.get("error_code") == "ERR_TELEMETRY_STALE":
+            if is_stale_refusal(exec_res):
                 if precreated_readback_dir is not None:
                     try:
                         precreated_readback_dir.rmdir()
                     except OSError:
                         pass
-                return {
-                    **exec_res,
-                    "execution_outcome": "NOT_SENT",
-                    "completed_steps": [],
-                    "tal_filter_xml": str(f_xml),
-                    "tal_calc_config": str(tc_cfg),
-                    "tal_exec_config": str(ex_cfg),
-                    "tal_calculation": calc_res,
-                }
+                return not_sent(
+                    exec_res,
+                    tal_filter_xml=str(f_xml),
+                    tal_calc_config=str(tc_cfg),
+                    tal_exec_config=str(ex_cfg),
+                    tal_calculation=calc_res,
+                )
             out_live: dict[str, Any] = {
                 "ok": bool(exec_res.get("ok")),
                 "tal_filter_xml": str(f_xml),
@@ -902,7 +901,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 voltage_v=voltage_v,
                 rpm=rpm,
                 dry_run_fn=_coding_dry,
-                live_fn=_coding_live,
+                live_fn=with_step_record(_coding_live, bus_owner="esys"),
             )
         )
 
@@ -1406,7 +1405,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 out_tal_dry["ncd_filename_warnings"] = ncd_warns
             return out_tal_dry
 
-        def _tal_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant) -> dict[str, Any]:
+        def _tal_live(ctx: ResolvedExecutionContext, _pf: Any, grant: LiveExecutionGrant, steps: StepRecorder) -> dict[str, Any]:
             # Always execute against orchestrator's immutable SHA-256-verified snapshot copies (eliminates post-verify TOCTOU!)
             snaps = grant.verified_snapshots
             fa_err = _check_tal_fa_vin(
@@ -1529,32 +1528,22 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
             fresh_chk_tal = orch.make_freshness_checker(spec, ctx)
             stale_pre_tal = fresh_chk_tal()
             if stale_pre_tal is not None:
-                return {
-                    **stale_pre_tal,
-                    "execution_outcome": "NOT_SENT",
-                    "completed_steps": [],
-                    "tal_filter_xml": str(f_xml),
-                    "tal_exec_config": str(ex_cfg),
-                    "excluded_ecus_hex": excl,
-                }
-            exec_res = orch.dispatch_with_freshness(
-                esys_cli.run_batch,
-                b_args,
-                use_server=use_server,
-                dry_run=False,
-                timeout_s=7200,
-                log_prefix="tal_exec",
-                assert_fresh=fresh_chk_tal,
+                return not_sent(stale_pre_tal, tal_filter_xml=str(f_xml), tal_exec_config=str(ex_cfg), excluded_ecus_hex=excl)
+            exec_res = steps.run(
+                "",
+                "tal_execution",
+                lambda: orch.dispatch_with_freshness(
+                    esys_cli.run_batch,
+                    b_args,
+                    use_server=use_server,
+                    dry_run=False,
+                    timeout_s=7200,
+                    log_prefix="tal_exec",
+                    assert_fresh=fresh_chk_tal,
+                ),
             )
-            if exec_res.get("error_code") == "ERR_TELEMETRY_STALE":
-                return {
-                    **exec_res,
-                    "execution_outcome": "NOT_SENT",
-                    "completed_steps": [],
-                    "tal_filter_xml": str(f_xml),
-                    "tal_exec_config": str(ex_cfg),
-                    "excluded_ecus_hex": excl,
-                }
+            if is_stale_refusal(exec_res):
+                return not_sent(exec_res, tal_filter_xml=str(f_xml), tal_exec_config=str(ex_cfg), excluded_ecus_hex=excl)
             out_tal_live: dict[str, Any] = {
                 "ok": bool(exec_res.get("ok")),
                 "tal_filter_xml": str(f_xml),
@@ -1587,6 +1576,9 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 # report partial result alongside execution_ok=True and NEVER suggest re-running TAL for a local IDR error.
                 if bool(exec_res.get("ok")) and tal_has_idb_live and not idr_backup_result.get("idr_backup_ready_for_restore"):
                     out_tal_live["partial"] = True
+                    # The flash itself is confirmed, the backup it should have written is not: PARTIAL, not a full success.
+                    out_tal_live["completed_steps"] = steps.confirmed
+                    out_tal_live["unconfirmed_steps"] = ["idr_backup"]
                     if idr_backup_result.get("local_idr_error"):
                         out_tal_live["idr_local_error"] = True
                         out_tal_live["do_not_rerun_tal"] = True
@@ -1668,7 +1660,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
                 voltage_v=voltage_v,
                 rpm=rpm,
                 dry_run_fn=_tal_dry,
-                live_fn=_tal_live,
+                live_fn=with_step_record(_tal_live, bus_owner="esys"),
                 extra_block_details=lambda ctx: {
                     "excluded_ecus_hex": excl,
                 },
