@@ -80,7 +80,7 @@ def test_mcp_server_exposes_40_tools_10_resources_6_prompts_and_annotations(cfg)
     assert res_presets["service_procedures_count"] == len(ALL_SERVICE_PROCEDURES)
     res_ecus = json.loads(mcp._resource_manager._resources["bmw://vehicle/f48/ecus"].fn())
     assert len(res_ecus["ecus"]) == len(F48_ECU_MAP)
-    p_txt = mcp._prompt_manager._prompts["safe_fdl_coding"].fn(vin="WBXHT3C30G5E48324", ecu_diag_hex="0x40", goal="MSA memory")
+    p_txt = mcp._prompt_manager._prompts["safe_fdl_coding"].fn(vin="WBXHT3C30G5E00001", ecu_diag_hex="0x40", goal="MSA memory")
     assert "confirm_plan_hash" in p_txt and "0x12" in p_txt
 
 
@@ -90,7 +90,7 @@ def test_mcp_server_exposes_40_tools_10_resources_6_prompts_and_annotations(cfg)
 
 def test_safety_gate_dme_everywhere_bounds_sha256_and_plan_hash(cfg):
     gate = SafetyGate(cfg)
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
 
     # Empty / corrupt / tampered backups MUST NOT pass
     vin_dir = cfg.paths.backups_dir / vin
@@ -158,7 +158,7 @@ def test_safety_gate_dme_everywhere_bounds_sha256_and_plan_hash(cfg):
 
 def test_tool_level_safety_guards_plan_hash_and_ta_classifier(cfg, tmp_path):
     cfg.safety.require_measured_telemetry_for_live_writes = False  # isolate plan_hash checks; live telemetry interlock tested in wave4
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
     bdir = _create_verified_backup(cfg, vin)
     mcp = create_server(cfg)
     tools = mcp._tool_manager._tools
@@ -265,7 +265,7 @@ def test_bus_arbiter_monotonic_reentrant_context_and_esys_lock(tmp_path):
         state_file=tmp_path / "bus_state.json",
     )
     # Reentrant same-thread acquisition fails immediately instead of hanging
-    with arbiter.acquire("esys", "outer_op", vin="WBXHT3C30G5E48324"):
+    with arbiter.acquire("esys", "outer_op", vin="WBXHT3C30G5E00001"):
         assert arbiter.status()["locked"] is True
         with pytest.raises(BusConflictError, match="Reentrant"):
             with arbiter.acquire("ediabas", "inner_op", timeout_s=2.0):
@@ -273,8 +273,8 @@ def test_bus_arbiter_monotonic_reentrant_context_and_esys_lock(tmp_path):
     assert arbiter.status()["locked"] is False
 
     # Independent VIN switch clears previous car's voltage/rpm
-    arbiter.record_vehicle_context(vin="WBXHT3C30G5E48324", voltage_v=13.5, rpm=0.0, target_ip="169.254.1.2")
-    ctx1 = arbiter.get_fresh_context(vin="WBXHT3C30G5E48324")
+    arbiter.record_vehicle_context(vin="WBXHT3C30G5E00001", voltage_v=13.5, rpm=0.0, target_ip="169.254.1.2")
+    ctx1 = arbiter.get_fresh_context(vin="WBXHT3C30G5E00001")
     assert ctx1["voltage_v"] == 13.5 and ctx1["rpm"] == 0.0
     arbiter.record_vehicle_context(vin="WBA00000000000001")
     ctx2 = arbiter.get_fresh_context(vin="WBA00000000000001")

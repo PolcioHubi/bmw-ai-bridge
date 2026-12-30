@@ -56,7 +56,7 @@ from tests._helpers import hide_host_processes
 def test_wave2_safety_helpers_and_presets_regressions(cfg, tmp_path):
     cfg.safety.require_measured_telemetry_for_live_writes = False  # isolate wave2 checks; live telemetry interlock tested in wave4
     gate = SafetyGate(cfg)
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
     bdir = _create_verified_backup(cfg, vin)
     mcp = create_server(cfg)
     tools = mcp._tool_manager._tools
@@ -760,7 +760,7 @@ def test_redteam_audit_fixes_p0_p1_p2(cfg, tmp_path):
 
     # 5. P1-3: ISO 3779 VIN validation, Golden Backup tampering & engine-running guard restriction
     assert is_valid_vin("00000000000000000") is False
-    assert is_valid_vin("WBXHT3C30G5E4832I") is False
+    assert is_valid_vin("WBXHT3C30G5E0000I") is False
     assert is_valid_vin(vin) is True
 
     # Missing sha256 entry in golden_manifest.json MUST fail verification
@@ -805,7 +805,7 @@ def test_redteam_audit_fixes_p0_p1_p2(cfg, tmp_path):
 
     arb.set_esys_server_connection(True, vin=vin, target_ip="169.254.1.2", interface="ENET")
     with pytest.raises(BusConflictError):
-        with arb.acquire("esys", "wrong_car", vin="WBXHT3C30G5E48324", use_esys_server=True, timeout_s=0.1):
+        with arb.acquire("esys", "wrong_car", vin="WBXHT3C30G5E00001", use_esys_server=True, timeout_s=0.1):
             pass
     arb.set_esys_server_connection(False)
 
@@ -814,8 +814,8 @@ def test_redteam_audit_fixes_p0_p1_p2(cfg, tmp_path):
     try:
         assert kb.export_stream_asset(True)["ok"] is False
         assert kb.export_stream_asset(-1)["ok"] is False
-        assert kb.decode_vin_offline("WBXHT3C30G5E4832I")["ok"] is False
-        vd27 = kb.decode_vin_offline("WBXHT3C30V5E48324")
+        assert kb.decode_vin_offline("WBXHT3C30G5E0000I")["ok"] is False
+        vd27 = kb.decode_vin_offline("WBXHT3C30V5E00001")
         assert vd27["ok"] is True and vd27["model_year_candidates"] == [1997, 2027]
         comp = kb.lookup_component("A258", model_filter="F48", limit=2)
         if comp.get("wiring_diagrams"):
@@ -1500,7 +1500,7 @@ def test_grok_and_chatgpt_combined_hardening_regressions(cfg, tmp_path, monkeypa
         _detect_unresolved_execution,
     )
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
 
     # 1. Host-wide cross-session default Global\ mutex across two different data_dirs (production default!)
     c_a = load_config()
@@ -1755,7 +1755,7 @@ def test_grok_and_chatgpt_combined_hardening_regressions(cfg, tmp_path, monkeypa
         # (f) VIN 2027+ model_year disambiguation (modern letter at pos 7 -> 2027, not 1997!)
         kb = IstaKnowledgeBase(cfg_o)
         try:
-            dec_2027 = kb.decode_vin_offline("WBXHT3C30V5E48324")
+            dec_2027 = kb.decode_vin_offline("WBXHT3C30V5E00001")
             assert dec_2027["model_year"] == 2027 and dec_2027["model_year_candidates"] == [1997, 2027]
         finally:
             kb.close()
@@ -1775,7 +1775,7 @@ def test_grok_followup_regressions(cfg, tmp_path, monkeypatch):
     from bmw_ai_bridge.arbiter import BusConflictError, VehicleBusArbiter, _is_pid_alive
     from bmw_ai_bridge.orchestrator import ExecutionOrchestrator, GuardedPlanSpec
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
 
     # 1. PID creation-time anti-recycling: wrong creation time on a live PID returns False (never wedges on recycled PID!)
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -1902,7 +1902,7 @@ def test_chatgpt_v6_audit_regressions(cfg, tmp_path, monkeypatch):
         _detect_unresolved_execution,
     )
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
 
     # 1. Sticky persist failure: os.replace() fails while an OLD valid bus_state.json exists on disk -> MUST stay blocked!
     st_file = tmp_path / "valid_bus_state.json"
@@ -2052,7 +2052,7 @@ def test_grok_csharp_java_python_deep_security_regressions(cfg, tmp_path, monkey
         cli.close()
 
     # 3. Backup VIN verification + 0-NCD preserves FA/SVT + external E-Sys JVM detection + start_batch_server orphan kill
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
     orch = ExecutionOrchestrator(cfg)
     try:
         tools = create_server(orchestrator=orch)._tool_manager._tools
@@ -2144,7 +2144,7 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
     from bmw_ai_bridge.safety import SafetyGate, is_dme_sgbd, is_valid_sgbd_name
     from bmw_ai_bridge.server import _extract_ecus_from_svt
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
 
     # 1. TestAutomation classifier hardening (Python + real C# BmwIstaBridge.exe)
     ta_cases_blocked = {
@@ -2539,7 +2539,7 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
     # Official E-Sys 25.10 DIAGADR syntax (no underscore after DIAGADR) accepted; invalid non-empty VIN rejected!
     assert "GATEWAY_VIN = AUTODETECT_DIAGADR0010" in esys_cli_t.connection_properties_lines(vin="AUTODETECT_DIAGADR0010")
     with pytest.raises(ValueError, match="Invalid GATEWAY_VIN"):
-        esys_cli_t.connection_properties_lines(vin="G5E4832")
+        esys_cli_t.connection_properties_lines(vin="G5E0000")
     # Explicit empty include_ecus_hex MUST fail closed instead of falling back to allEcu!
     with pytest.raises(ValueError, match="include_ecus_hex"):
         esys_cli_t.build_tal_filter_xml(include_ecus_hex=["   "], coding_only=True)
@@ -2691,12 +2691,12 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
         from bmw_ai_bridge.server import _extract_voltage_v
 
         # 1. US 1997-2000 VIN with letter at pos 7 (WBAAM3C19XEA12345, len=17, v[6]='C', v[9]='X') stays 1999 (NOT 2029),
-        #    while modern F48 VIN with 'V' (WBXHT3C30V5E48324) still promotes to 2027.
+        #    while modern F48 VIN with 'V' (WBXHT3C30V5E00001) still promotes to 2027.
         kb_s = IstaKnowledgeBase(cfg_s)
         try:
             dec_e46 = kb_s.decode_vin_offline("WBAAM3C19XEA12345")
             assert dec_e46["ok"] is True and dec_e46["model_year"] == 1999 and dec_e46["model_year_candidates"] == [1999, 2029], dec_e46
-            dec_f48_v = kb_s.decode_vin_offline("WBXHT3C30V5E48324")
+            dec_f48_v = kb_s.decode_vin_offline("WBXHT3C30V5E00001")
             assert dec_f48_v["model_year"] == 2027 and dec_f48_v["model_year_candidates"] == [1997, 2027], dec_f48_v
         finally:
             kb_s.close()
@@ -3114,7 +3114,7 @@ def test_wave7_p1_p2_audit_regressions(cfg, tmp_path, monkeypatch):
     from bmw_ai_bridge.server import _validate_properties_target_binding
 
     cfg.safety.require_measured_telemetry_for_live_writes = False
-    vin_a = "WBXHT3C30G5E48324"
+    vin_a = "WBXHT3C30G5E00001"
     vin_b = "WBA5R1C07LFH99999"
     bdir = _create_verified_backup(cfg, vin_a)
 
@@ -3315,7 +3315,7 @@ def test_wave8_14_point_audit_regressions(cfg, tmp_path, monkeypatch):
     from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
 
     cfg.safety.require_measured_telemetry_for_live_writes = False
-    vin_a = "WBXHT3C30G5E48324"
+    vin_a = "WBXHT3C30G5E00001"
     vin_b = "WBA5R1C07LFH99999"
     _create_verified_backup(cfg, vin_a)
 

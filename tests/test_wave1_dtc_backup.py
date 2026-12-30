@@ -14,7 +14,7 @@ from bmw_ai_bridge.file_io import atomic_write_file, atomic_write_text_durable
 from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
 from bmw_ai_bridge.server import create_server
 
-VIN_TEST = "WBXHT3C30G5E48324"
+VIN_TEST = "WBXHT3C30G5E00001"
 IP_TEST = "169.254.10.20"
 
 

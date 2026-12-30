@@ -25,7 +25,7 @@ from bmw_ai_bridge.tools.ista_live_tools import (
 )
 
 VIN_A = "WBA5R1C07LFH12345"
-VIN_B = "WBXHT3C30G5E48324"
+VIN_B = "WBXHT3C30G5E00001"
 IP_A = "169.254.1.10"
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

@@ -56,7 +56,7 @@ def with_protocol_version(worker: str, request: dict) -> dict:  # type: ignore[t
 def _sample_f48_fa_xml(
     path: Path,
     *,
-    vin: str = "WBXHT3C30G5E48324",
+    vin: str = "WBXHT3C30G5E00001",
     type_key: str = "HT33",
     time_criteria: str = "0316",
 ) -> Path:

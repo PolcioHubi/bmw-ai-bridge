@@ -23,7 +23,7 @@ from bmw_ai_bridge.server_helpers.ncd_staging import (
 from tests._helpers import write_generated_tal
 
 VIN_A = "WBA5R1C07LFH12345"
-VIN_B = "WBXHT3C30G5E48324"
+VIN_B = "WBXHT3C30G5E00001"
 IP_A = "169.254.1.10"
 
 

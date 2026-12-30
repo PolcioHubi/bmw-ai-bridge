@@ -94,7 +94,7 @@ def seed_mcp_events(cfg: BridgeConfig) -> None:
         ("ista_fault_lookup", {"fault_code": "8041B6"}, {"ok": True, "fault_hex": "8041B6"}),
         (
             "vehicle_safety_preflight",
-            {"vin": "WBXHT3C30G5E48324"},
+            {"vin": "WBXHT3C30G5E00001"},
             {"ok": False, "blocked_by_safety": True, "error": "KL30 below threshold"},
         ),
         ("esys_tal_execute", {"dry_run": False}, {"ok": True}),

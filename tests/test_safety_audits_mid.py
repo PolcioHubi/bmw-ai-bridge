@@ -25,7 +25,7 @@ def test_wave9_p0_motion_interlock_and_ai_ux_fixes(cfg, tmp_path, monkeypatch):
     for d in (cfg_local.paths.exports_dir, cfg_local.paths.backups_dir, cfg_local.paths.audit_dir, cfg_local.paths.cheatsheets_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
     gate = SafetyGate(cfg_local)
 
     # 1. [P0] Moving vehicle (45 km/h, gear D, RPM=0) MUST be blocked for ALL mutating risks!
@@ -235,7 +235,7 @@ def test_wave11_security_audit_ten_findings(cfg, tmp_path, monkeypatch):
     from bmw_ai_bridge.safety import SafetyGate, sha256_file
     from bmw_ai_bridge.server import _validate_properties_target_binding, create_server
 
-    vin_a = "WBXHT3C30G5E48324"
+    vin_a = "WBXHT3C30G5E00001"
     vin_b = "WBA5R1C07LFH99999"
 
     # --- Finding #1, #5, #6a: validate_test_automation_target_binding ---
@@ -551,7 +551,7 @@ def test_wave13_p1_bus_latch_and_dme_scope_regressions(cfg, tmp_path, monkeypatc
     from bmw_ai_bridge.orchestrator import ExecutionOrchestrator, GuardedPlanSpec
     from bmw_ai_bridge.server import create_server
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
 
     # 1a. [P1] clear_unresolved_operation with pid=None MUST block while a live helper process of that image name exists!
     # Use a uniquely named copy of findstr.exe so real `tasklist` detection is tested without colliding with host python.exe.
@@ -792,7 +792,7 @@ def test_wave15_audit_22_findings_regressions(cfg, tmp_path, monkeypatch):
     from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
     from bmw_ai_bridge.server import create_server
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
     vin_other = "WBA5A5C50ED501234"
     cfg_l = copy.deepcopy(cfg)
     cfg_l.paths.data_dir = tmp_path / "data"
@@ -1223,7 +1223,7 @@ def test_wave16_structural_invariants_across_all_tools(cfg, tmp_path, monkeypatc
     from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
     from bmw_ai_bridge.server import create_server
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
     cfg_l = copy.deepcopy(cfg)
     cfg_l.paths.data_dir = tmp_path / "data"
     cfg_l.paths.exports_dir.mkdir(parents=True, exist_ok=True)
@@ -1558,7 +1558,7 @@ def test_wave17_unified_scanner_verdict_and_readonly_orchestrator(cfg, tmp_path,
     # ------------------------------------------------------------------
     # 3. EdiabasScanner + ExecutionOrchestrator.execute_readonly end-to-end
     # ------------------------------------------------------------------
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
     cfg_l = copy.deepcopy(cfg)
     cfg_l.paths.data_dir = tmp_path / "data"
     cfg_l.paths.exports_dir.mkdir(parents=True, exist_ok=True)
@@ -1709,7 +1709,7 @@ def test_wave18_findings_23_to_31_regressions(cfg, tmp_path, monkeypatch):
     from bmw_ai_bridge.safety import sha256_file
     from bmw_ai_bridge.server import create_server
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
     vin_other = "WBA00000000000001"
     cfg_l = copy.deepcopy(cfg)
     cfg_l.paths.data_dir = tmp_path / "data"
@@ -1992,7 +1992,7 @@ def test_wave19_findings_32_to_38_regressions(cfg, tmp_path, monkeypatch):
     reg_out = vb_reg.build(vehicle_responded=True)
     assert reg_out["verdict"] == "REVIEW" and any("psdz_vcm_backup" in w for w in reg_out["warnings"]), reg_out
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
     vin_foreign = "WBA5A5C50ED501234"
     cfg_l = copy.deepcopy(cfg)
     cfg_l.paths.data_dir = tmp_path / "data"
@@ -2210,7 +2210,7 @@ def test_wave20_sensitive_functions_adversarial_stress(cfg, tmp_path, monkeypatc
     from bmw_ai_bridge.safety import sha256_file
     from bmw_ai_bridge.server import create_server
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
     vin_other = "WBA5A5C50ED501234"
     cfg_l = copy.deepcopy(cfg)
     cfg_l.paths.data_dir = tmp_path / "data"

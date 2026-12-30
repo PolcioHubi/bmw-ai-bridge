@@ -28,7 +28,7 @@ from bmw_ai_bridge.server_helpers.vin_telemetry import (
 from bmw_ai_bridge.tools.param_types import SpeedParam
 from tests._helpers import _create_verified_backup
 
-VIN_TEST = "WBXHT3C30G5E48324"
+VIN_TEST = "WBXHT3C30G5E00001"
 IP_TEST = "169.254.1.10"
 
 

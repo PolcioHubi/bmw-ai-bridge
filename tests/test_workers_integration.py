@@ -40,7 +40,7 @@ def test_esys_java_worker_live_patch_ncd_diff_kis_and_fa_edit(cfg, tmp_path, req
     fa_in = _sample_f48_fa_xml(tmp_path / "FaList.xml", type_key="HT33")
     res_fa = json.loads(tools["esys_fa_edit"].fn(
         fa_xml_path=str(fa_in),
-        vin="WBXHT3C30G5E48324",
+        vin="WBXHT3C30G5E00001",
         set_type_key="HT31",
         add_salapa=["S544"],
         remove_salapa=["645"],
@@ -147,7 +147,7 @@ def test_esys_java_worker_live_patch_ncd_diff_kis_and_fa_edit(cfg, tmp_path, req
 def test_ista_offline_kb_torques_component_svg_fluids_and_vin(cfg):
     kb = IstaKnowledgeBase(cfg)
     try:
-        vin_info = kb.decode_vin_offline("WBXHT3C30G5E48324")
+        vin_info = kb.decode_vin_offline("WBXHT3C30G5E00001")
         assert vin_info["ok"] is True and vin_info["type_code_hint"] == "HT3C"
         assert vin_info["model_year"] == 2016 and vin_info["check_digit_valid"] is True
         assert kb.health()["ok"] is True
@@ -266,7 +266,7 @@ def test_ista_dotnet_worker_all_43_procedures_best2_tool32_enet_and_ta(cfg, tmp_
         ta_res_dir = tmp_path / "ta_res"
         built = client.call("ista_build_ta_config", {
             "workflow": "vin_ident_and_test",
-            "vin": "WBXHT3C30G5E48324",
+            "vin": "WBXHT3C30G5E00001",
             "interface": "ETHERNET",
             "out_config_path": str(ta_res_dir / "simulation_config.json"),
             "result_dir": str(ta_res_dir),
@@ -281,7 +281,7 @@ def test_ista_dotnet_worker_all_43_procedures_best2_tool32_enet_and_ta(cfg, tmp_
         icom_dir = tmp_path / "ta_icom"
         built_icom = client.call("ista_build_ta_config", {
             "workflow": "vin_ident_and_test",
-            "vin": "WBXHT3C30G5E48324",
+            "vin": "WBXHT3C30G5E00001",
             "interface": "ICOM",
             "enet_ip": "169.254.92.38",
             "result_dir": str(icom_dir),
@@ -389,7 +389,7 @@ def test_kdcan_adapter_detection_com_port_and_architecture_decoupling(cfg, tmp_p
                 if sg == "f01" and jb == "IDENT_FUNKTIONAL":
                     return {"ok": True, "sets": [{}]}
                 if sg in ("g_cas", "g_motor", "g_kombi") and jb == "IDENT":
-                    return {"ok": True, "sets": [{"VARIANTE": "bdc" if sg == "g_cas" else "dme_bx8", "FGNR": "WBXHT3C30G5E48324"}]}
+                    return {"ok": True, "sets": [{"VARIANTE": "bdc" if sg == "g_cas" else "dme_bx8", "FGNR": "WBXHT3C30G5E00001"}]}
                 if jb == "FS_LESEN":
                     return {"ok": True, "sets": [{}]}
                 return {"ok": False, "error": "not simulated"}

@@ -18,7 +18,7 @@ from bmw_ai_bridge.server import create_server
 from tests._helpers import _sample_f48_fa_xml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-VIN_W1C = "WBXHT3C30G5E48324"
+VIN_W1C = "WBXHT3C30G5E00001"
 
 
 def _make_backup(

@@ -693,7 +693,7 @@ def test_opencafdmap_untrimming_symbolic_patch_and_sa_tables(cfg, tmp_path, monk
         fa_p.write_text(
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<faList xmlns="http://bmw.com/2005/psdz.data.fa">'
-            '<id name="FA"/><header vinLong="WBXHT3C30G5E48324"/>'
+            '<id name="FA"/><header vinLong="WBXHT3C30G5E00001"/>'
             '<standardFA series="F048" typeKey="HT31" timeCriteria="0716" colourCode="0300" fabricCode="KCSW">'
             '<saCodes><saCode>5AC</saCode></saCodes>'
             '</standardFA></faList>',
@@ -783,7 +783,7 @@ def test_ai_ergonomics_compact_payloads_and_clean_snippets(cfg, tmp_path, monkey
         assert doc_c["ok"] is True and "checks_ok" in doc_c and "checks" not in doc_c, doc_c
 
         fa_p = tmp_path / "fa_erg.xml"
-        fa_p.write_text('<faList><header vinLong="WBXHT3C30G5E48324"/><standardFA series="F048" typeKey="HT33"/></faList>', encoding="utf-8")
+        fa_p.write_text('<faList><header vinLong="WBXHT3C30G5E00001"/><standardFA series="F048" typeKey="HT33"/></faList>', encoding="utf-8")
         gen_c = json.loads(tools["esys_cafd_inspect_search"].fn(mode="generate_ncd", caf_id="cafd_000017be.caf.085_010_117", fa_xml_path=str(fa_p)))
         assert gen_c["ok"] is True and gen_c["block_count"] == 80 and "coding1_blocks" not in gen_c["ncds"][0], gen_c
 
@@ -1087,7 +1087,7 @@ def test_wave12_esys_ultra_offline_parity(cfg, tmp_path, monkeypatch):
     from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
     from bmw_ai_bridge.server import create_server
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
 
     # 8. Customizable Java Heap validation & env override
     with pytest.raises(ValueError, match="java_heap_mb"):

@@ -100,7 +100,7 @@ KWARG_SHAPES = [
     {},
     {
         "dry_run": False,
-        "vin": "WBXHT3C30G5E48324",
+        "vin": "WBXHT3C30G5E00001",
         "sgbd": "g_motor",
         "job": "STATUS_LESEN",
         "mode": "save_name",

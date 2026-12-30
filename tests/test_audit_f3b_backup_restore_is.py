@@ -27,7 +27,7 @@ from bmw_ai_bridge.orchestrator import ExecutionOrchestrator
 from bmw_ai_bridge.safety import SafetyGate, sha256_file
 from bmw_ai_bridge.server import create_server
 
-VIN_A = "WBXHT3C30G5E48324"
+VIN_A = "WBXHT3C30G5E00001"
 VIN_FOREIGN = "WBA5R1C07LFH99999"
 IP_TEST = "169.254.1.10"
 

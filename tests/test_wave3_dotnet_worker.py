@@ -29,7 +29,7 @@ CSC_CANDIDATES = (
     Path(r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"),
 )
 MAX_CONFIG_BYTES = 16 * 1024 * 1024
-SYNTH_VIN_A = "WBXHT3C30G5E48324"
+SYNTH_VIN_A = "WBXHT3C30G5E00001"
 SYNTH_VIN_B = "WBA5R1C07LFH12345"
 
 
@@ -740,7 +740,7 @@ def test_c10_strict_post_start_report_freshness_snapshot(tmp_path: Path) -> None
         behavior_path.write_text(
             json.dumps({
                 "write_file": str(stale_report),
-                "content": "VehicleTestResult\nStatus=completed\nVIN: WBXHT3C30G5E48324\n",
+                "content": "VehicleTestResult\nStatus=completed\nVIN: WBXHT3C30G5E00001\n",
                 "exit_code": 0,
             }),
             encoding="utf-8",

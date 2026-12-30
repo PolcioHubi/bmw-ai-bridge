@@ -40,7 +40,7 @@ def test_wave14_zero_write_ui_cockpit_and_ai_shield(cfg, tmp_path, monkeypatch):
         monkeypatch.setattr(orch.arbiter, "external_bus_state", lambda: {"state": "clear", "processes": [], "error": ""})
 
         # Trigger a real offline MCP tool call and confirm event bus + Polish narrator captured it!
-        vin_res = json.loads(tools["ista_vin_decode"].fn(vin="WBXHT3C30G5E48324"))
+        vin_res = json.loads(tools["ista_vin_decode"].fn(vin="WBXHT3C30G5E00001"))
         assert vin_res["ok"] is True
 
         eb = McpUiEventBus(cfg_l.paths.audit_dir)
@@ -100,7 +100,7 @@ def test_wave14_zero_write_ui_cockpit_and_ai_shield(cfg, tmp_path, monkeypatch):
         # 4. State, ISTA VIN, E-Sys overview, Telemetry presets
         r_st = client.get("/api/state")
         assert r_st.status_code == 200 and r_st.json()["zero_write_enforced"] is True
-        r_vin = client.get("/api/ista/vin/WBXHT3C30G5E48324")
+        r_vin = client.get("/api/ista/vin/WBXHT3C30G5E00001")
         assert r_vin.status_code == 200 and r_vin.json()["ok"] is True
         r_esys = client.get("/api/esys/overview")
         assert r_esys.status_code == 200 and r_esys.json()["dictionaries"]["fsc_count"] >= 60
@@ -192,7 +192,7 @@ def test_ui_live_road_test_enet_autodiscovery_speed_boost_and_ro_timeout(cfg, tm
             if cmd == "enet_discover":
                 return {
                     "ok": True,
-                    "vehicles": [{"ip": "169.254.3.10", "vin": "WBXHT3C30G5E48324", "protocol": "HSFZ"}],
+                    "vehicles": [{"ip": "169.254.3.10", "vin": "WBXHT3C30G5E00001", "protocol": "HSFZ"}],
                 }
             if self.mode == "ro_clean_break":
                 return {
@@ -235,7 +235,7 @@ def test_ui_live_road_test_enet_autodiscovery_speed_boost_and_ro_timeout(cfg, tm
     assert d1["scalars"]["vehicle_speed"]["value"] == 40.0
     assert d1["scalars"]["boost_actual"]["value"] == 1171.4
     lv = arb.last_vehicle()
-    assert lv.get("vin") == "WBXHT3C30G5E48324"
+    assert lv.get("vin") == "WBXHT3C30G5E00001"
     assert lv.get("target_ip") == "169.254.3.10"
     assert lv.get("rpm") == 1515.0
     assert lv.get("vehicle_speed_kmh") == 40.0

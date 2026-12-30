@@ -30,7 +30,7 @@ def test_wave21_findings_39_to_59_regressions(cfg, tmp_path, monkeypatch):
     from bmw_ai_bridge.server import create_server
 
     vin_a = "WBA5R1C07LFH12345"
-    vin_b = "WBXHT3C30G5E48324"
+    vin_b = "WBXHT3C30G5E00001"
     c = copy.deepcopy(cfg)
     c.paths.data_dir = tmp_path / "w21_data"
     c.safety.bus_state_file = str(tmp_path / "w21_bus_state.json")
@@ -433,7 +433,7 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
     monkeypatch.setattr(java_cli, "_ensure_started", lambda: (fake_proc, fake_q))
     monkeypatch.setattr(java_cli, "_cleanup_handles", lambda kill_if_alive=True: cleanup_calls.append(bool(kill_if_alive)))
     with pytest.raises(KeyboardInterrupt):
-        java_cli.call("live_secure_diagnostics", {"vin": "WBXHT3C30G5E48324"}, mutating=True)
+        java_cli.call("live_secure_diagnostics", {"vin": "WBXHT3C30G5E00001"}, mutating=True)
     assert len(latched_events) == 1 and latched_events[0][0] == "live_secure_diagnostics"
     assert latched_events[0][2].get("execution_state") == "UNKNOWN"
     assert cleanup_calls == [False], "Mutating Java worker must be detached (not killed) on KeyboardInterrupt"
@@ -454,7 +454,7 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
             "ista_build_ta_config",
             {
                 "workflow": "execute_abl",
-                "vin": "WBXHT3C30G5E48324",
+                "vin": "WBXHT3C30G5E00001",
                 "interface": "ENET",
                 "out_config_path": str(ta_out),
                 "result_dir": str(ta_res_dir),
@@ -659,8 +659,8 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
     # 11. P2 file_io reserved device names & 10-byte padded short VIN normalization
     with pytest.raises(ValueError):
         resolve_safe_child_path(tmp_path, "NUL.xml")
-    assert _normalize_ecu_vin("00000000005E48324") == "5E48324"
-    assert _normalize_ecu_vin("YYYYYYYYYY5E48324") == "5E48324"
+    assert _normalize_ecu_vin("00000000005E00001") == "5E00001"
+    assert _normalize_ecu_vin("YYYYYYYYYY5E00001") == "5E00001"
 
     # 12. P1-3, P1-7, P1-8, P1-9, P1-10, #647: Server-level MCP tool regressions
     c = copy.deepcopy(cfg)
@@ -679,11 +679,11 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
 
         # P1-10: Risk-tier escalation for real BMW VIN/AIF/SecOC/Cert EDIABAS jobs
         r_fg = json.loads(tools["ediabas_run_job"].fn(
-            sgbd="g_bdc", job="C_FG_NR_SCHREIBEN", vin="WBXHT3C30G5E48324", voltage_v=13.5, rpm=0, dry_run=True,
+            sgbd="g_bdc", job="C_FG_NR_SCHREIBEN", vin="WBXHT3C30G5E00001", voltage_v=13.5, rpm=0, dry_run=True,
         ))
         assert r_fg.get("preflight", {}).get("risk") == "security_lifecycle", r_fg
         r_aif = json.loads(tools["ediabas_run_job"].fn(
-            sgbd="g_bdc", job="AIF_SCHREIBEN", vin="WBXHT3C30G5E48324", voltage_v=13.5, rpm=0, dry_run=True,
+            sgbd="g_bdc", job="AIF_SCHREIBEN", vin="WBXHT3C30G5E00001", voltage_v=13.5, rpm=0, dry_run=True,
         ))
         assert r_aif.get("preflight", {}).get("risk") == "flash", r_aif
 
@@ -698,12 +698,12 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
 
         monkeypatch.setattr(orch.ista_net, "call", _fake_dme_write)
         d_dry = json.loads(tools["ediabas_run_job"].fn(
-            sgbd="g_motor", job="STEUERN_ADAPTION_RESET", vin="WBXHT3C30G5E48324",
+            sgbd="g_motor", job="STEUERN_ADAPTION_RESET", vin="WBXHT3C30G5E00001",
             voltage_v=13.6, rpm=0, confirm_vehicle_stationary_pn_brake=True, dry_run=True,
         ))
         assert d_dry["ok"] is True and d_dry.get("plan_hash"), d_dry
         d_live = json.loads(tools["ediabas_run_job"].fn(
-            sgbd="g_motor", job="STEUERN_ADAPTION_RESET", vin="WBXHT3C30G5E48324",
+            sgbd="g_motor", job="STEUERN_ADAPTION_RESET", vin="WBXHT3C30G5E00001",
             voltage_v=13.6, rpm=0, confirm_vehicle_stationary_pn_brake=True,
             dry_run=False, confirm_plan_hash=d_dry["plan_hash"],
         ))
@@ -719,7 +719,7 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
             if sg in ("f01", "g_cas") and jb == "IDENT":
                 return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "VARIANTE": "BDC_BODY"}]}
             if jb in ("STATUS_FAHRGESTELLNUMMER", "C_FG_LESEN", "AIF_LESEN"):
-                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "FGNR": "WBXHT3C30G5E48324"}]}
+                return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "FGNR": "WBXHT3C30G5E00001"}]}
             if sg == "g_egs":
                 return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "GEAR_TEXT": "P"}, {"GEAR": "D"}]}
             return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
@@ -731,7 +731,7 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
 
         # Clear B01 gear_conflict with an unambiguous Park reading before testing P1-9 mutation
         orch.arbiter.record_vehicle_context(
-            vin="WBXHT3C30G5E48324",
+            vin="WBXHT3C30G5E00001",
             interface="ENET",
             target_ip="169.254.1.10",
             voltage_v=12.6,
@@ -756,11 +756,11 @@ def test_final_pre_hil_9agent_p0_p1_regressions(cfg, tmp_path, monkeypatch):
 
         monkeypatch.setattr(orch.ista_net, "call", _fake_clr_timeout)
         clr_dry = json.loads(tools["ediabas_clear_faults"].fn(
-            sgbd_list=["g_motor"], vin="WBXHT3C30G5E48324", voltage_v=12.6, rpm=0, dry_run=True,
+            sgbd_list=["g_motor"], vin="WBXHT3C30G5E00001", voltage_v=12.6, rpm=0, dry_run=True,
         ))
         assert clr_dry["ok"] is True and clr_dry.get("plan_hash"), clr_dry
         clr_live = json.loads(tools["ediabas_clear_faults"].fn(
-            sgbd_list=["g_motor"], vin="WBXHT3C30G5E48324", voltage_v=12.6, rpm=0,
+            sgbd_list=["g_motor"], vin="WBXHT3C30G5E00001", voltage_v=12.6, rpm=0,
             dry_run=False, confirm_plan_hash=clr_dry["plan_hash"],
         ))
         assert clr_live["ok"] is False and clr_live.get("execution_state") == "UNKNOWN", clr_live
@@ -864,7 +864,7 @@ def test_live_f48_hil_session_regressions(tmp_path: Path) -> None:
 
     # 4. Dry-run preview allows 60s telemetry age while live write stays strictly bounded
     arb.record_vehicle_context(
-        vin="WBXHT3C30G5E48324",
+        vin="WBXHT3C30G5E00001",
         interface="ENET",
         target_ip="169.254.3.10",
         voltage_v=12.4,
@@ -874,9 +874,9 @@ def test_live_f48_hil_session_regressions(tmp_path: Path) -> None:
     # Age telemetry by 35s (> default 15s/30s live limit, < 60s dry-run window)
     arb._last_vehicle["voltage_updated_mono"] -= 35.0
     arb._last_vehicle["rpm_updated_mono"] -= 35.0
-    _, dry_v, dry_r, _, _, _ = orch.resolve_trusted_live_ctx(vin="WBXHT3C30G5E48324", for_live_write=False, risk="coding")
+    _, dry_v, dry_r, _, _, _ = orch.resolve_trusted_live_ctx(vin="WBXHT3C30G5E00001", for_live_write=False, risk="coding")
     assert dry_v == 12.4 and dry_r == 0.0, (dry_v, dry_r)
-    _, live_v, live_r, _, live_ok, _ = orch.resolve_trusted_live_ctx(vin="WBXHT3C30G5E48324", for_live_write=True, risk="coding")
+    _, live_v, live_r, _, live_ok, _ = orch.resolve_trusted_live_ctx(vin="WBXHT3C30G5E00001", for_live_write=True, risk="coding")
     assert live_ok is False and live_v is None and live_r is None, (live_v, live_r, live_ok)
 
     # 5. ENET 169.254.0.0/16 VPN/Tailscale routing conflict detection in doctor.py
@@ -1013,7 +1013,7 @@ def test_wave27_6_agent_core_audit_regressions(tmp_path: Path, monkeypatch) -> N
     cfg_t.safety.bus_state_file = str(tmp_path / "w27_dry_bus_state.json")
     orch = ExecutionOrchestrator(cfg=cfg_t)
     try:
-        vin = "WBXHT3C30G5E48324"
+        vin = "WBXHT3C30G5E00001"
         orch.arbiter.record_vehicle_context(
             vin=vin, interface="ENET", target_ip="169.254.3.10",
             voltage_v=12.6, rpm=0.0, vehicle_speed_kmh=0.0, gear_position="P",
@@ -1110,7 +1110,7 @@ def test_wave28_6_agent_adversarial_audit_regressions(tmp_path, monkeypatch):
     gate = SafetyGate(cfg)
     pf_clr = gate.evaluate_preflight(
         risk="clear_faults",
-        vin="WBXHT3C30G5E48324",
+        vin="WBXHT3C30G5E00001",
         voltage_v=12.6,
         rpm=0.0,
         target_ecus_hex=["12"],
@@ -1119,7 +1119,7 @@ def test_wave28_6_agent_adversarial_audit_regressions(tmp_path, monkeypatch):
     assert pf_clr.passed is True, pf_clr.blockers
     pf_batt = gate.evaluate_preflight(
         risk="service_actuation",
-        vin="WBXHT3C30G5E48324",
+        vin="WBXHT3C30G5E00001",
         voltage_v=12.6,
         rpm=0.0,
         target_sgbd="g_motor",
@@ -1296,7 +1296,7 @@ def test_wave28_6_agent_adversarial_audit_regressions(tmp_path, monkeypatch):
     orch = ExecutionOrchestrator(cfg=cfg)
     try:
         tools = create_server(orchestrator=orch)._tool_manager._tools
-        vin = "WBXHT3C30G5E48324"
+        vin = "WBXHT3C30G5E00001"
 
         def _fake_clean_acsm5(cmd, params=None, **kw):
             p = params or {}
@@ -1673,7 +1673,7 @@ def test_wave32_10subagent_audit_regressions(cfg, tmp_path):
     from bmw_ai_bridge.safety import validate_fa_svt_vin_binding
     from bmw_ai_bridge.ui_events import McpUiEventBus, check_ai_priority_shield
 
-    vin = "WBXHT3C30G5E48324"
+    vin = "WBXHT3C30G5E00001"
 
     # 1. SafetyGate: non-ASCII confirm_plan_hash does not raise TypeError; unknown risk fails closed; int 0 ECU preserved; 17+7 VIN collapses
     gate = SafetyGate(cfg)

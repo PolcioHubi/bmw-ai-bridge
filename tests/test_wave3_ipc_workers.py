@@ -497,7 +497,7 @@ def test_b11_ediabas_end_unknown_propagates_latch_and_context_attaches_session_c
         @ctx.wrap_tool_errors
         def _tool_with_unknown_close() -> str:
             with ctx._ediabas_bus_lease(
-                "ediabas", "test_mut_op", interface="ENET", target_ip="169.254.1.10", vin="WBXHT3C30G5E48324"
+                "ediabas", "test_mut_op", interface="ENET", target_ip="169.254.1.10", vin="WBXHT3C30G5E00001"
             ):
                 return json.dumps({"ok": True, "confirmed_job": "DONE_ONCE"})
 
