@@ -8,12 +8,12 @@ This repository (`bmw-ai-bridge`, v0.3.8) is a native **Windows x64 AI MCP serve
 
 The repository follows strict Single Responsibility Principle (SRP) boundaries established during the Wave 1–4 enterprise modularization:
 
-- **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, 113 modular `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
+- **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, 128 modular `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
 - **Zero-Write Web UI Cockpit** (`src/bmw_ai_bridge/ui/`, thin facades `ui_server.py` / `ui_events.py`, `ui_static/`): Local `127.0.0.1:8765` bilingual (PL / EN) SSE read-only companion dashboard with 8 backend Python modules, 9 modular CSP-safe JS files (`ui_static/js/`), and 4 modular CSS stylesheets (`ui_static/css/`).
 - **Native Windows x64 Workers**:
-  - **C# `.NET Framework 4.8` x64** (`workers/ista-dotnet/`, 16 `.cs` files): `Program.cs` + modular `Safety/` (`WorkerSafetyGuard`, `WorkerAuthHmac`, `TestAutomationClassifier`), `Ediabas/` (`EdiabasBridge.*.cs` partial classes), `Ista/` (`IstaOperationBridge.*.cs` partial classes), and `Db/ConWoyDbBridge.cs`.
-  - **Java 11 PSdZ** (`workers/esys-java/`, 12 `.java` files): Default-package `EsysPsdzWorker.java` dispatcher + cohesive `Psdz*.java` service classes (`PsdzSessionManager`, `PsdzSecurityService`, `PsdzPathXmlUtils`, `PsdzFaService`, `PsdzSvtTalKisService`, `PsdzCafdInspector`, `PsdzNcdDiffService`, `PsdzFdlDiffHelper`, `PsdzNcdPatcher`, `PsdzLiveVehicleService`).
-- **Automated Test & E2E Suites** (`tests/`, 56 Python test modules + `tests/e2e/`): Modular domain `pytest` suites (40-tool safety invariant contracts, wave audits, E-Sys/OCM, UI/HIL, PL/EN i18n structural guards, platform portability) and Go + Playwright browser E2E tests.
+  - **C# `.NET Framework 4.8` x64** (`workers/ista-dotnet/`, 17 `.cs` files): `Program.cs` + modular `Safety/` (`WorkerSafetyGuard`, `WorkerAuthHmac`, `TestAutomationClassifier`), `Ediabas/` (`EdiabasBridge.*.cs` partial classes), `Ista/` (`IstaOperationBridge.*.cs` partial classes), and `Db/ConWoyDbBridge.cs`.
+  - **Java 11 PSdZ** (`workers/esys-java/`, 13 `.java` files): Default-package `EsysPsdzWorker.java` dispatcher + cohesive `Psdz*.java` service classes (`PsdzSessionManager`, `PsdzSecurityService`, `PsdzPathXmlUtils`, `PsdzFaService`, `PsdzSvtTalKisService`, `PsdzCafdInspector`, `PsdzNcdBlocks`, `PsdzNcdDiffService`, `PsdzFdlDiffHelper`, `PsdzNcdPatcher`, `PsdzLiveVehicleService`).
+- **Automated Test & E2E Suites** (`tests/`, 77 Python test modules + `tests/e2e/`): Modular domain `pytest` suites (40-tool safety invariant contracts, wave audits, E-Sys/OCM, UI/HIL, PL/EN i18n structural guards, platform portability) and Go + Playwright browser E2E tests.
 
 Workspace rules and repeatable audit runbooks live alongside this file:
 - SRP & modular architecture rule (`always_on`): `.agents/rules/srp-architecture.md`
@@ -48,7 +48,7 @@ src/bmw_ai_bridge/
 
 workers/
   ista-dotnet/     (Program.cs, BmwIstaBridge.csproj, App.config, Safety/, Ediabas/, Ista/, Db/)
-  esys-java/       (EsysPsdzWorker.java + 9 Psdz*.java service classes)
+  esys-java/       (EsysPsdzWorker.java + 12 Psdz*.java classes)
 
 tests/
   conftest.py, _helpers.py, _matrix_fixtures.py, test_config_validation.py, test_esys_coding_ocm.py,
@@ -117,7 +117,7 @@ Resolved in order: explicit `path`/`--config` argument → `BMW_AI_BRIDGE_CONFIG
 
 ```powershell
 # C# .NET Framework 4.8 x64 worker (adjust IstaBinDir to your ISTA+ path)
-dotnet build workers\ista-dotnet\BmwIstaBridge.csproj -c Release -p:Platform=x64 -p:IstaBinDir="<ISTA_HOME>\TesterGUI\bin\Release"
+dotnet build workers\ista-dotnet\BmwIstaBridge.csproj -c Release -p:PlatformTarget=x64 -p:IstaBinDir="<ISTA_HOME>\TesterGUI\bin\Release"
 
 # Java 11 PSdZ worker (compiled against the user's E-Sys jars; use an @argfile if the classpath is long)
 $jars = (Get-ChildItem "<ESYS_HOME>\lib" -Recurse -File -Filter "*.jar" | ForEach-Object { $_.FullName }) -join ";"
@@ -386,7 +386,7 @@ foreach ($psFile in @(".\setup.ps1", ".\scripts\setup-worktrees.ps1")) {
 }
 
 # 6. C# .NET Framework 4.8 x64 worker (0 warnings, 0 errors; adjust IstaBinDir to your local ISTA+ path)
-dotnet build workers\ista-dotnet\BmwIstaBridge.csproj -c Release -p:Platform=x64 -p:IstaBinDir="<ISTA_HOME>\TesterGUI\bin\Release"
+dotnet build workers\ista-dotnet\BmwIstaBridge.csproj -c Release -p:PlatformTarget=x64 -p:IstaBinDir="<ISTA_HOME>\TesterGUI\bin\Release"
 
 # 7. Java 11 PSdZ worker (all *.java classes, --release 11 -proc:none, verify classfile major version <= 55)
 $jars = (Get-ChildItem "<ESYS_HOME>\lib" -Recurse -File -Filter "*.jar" | ForEach-Object { $_.FullName }) -join ";"

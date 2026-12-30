@@ -101,7 +101,7 @@ Each author works **only** inside `..\worktrees\<zone>` and checks only their ow
      ```
    - **C# `.NET 4.8` x64 (`workers-native`)** — 0 warnings, 0 errors:
      ```powershell
-     dotnet build "$wt\workers\ista-dotnet\BmwIstaBridge.csproj" -c Release -p:Platform=x64 -p:IstaBinDir="<ISTA_HOME>\TesterGUI\bin\Release"
+     dotnet build "$wt\workers\ista-dotnet\BmwIstaBridge.csproj" -c Release -p:PlatformTarget=x64 -p:IstaBinDir="<ISTA_HOME>\TesterGUI\bin\Release"
      ```
    - **Java 11 PSdZ (`workers-native`)** — all `*.java`, `--release 11 -proc:none`, classfile major `<= 55`:
      ```powershell
