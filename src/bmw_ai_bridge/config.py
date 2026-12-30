@@ -99,34 +99,6 @@ def effective_voltage_limits(cfg_or_safety: Any) -> dict[str, float]:
     }
 
 
-def resolve_voltage_bounds(
-    voltage_v: Any,
-    voltage_min_v: Any = None,
-    voltage_max_v: Any = None,
-) -> tuple[float | None, float | None, str | None]:
-    """Resolves exact unrounded `(eff_min_v, eff_max_v, invalid_reason)` across scalar and min/max readings (#06).
-
-    Never averages or rounds before threshold comparison. Returns `(None, None, None)` when all
-    inputs are absent, or `(None, None, reason)` when any provided value is non-numeric/non-finite/bool.
-    """
-    vals: list[float] = []
-    for label, raw in (("voltage_v", voltage_v), ("voltage_min_v", voltage_min_v), ("voltage_max_v", voltage_max_v)):
-        if raw is None:
-            continue
-        if isinstance(raw, bool):
-            return None, None, f"{label}={raw!r}"
-        try:
-            fv = float(raw)
-        except (TypeError, ValueError):
-            return None, None, f"{label}={raw!r}"
-        if not math.isfinite(fv):
-            return None, None, f"{label}={raw!r}"
-        vals.append(fv)
-    if not vals:
-        return None, None, None
-    return min(vals), max(vals), None
-
-
 @dataclass
 class PathsConfig:
     esys_home: Path

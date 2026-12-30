@@ -30,6 +30,7 @@ from ..safety import (
     normalize_ecu_hex,
     sha256_file,
 )
+from ..vin_policy import VinReadings, document_vin_matches, find_full_vins
 from .idr_restore_sources import IDR_BACKUP_FILENAME, read_idr_backup_vin
 from .transport import _fresh_vehicle_ctx
 
@@ -246,12 +247,10 @@ def _extract_path_foreign_vins(resolved_dir: Path, target_vin: str) -> set[str]:
         " ",
         resolved_dir.name.upper(),
     )
-    for tok in re.findall(r"(?<![A-Z0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Z0-9])", uuid_stripped_name):
-        if is_valid_vin(tok) and tok != target_vin:
-            foreign.add(tok)
+    foreign.update(tok for tok in find_full_vins(uuid_stripped_name) if tok != target_vin)
     for part in resolved_dir.parts[:-1]:
         p_up = part.strip().upper()
-        if len(p_up) == 17 and is_valid_vin(p_up) and p_up != target_vin:
+        if is_valid_vin(p_up) and p_up != target_vin:
             foreign.add(p_up)
     return foreign
 
@@ -386,7 +385,7 @@ def _walk_idr_backup_dir(
     - Rejects symlinks and directory junctions.
     - Applies the exact `_IDR_MAX_SCAN_FILES` (5000) data-file limit EXCLUDING top-level manifest files
       identically on both creation and verification (`4999` and `5000` pass; `5001` rejected).
-    - Collects all valid 17-char VINs found in XML files (up to `_IDR_MAX_XML_SCAN`).
+    - Collects all full and short VINs found in XML files (up to `_IDR_MAX_XML_SCAN`).
 
     Returns `(data_files, xml_vins, error_dict_or_none)` where each item in `data_files`
     is `(abs_path, rel_posix_path, size_bytes)`.
@@ -481,16 +480,9 @@ def _walk_idr_backup_dir(
                         "error_code": "ERR_SAFETY_BLOCKED",
                         "error": f"IDR backup directory '{backup_dir}' contains >{_IDR_MAX_XML_SCAN} XML files; refusing unverified directory fail-closed.",
                     }
-                fv = extract_fa_xml_vin(fp)
-                if fv and is_valid_vin(fv):
-                    xml_vins.add(fv)
-                for sv in extract_svt_xml_vins(fp):
-                    if is_valid_vin(sv):
-                        xml_vins.add(sv)
+                xml_vins.update(VinReadings.of(extract_svt_xml_vins(fp)).all_vins)
             elif fn.lower() == IDR_BACKUP_FILENAME.lower():
-                bv = read_idr_backup_vin(fp)
-                if bv and is_valid_vin(bv):
-                    xml_vins.add(bv)
+                xml_vins.update(VinReadings.of([read_idr_backup_vin(fp)]).all_vins)
             rel = fp.relative_to(root_res).as_posix()
             data_files.append((fp, rel, int(st.st_size)))
 
@@ -516,7 +508,7 @@ def _collect_idr_backup_files(
     data_files, xml_vins, walk_err = _walk_idr_backup_dir(backup_dir)
     if walk_err is not None:
         return {}, {}, walk_err
-    foreign_xml_vins = sorted(v for v in xml_vins if is_valid_vin(tgt_v) and v != tgt_v)
+    foreign_xml_vins = sorted(v for v in xml_vins if is_valid_vin(tgt_v) and not document_vin_matches(v, tgt_v))
     if foreign_xml_vins:
         return {}, {}, {
             "ok": False,
@@ -891,7 +883,7 @@ def _validate_idr_backup_vin_shared(backup_dir_str: str, target_vin: str, *, op_
             valid_matching_manifests += 1
 
     # Priority 1: Reject ANY foreign VIN found in path, manifest, OR XML files!
-    foreign_vins = sorted(v for v in (path_foreign_vins | manifest_vins | xml_vins) if v != tgt_v)
+    foreign_vins = sorted(v for v in (path_foreign_vins | manifest_vins | xml_vins) if not document_vin_matches(v, tgt_v))
     if foreign_vins:
         return {
             "ok": False,

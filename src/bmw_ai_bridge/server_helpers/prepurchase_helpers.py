@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from bmw_ai_bridge.mcp_helpers import unique_tag
-from bmw_ai_bridge.safety import is_valid_vin, normalize_ecu_hex
+from bmw_ai_bridge.safety import normalize_ecu_hex
+from bmw_ai_bridge.vin_policy import classify_vin, is_valid_full_vin, normalize_vin, vin_suffix
 
 
 def build_prepurchase_dtc_observations(
@@ -215,19 +216,17 @@ def evaluate_cross_ecu_vins(
     short_vin_ecus: list[str] = []
     invalid_vin_ecus: list[str] = []
     for ecu_lbl, v_val in (ecu_vins or {}).items():
-        vc = (v_val or "").strip().upper()
-        if not vc or len(set(vc)) <= 1 or set(vc) <= set("0FXY* "):
+        vc, kind = normalize_vin(v_val), classify_vin(v_val)
+        if kind in ("missing", "placeholder"):
             continue
-        if is_valid_vin(vc):
-            unique_vin17.setdefault(vc, []).append(ecu_lbl)
-        elif len(vc) == 17:
+        if kind == "malformed":
             invalid_vin_ecus.append(f"{ecu_lbl}={vc}")
             continue
-        elif len(vc) == 7:
+        if kind == "full":
+            unique_vin17.setdefault(vc, []).append(ecu_lbl)
+        else:
             short_vin_ecus.append(f"{ecu_lbl}={vc}")
-        v7 = vc[-7:] if len(vc) >= 7 else vc
-        if v7 and len(set(v7)) > 1 and not set(v7) <= set("0FXY* "):
-            unique_vin7.setdefault(v7, []).append(ecu_lbl)
+        unique_vin7.setdefault(vin_suffix(vc), []).append(ecu_lbl)
     return unique_vin17, unique_vin7, short_vin_ecus, invalid_vin_ecus
 
 
@@ -245,8 +244,7 @@ def count_independent_vin17_sources(
     seen_addrs: set[str] = set()
     unknown_labels: list[str] = []
     for ecu_lbl, v_val in (ecu_vins or {}).items():
-        vc = (v_val or "").strip().upper()
-        if not vc or len(set(vc)) <= 1 or set(vc) <= set("0FXY* ") or not is_valid_vin(vc):
+        if not is_valid_full_vin(v_val):
             continue
         if ecu_identities is None:
             if ecu_lbl not in unknown_labels:

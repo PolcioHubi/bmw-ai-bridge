@@ -19,6 +19,7 @@ from ..clients.esys_client import (
 )
 from ..orchestrator import _assert_no_symlink_or_junction
 from ..safety import extract_cafd_id_and_version, is_valid_vin, normalize_ecu_hex, sha256_file
+from ..vin_policy import document_vin_matches, document_vins_conflict
 from .tal_lines import (
     _INACTIVE_TAL_STATUSES as _INACTIVE_TAL_STATUSES,
     _TAL_CATEGORY_CANON as _TAL_CATEGORY_CANON,
@@ -1023,13 +1024,7 @@ def validate_tal_xml_content(
 
     target_vin = (expected_vin or "").strip().upper()
     if found_vins and target_vin and is_valid_vin(target_vin):
-        conflicting: list[str] = []
-        for fv in sorted(found_vins):
-            if fv == target_vin:
-                continue
-            if len(fv) == 7 and target_vin.endswith(fv):
-                continue
-            conflicting.append(fv)
+        conflicting = [fv for fv in sorted(found_vins) if not document_vin_matches(fv, target_vin)]
         if conflicting:
             return {}, {
                 "ok": False,
@@ -1042,6 +1037,15 @@ def validate_tal_xml_content(
                 "tal_vins": sorted(found_vins),
                 "target_vin": target_vin,
             }
+    elif document_vins_conflict(found_vins):
+        return {}, {
+            "ok": False,
+            "blocked_by_safety": True,
+            "error_code": "ERR_VIN_MISMATCH",
+            "error": f"TAL XML '{tp.name}' specifies VINs of different vehicles: {sorted(found_vins)}.",
+            "tal_vins": sorted(found_vins),
+            "target_vin": target_vin,
+        }
 
     # 2. Inspect <talLine> elements via unified parser and compute post-filter effective scope (P1-17)
     all_lines = parse_tal_lines(root)

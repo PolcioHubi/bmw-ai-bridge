@@ -10,6 +10,7 @@ from xml.sax.saxutils import escape, unescape
 
 from ..file_io import atomic_write_text
 from ..safety.validators import master_ecu_hex, normalize_tal_diag_address
+from ..vin_policy import document_vin_matches
 from .tal_lines import _INACTIVE_TAL_STATUSES, tal_line_address
 
 IDR_BACKUP_FILENAME = "IDBackup.bak"
@@ -152,7 +153,7 @@ def check_tal_restore_sources(
             bak = _Backup(path)
         except (ET.ParseError, OSError, ValueError) as err:
             return None, _refuse("ERR_IDR_SOURCE_UNVERIFIED", f"Restore source '{path}' for ECU {ecu} is not a readable E-Sys backup: {err}")
-        if bak.vin and vin and bak.vin != vin and not (len(bak.vin) == 7 and vin.endswith(bak.vin)):
+        if bak.vin and vin and not document_vin_matches(bak.vin, vin):
             return None, _refuse(
                 "ERR_VIN_MISMATCH",
                 f"Restore source '{path}' was saved from VIN '{bak.vin}', not from target VIN '{vin}'.",

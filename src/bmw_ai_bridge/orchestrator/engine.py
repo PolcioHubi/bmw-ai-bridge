@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import math
 import re
 import time
 from dataclasses import replace
@@ -15,8 +14,9 @@ from ..clients.esys_client import EsysClient, resolve_installed_esys_project
 from ..clients.esys_java_client import EsysJavaWorkerClient
 from ..clients.ista_client import IstaDotNetClient
 from ..clients.ista_kb import IstaKnowledgeBase
-from ..config import BridgeConfig, MAX_SAFE_VOLTAGE_V, effective_min_voltage_v, resolve_voltage_bounds
+from ..config import BridgeConfig, effective_telemetry_max_age_seconds
 from ..diagnostics import EdiabasScanner
+from ..measurement_policy import channel_mismatch, live_sample_failure, live_samples, required_signals
 from ..operation_outcome import classify_operation_outcome
 from ..presets import resolve_bmw_platform
 from ..safety import OperationRisk, PreflightResult, SafetyGate, _extract_sgbd_stem, normalize_ecu_hex
@@ -27,7 +27,6 @@ from .models import (
     ResolvedExecutionContext,
     _collect_nested_step_failures,
     _detect_unresolved_execution,
-    _interface_family,
     _is_compatible_cached_target,
     _valid_pid,
     extract_series_from_fa,
@@ -163,8 +162,6 @@ class ExecutionOrchestrator:
 
     def _effective_telemetry_max_age(self, risk: OperationRisk = "coding") -> float:
         """Returns strict bounded telemetry TTL via shared config helper (default 15s, hard cap 30s; flash/security_lifecycle hard cap 10s, P2-02)."""
-        from ..config import effective_telemetry_max_age_seconds
-
         return effective_telemetry_max_age_seconds(self.cfg.safety, risk)
 
     def assert_telemetry_fresh_before_mutation(
@@ -210,75 +207,26 @@ class ExecutionOrchestrator:
         if req_vin and ctx_vin != req_vin:
             return _stale(f"vin_mismatch(expected={req_vin},actual={ctx_vin or 'NONE'})")
 
-        verified_iface = str(fresh_ctx.get("interface") or "").strip().upper()
-        verified_ip = str(fresh_ctx.get("target_ip") or "").strip()
-        req_iface = (ctx.interface or "").strip().upper()
-        req_ip = (ctx.enet_ip or "").strip()
-        if verified_iface and req_iface and _interface_family(verified_iface) != _interface_family(req_iface):
-            return _stale(f"interface_mismatch(verified={verified_iface},requested={req_iface})")
-        if verified_ip and (not req_ip or verified_ip.lower() != req_ip.lower()):
-            return _stale(f"ip_mismatch(verified={verified_ip},requested={req_ip or 'AUTODETECT'})")
+        channel_error = channel_mismatch(fresh_ctx, ctx.interface, ctx.enet_ip)
+        if channel_error:
+            return _stale(channel_error)
 
-        def _finite_float(val: Any) -> float | None:
-            if val is None or isinstance(val, bool):
-                return None
-            try:
-                fv = float(val)
-            except (TypeError, ValueError):
-                return None
-            return fv if math.isfinite(fv) else None
-
-        if fresh_ctx.get("voltage_source") == "live_ediabas":
-            live_v_min, live_v_max, live_v_err = resolve_voltage_bounds(
-                fresh_ctx.get("voltage_v"),
-                fresh_ctx.get("voltage_min_v"),
-                fresh_ctx.get("voltage_max_v"),
-            )
-        else:
-            live_v_min, live_v_max, live_v_err = None, None, None
-        if live_v_err is not None or live_v_min is None or live_v_max is None:
-            return _stale("voltage_expired_or_missing")
-        if spec.risk in ("clear_faults", "coding", "flash", "fsc", "security_lifecycle", "service_actuation"):
-            min_v = effective_min_voltage_v(self.cfg.safety, spec.risk)
-            if live_v_min < min_v:
-                return _stale(f"voltage_out_of_range({live_v_min:.3f}V,required>={min_v:.1f}V)")
-            if live_v_max > MAX_SAFE_VOLTAGE_V:
-                return _stale(f"voltage_out_of_range({live_v_max:.3f}V,max<={MAX_SAFE_VOLTAGE_V:.1f}V)")
-
-        need_rpm = bool(spec.require_rpm or spec.allow_engine_running)
-        if need_rpm:
-            live_rpm_conflict = str(fresh_ctx.get("rpm_conflict") or "").strip()
-            if live_rpm_conflict:
-                return _stale(f"rpm_conflict({live_rpm_conflict})")
-            live_r = _finite_float(fresh_ctx.get("rpm")) if fresh_ctx.get("rpm_source") == "live_ediabas" else None
-            if live_r is None:
-                return _stale("rpm_expired_or_missing")
-            eff_allow_running = bool(spec.allow_engine_running) and (spec.risk == "service_actuation")
-            if eff_allow_running:
-                win = list(spec.engine_running_rpm_window or [])
-                lo_f = _finite_float(win[0]) if len(win) == 2 else None
-                hi_f = _finite_float(win[1]) if len(win) == 2 else None
-                if lo_f is None or hi_f is None or not (lo_f <= live_r <= hi_f):
-                    return _stale(f"rpm_out_of_window({live_r:.0f}RPM)")
-            elif self.cfg.safety.require_engine_off and live_r != 0.0:
-                return _stale(f"engine_running({live_r:.0f}RPM)")
-
-        raw_live_speed = (
-            fresh_ctx.get("vehicle_speed_kmh")
-            if fresh_ctx.get("speed_source") == "live_ediabas"
-            else None
+        samples = live_samples(fresh_ctx)
+        sample_error = live_sample_failure(
+            samples,
+            risk=spec.risk,
+            cfg_or_safety=self.cfg,
+            allow_engine_running=spec.allow_engine_running,
+            window=spec.engine_running_rpm_window,
         )
-        live_gear = (
-            str(fresh_ctx.get("gear_position") or "").strip().upper()
-            if fresh_ctx.get("gear_source") == "live_ediabas"
-            else ""
-        )
-        live_gear_conflict = str(fresh_ctx.get("gear_conflict") or "").strip()
+        if sample_error:
+            return _stale(sample_error)
+
         st_eval = evaluate_standstill(
             risk=spec.risk,
-            vehicle_speed_kmh=raw_live_speed,
-            gear_position=live_gear,
-            gear_conflict=live_gear_conflict or None,
+            vehicle_speed_kmh=samples.speed_kmh,
+            gear_position=samples.gear,
+            gear_conflict=samples.gear_conflict or None,
             has_egs=resolve_has_egs(fresh_ctx),
             confirm_vehicle_stationary_pn_brake=spec.confirm_vehicle_stationary_pn_brake,
             allow_engine_running=spec.allow_engine_running,
@@ -421,8 +369,8 @@ class ExecutionOrchestrator:
             else (cached_ip if _is_compatible_cached_target(interface, cached_iface, cached_ip) else "")
         )
 
-        live_v = ctx.get("voltage_v") if ctx.get("voltage_source") == "live_ediabas" else None
-        live_r = ctx.get("rpm") if ctx.get("rpm_source") == "live_ediabas" else None
+        samples = live_samples(ctx)
+        live_v, live_r = samples.voltage_v, samples.rpm
 
         if for_live_write and require_measured and self.cfg.safety.require_measured_telemetry_for_live_writes:
             v_ok = live_v is not None
@@ -552,6 +500,7 @@ class ExecutionOrchestrator:
         base_max_age = self._effective_telemetry_max_age(spec.risk)
         max_age = base_max_age if not dry_run else max(60.0, base_max_age)
         fresh_ctx = self.fresh_vehicle_ctx(eff_vin, voltage_max_age_s=max_age, rpm_max_age_s=max_age)
+        live = live_samples(fresh_ctx)
         drivetrain = str(fresh_ctx.get("drivetrain") or "")
         # On live writes with measured telemetry enforced, ensure target IP & transport family match where this VIN was verified!
         if (
@@ -561,32 +510,21 @@ class ExecutionOrchestrator:
             and not spec.emergency_abort
         ):
             if tel_ok is True:
-                if (
-                    not fresh_ctx
-                    or fresh_ctx.get("voltage_source") != "live_ediabas"
-                    or fresh_ctx.get("voltage_v") is None
-                    or ((spec.require_rpm or spec.allow_engine_running) and (fresh_ctx.get("rpm_source") != "live_ediabas" or fresh_ctx.get("rpm") is None))
-                ):
+                need_rpm = "rpm" in required_signals(spec.risk)
+                if live.voltage_v is None or (need_rpm and live.rpm is None):
                     tel_ok = False
                     tel_src = "context_expired_during_check"
                     eff_v = None
                     eff_rpm = None
                 else:
                     # Synchronize voltage/RPM with the freshly checked snapshot so mid-preflight drops/starts are never masked
-                    eff_v = fresh_ctx.get("voltage_v")
-                    if spec.require_rpm or spec.allow_engine_running:
-                        eff_rpm = fresh_ctx.get("rpm")
-            verified_ip = str(fresh_ctx.get("target_ip") or "").strip()
-            verified_iface = str(fresh_ctx.get("interface") or "").strip().upper()
-            req_ip = (eff_ip or "").strip()
-            if verified_iface and _interface_family(verified_iface) != _interface_family(req_iface):
+                    eff_v = live.voltage_v
+                    if need_rpm:
+                        eff_rpm = live.rpm
+            channel_error = channel_mismatch(fresh_ctx, req_iface, eff_ip)
+            if channel_error:
                 tel_ok = False
-                tel_src = f"interface_mismatch(verified={verified_iface},requested={req_iface})"
-                eff_v = None
-                eff_rpm = None
-            elif verified_ip and (not req_ip or verified_ip.lower() != req_ip.lower()):
-                tel_ok = False
-                tel_src = f"ip_mismatch(verified={verified_ip},requested={req_ip or 'AUTODETECT'})"
+                tel_src = channel_error
                 eff_v = None
                 eff_rpm = None
         # Cross-check target_sgbd & fallback_sgbd against dynamically discovered engine PRGs (normalized stems!)
@@ -636,18 +574,10 @@ class ExecutionOrchestrator:
         has_egs = standstill_snap["has_egs"]
         extra_pf_kwargs: dict[str, Any] = {}
         supports_gear_conflict_kw = False
-        use_live_v_bounds = (
-            fresh_ctx.get("voltage_source") == "live_ediabas"
-            and (voltage_v is None or trust_only_live)
-            and ctx_obj.voltage_v is not None
-        )
-        eff_v_min = fresh_ctx.get("voltage_min_v") if use_live_v_bounds else None
-        eff_v_max = fresh_ctx.get("voltage_max_v") if use_live_v_bounds else None
-        eff_rpm_conflict = (
-            str(fresh_ctx.get("rpm_conflict") or "").strip() or None
-            if (rpm is None or trust_only_live)
-            else None
-        )
+        use_live_v_bounds = (voltage_v is None or trust_only_live) and ctx_obj.voltage_v is not None
+        eff_v_min = live.voltage_min_v if use_live_v_bounds else None
+        eff_v_max = live.voltage_max_v if use_live_v_bounds else None
+        eff_rpm_conflict = (live.rpm_conflict or None) if (rpm is None or trust_only_live) else None
         try:
             pf_sig = inspect.signature(self.safety.evaluate_preflight)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in pf_sig.parameters.values())
@@ -709,8 +639,8 @@ class ExecutionOrchestrator:
         fallback_gear_position: str = "",
     ) -> dict[str, Any]:
         """Unified standstill telemetry snapshot (speed, gear, gear_conflict, has_egs, sources) shared by guarded & diagnostic preflight (P1-26)."""
-        live_speed = fresh_ctx.get("vehicle_speed_kmh") if fresh_ctx.get("speed_source") == "live_ediabas" else None
-        live_gear = str(fresh_ctx.get("gear_position") or "") if fresh_ctx.get("gear_source") == "live_ediabas" else ""
+        samples = live_samples(fresh_ctx)
+        live_speed, live_gear = samples.speed_kmh, samples.gear
         if trust_only_live:
             eff_speed = live_speed
             eff_gear = live_gear
@@ -735,7 +665,7 @@ class ExecutionOrchestrator:
             else:
                 eff_gear = ""
                 gear_src = "none"
-        eff_gear_conflict = str(fresh_ctx.get("gear_conflict") or "").strip() or None
+        eff_gear_conflict = samples.gear_conflict or None
         gear_conflict_src = (
             str(fresh_ctx.get("gear_source") or "live_ediabas")
             if eff_gear_conflict

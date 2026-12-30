@@ -5,6 +5,8 @@ import time
 import uuid
 from pathlib import Path
 
+from ...vin_policy import has_valid_nhtsa_check_digit
+
 # Official E-Sys 23.10–26.10+ Batch command catalog (verified against batch_instructions.html & BatchParameters/BatchAction.class)
 ESYS_BATCH_CATALOG: dict[str, list[str]] = {
     "server": [
@@ -391,22 +393,7 @@ def resolve_installed_esys_project(
 
 def is_nhtsa_valid_vin(vin: str) -> bool:
     """Returns True iff 17-char VIN satisfies BMW PSdZ Header.isValidVIN() (US NHTSA mod-11 check digit at pos 9)."""
-    v = (vin or "").strip().upper()
-    if len(v) != 17 or not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", v):
-        return False
-    trans = {
-        "A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7, "H": 8,
-        "J": 1, "K": 2, "L": 3, "M": 4, "N": 5, "P": 7, "R": 9,
-        "S": 2, "T": 3, "U": 4, "V": 5, "W": 6, "X": 7, "Y": 8, "Z": 9,
-    }
-    weights = (8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2)
-    total = 0
-    for ch, w in zip(v, weights):
-        val = int(ch) if ch.isdigit() else trans[ch]
-        total += val * w
-    rem = total % 11
-    expected = "X" if rem == 10 else str(rem)
-    return v[8] == expected
+    return has_valid_nhtsa_check_digit(vin)
 
 
 def _unique_tag() -> str:

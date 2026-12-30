@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ..clients.esys.properties import escape_java_prop_str
 from ..file_io import atomic_write_file
+from ..vin_policy import compare_vins
 from .transport import _parse_host_and_port
 
 
@@ -684,7 +685,7 @@ def _validate_properties_target_binding(
                     return (
                         f"Properties file '{p.name}' specifies explicit {ku}='{val}', but no verified vehicle VIN is bound."
                     )
-                if not vu or len(vu) != 17 or vu != exp_vin:
+                if compare_vins(vu, exp_vin) != "same_vehicle":
                     return (
                         f"Properties file '{p.name}' {ku}='{val}' must match exact 17-char verified vehicle VIN '{exp_vin}'."
                     )

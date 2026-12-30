@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import MAX_STATIONARY_SPEED_KMH
+from ..measurement_policy import engine_may_run
 from .validators import (
     OperationRisk,
     _is_finite_number,
@@ -118,7 +119,7 @@ def evaluate_standstill(
         )
 
     gear_conflict_clean = normalize_gear_conflict(gear_conflict)
-    eff_allow_running = bool(allow_engine_running) and (risk == "service_actuation")
+    eff_allow_running = engine_may_run(risk, allow_engine_running)
 
     if eff_allow_running:
         speed_ok = True

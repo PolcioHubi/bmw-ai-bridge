@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+
+from ..measurement_policy import finite_number
+from ..vin_policy import (
+    FULL_VIN_RE,
+    SHORT_VIN_LENGTH,
+    document_vin_matches,
+    document_vins_conflict,
+    is_placeholder_vin,
+    is_valid_full_vin,
+)
 
 OperationRisk = Literal["read", "clear_faults", "service_actuation", "coding", "flash", "fsc", "security_lifecycle"]
 
@@ -53,17 +62,12 @@ SAFE_DME_MAINTENANCE_JOBS = {
     "STEUERN_BATTERIETAUSCH_REGISTRIEREN",
 }
 
-# Strict ISO 3779 17-char VIN (excludes illegal letters I, O, Q; also rejects single-char placeholders like 000...0 / YYY...Y)
-_VIN_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
+_VIN_RE = FULL_VIN_RE
 
 
 def is_valid_vin(vin: str) -> bool:
-    v = (vin or "").strip().upper()
-    if not _VIN_RE.fullmatch(v):
-        return False
-    if len(set(v)) == 1:
-        return False
-    return True
+    """Strict ISO 3779 17-char VIN; the rule itself lives in `vin_policy`."""
+    return is_valid_full_vin(vin)
 
 
 def _extract_sgbd_stem(sgbd: str) -> str:
@@ -295,7 +299,7 @@ def extract_svt_xml_vins(root_xml: ET.Element | Path | str) -> list[str]:
 
     def _add(raw: Any) -> None:
         s = str(raw or "").strip().upper()
-        if not s or len(s) < 7 or len(set(s)) <= 1 or set(s) <= set("0FXY* "):
+        if len(s) < SHORT_VIN_LENGTH or is_placeholder_vin(s):
             return
         if s not in seen:
             seen.add(s)
@@ -318,13 +322,7 @@ def svt_vins_match_target(svt_vins: list[str], target_vin: str) -> str | None:
     if not tgt or not svt_vins:
         return None
     for sv in svt_vins:
-        if len(sv) == 17 and len(tgt) == 17:
-            if sv != tgt:
-                return f"SVT XML VIN '{sv}' does NOT match target vehicle VIN '{tgt}'"
-        elif len(sv) == 7 and len(tgt) == 17:
-            if not tgt.endswith(sv):
-                return f"SVT XML short VIN '{sv}' does NOT match target vehicle VIN '{tgt}'"
-        elif sv != tgt:
+        if not document_vin_matches(sv, tgt):
             return f"SVT XML VIN '{sv}' does NOT match target vehicle VIN '{tgt}'"
     return None
 
@@ -389,6 +387,7 @@ def validate_fa_svt_vin_binding(
                 "target_vin": tgt_vin,
             }
 
+    all_svt_vins: list[str] = []
     for svt_item in svt_paths:
         if not svt_item:
             continue
@@ -406,27 +405,29 @@ def validate_fa_svt_vin_binding(
                 "target_vin": tgt_vin,
             }
         svt_vins = extract_svt_xml_vins(svt_root)
-        if len(svt_vins) > 1:
-            long_vins = [v for v in svt_vins if len(v) == 17]
-            short_vins = [v for v in svt_vins if len(v) == 7]
-            other_vins = [v for v in svt_vins if len(v) not in (7, 17)]
-            consistent_single_vehicle = (
-                len(long_vins) == 1
-                and not other_vins
-                and all(long_vins[0].endswith(sv) for sv in short_vins)
-            )
-            if not consistent_single_vehicle:
-                return cur_fa_vin, {
-                    "ok": False,
-                    "blocked_by_safety": True,
-                    "error_code": "ERR_VIN_MISMATCH",
-                    "error": (
-                        f"SVT XML ({svt_p.name}) contains multiple conflicting VINs ({svt_vins}); "
-                        f"refusing cross-vehicle {op_label}."
-                    ),
-                    "svt_xml_vins": svt_vins,
-                    "target_vin": tgt_vin,
-                }
+        if document_vins_conflict(svt_vins):
+            return cur_fa_vin, {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_VIN_MISMATCH",
+                "error": (
+                    f"SVT XML ({svt_p.name}) contains multiple conflicting VINs ({svt_vins}); "
+                    f"refusing cross-vehicle {op_label}."
+                ),
+                "svt_xml_vins": svt_vins,
+                "target_vin": tgt_vin,
+            }
+        # Without a target and an FA VIN, two SVT files of different cars have nothing else to disagree with.
+        all_svt_vins += [v for v in svt_vins if v not in all_svt_vins]
+        if document_vins_conflict(all_svt_vins):
+            return cur_fa_vin, {
+                "ok": False,
+                "blocked_by_safety": True,
+                "error_code": "ERR_VIN_MISMATCH",
+                "error": f"SVT XML files belong to different vehicles ({all_svt_vins}); refusing cross-vehicle {op_label}.",
+                "svt_xml_vins": all_svt_vins,
+                "target_vin": tgt_vin,
+            }
         if tgt_vin and is_valid_vin(tgt_vin):
             svt_err = svt_vins_match_target(svt_vins, tgt_vin)
             if svt_err:
@@ -461,7 +462,7 @@ def sha256_file(path: Path) -> str:
 
 
 def _is_finite_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    return finite_number(val) is not None
 
 
 def format_voltage_v(vf: float) -> str:

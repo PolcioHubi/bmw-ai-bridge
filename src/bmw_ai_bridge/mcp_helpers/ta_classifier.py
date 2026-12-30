@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..safety import OperationRisk
+from ..vin_policy import SHORT_VIN_LENGTH, document_vin_matches, document_vins_conflict, is_valid_full_vin, is_valid_short_vin
 
 # Strict allowlist of read-only BMW TestAutomation.exe actions (100% synced with C# WorkerSafetyGuard!)
 # Note: SearchAction executes ABL testmodules and MUST be classified as service_actuation, NOT read!
@@ -333,7 +334,6 @@ _TA_TARGET_IFACE_KEY_TOKENS = (
     "vci_type",
 )
 _TA_TARGET_VIN_KEYS = {"vin", "vinlong", "vin_long", "fgnr", "fg_nr", "vehiclevin", "vehicle_vin"}
-_TA_FULL_VIN_RE = re.compile(r"^[A-Z0-9]{17}$")
 
 
 def _extract_result_dir_from_dict(data: dict[str, Any]) -> str:
@@ -511,15 +511,15 @@ def validate_test_automation_target_binding(
                 return
             observed_vins.append((ks, vu))
             if enforce_full_vin:
-                if not exp_vin or not _TA_FULL_VIN_RE.fullmatch(exp_vin):
+                if not is_valid_full_vin(exp_vin):
                     violations.append(
                         f"Config key '{ks}' targets VIN '{vu}', but mutating TestAutomation requires a verified 17-character planned VIN (got '{exp_vin or 'NONE'}')."
                     )
-                elif len(vu) == 7:
+                elif is_valid_short_vin(vu):
                     violations.append(
                         f"Config key '{ks}' specifies 7-character short VIN suffix '{vu}'; mutating TestAutomation requires an explicit full 17-character VIN matching '{exp_vin}'."
                     )
-                elif not _TA_FULL_VIN_RE.fullmatch(vu):
+                elif not is_valid_full_vin(vu):
                     violations.append(
                         f"Config key '{ks}' specifies invalid/non-17-char VIN '{vu}'; mutating TestAutomation requires an explicit full 17-character VIN matching '{exp_vin}'."
                     )
@@ -532,12 +532,8 @@ def validate_test_automation_target_binding(
                 violations.append(
                     f"Config key '{ks}' specifies target VIN '{vu}', but no verified vehicle VIN is bound to the arbiter lease."
                 )
-            elif len(vu) >= 7:
-                if (
-                    (len(vu) == 17 and vu != exp_vin)
-                    or (len(vu) == 7 and not exp_vin.endswith(vu))
-                    or (len(vu) not in (7, 17) and vu != exp_vin)
-                ):
+            elif len(vu) >= SHORT_VIN_LENGTH:
+                if not document_vin_matches(vu, exp_vin):
                     violations.append(
                         f"Config key '{ks}' targets VIN '{vu}', which does NOT match arbiter-locked VIN '{exp_vin}'."
                     )
@@ -676,22 +672,12 @@ def validate_test_automation_target_binding(
         if enforce_full_vin and len(unique_vins) > 1:
             pairs_desc = ", ".join(f"{k}={v}" for k, v in observed_vins[:4])
             violations.insert(0, f"Conflicting VIN fields across TestAutomation config: {pairs_desc}.")
-        elif not enforce_full_vin and len(unique_vins) > 1:
-            full_vins = {v for v in unique_vins if len(v) == 17}
-            short_vins = {v for v in unique_vins if len(v) == 7}
-            other_vins = unique_vins - full_vins - short_vins
-            conflict_ro = (
-                len(full_vins) > 1
-                or len(short_vins) > 1
-                or bool(other_vins)
-                or (bool(full_vins) and bool(short_vins) and not next(iter(full_vins)).endswith(next(iter(short_vins))))
-            )
-            if conflict_ro:
-                pairs_desc = ", ".join(f"{k}={v}" for k, v in observed_vins[:4])
-                violations.insert(0, f"Conflicting VIN fields across TestAutomation config: {pairs_desc}.")
+        elif not enforce_full_vin and document_vins_conflict(unique_vins):
+            pairs_desc = ", ".join(f"{k}={v}" for k, v in observed_vins[:4])
+            violations.insert(0, f"Conflicting VIN fields across TestAutomation config: {pairs_desc}.")
 
     if enforce_full_vin:
-        if not exp_vin or not _TA_FULL_VIN_RE.fullmatch(exp_vin):
+        if not is_valid_full_vin(exp_vin):
             if not any("verified 17-character planned VIN" in v for v in violations):
                 violations.append(
                     f"Mutating TestAutomation requires a verified 17-character planned VIN (got '{exp_vin or 'NONE'}')."

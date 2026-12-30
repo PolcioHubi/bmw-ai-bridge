@@ -33,10 +33,19 @@ from ..mcp_helpers import (
     extract_max_numeric_value,
     json_dumps as _json,
 )
+from ..measurement_policy import (
+    is_dead_supply_line,
+    is_unproven_dual_dme_zero,
+    merge_engine_banks,
+    missing_signals,
+    shows_motion,
+    voltage_spread_conflict,
+)
 from ..presets import resolve_bmw_platform
 from ..safety import is_valid_vin
 from ..safety.standstill import is_auto_transmission_sa
 from ..safety.validators import master_ecu_hex
+from ..vin_policy import vins_agree, vins_conflict
 from ..server_helpers import (
     _normalize_ecu_vin,
     _select_discovered_enet_vehicle,
@@ -338,7 +347,8 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     arbiter.clear_vehicle_context()
                     return vin_err
                 # Compare direct EDIABAS VIN vs ENET discovery VIN whenever BOTH are valid (#157)
-                if is_valid_vin(raw_vin) and is_valid_vin(discovered_vin) and raw_vin != discovered_vin:
+                if vins_conflict([raw_vin, discovered_vin]):
+                    arbiter.clear_vehicle_context()
                     return err_response(
                         "ERR_VIN_MISMATCH",
                         f"Conflicting vehicle VINs on '{eff_ip}': ENET discovery reported '{discovered_vin}' while direct EDIABAS ECU read returned '{raw_vin}'. Refusing to bind session context.",
@@ -358,14 +368,10 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                         vin_obs.classify(discovered_vin, req_vin_hint), detail="between ECU reads and ENET discovery / vin_hint"
                     )
                     if ref_err is not None:
+                        arbiter.clear_vehicle_context()
                         return ref_err
                 if req_vin_hint and verified_vin:
-                    vin_ok = (
-                        (len(req_vin_hint) == 17 and verified_vin == req_vin_hint)
-                        or (len(req_vin_hint) == 7 and verified_vin.endswith(req_vin_hint))
-                        or (len(req_vin_hint) not in (7, 17) and verified_vin == req_vin_hint)
-                    )
-                    if not vin_ok:
+                    if not vins_agree(req_vin_hint, verified_vin):
                         return err_response(
                             "ERR_VIN_MISMATCH",
                             f"Connected vehicle VIN '{verified_vin}' (IP '{eff_ip}') does NOT match requested vin_hint '{req_vin_hint}'. Refusing to bind session context to a different vehicle.",
@@ -427,13 +433,12 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     v_volts, v_min, v_max, v_cands = _extract_voltage_bounds(vp)
                     if v_volts is not None:
                         telemetry_read_loss.pop("voltage", None)
-                        if v_volts > 0.0:
+                        if not is_dead_supply_line(v_volts):
                             volt_probe = vp
                             voltage_v = v_volts
                             voltage_min_v = v_min
                             voltage_max_v = v_max
-                            if len(v_cands) > 1 and (max(v_cands) - min(v_cands)) >= 0.5:
-                                voltage_conflict = sorted(set(v_cands))
+                            voltage_conflict = voltage_spread_conflict(v_cands)
                             voltage_measured_mono = probe_mono
                             break
                         if zero_volt_probe is None:
@@ -550,45 +555,21 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                     rpm2 = rv2
                                     rpm2_measured_mono = probe_mono
                                     break
-                        if rpm_conflict or rpm2_conflict:
-                            # Never allow a single-bank 0 RPM to clear a conflict on the other bank (#07)
-                            parts_rc = [c for c in (rpm_conflict, rpm2_conflict) if c]
-                            rpm_conflict = "; ".join(parts_rc)
-                            rpm = None
-                            rpm_measured_mono = None
-                        elif rpm is not None and rpm2 is not None:
-                            if (rpm <= 0.0 < rpm2) or (rpm2 <= 0.0 < rpm):
-                                # Contradictory 0 vs running RPM across Bank 1 & Bank 2 -> explicit rpm_conflict (#07)
-                                rpm_conflict = f"dual_dme_mismatch(bank1={rpm},bank2={rpm2})"
-                                rpm = None
-                                rpm_measured_mono = None
-                            else:
-                                if rpm2 > rpm:
-                                    rpm_probe = rpm2_probe
-                                rpm = max(rpm, rpm2)
-                                # #26: Use OLDEST required measurement timestamp across both banks
-                                ts_both = [t for t in (rpm1_measured_mono, rpm2_measured_mono) if t is not None]
-                                rpm_measured_mono = min(ts_both) if ts_both else time.monotonic()
-                        elif rpm is None and rpm2 is not None:
-                            if rpm2 > 0.0:
-                                rpm = rpm2
-                                rpm_probe = rpm2_probe
-                                rpm_measured_mono = rpm2_measured_mono
-                            else:
-                                # Bank 1 RPM unavailable while Bank 2 reads 0 -> cannot confirm both banks stopped
-                                rpm = None
-                                rpm_measured_mono = None
-                        elif rpm is not None and rpm2 is None and rpm <= 0.0:
-                            # Bank 1 reads 0 while Bank 2 RPM unavailable -> fail closed (unknown)
-                            rpm = None
-                            rpm_measured_mono = None
+                        # A zero counts only when both banks report it, and the older of both readings sets the age
+                        # (#07, #26); a contradiction between the banks becomes an explicit rpm_conflict.
+                        rpm_bank1 = rpm
+                        rpm, rpm_measured_mono, rpm_conflict = merge_engine_banks(
+                            rpm, rpm1_measured_mono, rpm2, rpm2_measured_mono, conflict1=rpm_conflict, conflict2=rpm2_conflict
+                        )
+                        if rpm is not None and rpm != rpm_bank1:
+                            rpm_probe = rpm2_probe
                     elif prev_known_dual_dme:
                         # Previously confirmed dual-DME VIN (#09): Bank 2 comm failure/timeout invalidates zero-only Bank 1 RPM!
                         drivetrain = "dual_dme"
                         connect_dual_dme = True
                         m2_err_txt = str(m2_ident.get("error_text") or m2_ident.get("error") or "unreachable").strip()
                         telemetry_read_loss["rpm_bank2"] = f"{motor2_grp}.IDENT: known_dual_dme_bank2_unreachable({m2_err_txt})"
-                        if rpm is not None and rpm <= 0.0:
+                        if is_unproven_dual_dme_zero(rpm, rpm1_measured_mono, None):
                             rpm = None
                             rpm_measured_mono = None
                     elif _is_ecu_not_fitted_response(m2_ident):
@@ -622,7 +603,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                         telemetry_read_loss["speed"] = f"{dsc_grp}.{sj}: {spd_assess.reason}"
                         # Preserve any positive motion reading (> 0 km/h) as a blocking reason, NEVER trust 0 km/h!
                         sv = extract_max_numeric_value(spd_probe, ("GESCHWINDIGKEIT", "SPEED", "V_RAD", "RAD_GESCHW"))
-                        if sv is not None and sv > 0.0:
+                        if sv is not None and shows_motion(sv):
                             vehicle_speed_kmh = float(sv)
                             speed_measured_mono = probe_mono
                             break
@@ -915,9 +896,9 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
             if "gear" in telemetry_read_loss and not gear_position and not gear_conflict:
                 standstill_loss_markers.append(f"TELEMETRY_READ_LOSS:gear({telemetry_read_loss['gear']})")
             gear_evidence = classify_gear_evidence(connect_has_egs, gear_position, gear_conflict)
-            telemetry_missing = [
-                k for k, value in (("voltage", voltage_v), ("rpm", rpm), ("speed", vehicle_speed_kmh)) if value is None
-            ] + ([] if gear_evidence in ("measured", "not_applicable") else ["gear"])
+            telemetry_missing = missing_signals({"voltage": voltage_v, "rpm": rpm, "speed": vehicle_speed_kmh}) + (
+                [] if gear_evidence in ("measured", "not_applicable") else ["gear"]
+            )
             conflict_parts: list[str] = []
             if gear_conflict:
                 conflict_parts.append(

@@ -9,6 +9,7 @@ from ..arbiter import UnresolvedExecutionError
 from ..mcp_helpers import extract_first_value, parse_all_dtc_hex_candidates, parse_dtc_hex
 from ..mcp_helpers.responses import collect_ediabas_vin_candidates
 from ..safety.validators import normalize_ecu_hex
+from ..vin_policy import VinReadings, vins_conflict
 from .completeness import OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS, compute_scan_completeness
 from .dtc import (
     extract_unparsed_fault_fields,
@@ -191,6 +192,8 @@ class ScanSummary:
     powertrain: dict[str, Any] = field(default_factory=dict)
     pending_descriptions: list[PendingDescription] = field(default_factory=list)
     description_status: dict[str, Any] = field(default_factory=dict)
+    # Agreement of every VIN the ECUs stated in IDENT; a caller must not go on using a context that it contradicts.
+    vin_agreement: dict[str, Any] = field(default_factory=dict)
 
 
 def _budget_refused(res: Any) -> bool:
@@ -406,14 +409,14 @@ class EdiabasScanner:
             dedup_targets.append(t_norm)
         targets = dedup_targets
         seen_ecu_identities: set[tuple[str, str]] = set()
-        seen_ecu_vins: dict[tuple[str, str], set[str]] = {}
+        seen_ecu_vins: dict[tuple[str, str], VinReadings] = {}
         failed_ecu_identities: dict[tuple[str, str], int] = {}
         skipped_alias_count = 0
         skipped_optional_unfitted_count = 0
         ident_transport_errors = 0
         ident_partial_loss = False
         pending: list[PendingDescription] = []
-        ident_vins: set[str] = set()
+        scan_vins = VinReadings()
 
         for idx, sgbd in enumerate(targets):
             # Check deadline BEFORE idx == 0 as well so init overrun never starts IDENT past budget (#468)
@@ -472,8 +475,8 @@ class EdiabasScanner:
                 ident_short_vins: list[str] = list(vin_info["short_vins"])
                 ident_all_vins: list[str] = list(dict.fromkeys([*ident_full_vins, *ident_short_vins]))
                 ident_vin_conflict = bool(vin_info["vin_conflict"] or vin_info["vin_suffix_conflict"])
-                if vin_info["verified_vin"]:
-                    ident_vins.add(vin_info["verified_vin"])
+                for seen_vin in ident_all_vins:
+                    scan_vins.add(seen_vin, source=real_prg or sgbd, complete=bool(vin_info["read_complete"]))
                 if ident_vin_conflict:
                     hook_extra["vin_conflict"] = True
                     hook_extra["conflicting_vins"] = list(ident_all_vins)
@@ -488,24 +491,24 @@ class EdiabasScanner:
                 # Deduplicate alias targets ONLY AFTER inspecting all VIN candidates and IDENT completeness (#483, #484, #497, #41)
                 if ecu_id_key is not None and ecu_id_key in seen_ecu_identities:
                     discovered[sgbd.lower()] = real_prg
-                    prev_vins = seen_ecu_vins.setdefault(ecu_id_key, set())
-                    alias_vins = prev_vins | set(ident_all_vins)
-                    all_full = {v for v in alias_vins if len(v) == 17}
-                    cross_alias_conflict = len(all_full) > 1 or len({v[-7:] for v in alias_vins}) > 1
-                    if cross_alias_conflict:
-                        what = "full 17-char VINs" if len(all_full) > 1 else "VIN suffixes"
+                    alias_vins = seen_ecu_vins.setdefault(ecu_id_key, VinReadings())
+                    new_vins = [v for v in ident_all_vins if v not in alias_vins.all_vins]
+                    for seen_vin in new_vins:
+                        alias_vins.add(seen_vin)
+                    if alias_vins.conflict:
+                        what = "full 17-char VINs" if alias_vins.full_conflict else "VIN suffixes"
                         extra_warnings.append(
-                            f"Conflicting {what} across ECU alias {sgbd} ({real_prg}): {sorted(alias_vins)}."
+                            f"Conflicting {what} across ECU alias {sgbd} ({real_prg}): {sorted(alias_vins.all_vins)}."
                         )
-                    new_vins = [v for v in ident_all_vins if v not in prev_vins]
-                    if new_vins or ident_vin_conflict or cross_alias_conflict or ident_partial_reasons:
-                        prev_vins.update(new_vins)
+                    if new_vins or ident_vin_conflict or alias_vins.conflict or ident_partial_reasons:
                         if on_ident_hook is not None:
                             on_ident_hook(sgbd, real_prg, ident_res)
                     skipped_alias_count += 1
                     continue
                 if ecu_id_key is not None and ident_all_vins:
-                    seen_ecu_vins.setdefault(ecu_id_key, set()).update(ident_all_vins)
+                    first_vins = seen_ecu_vins.setdefault(ecu_id_key, VinReadings())
+                    for seen_vin in ident_all_vins:
+                        first_vins.add(seen_vin)
                 if ecu_id_key is None or ecu_id_key not in failed_ecu_identities:
                     responding += 1
                 if real_prg:
@@ -893,9 +896,11 @@ class EdiabasScanner:
         responding_groups = {e.group.strip().lower() for e in ecus if e.responding} | set(discovered)
         target_groups = {t.lower() for t in targets}
         facts = vehicle_facts() if vehicle_facts is not None else VehicleFacts()
-        scan_vin = next(iter(ident_vins)) if len(ident_vins) == 1 else ""
-        # A VIN known from before the scan proves nothing once an ECU of this car states another one.
-        facts_vin = facts.verified_vin if facts.verified_vin and ident_vins <= {facts.verified_vin} else scan_vin
+        # A VIN known from before the scan proves nothing once an ECU of this car states another one, and ECUs that
+        # contradict each other leave no VIN at all.
+        facts_vin = scan_vins.verified_vin
+        if facts.verified_vin and not vins_conflict([facts.verified_vin, *scan_vins.all_vins]):
+            facts_vin = facts.verified_vin
         powertrain = assess_powertrain_coverage(
             responding_groups,
             topology=self._resolve_topology(facts_vin),
@@ -1012,6 +1017,7 @@ class EdiabasScanner:
             warnings=all_warnings,
             budget_exceeded=budget_exceeded,
             elapsed_s=round(time.monotonic() - t0, 3),
+            vin_agreement=scan_vins.agreement(),
             partial_detail_frames=partial_detail_frames,
             powertrain=powertrain.to_dict(),
             pending_descriptions=[p for p in pending if id(p.entry) in final_fault_ids],

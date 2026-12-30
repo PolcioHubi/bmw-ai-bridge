@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ...config import BridgeConfig
+from ...vin_policy import is_valid_full_vin
 from .constants import (
     _HEX_RE,
     _unique_tag,
@@ -162,8 +163,9 @@ class EsysPropertiesMixin:
                         )
                     gw_vin = "AUTODETECT"
                 else:
-                    is_17_vin = bool(re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", v)) and len(set(v)) > 1
-                    is_diagadr_vin = bool(re.fullmatch(r"(?:AUTODETECT|[A-HJ-NPR-Z0-9]{17})_DIAGADR[0-9A-F]{1,4}", v))
+                    is_17_vin = is_valid_full_vin(v)
+                    diagadr = re.fullmatch(r"([A-Z0-9]+)_DIAGADR[0-9A-F]{1,4}", v)
+                    is_diagadr_vin = diagadr is not None and (diagadr[1] == "AUTODETECT" or is_valid_full_vin(diagadr[1]))
                     if require_explicit_target and (v == "AUTODETECT" or v.startswith("AUTODETECT_")):
                         raise ValueError(
                             "Explicit target vehicle (17-character VIN or ENET gateway IP) is required; "
@@ -398,7 +400,7 @@ class EsysPropertiesMixin:
 
         def _strict_vin17(raw_v: str) -> str:
             vc = _prop_val(raw_v, field_name="VIN").upper()
-            if not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", vc) or len(set(vc)) <= 1:
+            if not is_valid_full_vin(vc):
                 raise ValueError(f"Invalid 17-character ISO 3779 VIN '{raw_v}' for SWT action '{act}'.")
             return vc
 

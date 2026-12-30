@@ -54,6 +54,7 @@ from ..server_helpers import (
     _resolve_live_ctx,
     _resolve_safe_export_path,
 )
+from ..vin_policy import vins_conflict
 from ..server_helpers.ista_live_helpers import (
     _ABL_NON_EXECUTION_STATUSES as _ABL_NON_EXECUTION_STATUSES,
     _ABL_POSITIVE_COMPLETION_STATUSES as _ABL_POSITIVE_COMPLETION_STATUSES,
@@ -234,6 +235,12 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 decode_kb_dtcs=False,
                 vehicle_facts=lambda: VehicleFacts(vt_vin, arbiter.is_known_dual_dme(vt_vin)),
             )
+            seen_vins = [*vt_scan.vin_agreement.get("full_vins", []), *vt_scan.vin_agreement.get("short_vins", [])]
+            vin_mismatch = vins_conflict([vt_vin, *seen_vins])
+            if vin_mismatch:
+                # The cached vehicle is not the one that answered (or the ECUs name several), so nothing may rely on it.
+                arbiter.clear_vehicle_context()
+                vt_scan.warnings.append(f"ECU VINs contradict each other or the connected vehicle: {[v for v in (vt_vin, *seen_vins) if v]}.")
             dtc_reads_ok = vt_scan.dtc_reads_ok
             dtc_reads_failed = vt_scan.dtc_reads_failed
             dtc_failed_ecus = vt_scan.dtc_failed_ecus
@@ -290,6 +297,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
             "dtc_failed_ecus": dtc_failed_ecus,
             "dtc_scan_complete": vt_scan.dtc_scan_complete,
             **({"partial_detail_frames": vt_scan.partial_detail_frames} if vt_scan.partial_detail_frames else {}),
+            **({"vin_mismatch": True} if vin_mismatch else {}),
             **({"warnings": vt_scan.warnings} if vt_scan.warnings else {}),
             "ecus": results,
         }, prefix="vehicle_test")

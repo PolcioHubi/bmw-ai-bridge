@@ -1,0 +1,62 @@
+{
+  "voltage": [
+    {"id": "volts", "row": {"STAT_KLEMME_30_WERT": 12.2, "STAT_KLEMME_30_EINH": "V"}, "expect": [12.2, 12.2]},
+    {"id": "just_below_not_rounded", "row": {"STAT_KLEMME_30_WERT": 12.199, "STAT_KLEMME_30_EINH": "V"}, "expect": [12.199, 12.199]},
+    {"id": "millivolts", "row": {"STAT_KLEMME_30_WERT": 13199, "STAT_KLEMME_30_EINH": "mV"}, "expect": [13.199, 13.199]},
+    {"id": "tenths", "row": {"STAT_KLEMME_30_WERT": 132, "STAT_KLEMME_30_EINH": "0.1V"}, "expect": [13.2, 13.2]},
+    {"id": "text_with_comma", "row": {"STAT_KLEMME_30_WERT": "13,4", "STAT_KLEMME_30_EINH": "V"}, "expect": [13.4, 13.4]},
+    {"id": "dead_line_in_mv", "row": {"STAT_KLEMME_30_WERT": 13, "STAT_KLEMME_30_EINH": "mV"}, "expect": [0.013, 0.013]},
+    {"id": "two_lines_keep_both_ends", "row": {"STAT_KLEMME_30L1_WERT": 11.9, "STAT_KLEMME_30L2_WERT": 16.1}, "expect": [11.9, 16.1]},
+    {"id": "zero", "row": {"STAT_KLEMME_30_WERT": 0, "STAT_KLEMME_30_EINH": "V"}, "expect": [0.0, 0.0]},
+    {"id": "foreign_unit", "row": {"STAT_KLEMME_30_WERT": 13.4, "STAT_KLEMME_30_EINH": "%"}, "expect": null},
+    {"id": "metadata", "row": {"STAT_KLEMME_30_STATUS": 13, "STAT_KLEMME_30_INFO": "13.4"}, "expect": null},
+    {"id": "other_terminal", "row": {"STAT_SPANNUNG_KL15_WERT": 13.4}, "expect": null},
+    {"id": "setpoint", "row": {"STAT_KLEMME_30_SOLL_WERT": 13.4}, "expect": null},
+    {"id": "nan", "row": {"STAT_KLEMME_30_WERT": "nan"}, "expect": null},
+    {"id": "infinity", "row": {"STAT_KLEMME_30_WERT": "inf"}, "expect": null},
+    {"id": "bool", "row": {"STAT_KLEMME_30_WERT": true}, "expect": null},
+    {"id": "text", "row": {"STAT_KLEMME_30_WERT": "OK"}, "expect": null},
+    {"id": "absent", "row": {"JOB_STATUS": "OKAY"}, "expect": null}
+  ],
+  "rpm": [
+    {"id": "zero", "row": {"STAT_MOTORDREHZAHL_WERT": 0, "STAT_MOTORDREHZAHL_EINH": "1/min"}, "expect": 0.0},
+    {"id": "zero_without_unit", "row": {"STAT_MOTORDREHZAHL_WERT": 0}, "expect": 0.0},
+    {"id": "running", "row": {"STAT_MOTORDREHZAHL_WERT": 815, "STAT_MOTORDREHZAHL_EINH": "U/min"}, "expect": 815.0},
+    {"id": "lowest_turning", "row": {"STAT_MOTORDREHZAHL_WERT": 0.3, "STAT_MOTORDREHZAHL_EINH": "rpm"}, "expect": 0.3},
+    {"id": "zero_in_foreign_unit", "row": {"STAT_MOTORDREHZAHL_WERT": 0, "STAT_MOTORDREHZAHL_EINH": "%"}, "expect": null},
+    {"id": "running_in_foreign_unit", "row": {"STAT_MOTORDREHZAHL_WERT": 815, "STAT_MOTORDREHZAHL_EINH": "Hz"}, "expect": null, "conflict": true},
+    {"id": "foreign_motion_contradicts_zero", "row": {"STAT_MOTORDREHZAHL_WERT": 0, "STAT_MOTORDREHZAHL_EINH": "1/min", "STAT_NMOT_WERT": 13, "STAT_NMOT_EINH": "Hz"}, "expect": null, "conflict": true},
+    {"id": "two_channels_disagree", "row": {"STAT_MOTORDREHZAHL_WERT": 0, "STAT_DREHZAHL_WERT": 800}, "expect": null, "conflict": true},
+    {"id": "same_name_in_two_cases", "row": {"RPM": 0, "rpm": 800}, "expect": null, "conflict": true},
+    {"id": "setpoint", "row": {"STAT_SOLL_DREHZAHL_WERT": 0}, "expect": null},
+    {"id": "fan", "row": {"STAT_LUEFTER_DREHZAHL_WERT": 0}, "expect": null},
+    {"id": "metadata", "row": {"STAT_MOTORDREHZAHL_STATUS": 0, "STAT_MOTORDREHZAHL_EINH": "1/min"}, "expect": null},
+    {"id": "sentinel", "row": {"STAT_MOTORDREHZAHL_WERT": -1}, "expect": null, "conflict": true},
+    {"id": "nan", "row": {"STAT_MOTORDREHZAHL_WERT": "NaN"}, "expect": null, "conflict": true},
+    {"id": "bool", "row": {"STAT_MOTORDREHZAHL_WERT": false}, "expect": null},
+    {"id": "text", "row": {"STAT_MOTORDREHZAHL_WERT": "aus"}, "expect": null},
+    {"id": "absent", "row": {"JOB_STATUS": "OKAY"}, "expect": null}
+  ],
+  "speed": [
+    {"id": "zero", "row": {"STAT_GESCHWINDIGKEIT_WERT": 0, "STAT_GESCHWINDIGKEIT_EINH": "km/h"}, "expect": 0.0},
+    {"id": "metres_per_second", "row": {"STAT_GESCHWINDIGKEIT_WERT": 1, "STAT_GESCHWINDIGKEIT_EINH": "m/s"}, "expect": 3.6},
+    {"id": "crawling", "row": {"STAT_GESCHWINDIGKEIT_WERT": 0.01, "STAT_GESCHWINDIGKEIT_EINH": "km/h"}, "expect": 0.01},
+    {"id": "foreign_unit", "row": {"STAT_GESCHWINDIGKEIT_WERT": 0, "STAT_GESCHWINDIGKEIT_EINH": "%"}, "expect": null},
+    {"id": "metadata", "row": {"STAT_GESCHWINDIGKEIT_STATUS": 0}, "expect": null},
+    {"id": "nan", "row": {"STAT_GESCHWINDIGKEIT_WERT": "nan"}, "expect": null},
+    {"id": "bool", "row": {"STAT_GESCHWINDIGKEIT_WERT": false}, "expect": null},
+    {"id": "text", "row": {"STAT_GESCHWINDIGKEIT_WERT": "STEHT"}, "expect": null},
+    {"id": "absent", "row": {"JOB_STATUS": "OKAY"}, "expect": null}
+  ],
+  "partly_lost_reply": [
+    {"api_ok": false},
+    {"unread_sets_count": 1},
+    {"unread_fields_count": 1},
+    {"binary_truncated": true},
+    {"result_sets_read_failed": true},
+    {"data_loss": true},
+    {"read_incomplete": true},
+    {"partial_ecu_errors": [{"set": 1}]},
+    {"is_broadcast": false, "missing_job_status": true}
+  ]
+}

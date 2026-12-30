@@ -27,6 +27,7 @@ from ..mcp_helpers import (
     unique_tag,
 )
 from ..mcp_helpers.responses import SNAPSHOT_WRITE_LOCAL_ANN
+from ..measurement_policy import live_samples
 from ..orchestrator import (
     _assert_no_symlink_or_junction,
     extract_series_from_fa as _extract_series_from_fa,
@@ -77,6 +78,7 @@ from ..server_helpers.backup_tool_helpers import (
     validate_offline_svt_xml,
 )
 from ..server_helpers.coding_validation import compare_svt_metadata_and_software
+from ..vin_policy import vins_agree
 from .context import ServerContext
 from .param_types import (
     AllowDmeFlashParam,
@@ -382,7 +384,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                                     extra={"live_vcm": live},
                                 )
                             # CRITICAL: Require full 17-char exact live VIN match (never accept a 7-char serial suffix as the same car!)
-                            if len(live_vin) != 17:
+                            if not is_valid_vin(live_vin):
                                 shutil.rmtree(out_dir, ignore_errors=True)
                                 return err_response(
                                     "ERR_VIN_UNVERIFIED",
@@ -659,7 +661,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
 
                                     vr_info = extract_ecu_vin_info(vr)
                                     foreign_vins = [
-                                        v for v in (*vr_info["full_vins"], *vr_info["short_vins"]) if not vin_clean.endswith(v)
+                                        v for v in (*vr_info["full_vins"], *vr_info["short_vins"]) if not vins_agree(vin_clean, v)
                                     ]
                                     if foreign_vins:
                                         return {
@@ -691,14 +693,9 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
 
                             v_info = extract_ecu_vin_info(ident_r)
                             ecu_lbl = real_prg or sgbd_g
-                            for fv in v_info["full_vins"]:
-                                if is_valid_vin(fv) and fv != vin_clean:
-                                    scan_vin_conflicts.append((ecu_lbl, fv))
-                            if v_info["vin_conflict"] and not any(lbl == ecu_lbl for lbl, _ in scan_vin_conflicts):
-                                scan_vin_conflicts.append((ecu_lbl, ",".join(v_info["full_vins"])))
-                            for sv in v_info["short_vins"]:
-                                if len(sv) == 7 and not vin_clean.endswith(sv):
-                                    scan_vin_conflicts.append((ecu_lbl, sv))
+                            for seen in (*v_info["full_vins"], *v_info["short_vins"]):
+                                if not vins_agree(vin_clean, seen):
+                                    scan_vin_conflicts.append((ecu_lbl, seen))
 
                         scan_res = dtc_scanner.scan_ecus(
                             dtc_targets,
@@ -1403,6 +1400,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
         r: OperationRisk = r_norm  # type: ignore[assignment]
         t_max_age = orch._effective_telemetry_max_age(r)
         fresh_pf = _fresh_vehicle_ctx(arbiter, vin, voltage_max_age_s=t_max_age, rpm_max_age_s=t_max_age)
+        live_pf = live_samples(fresh_pf)
         raw_disc_pf = fresh_pf.get("discovered_ecus")
         disc_pf: dict[str, Any] = raw_disc_pf if isinstance(raw_disc_pf, dict) else {}
         dyn_eng_pf = {
@@ -1434,7 +1432,11 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
             risk=r,
             vin=eff_vin or vin,
             voltage_v=eff_v,
+            # Same inputs as the write path, so that this preview never passes a sample the write would refuse.
+            voltage_min_v=live_pf.voltage_min_v if eff_v is not None and (enforce_live or voltage_v is None) else None,
+            voltage_max_v=live_pf.voltage_max_v if eff_v is not None and (enforce_live or voltage_v is None) else None,
             rpm=eff_rpm,
+            rpm_conflict=(live_pf.rpm_conflict or None) if (enforce_live or rpm is None) else None,
             target_ecus_hex=target_ecus_hex,
             target_sgbd=target_sgbd,
             target_job=target_job,

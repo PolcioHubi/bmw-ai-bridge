@@ -25,6 +25,7 @@ from ..safety.backups import (
     backup_covers_ecus_per_ecu,
     collect_unique_ncd_manifest_entries,
 )
+from ..vin_policy import is_valid_full_vin
 from .coding_validation import (
     SvtEcuCafdRequirement,
     resolve_svt_ecu_required_cafds,
@@ -61,7 +62,7 @@ def validate_offline_fa_xml(offline_fa_xml: str, vin_clean: str) -> str | None:
             extra={"fa_vins": fa_vins, "target_vin": vin_clean},
         )
     fa_vin = fa_vins[0] if fa_vins else ""
-    if not fa_vin or len(fa_vin) != 17:
+    if not is_valid_full_vin(fa_vin):
         return err_response(
             "ERR_VIN_UNVERIFIED",
             f"offline_fa_xml does not contain a valid 17-character vinLong (found '{fa_vin}'); refusing to save Golden Backup under '{vin_clean}'.",

@@ -1,9 +1,17 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
+
+from ...vin_policy import (
+    VIN_TRANSLIT,
+    VIN_WEIGHTS,
+    expected_nhtsa_check_digit,
+    has_valid_nhtsa_check_digit,
+    is_valid_full_vin,
+    vin_suffix,
+)
 
 WMI_MAP: dict[str, str] = {
     "WBA": "BMW AG (Passenger Car)",
@@ -69,14 +77,8 @@ PLANT_CODE_MAP: dict[str, str] = {
     "Z": "Berlin, Germany (Motorrad)",
 }
 
-# ISO 3779 VIN check-digit transliteration & weights
-_VIN_TRANSLIT: dict[str, int] = {
-    "0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9,
-    "A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7, "H": 8,
-    "J": 1, "K": 2, "L": 3, "M": 4, "N": 5, "P": 7, "R": 9,
-    "S": 2, "T": 3, "U": 4, "V": 5, "W": 6, "X": 7, "Y": 8, "Z": 9,
-}
-_VIN_WEIGHTS: tuple[int, ...] = (8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2)
+_VIN_TRANSLIT = VIN_TRANSLIT
+_VIN_WEIGHTS = VIN_WEIGHTS
 
 # Curated BMW F48 / F39 / F45 / F56 / UKL2 type-code table (VIN positions 4-7)
 TYPE_CODE_MAP: dict[str, dict[str, str]] = {
@@ -132,12 +134,8 @@ TYPE_CODE_MAP: dict[str, dict[str, str]] = {
 
 def compute_vin_check_digit(vin: str) -> tuple[bool, str | None]:
     """Computes ISO 3779 North American check digit (position 9, index 8)."""
-    if len(vin) != 17 or not all(ch in _VIN_TRANSLIT for ch in vin):
-        return False, None
-    total = sum(_VIN_TRANSLIT[ch] * w for ch, w in zip(vin, _VIN_WEIGHTS))
-    rem = total % 11
-    expected = "X" if rem == 10 else str(rem)
-    return vin[8] == expected, expected
+    expected = expected_nhtsa_check_digit(vin)
+    return has_valid_nhtsa_check_digit(vin), expected
 
 
 def _is_type_info_compatible_with_wmi(manufacturer: str, type_info: dict[str, Any]) -> bool:
@@ -176,7 +174,7 @@ def decode_vin_offline_record(
 ) -> dict[str, Any]:
     """Offline ISO 3779 + BMW Group WMI/typekey/model-year/plant VIN decoder."""
     v = (vin or "").strip().upper()
-    if not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", v) or len(set(v)) <= 1:
+    if not is_valid_full_vin(v):
         return {
             "ok": False,
             "error": f"Invalid VIN '{vin}' (expected 17 ISO 3779 characters, excluding I/O/Q and placeholder repeats)",
@@ -280,7 +278,7 @@ def decode_vin_offline_record(
     return {
         "ok": True,
         "vin": v,
-        "short_vin": v[-7:],
+        "short_vin": vin_suffix(v),
         "wmi": wmi,
         "manufacturer": manufacturer,
         "type_code_hint": type_code,

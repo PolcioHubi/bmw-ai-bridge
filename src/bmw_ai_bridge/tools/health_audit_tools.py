@@ -31,6 +31,7 @@ from ..mcp_helpers import (
     unique_tag,
 )
 from ..mcp_helpers.responses import SNAPSHOT_WRITE_LOCAL_ANN
+from ..measurement_policy import is_dead_supply_line, is_unproven_dual_dme_zero, missing_signals
 from ..orchestrator import _detect_unresolved_execution
 from ..presets import (
     F48_ECU_MAP,
@@ -46,6 +47,7 @@ from ..server_helpers import (
     _resolve_live_ctx,
     _select_discovered_enet_vehicle,
 )
+from ..vin_policy import vins_agree, vins_conflict
 from ..server_helpers.vin_telemetry import (
     VinObservations,
     ecu_vin_conflict_error,
@@ -309,7 +311,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 v_volts, v_min, v_max, _v_cands = _extract_voltage_bounds(vp)
                 if v_volts is not None:
                     hr_telemetry_read_loss.pop("voltage", None)
-                    if v_volts > 0.0:
+                    if not is_dead_supply_line(v_volts):
                         volt_v = v_volts
                         volt_min_v = v_min
                         volt_max_v = v_max
@@ -419,7 +421,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     hr_dual_dme = True
                     m2_err_hr = str(m2_id_hr.get("error_text") or m2_id_hr.get("error") or "unreachable").strip()
                     hr_telemetry_read_loss["rpm_bank2"] = f"{motor2_grp_hr}.IDENT: known_dual_dme_bank2_unreachable({m2_err_hr})"
-                    if rpm is not None and rpm <= 0.0:
+                    if is_unproven_dual_dme_zero(rpm, rpm1_measured_mono_hr, None):
                         rpm = None
                         rpm_measured_mono = None
                 elif _is_ecu_not_fitted_response(m2_id_hr):
@@ -566,7 +568,7 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 # The second engine ECU answered only during the scan, after RPM had been read from the first one.
                 hr_dual_dme = True
                 report["dual_dme"] = True
-                if rpm is not None and rpm <= 0.0:
+                if is_unproven_dual_dme_zero(rpm, rpm1_measured_mono_hr, None):
                     rpm = None
                     rpm_measured_mono = None
                     report["rpm"] = None
@@ -651,6 +653,12 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
             report["ok"] = hr_scan.ok
             report["partial_scan"] = hr_scan.partial_scan
             report["warnings"].extend(hr_scan.warnings)
+            report["telemetry_missing"] = missing_signals({"voltage": volt_v, "rpm": rpm})
+            if report["telemetry_missing"]:
+                report["warnings"].append(
+                    f"Not measured: {', '.join(report['telemetry_missing'])}. This report shows partial data; "
+                    "a live write needs these readings from vehicle_connect."
+                )
             hr_vin_mismatch, clear_arb_ctx, hr_vin_err = evaluate_health_report_vin_consistency(
                 hr_ecu_vins=hr_ecu_vins,
                 req_hr_vin_hint=req_hr_vin_hint,
@@ -1367,31 +1375,26 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
             elif responding > 0:
                 vb.ok("dtc_read_complete", f"FS_LESEN completed on all {dtc_reads_ok} responding ECU(s).")
-            disc_ecu_vin_mismatch = bool(
-                is_valid_vin(disc_hr_vin) and is_valid_vin(verified_audit_vin) and disc_hr_vin != verified_audit_vin
-            )
-            aud_vin_mismatch = len(unique_vin17) > 1 or len(unique_vin7) > 1
+            # Unverified and short readings count as well: they can prove another car although they cannot prove this one.
+            aud_seen_vins = [v for v in (verified_audit_vin, *audit["ecu_vins"].values()) if v]
+            aud_vin_mismatch = vins_conflict(aud_seen_vins)
+            disc_ecu_vin_mismatch = is_valid_vin(disc_hr_vin) and any(not vins_agree(disc_hr_vin, v) for v in aud_seen_vins)
             if disc_ecu_vin_mismatch:
                 vb.fail(
                     "cross_ecu_vin_consistency",
-                    f"ENET DISCOVERY vs ECU VIN MISMATCH: discovery={disc_hr_vin} vs ECU={verified_audit_vin}",
+                    f"ENET DISCOVERY vs ECU VIN MISMATCH: discovery={disc_hr_vin} vs ECU={verified_audit_vin or aud_seen_vins}",
                 )
             if disc_ecu_vin_mismatch or aud_vin_mismatch:
                 audit["vin"] = ""
                 audit["vin_verified"] = False
                 audit["vin_mismatch"] = True
                 arbiter.clear_vehicle_context()
-            if req_hr_vin_hint and verified_audit_vin and not aud_vin_mismatch:
-                aud_vin_ok = (
-                    (len(req_hr_vin_hint) == 17 and verified_audit_vin == req_hr_vin_hint)
-                    or (len(req_hr_vin_hint) == 7 and verified_audit_vin.endswith(req_hr_vin_hint))
-                    or (len(req_hr_vin_hint) not in (7, 17) and verified_audit_vin == req_hr_vin_hint)
-                )
-                if not aud_vin_ok:
+            if req_hr_vin_hint and not aud_vin_mismatch:
+                if any(not vins_agree(req_hr_vin_hint, v) for v in aud_seen_vins):
                     arbiter.clear_vehicle_context()
                     return err_response(
                         "ERR_VIN_MISMATCH",
-                        f"Pre-purchase audit vehicle VIN '{verified_audit_vin}' does NOT match requested vin_hint '{req_hr_vin_hint}'.",
+                        f"Pre-purchase audit vehicle VIN '{verified_audit_vin or aud_seen_vins[0]}' does NOT match requested vin_hint '{req_hr_vin_hint}'.",
                         extra={"requested_vin_hint": req_hr_vin_hint, "actual_vehicle_vin": verified_audit_vin, "enet_ip": eff_ip},
                     )
             if not disc_ecu_vin_mismatch and not aud_vin_mismatch:

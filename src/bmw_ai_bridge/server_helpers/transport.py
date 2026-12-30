@@ -10,6 +10,7 @@ from ..clients.esys_client import normalize_gateway_url
 from ..clients.ista_client import _DCAN_INTERFACES, normalize_com_port, select_dcan_com_port
 from ..mcp_helpers import err_response
 from ..safety import is_valid_vin
+from ..vin_policy import hint_selects_vin
 from .vin_telemetry import _normalize_ecu_vin
 
 
@@ -80,12 +81,7 @@ def _select_discovered_enet_vehicle(
     if req_vin_hint:
         matched_vs: list[dict[str, Any]] = []
         for v_item in valid_vs:
-            v_vin = _normalize_ecu_vin(v_item.get("vin"))
-            if not v_vin:
-                continue
-            if len(req_vin_hint) == 17 and v_vin == req_vin_hint:
-                matched_vs.append(v_item)
-            elif len(req_vin_hint) == 7 and len(v_vin) >= 7 and v_vin[-7:] == req_vin_hint:
+            if hint_selects_vin(req_vin_hint, _normalize_ecu_vin(v_item.get("vin"))):
                 matched_vs.append(v_item)
         if len(matched_vs) == 1:
             selected_v = matched_vs[0]

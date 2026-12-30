@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..telemetry_completeness import assess_ediabas_telemetry_completeness
+from ..vin_policy import VinReadings, normalize_ecu_vin as normalize_ecu_vin
 
 try:
     from mcp.types import ToolAnnotations
@@ -175,27 +176,6 @@ _VIN_EXTRACT_KEYS_ORDERED: tuple[str, ...] = (
     "ID_FGN",
 )
 
-_VIN17_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
-_VIN7_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{7}$")
-
-
-def _is_valid_vin17_local(vin: str) -> bool:
-    return bool(_VIN17_RE.fullmatch(vin)) and len(set(vin)) > 1
-
-
-def normalize_ecu_vin(raw: Any) -> str:
-    """Normalizes a VIN read from an ECU (handling 18-char CAS FGNR and 10-byte padded 7-char short VINs)."""
-    if raw is None or isinstance(raw, bool):
-        return ""
-    s = str(raw).strip().upper()
-    if len(s) == 18 and _is_valid_vin17_local(s[:17]):
-        s = s[:17]
-    if len(s) == 17 and len(set(s[:10])) == 1 and s[0] in ("0", "F", "X", "Y", "Z"):
-        tail7 = s[10:]
-        if _VIN7_RE.fullmatch(tail7) and len(set(tail7)) > 1:
-            return tail7
-    return s
-
 
 def classify_vin_candidates(full_vins: list[str], short_vins: list[str]) -> dict[str, Any]:
     """Single agreement rule for VIN readings, whether from one response or gathered over several.
@@ -203,20 +183,7 @@ def classify_vin_candidates(full_vins: list[str], short_vins: list[str]) -> dict
     `vin_conflict` means two different full VINs. `vin_suffix_conflict` means the last seven characters disagree
     (a full VIN next to a foreign short VIN, or two different short VINs). Either one leaves `best_vin` empty.
     """
-    fulls = list(dict.fromkeys(full_vins))
-    shorts = list(dict.fromkeys(short_vins))
-    vin_conflict = len(fulls) > 1
-    vin_suffix_conflict = bool(shorts) and len({v[-7:] for v in (*fulls, *shorts)}) > 1
-    best_vin = ""
-    if not vin_conflict and not vin_suffix_conflict:
-        best_vin = next(iter((*fulls, *shorts)), "")
-    return {
-        "best_vin": best_vin,
-        "full_vins": fulls,
-        "short_vins": shorts,
-        "vin_conflict": vin_conflict,
-        "vin_suffix_conflict": vin_suffix_conflict,
-    }
+    return VinReadings.of([*full_vins, *short_vins]).agreement()
 
 
 def collect_ediabas_vin_candidates(res: Any) -> dict[str, Any]:
@@ -237,29 +204,17 @@ def collect_ediabas_vin_candidates(res: Any) -> dict[str, Any]:
         return empty_out
     sets = res.get("sets")
     rows = sets if isinstance(sets, list) else []
-    full_vins: list[str] = []
-    short_vins: list[str] = []
+    assessment = assess_ediabas_telemetry_completeness(res)
+    observed = VinReadings()
     candidates: list[dict[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
 
     def _record_raw(rk: str, raw_val: Any) -> None:
-        cand = normalize_ecu_vin(raw_val)
-        if not cand or len(set(cand)) <= 1:
-            return
-        if _is_valid_vin17_local(cand):
-            if cand not in full_vins:
-                full_vins.append(cand)
-            pair = (rk, cand)
-            if pair not in seen_pairs:
-                seen_pairs.add(pair)
-                candidates.append({"key": rk, "value": cand, "kind": "full_17"})
-        elif _VIN7_RE.fullmatch(cand) and not (set(cand) <= set("0FXY")):
-            if cand not in short_vins:
-                short_vins.append(cand)
-            pair = (rk, cand)
-            if pair not in seen_pairs:
-                seen_pairs.add(pair)
-                candidates.append({"key": rk, "value": cand, "kind": "short_7"})
+        reading = observed.add(raw_val, source=rk, complete=assessment.trusted)
+        pair = (rk, reading.value)
+        if reading.usable and pair not in seen_pairs:
+            seen_pairs.add(pair)
+            candidates.append({"key": rk, "value": reading.value, "kind": "full_17" if reading.kind == "full" else "short_7"})
 
     # Pass 1: exact key matches in priority order across ALL sets/rows
     for vk in _VIN_EXTRACT_KEYS_ORDERED:
@@ -284,9 +239,8 @@ def collect_ediabas_vin_candidates(res: Any) -> dict[str, Any]:
                 if vku in rku and rv not in (None, ""):
                     _record_raw(str(rk), rv)
 
-    out = classify_vin_candidates(full_vins, short_vins)
-    assessment = assess_ediabas_telemetry_completeness(res)
-    out["verified_vin"] = out["best_vin"] if assessment.trusted and len(out["best_vin"]) == 17 else ""
+    out = observed.agreement()
+    out["verified_vin"] = observed.verified_vin
     out["read_complete"] = assessment.trusted
     out["read_loss_reason"] = assessment.reason
     out["candidates"] = candidates

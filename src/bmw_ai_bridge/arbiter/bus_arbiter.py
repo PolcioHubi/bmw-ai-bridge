@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import os
 import sys
 import threading
@@ -10,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
+from ..measurement_policy import finite_number, fresh_age_s
 from .latch_reset import (
     clear_unresolved_operation as _clear_unresolved_operation_impl,
 )
@@ -52,6 +52,7 @@ from .telemetry_context import (
     is_unproven_dual_dme_zero,
 )
 from .win32_sync import _DEFAULT_MUTEX_NAME, _CrossProcessBusMutex
+from ..vin_policy import is_valid_full_vin
 
 BusOwner = Literal["none", "esys", "ista_operation", "ediabas"]
 
@@ -1024,7 +1025,7 @@ class VehicleBusArbiter:
     def is_known_dual_dme(self, vin: str) -> bool:
         """Returns True if this exact 17-char VIN was previously confirmed as a dual-DME (Bank 1 + Bank 2) vehicle (#09)."""
         clean_vin = (vin or "").strip().upper()
-        if len(clean_vin) != 17:
+        if not is_valid_full_vin(clean_vin):
             return False
         with self._lock:
             return clean_vin in self._known_dual_dme_vins
@@ -1122,20 +1123,11 @@ class VehicleBusArbiter:
                 # keeping them would let the write gate compare them with an address they never came from.
                 drop_samples(self._last_vehicle, voltage=True, rpm=True, speed=True, gear=True)
 
-            def _valid_finite_num(val: float | None) -> float | None:
-                if val is None or isinstance(val, bool):
-                    return None
-                try:
-                    fv = float(val)
-                except (TypeError, ValueError):
-                    return None
-                return fv if math.isfinite(fv) else None
-
-            eff_v = _valid_finite_num(voltage_v)
-            eff_v_min = _valid_finite_num(voltage_min_v)
-            eff_v_max = _valid_finite_num(voltage_max_v)
-            eff_rpm = _valid_finite_num(rpm)
-            eff_spd = _valid_finite_num(vehicle_speed_kmh)
+            eff_v = finite_number(voltage_v)
+            eff_v_min = finite_number(voltage_min_v)
+            eff_v_max = finite_number(voltage_max_v)
+            eff_rpm = finite_number(rpm)
+            eff_spd = finite_number(vehicle_speed_kmh)
 
             if clean_vin:
                 self._last_vehicle["vin"] = clean_vin
@@ -1168,16 +1160,16 @@ class VehicleBusArbiter:
             )
             eff_vin_for_dme = clean_vin or str(self._last_vehicle.get("vin") or "").strip().upper()
             if confirmed_dual_dme:
-                if len(eff_vin_for_dme) == 17:
+                if is_valid_full_vin(eff_vin_for_dme):
                     self._known_dual_dme_vins.add(eff_vin_for_dme)
                 self._last_vehicle["dual_dme"] = True
-            elif len(eff_vin_for_dme) == 17 and eff_vin_for_dme in self._known_dual_dme_vins:
+            elif eff_vin_for_dme in self._known_dual_dme_vins:
                 self._last_vehicle["dual_dme"] = True
             elif dual_dme is False:
                 self._last_vehicle["dual_dme"] = False
 
             def _eff_mono(measured: float | None) -> float:
-                m = _valid_finite_num(measured)
+                m = finite_number(measured)
                 return min(m, now_mono) if (m is not None and m >= 0.0) else now_mono
 
             eff_clear_v = clear_missing_telemetry if clear_missing_voltage is None else bool(clear_missing_voltage)
@@ -1213,7 +1205,7 @@ class VehicleBusArbiter:
                 rpm_ts_cands = [
                     m
                     for raw_m in (rpm_measured_mono, rpm_bank1_measured_mono, rpm_bank2_measured_mono)
-                    if (m := _valid_finite_num(raw_m)) is not None and m >= 0.0
+                    if (m := finite_number(raw_m)) is not None and m >= 0.0
                 ]
                 eff_rpm_mono = min(min(rpm_ts_cands), now_mono) if rpm_ts_cands else now_mono
                 self._last_vehicle["rpm"] = eff_rpm
@@ -1221,12 +1213,12 @@ class VehicleBusArbiter:
                 self._last_vehicle["rpm_source"] = (telemetry_source or "unknown").strip().lower()
                 self._last_vehicle.pop("rpm_conflict", None)
                 self._last_vehicle.pop("rpm_conflict_updated_mono", None)
-                b1_m = _valid_finite_num(rpm_bank1_measured_mono)
+                b1_m = finite_number(rpm_bank1_measured_mono)
                 if b1_m is not None and b1_m >= 0.0:
                     self._last_vehicle["rpm_bank1_updated_mono"] = min(b1_m, now_mono)
                 else:
                     self._last_vehicle.pop("rpm_bank1_updated_mono", None)
-                b2_m = _valid_finite_num(rpm_bank2_measured_mono)
+                b2_m = finite_number(rpm_bank2_measured_mono)
                 if b2_m is not None and b2_m >= 0.0:
                     self._last_vehicle["rpm_bank2_updated_mono"] = min(b2_m, now_mono)
                 else:
@@ -1277,8 +1269,8 @@ class VehicleBusArbiter:
             now_mono = time.monotonic()
         if not ctx:
             return {}
-        updated_mono = ctx.get("updated_mono")
-        if not isinstance(updated_mono, (int, float)) or (now_mono - updated_mono) > max_age_s:
+        ctx_age = fresh_age_s(ctx.get("updated_mono"), now_mono, max_age_s)
+        if ctx_age is None:
             return {}
         req_vin = (vin or "").strip().upper()
         ctx_vin = str(ctx.get("vin") or "").strip().upper()
@@ -1298,20 +1290,20 @@ class VehicleBusArbiter:
             "has_egs": ctx.get("has_egs"),
             "dual_dme": (
                 True
-                if (ctx.get("dual_dme") is True or (len(ctx_vin) == 17 and ctx_vin in self._known_dual_dme_vins))
+                if (ctx.get("dual_dme") is True or ctx_vin in self._known_dual_dme_vins)
                 else ctx.get("dual_dme")
             ),
-            "age_s": round(max(0.0, now_mono - updated_mono), 1),
+            "age_s": round(ctx_age, 1),
         }
-        v_mono = ctx.get("voltage_updated_mono")
-        if isinstance(v_mono, (int, float)) and (now_mono - v_mono) <= voltage_max_age_s and "voltage_v" in ctx:
+        v_age = fresh_age_s(ctx.get("voltage_updated_mono"), now_mono, voltage_max_age_s)
+        if v_age is not None and "voltage_v" in ctx:
             out["voltage_v"] = ctx["voltage_v"]
             if "voltage_min_v" in ctx:
                 out["voltage_min_v"] = ctx["voltage_min_v"]
             if "voltage_max_v" in ctx:
                 out["voltage_max_v"] = ctx["voltage_max_v"]
-            out["voltage_age_s"] = round(max(0.0, now_mono - v_mono), 1)
-            out["voltage_source"] = ctx.get("voltage_source", "live_ediabas")
+            out["voltage_age_s"] = round(v_age, 1)
+            out["voltage_source"] = ctx.get("voltage_source", "unknown")
         rpm_monos = [
             float(ctx[k])
             for k in ("rpm_updated_mono", "rpm_bank1_updated_mono", "rpm_bank2_updated_mono")
@@ -1320,26 +1312,27 @@ class VehicleBusArbiter:
         r_mono = min(rpm_monos) if rpm_monos else None
         if out["dual_dme"] is True and has_unproven_dual_dme_zero(ctx):
             r_mono = None
-        if r_mono is not None and (now_mono - r_mono) <= rpm_max_age_s and "rpm" in ctx:
+        r_age = fresh_age_s(r_mono, now_mono, rpm_max_age_s)
+        if r_age is not None and "rpm" in ctx:
             out["rpm"] = ctx["rpm"]
-            out["rpm_age_s"] = round(max(0.0, now_mono - r_mono), 1)
-            out["rpm_source"] = ctx.get("rpm_source", "live_ediabas")
+            out["rpm_age_s"] = round(r_age, 1)
+            out["rpm_source"] = ctx.get("rpm_source", "unknown")
         if ctx.get("rpm_conflict"):
             out["rpm_conflict"] = str(ctx["rpm_conflict"])
             rc_mono = ctx.get("rpm_conflict_updated_mono")
             if isinstance(rc_mono, (int, float)):
                 out["rpm_conflict_updated_mono"] = rc_mono
                 out["rpm_conflict_age_s"] = round(max(0.0, now_mono - rc_mono), 1)
-        s_mono = ctx.get("speed_updated_mono")
-        if isinstance(s_mono, (int, float)) and (now_mono - s_mono) <= rpm_max_age_s and "vehicle_speed_kmh" in ctx:
+        s_age = fresh_age_s(ctx.get("speed_updated_mono"), now_mono, rpm_max_age_s)
+        if s_age is not None and "vehicle_speed_kmh" in ctx:
             out["vehicle_speed_kmh"] = ctx["vehicle_speed_kmh"]
-            out["speed_age_s"] = round(max(0.0, now_mono - s_mono), 1)
-            out["speed_source"] = ctx.get("speed_source", "live_ediabas")
-        g_mono = ctx.get("gear_updated_mono")
-        if isinstance(g_mono, (int, float)) and (now_mono - g_mono) <= rpm_max_age_s and "gear_position" in ctx:
+            out["speed_age_s"] = round(s_age, 1)
+            out["speed_source"] = ctx.get("speed_source", "unknown")
+        g_age = fresh_age_s(ctx.get("gear_updated_mono"), now_mono, rpm_max_age_s)
+        if g_age is not None and "gear_position" in ctx:
             out["gear_position"] = ctx["gear_position"]
-            out["gear_age_s"] = round(max(0.0, now_mono - g_mono), 1)
-            out["gear_source"] = ctx.get("gear_source", "live_ediabas")
+            out["gear_age_s"] = round(g_age, 1)
+            out["gear_source"] = ctx.get("gear_source", "unknown")
         if ctx.get("gear_conflict"):
             out["gear_conflict"] = str(ctx["gear_conflict"])
             gc_mono = ctx.get("gear_conflict_updated_mono")

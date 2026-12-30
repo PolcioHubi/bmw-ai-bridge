@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
-import time
 from typing import Any, Literal
 
 from ..bmw_dictionaries import lookup_ecu_description
@@ -15,6 +14,7 @@ from ..mcp_helpers import (
     extract_first_value,
     parse_finite_float,
 )
+from ..measurement_policy import merge_engine_banks
 from ..presets import (
     F48_UKL2_GROUPS,
     F48_UKL2_PRGS,
@@ -29,7 +29,8 @@ from .prepurchase_helpers import (
     count_independent_vin17_sources,
     evaluate_prepurchase_dtc_verdict,
 )
-from .vin_telemetry import _normalize_ecu_vin, classify_vin_candidates
+from ..vin_policy import document_vin_matches, vins_agree, vins_conflict
+from .vin_telemetry import _normalize_ecu_vin
 
 
 def resolve_health_report_scan_targets(sm: str, arch: str) -> tuple[list[str], str]:
@@ -79,21 +80,9 @@ def merge_dual_dme_rpm_detailed(
     rpm2_conflict: str | None = None,
 ) -> tuple[float | None, float | None, str | None]:
     """Reconcile Bank 1 and Bank 2 DME RPM readings, preserving explicit `rpm_conflict` and oldest timestamp (#07)."""
-    if rpm1_conflict or rpm2_conflict:
-        parts = [c for c in (rpm1_conflict, rpm2_conflict) if c]
-        return None, None, "; ".join(parts)
-    if rpm is None:
-        if rpm2 is not None and rpm2 > 0.0:
-            return rpm2, rpm2_measured_mono, None
-        return None, None, None
-    if rpm2 is None and rpm <= 0.0:
-        return None, None, None
-    if rpm2 is not None:
-        if (rpm <= 0.0 < rpm2) or (rpm2 <= 0.0 < rpm):
-            return None, None, f"dual_dme_mismatch(bank1={rpm},bank2={rpm2})"
-        ts_both = [t for t in (rpm1_measured_mono, rpm2_measured_mono) if t is not None]
-        return max(rpm, rpm2), (min(ts_both) if ts_both else time.monotonic()), None
-    return rpm, rpm1_measured_mono, None
+    return merge_engine_banks(
+        rpm, rpm1_measured_mono, rpm2, rpm2_measured_mono, conflict1=rpm1_conflict, conflict2=rpm2_conflict
+    )
 
 
 def merge_dual_dme_rpm(
@@ -179,10 +168,9 @@ def evaluate_health_report_vin_consistency(
     hr_unique_vins: dict[str, list[str]] = {}
     for ecu_v_k, ecu_v_val in hr_ecu_vins.items():
         hr_unique_vins.setdefault(ecu_v_val, []).append(ecu_v_k)
-    hr_agreement = classify_vin_candidates(
-        [v for v in hr_unique_vins if len(v) == 17], [v for v in hr_unique_vins if len(v) == 7]
-    )
-    hr_vin_mismatch = bool(hr_agreement["vin_conflict"] or hr_agreement["vin_suffix_conflict"])
+    # Unverified readings count as well: one of them can prove another car although it cannot prove this one.
+    hr_seen_vins = [v for v in (verified_hr_vin, *hr_unique_vins) if v]
+    hr_vin_mismatch = vins_conflict(hr_seen_vins)
     should_clear = False
     if hr_ecu_vins:
         report["ecu_vins"] = hr_ecu_vins
@@ -198,14 +186,7 @@ def evaluate_health_report_vin_consistency(
             f"CROSS-ECU VIN MISMATCH detected during health report: {hr_unique_vins}. Vehicle identity is NOT verified."
         )
         if req_hr_vin_hint:
-            hint_matches_any = any(
-                (len(req_hr_vin_hint) == 17 and uv == req_hr_vin_hint)
-                or (len(req_hr_vin_hint) == 17 and len(uv) == 7 and req_hr_vin_hint.endswith(uv))
-                or (len(req_hr_vin_hint) == 7 and uv.endswith(req_hr_vin_hint))
-                or (len(req_hr_vin_hint) not in (7, 17) and uv == req_hr_vin_hint)
-                for uv in hr_unique_vins
-            )
-            if not hint_matches_any:
+            if not any(vins_agree(req_hr_vin_hint, uv) for uv in hr_unique_vins):
                 return (
                     hr_vin_mismatch,
                     True,
@@ -215,33 +196,28 @@ def evaluate_health_report_vin_consistency(
                         extra={"requested_vin_hint": req_hr_vin_hint, "conflicting_vins": hr_unique_vins, "enet_ip": eff_ip},
                     ),
                 )
-    if is_valid_vin(disc_hr_vin) and is_valid_vin(verified_hr_vin) and not hr_vin_mismatch and disc_hr_vin != verified_hr_vin:
+    if is_valid_vin(disc_hr_vin) and not hr_vin_mismatch and vins_conflict([disc_hr_vin, *hr_seen_vins]):
         return (
             hr_vin_mismatch,
             True,
             err_response(
                 "ERR_VIN_MISMATCH",
-                f"Health report ENET discovery VIN '{disc_hr_vin}' does NOT match ECU-verified VIN '{verified_hr_vin}'.",
+                f"Health report ENET discovery VIN '{disc_hr_vin}' does NOT match "
+                + (f"ECU-verified VIN '{verified_hr_vin}'." if verified_hr_vin else f"the VINs seen on the ECUs {hr_seen_vins}."),
                 extra={"discovered_vin": disc_hr_vin, "actual_vehicle_vin": verified_hr_vin, "enet_ip": eff_ip},
             ),
         )
-    if req_hr_vin_hint and verified_hr_vin and not hr_vin_mismatch:
-        hr_vin_ok = (
-            (len(req_hr_vin_hint) == 17 and verified_hr_vin == req_hr_vin_hint)
-            or (len(req_hr_vin_hint) == 7 and verified_hr_vin.endswith(req_hr_vin_hint))
-            or (len(req_hr_vin_hint) not in (7, 17) and verified_hr_vin == req_hr_vin_hint)
+    if req_hr_vin_hint and not hr_vin_mismatch and any(not vins_agree(req_hr_vin_hint, v) for v in hr_seen_vins):
+        return (
+            hr_vin_mismatch,
+            True,
+            err_response(
+                "ERR_VIN_MISMATCH",
+                f"Health report target VIN '{verified_hr_vin or hr_seen_vins[0]}' does NOT match requested vin_hint '{req_hr_vin_hint}'.",
+                extra={"requested_vin_hint": req_hr_vin_hint, "actual_vehicle_vin": verified_hr_vin, "enet_ip": eff_ip},
+            ),
         )
-        if not hr_vin_ok:
-            return (
-                hr_vin_mismatch,
-                True,
-                err_response(
-                    "ERR_VIN_MISMATCH",
-                    f"Health report target VIN '{verified_hr_vin}' does NOT match requested vin_hint '{req_hr_vin_hint}'.",
-                    extra={"requested_vin_hint": req_hr_vin_hint, "actual_vehicle_vin": verified_hr_vin, "enet_ip": eff_ip},
-                ),
-            )
-    elif req_hr_vin_hint and not verified_hr_vin:
+    if req_hr_vin_hint and not verified_hr_vin:
         report["vin_verified"] = False
         report["vin_source"] = "unverified_hint"
         report["warnings"].append(
@@ -634,11 +610,7 @@ def evaluate_psdz_forensics_result(
             f"PSdZ VCM Backup VIN missing or read failed ({vcm_bkp_err or 'empty vcm_backup'}); VCM backup VIN could NOT be verified.",
         )
     elif audit["vin"]:
-        bkp_mismatch = (
-            (len(vcm_bkp_vin) == 17 and len(audit["vin"]) == 17 and vcm_bkp_vin != audit["vin"])
-            or (vcm_bkp_vin[-7:] != audit["vin"][-7:])
-        )
-        if bkp_mismatch:
+        if not document_vin_matches(vcm_bkp_vin, audit["vin"]):
             vb.fail("psdz_vcm_backup_vin", f"VCM BACKUP VIN MISMATCH: Backup={vcm_bkp_vin} vs Vehicle={audit['vin']}")
         elif is_valid_vin(audit["vin"]) and not is_valid_vin(vcm_bkp_vin):
             vb.unavailable(

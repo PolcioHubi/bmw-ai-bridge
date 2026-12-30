@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..arbiter import BusOwner
+from ..measurement_policy import interface_family as _interface_family
 from ..operation_outcome import _NON_STEP_KEYS
 from ..operation_outcome import detect_unresolved_execution as _detect_unresolved_execution  # noqa: F401  (re-export)
 from ..safety import OperationRisk
@@ -18,19 +19,6 @@ _SERIAL_INTERFACES = frozenset({"DCAN", "KDCAN", "K+DCAN", "KCAN", "STD:OBD", "O
 
 def _is_serial_interface(iface: str) -> bool:
     return (iface or "").strip().upper() in _SERIAL_INTERFACES
-
-
-def _interface_family(iface: str) -> str:
-    up = (iface or "").strip().upper()
-    if not up:
-        return ""
-    if up in _SERIAL_INTERFACES:
-        return "dcan"
-    if "ICOM" in up:
-        return "icom"
-    if up in ("ENET", "ETHERNET", "DOIP"):
-        return "enet"
-    return up.lower()
 
 
 def _is_compatible_cached_target(requested_iface: str, cached_iface: str, cached_target: str) -> bool:
