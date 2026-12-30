@@ -119,3 +119,12 @@ def test_allowed_key_set_is_derived_not_hardcoded() -> None:
         "the allowed key set is no longer derived from the dataclass; a new field will be "
         "rejected as an unknown key"
     )
+
+
+@pytest.mark.parametrize("own", [[], ["18"], ["12"], ["0x13", "18"]])
+def test_the_dme_list_only_adds_addresses(own: list[str]) -> None:
+    """Leaving 0x12 or 0x13 out of the list must not unlock an engine ECU; only protect_dme = false does."""
+    safety = SafetyConfig(protect_dme_addresses_hex=list(own))
+    assert {"12", "13", *(a.removeprefix("0x") for a in own)} == set(safety.protect_dme_addresses_hex)
+    assert {"12", "13", "18"} <= set(SafetyConfig(protect_dme_address_hex="18", protect_dme_addresses_hex=["18"]).protect_dme_addresses_hex)
+    assert SafetyConfig(protect_dme=False, protect_dme_addresses_hex=list(own)).protect_dme_addresses_hex == []

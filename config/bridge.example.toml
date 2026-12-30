@@ -26,6 +26,7 @@ default_language = "ENGB"
 min_voltage_coding_v = 12.2
 min_voltage_flash_v = 13.2
 require_engine_off = true
+# 0x12 and 0x13 are always locked while protect_dme = true; the list only adds further addresses.
 # Set protect_dme = false to allow coding/flashing engine ECUs (0x12 DME / 0x13 DME2) without per-call allow_dme_flash=True
 protect_dme = true
 protect_dme_address_hex = "12"
@@ -46,7 +47,7 @@ tester_serial = ""
 tester_usage_code = ""
 programming_use_case = ""
 
-# Zero-Write Cockpit UI preferences (#7)
+# BMW AI Bridge Cockpit preferences (#7)
 # language: install-wide default cockpit language, "pl" or "en".
 # Precedence at runtime: ?lang= URL param > operator's saved choice (localStorage) > this value > browser language > "pl".
 [ui]

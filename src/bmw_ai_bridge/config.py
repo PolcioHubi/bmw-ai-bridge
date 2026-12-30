@@ -400,14 +400,9 @@ class SafetyConfig:
             self.protect_dme_address_hex = ""
             return
 
-        if not validated_list:
-            validated_list = [primary, "13"] if primary else ["12", "13"]
-        seen: list[str] = []
-        for tok in ([primary] if primary else []) + validated_list:
-            if tok and tok not in seen:
-                seen.append(tok)
-        self.protect_dme_addresses_hex = seen or ["12", "13"]
-        self.protect_dme_address_hex = primary or self.protect_dme_addresses_hex[0]
+        # The list only adds addresses: leaving out an engine ECU must not unlock it, that takes protect_dme = false.
+        self.protect_dme_addresses_hex = list(dict.fromkeys([*([primary] if primary else []), "12", "13", *validated_list]))
+        self.protect_dme_address_hex = self.protect_dme_addresses_hex[0]
 
 
 @dataclass
