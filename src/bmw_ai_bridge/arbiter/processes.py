@@ -22,7 +22,9 @@ _EXTERNAL_BMW_PROCS = (
     "Tool32.exe",
     "INPALOAD.exe",
     "WINKFP.exe",
+    "WINKFPT.exe",  # the real file name of WinKFP
     "NCSExpert.exe",
+    "NCSEXPER.exe",  # the real file name of NCS Expert (8.3)
     "IToolRadar.exe",
 )
 

@@ -60,6 +60,26 @@ def safe_filename_slug(raw: str, max_len: int = 80) -> str:
     return (slug or "item")[:max_len]
 
 
+def _raw_fault_bytes(row_u: dict[str, Any]) -> str:
+    """F_HEX_CODE as plain hex digits. BMW calls it the raw data of a fault: the code followed by its status byte."""
+    value = row_u.get("F_HEX_CODE")
+    if isinstance(value, int):
+        return "" if isinstance(value, bool) else f"{value:04X}"
+    raw = str(value or "").strip().upper().removeprefix("0X").replace(" ", "")
+    return raw if re.fullmatch(r"[0-9A-F]+", raw) else ""
+
+
+def _with_uds_width(code: str, row_u: dict[str, Any]) -> str:
+    """Restores the leading zeros of a 24-bit UDS code; as a number, 0x0040BD looks like a 16-bit KWP code."""
+    return code.zfill(6) if len(_raw_fault_bytes(row_u)) == 8 and _raw_fault_bytes(row_u).startswith(code.zfill(6)) else code
+
+
+def _is_raw_entry_of(raw: str, code: str) -> bool:
+    """True when the raw fault bytes start with this very code, so that they are no second, contradicting one."""
+    number = int(code, 16)
+    return any(raw.startswith(f"{number:0{width}X}") for width in (2, 4, 6))
+
+
 def parse_dtc_hex(row: dict[str, Any]) -> str | None:
     """Safely extracts an uppercase hex BMW DTC from an EDIABAS `FS_LESEN` result set row.
 
@@ -93,8 +113,42 @@ def parse_dtc_hex(row: dict[str, Any]) -> str | None:
     # Normalize row keys case-insensitively (#474)
     row_u = {str(k).upper(): v for k, v in row.items()}
 
-    # 1. Explicit hex binary/string fields (`F_HEX_CODE`, `F_ORT_HEX`) (#733, #40)
-    for hkey in ("F_HEX_CODE", "F_ORT_HEX"):
+    # 1. The code itself: numeric / decimal `F_ORT_NR` or hex `F_ORT`
+    for key in ("F_ORT_NR", "F_ORT"):
+        if key not in row_u or row_u[key] in (None, ""):
+            continue
+        val = row_u[key]
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, int):
+            res = _fmt_int(val)
+            if res:
+                return _with_uds_width(res, row_u)
+            continue
+        s = str(val).strip().upper()
+        if s.startswith("0X"):
+            hx = s[2:].replace(" ", "")
+            if hx and re.fullmatch(r"[0-9A-F]+", hx):
+                res = _fmt_hex(hx)
+                if res:
+                    return _with_uds_width(res, row_u)
+        elif key == "F_ORT_NR" and re.fullmatch(r"\d+", s):
+            # EDIABAS `F_ORT_NR` is returned as decimal integer string; guard length before int() (#736)
+            s_strip = s.lstrip("0")
+            if not s_strip or len(s_strip) > 10:
+                continue
+            res = _fmt_int(int(s_strip, 10))
+            if res:
+                return _with_uds_width(res, row_u)
+        else:
+            hx = s.replace(" ", "")
+            if hx and re.fullmatch(r"[0-9A-F]+", hx):
+                res = _fmt_hex(hx)
+                if res:
+                    return _with_uds_width(res, row_u)
+
+    # 2. Hex fields (#733, #40). F_HEX_CODE comes last: it is the raw fault entry, on KWP and DS2 ECUs the code plus its status byte.
+    for hkey in ("F_ORT_HEX", "F_HEX_CODE"):
         if hkey in row_u and row_u[hkey] not in (None, ""):
             val = row_u[hkey]
             if isinstance(val, bool):
@@ -109,40 +163,6 @@ def parse_dtc_hex(row: dict[str, Any]) -> str | None:
                 res = _fmt_hex(raw)
                 if res:
                     return res
-
-    # 2. Numeric / decimal `F_ORT_NR` or hex `F_ORT`
-    for key in ("F_ORT_NR", "F_ORT"):
-        if key not in row_u or row_u[key] in (None, ""):
-            continue
-        val = row_u[key]
-        if isinstance(val, bool):
-            continue
-        if isinstance(val, int):
-            res = _fmt_int(val)
-            if res:
-                return res
-            continue
-        s = str(val).strip().upper()
-        if s.startswith("0X"):
-            hx = s[2:].replace(" ", "")
-            if hx and re.fullmatch(r"[0-9A-F]+", hx):
-                res = _fmt_hex(hx)
-                if res:
-                    return res
-        elif key == "F_ORT_NR" and re.fullmatch(r"\d+", s):
-            # EDIABAS `F_ORT_NR` is returned as decimal integer string; guard length before int() (#736)
-            s_strip = s.lstrip("0")
-            if not s_strip or len(s_strip) > 10:
-                continue
-            res = _fmt_int(int(s_strip, 10))
-            if res:
-                return res
-        else:
-            hx = s.replace(" ", "")
-            if hx and re.fullmatch(r"[0-9A-F]+", hx):
-                res = _fmt_hex(hx)
-                if res:
-                    return res
     return None
 
 
@@ -150,10 +170,10 @@ def parse_all_dtc_hex_candidates(row: dict[str, Any]) -> list[tuple[str, str]]:
     """Extracts all syntactically valid `(field_name, normalized_hex)` DTC codes from a single row for conflict detection (#735)."""
     row_u = {str(k).upper(): v for k, v in row.items()}
     found: list[tuple[str, str]] = []
-    for k in ("F_HEX_CODE", "F_ORT_HEX", "F_ORT_NR", "F_ORT"):
+    for k in ("F_ORT_NR", "F_ORT_HEX", "F_ORT", "F_HEX_CODE"):
         if k in row_u and row_u[k] not in (None, ""):
             c = parse_dtc_hex({k: row_u[k]})
-            if c:
+            if c and not (k == "F_HEX_CODE" and any(_is_raw_entry_of(_raw_fault_bytes(row_u), other) for _k, other in found)):
                 found.append((k, c))
     return found
 

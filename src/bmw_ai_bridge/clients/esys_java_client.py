@@ -765,8 +765,10 @@ class EsysJavaWorkerClient(WorkerContractMixin, BusGuardMixin):
                                 if isinstance(worker_pid, int) and worker_pid > 0:
                                     msg.setdefault("pid", worker_pid)
                                 msg.setdefault("process_name", "java.exe")
-                            if unresolved and "protocol_error" in msg:
-                                self._cleanup_handles(kill_if_alive=False)
+                            if unresolved:
+                                # The lock names this process. Idle, it would wait on stdin forever, and a lock cannot be released
+                                # while its process runs. EOF lets it end by itself; it is never killed.
+                                self._cleanup_handles(kill_if_alive=False, close_stdin=True)
                                 msg["worker_channel_retired"] = True
                             return msg
                         if kind == "unmatched_error":

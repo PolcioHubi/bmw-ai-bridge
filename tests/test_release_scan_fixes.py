@@ -9,10 +9,14 @@ import pytest
 
 import bmw_ai_bridge
 
+from bmw_ai_bridge.arbiter.processes import _EXTERNAL_BMW_PROCS
 from bmw_ai_bridge.cheatsheets.catalog import CheatsheetCatalog
+from bmw_ai_bridge.mcp_helpers import parse_all_dtc_hex_candidates, parse_dtc_hex
 from bmw_ai_bridge.opencafdmap.store import OpenCafdMapStore
+from bmw_ai_bridge.operation_outcome import classify_operation_outcome
 from bmw_ai_bridge.server_helpers.transport import bind_opened_dcan_port
 from bmw_ai_bridge.server_helpers.svt_fa import _validate_idr_backup_vin_shared
+from bmw_ai_bridge.tools.ediabas_tools import _count_remaining_memory_entries
 from bmw_ai_bridge.tools.esys_coding_flash_tools import _finalize_tal_idr_backup
 
 VIN = "WBXHT3301PCH12345"
@@ -80,3 +84,34 @@ def test_every_tool_that_opens_a_session_names_its_dcan_port() -> None:
     for name in ("setup_tools.py", "health_audit_tools.py"):
         text = (tools / name).read_text(encoding="utf-8")
         assert text.count('"ediabas_init", {"interface": interface, "remote_host": eff_ip}') == text.count("= bind_opened_dcan_port("), name
+
+
+@pytest.mark.parametrize(
+    ("row", "code"),
+    [
+        ({"F_ORT_NR": 10927, "F_HEX_CODE": "2A AF 24"}, "2AAF"),  # KWP: code and status byte (msd80, cas, dsc_87)
+        ({"F_ORT_NR": 18, "F_HEX_CODE": "12 84"}, "0012"),  # DS2 (bfs_64)
+        ({"F_ORT_NR": 0x8041B6, "F_HEX_CODE": "80 41 B6 2C"}, "8041B6"),  # UDS
+        ({"F_ORT_NR": 0x40BD, "F_HEX_CODE": "00 40 BD 4C"}, "0040BD"),  # UDS code that starts with 00
+        ({"F_HEX_CODE": "8041B6"}, "8041B6"),
+    ],
+)
+def test_the_status_byte_is_no_part_of_a_fault_code(row: dict[str, Any], code: str) -> None:
+    assert parse_dtc_hex(row) == code
+    assert {c for _field, c in parse_all_dtc_hex_candidates(row)} <= {code, code.lstrip("0").zfill(4)}, "no false conflict"
+    info = {key.replace("F_", "I_", 1): value for key, value in row.items()}
+    assert _count_remaining_memory_entries({"sets": [{}, info]}, is_info_memory=True) == ([code], 0)
+
+
+def test_two_different_fault_codes_in_one_row_still_conflict() -> None:
+    assert len(parse_all_dtc_hex_candidates({"F_ORT_NR": 10927, "F_HEX_CODE": "8041B6"})) == 2
+
+
+@pytest.mark.parametrize("status", ["ERROR_ECU_INCORRECT_LIN_LEN", "ERROR_ECU_INCORRECT_LIN_RESPONSE_ID", "ERROR_ECU_ROUTINE_NOT_COMPLETE"])
+def test_an_unfinished_or_damaged_answer_is_no_rejection(status: str) -> None:
+    reply = {"ok": False, "sgbd": "cas", "job": "FS_LOESCHEN", "job_status": status, "execution_outcome": "CONFIRMED_REJECTED"}
+    assert classify_operation_outcome(reply, bus_owner="ediabas").state == "UNKNOWN"
+
+
+def test_ncs_expert_and_winkfp_are_known_by_their_real_file_names() -> None:
+    assert {"NCSEXPER.EXE", "WINKFPT.EXE", "INPALOAD.EXE", "TOOL32.EXE"} <= {name.upper() for name in _EXTERNAL_BMW_PROCS}

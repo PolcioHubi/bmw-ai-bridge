@@ -461,6 +461,15 @@ def test_a_failed_start_in_the_dry_run_is_only_a_warning(scripted: Any) -> None:
     assert "no such folder" in client.prepare_live_use()["worker_start_warning"] and latched == []
 
 
+def test_a_worker_that_reported_unknown_ends_so_that_the_lock_can_be_released(scripted: Any) -> None:
+    unknown = {"ok": False, "execution_state": "UNKNOWN", "execution_outcome": "UNKNOWN", "error": "unlock without an answer"}
+    client, started, latched = scripted(wc.ESYS_JAVA, answer=lambda _p, m: [{**unknown, "_req_id": m["_req_id"]}])
+    res = _call(client, "mutating")
+    assert res["execution_state"] == "UNKNOWN" and res["pid"] == started[0].pid and len(latched) == 1
+    assert res["worker_channel_retired"] is True and started[0].closed, "stdin was closed, so the idle process ends by itself"
+    assert started[0].returncode != -9, "it is never killed"
+
+
 def test_a_refused_command_does_not_count_as_a_psdz_start(scripted: Any) -> None:
     refused = {"ok": False, "error_code": wc.ERR_REQUEST_INVALID, "execution_outcome": "NOT_SENT", "blocked_by_worker_guard": True}
     offline = SAMPLES[wc.ESYS_JAVA]["offline_read"]["command"]

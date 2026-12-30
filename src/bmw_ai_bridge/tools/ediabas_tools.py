@@ -123,6 +123,14 @@ _IS_META_KEYS: frozenset[str] = frozenset({
 })
 
 
+_INFO_MEMORY_FIELDS: dict[str, tuple[str, ...]] = {
+    "F_ORT_NR": ("I_ORT_NR", "IS_ORT_NR"),
+    "F_ORT_HEX": ("I_ORT_HEX",),
+    "F_ORT": ("I_ORT",),
+    "F_HEX_CODE": ("I_HEX_CODE", "IS_HEX_CODE"),
+}
+
+
 def _count_remaining_memory_entries(
     read_res: dict[str, Any],
     *,
@@ -137,18 +145,14 @@ def _count_remaining_memory_entries(
         code = parse_dtc_hex(r)
         if not code and is_info_memory:
             row_u = {str(k).upper(): v for k, v in r.items()}
-            for i_key, f_alias in (
-                ("I_HEX_CODE", "F_HEX_CODE"),
-                ("I_ORT_HEX", "F_ORT_HEX"),
-                ("I_ORT_NR", "F_ORT_NR"),
-                ("I_ORT", "F_ORT"),
-                ("IS_HEX_CODE", "F_HEX_CODE"),
-                ("IS_ORT_NR", "F_ORT_NR"),
-            ):
-                if i_key in row_u and row_u[i_key] not in (None, ""):
-                    code = parse_dtc_hex({f_alias: row_u[i_key]})
-                    if code:
-                        break
+            # Info memory uses the same fields under other names; parse_dtc_hex knows which of them holds the code itself.
+            as_fault = {
+                f_key: row_u[i_key]
+                for f_key, i_keys in _INFO_MEMORY_FIELDS.items()
+                for i_key in reversed(i_keys)
+                if row_u.get(i_key) not in (None, "")
+            }
+            code = parse_dtc_hex(as_fault)
         if code:
             remaining_codes.append(code)
             continue

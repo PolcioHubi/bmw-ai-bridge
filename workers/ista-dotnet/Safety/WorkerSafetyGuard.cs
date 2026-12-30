@@ -131,7 +131,8 @@ namespace BmwIstaBridge
         private static readonly string[] AmbiguousMutatingJobStatusTokens =
         {
             "NO_RESPONSE", "RESPONSE_PENDING", "INCORRECT_LEN", "INCORRECT_RESPONSE_ID",
-            "RESPONSE_NOT_", "ERROR_ECU_RESPONSE_", "PROGRAMMING_FAILURE", "ERROR_VERIFY"
+            "RESPONSE_NOT_", "ERROR_ECU_RESPONSE_", "PROGRAMMING_FAILURE", "ERROR_VERIFY",
+            "INCORRECT_LIN_", "ROUTINE_NOT_COMPLETE"
         };
 
         public static bool IsAmbiguousMutatingJobStatus(string status)
