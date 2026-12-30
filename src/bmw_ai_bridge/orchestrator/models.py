@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from ..arbiter import BusOwner
-from ..diagnostics import is_unresolved_response
+from ..operation_outcome import _NON_STEP_KEYS
+from ..operation_outcome import detect_unresolved_execution as _detect_unresolved_execution  # noqa: F401  (re-export)
 from ..safety import OperationRisk
 
 _SERIAL_INTERFACES = frozenset({"DCAN", "KDCAN", "K+DCAN", "KCAN", "STD:OBD", "OBD", "SERIAL", "OMITEC"})
@@ -147,9 +148,6 @@ class GuardedPlanSpec:
     ttl_s: float = 900.0
 
 
-_NON_STEP_KEYS = frozenset({"preflight", "abl_inspection", "previous_unresolved_operation"})
-
-
 def _collect_nested_step_failures(res: dict[str, Any], *, max_depth: int = 12) -> list[str]:
     """Recursively detects ANY nested sub-step dict (or list element) with ok is False, with depth & cycle guards."""
     failed: list[str] = []
@@ -187,43 +185,3 @@ def _collect_nested_step_failures(res: dict[str, Any], *, max_depth: int = 12) -
 
     _walk(res, "root", 0)
     return failed
-
-
-def _detect_unresolved_execution(res: dict[str, Any], *, max_depth: int = 12) -> dict[str, Any] | None:
-    """Recursively detects UNKNOWN / process_left_running / timeout outcomes at any nesting depth."""
-    seen: set[int] = set()
-
-    def _walk(obj: Any, depth: int) -> dict[str, Any] | None:
-        if obj is None:
-            return None
-        if depth > max_depth:
-            # Fail-closed: excessive nesting cannot be verified clean -> treat as UNKNOWN execution state!
-            return {
-                "execution_state": "UNKNOWN",
-                "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
-                "error": f"Execution response exceeded max inspection depth ({max_depth}); failing closed to UNKNOWN.",
-            }
-        oid = id(obj)
-        if oid in seen:
-            return None
-        if isinstance(obj, dict):
-            seen.add(oid)
-            if is_unresolved_response(obj):
-                return obj
-            for k, v in obj.items():
-                if str(k) in _NON_STEP_KEYS:
-                    continue
-                if isinstance(v, (dict, list)):
-                    hit = _walk(v, depth + 1)
-                    if hit is not None:
-                        return hit
-        elif isinstance(obj, list):
-            seen.add(oid)
-            for item in obj:
-                if isinstance(item, (dict, list)):
-                    hit = _walk(item, depth + 1)
-                    if hit is not None:
-                        return hit
-        return None
-
-    return _walk(res, 0)
