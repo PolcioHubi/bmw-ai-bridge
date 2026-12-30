@@ -12,6 +12,12 @@ from typing import Any, cast
 from ..config import BridgeConfig
 from ..file_io import cross_process_file_lock
 from ..measurement_policy import engine_may_run, judge_engine_speed, judge_voltage, required_signals, running_window
+from .backup_assessment import (
+    RISKS_NEEDING_BACKUP,
+    BackupRequirement,
+    operation_requirement,
+    select_protecting_backup,
+)
 from .backups import (
     BackupVerifier,
     _backup_sort_key,
@@ -83,6 +89,12 @@ class SafetyGate:
             expected_risk=expected_risk,
             expected_vin=expected_vin,
         )
+
+    def issued_plan(self, plan_hash: str) -> dict[str, Any]:
+        return self._plan_ledger.issued_plan(plan_hash)
+
+    def plan_params(self, plan_hash: str, *, op: str) -> dict[str, Any]:
+        return self._plan_ledger.plan_params(plan_hash, op=op)
 
     def mark_plan_outcome(self, plan_hash: str, *, ok: bool, outcome: str = "") -> None:
         self._plan_ledger.mark_plan_outcome(plan_hash, ok=ok, outcome=outcome)
@@ -167,6 +179,7 @@ class SafetyGate:
         require_any_ncd: bool = False,
         required_ncd_ecus: set[str] | None = None,
         required_ncd_cafds: set[str] | None = None,
+        requirement: BackupRequirement | None = None,
         raise_on_dir_error: bool = False,
     ) -> Path | None:
         return self._backup_verifier.find_latest_backup(
@@ -177,6 +190,7 @@ class SafetyGate:
             require_any_ncd=require_any_ncd,
             required_ncd_ecus=required_ncd_ecus,
             required_ncd_cafds=required_ncd_cafds,
+            requirement=requirement,
             raise_on_dir_error=raise_on_dir_error,
             list_pairs_fn=self._list_verified_backup_pairs,
         )
@@ -651,103 +665,34 @@ class SafetyGate:
             checks.append({"name": "target_cafds_syntax", "ok": False, "empty_target_cafds": True})
 
         # Golden backup requirement (enforce BOTH FA.xml & SVT_ist.xml for coding/flash/security_lifecycle!)
-        if s.require_golden_backup and risk in ("coding", "flash", "fsc", "security_lifecycle"):
-            need_both = risk in ("coding", "flash", "security_lifecycle")
-            # Prefer the newest backup that satisfies ALL criteria (freshness, valid created_utc, and required NCDs + CAFDs)
-            # so a newer partial backup does not shadow a valid recent backup with verified NCDs for target CAFDs.
-            latest = self.find_latest_backup(
-                vin_clean,
-                require_both_fa_svt=need_both,
-                max_age_hours=s.backup_max_age_hours,
-                require_valid_created_utc=True,
-                require_any_ncd=(risk == "coding"),
-                required_ncd_ecus=norm_targets if risk == "coding" else None,
-                required_ncd_cafds=set(req_cafds_norm) if (risk == "coding" and req_cafds_norm) else None,
-            )
-            if latest is None:
-                latest = self.find_latest_backup(vin_clean, require_both_fa_svt=need_both)
-            if latest is None:
+        # The restore plan asks the same function, so a step it calls ready is not refused here for another reason.
+        if s.require_golden_backup and risk in RISKS_NEEDING_BACKUP:
+            backup_req = operation_requirement(risk, s.backup_max_age_hours, ecus=norm_targets, cafd_specs=req_cafd_specs)
+            backup = select_protecting_backup(self, vin_clean, backup_req)
+            if backup is None:
                 blockers.append(
-                    f"No verified Golden Backup {'(with both FA.xml & SVT_ist.xml) ' if need_both else ''}found for VIN {vin_clean} in {self.cfg.paths.backups_dir}. "
+                    f"No verified Golden Backup {'(with both FA.xml & SVT_ist.xml) ' if backup_req.fa_and_svt else ''}found for VIN {vin_clean} in {self.cfg.paths.backups_dir}. "
                     "Run vehicle_snapshot_backup first."
                 )
-                checks.append({"name": "golden_backup", "ok": False, "path": None, "require_both_fa_svt": need_both})
+                checks.append({"name": "golden_backup", "ok": False, "path": None, "require_both_fa_svt": backup_req.fa_and_svt})
             else:
-                binfo = self.verify_backup_dir(latest, expected_vin=vin_clean)
-                age_h = float(binfo.get("age_hours", 0.0))
-                age_h_exact = float(binfo.get("age_hours_exact", age_h))
-                backup_ok = True
-                if not binfo.get("ok"):
-                    err_parts = [
-                        str(binfo.get("error") or "").strip(),
-                        "; ".join(str(x) for x in (binfo.get("hash_errors") or [])),
-                        "; ".join(str(x) for x in (binfo.get("xml_errors") or [])),
-                    ]
-                    reason = "; ".join(p for p in err_parts if p) or "integrity verification failed"
-                    blockers.append(
-                        f"Golden Backup ({latest.name}) failed re-verification: {reason}. Run vehicle_snapshot_backup again."
-                    )
-                    backup_ok = False
-                if need_both and not binfo.get("has_both_fa_and_svt"):
-                    blockers.append(
-                        f"Golden Backup ({latest.name}) is missing verified FA.xml and/or SVT XML required for '{risk}'. Run vehicle_snapshot_backup again."
-                    )
-                    backup_ok = False
-                if not binfo.get("created_utc_valid"):
-                    blockers.append(
-                        f"Golden Backup ({latest.name}) has a missing/invalid/future created_utc; its real age cannot be proven. "
-                        "Run vehicle_snapshot_backup again."
-                    )
-                    backup_ok = False
-                if age_h_exact > float(s.backup_max_age_hours):
-                    age_disp = f"{age_h_exact:.4f}h" if round(age_h_exact, 1) <= float(s.backup_max_age_hours) else f"{age_h:.1f}h"
-                    blockers.append(
-                        f"Latest Golden Backup ({latest.name}) is {age_disp} old "
-                        f"(max {s.backup_max_age_hours}h). Run vehicle_snapshot_backup again before '{risk}'."
-                    )
-                    backup_ok = False
-                missing_ncd_ecus: list[str] = []
-                missing_ncd_cafds: list[str] = []
-                if risk == "coding":
-                    has_any_ncd, missing_ncd_ecus, missing_ncd_cafds = self._evaluate_backup_ncd_coverage(
-                        binfo, norm_targets, req_cafd_specs
-                    )
-                    if not has_any_ncd:
-                        blockers.append(
-                            f"Golden Backup ({latest.name}) contains no SHA-256-verified original NCD. Coding requires a restorable "
-                            "NCD of the target ECU: run vehicle_snapshot_backup(include_ncds=True)."
-                        )
-                        backup_ok = False
-                        missing_ncd_ecus = []
-                    else:
-                        if missing_ncd_ecus:
-                            blockers.append(
-                                f"Golden Backup ({latest.name}) has no verified original NCD for target ECU(s) "
-                                f"{', '.join(missing_ncd_ecus)}. Run vehicle_snapshot_backup(include_ncds=True)."
-                            )
-                            backup_ok = False
-                        if missing_ncd_cafds:
-                            ecu_desc = ", ".join(f"0x{a.upper()}" for a in sorted(norm_targets)) if norm_targets else "any ECU"
-                            blockers.append(
-                                f"Golden Backup ({latest.name}) does NOT contain verified original NCD(s) for target CAFD(s) "
-                                f"{', '.join(missing_ncd_cafds)} on ECU(s) {ecu_desc}. "
-                                "Run vehicle_snapshot_backup(include_ncds=True) before coding."
-                            )
-                            backup_ok = False
+                blockers.extend(r.text for r in backup.refusals)
+                binfo = backup.info
                 checks.append({
                     "name": "golden_backup",
-                    "ok": backup_ok,
-                    "path": str(latest),
-                    "age_hours": age_h,
-                    "age_hours_exact": age_h_exact,
+                    "ok": backup.usable,
+                    "path": str(backup.backup_dir),
+                    "age_hours": binfo.get("age_hours", 0.0),
+                    "age_hours_exact": backup.age_hours if backup.age_hours is not None else 0.0,
                     "max_age_hours": s.backup_max_age_hours,
                     "created_utc_valid": binfo.get("created_utc_valid"),
                     "has_fa": binfo.get("has_fa"),
                     "has_svt": binfo.get("has_svt"),
                     "ncd_count": binfo.get("ncd_count", 0),
                     "verified_ncd_ecus": binfo.get("verified_ncd_ecus", []),
-                    **({"missing_ncd_ecus": missing_ncd_ecus} if missing_ncd_ecus else {}),
-                    **({"missing_ncd_cafds": missing_ncd_cafds} if missing_ncd_cafds else {}),
+                    **({"refusal_codes": [r.code for r in backup.refusals]} if backup.refusals else {}),
+                    **({"missing_ncd_ecus": list(backup.missing_ecus)} if backup.missing_ecus else {}),
+                    **({"missing_ncd_cafds": list(backup.missing_cafds)} if backup.missing_cafds else {}),
                 })
 
         canonical_payload = plan_payload or {"risk": risk, "vin": vin_clean, "target_ecus_hex": target_ecus_hex or []}

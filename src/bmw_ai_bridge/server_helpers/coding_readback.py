@@ -12,6 +12,7 @@ from typing import Any
 
 from ..arbiter import UnresolvedExecutionError
 from ..clients.esys_client import parse_cafd_sgbmid
+from ..ncd_header import header_cafd_info
 from ..mcp_helpers import safe_filename_slug, unique_tag
 from ..operation_outcome import latched_fields, unknown_fields
 from ..orchestrator import ResolvedExecutionContext
@@ -27,11 +28,7 @@ from .coding_readback_compare import (
     matched_pair_integrity,
 )
 from .coding_validation import parse_svt_ecu_cafds
-from .ncd_staging import (
-    _extract_ncd_cafd_sgbmid_from_bytes,
-    _read_ncd_bytes_for_id,
-    _strip_utf8_bom_bytes,
-)
+from .ncd_staging import _read_ncd_bytes_for_id
 from .transport import _build_psdz_live_params
 
 
@@ -105,29 +102,7 @@ def _extract_header_cafd_info(path: Path) -> tuple[tuple[str, int, int, int] | N
     data = _read_ncd_bytes_for_id(path)
     if not data:
         return None, set(), 0
-    hdr_sgbmid = _extract_ncd_cafd_sgbmid_from_bytes(data)
-    hdr_cafds: set[str] = set()
-    if hdr_sgbmid is not None:
-        hdr_cafds.add(hdr_sgbmid[0].lower())
-    head_txt = (
-        data[:4096].decode("utf-16", errors="ignore")
-        if data.startswith((b"\xff\xfe", b"\xfe\xff"))
-        else _strip_utf8_bom_bytes(data)[:4096].decode("latin-1", errors="ignore")
-    )
-    for m in re.finditer(r"cafd[_-]?([0-9a-fA-F]{8})", head_txt, re.IGNORECASE):
-        hdr_cafds.add(m.group(1).lower())
-    for line in head_txt.splitlines()[:4]:
-        ls = line.strip()
-        if ls.startswith("S0") and len(ls) >= 12 and re.fullmatch(r"S0[0-9A-Fa-f]+", ls):
-            try:
-                s0_bytes = bytes.fromhex(ls[8:-2])
-                if len(s0_bytes) == 7:
-                    hdr_cafds.add(s0_bytes[:4].hex().lower())
-                s0_ascii = s0_bytes.decode("latin-1", errors="ignore")
-                for m in re.finditer(r"cafd[_-]?([0-9a-fA-F]{8})", s0_ascii, re.IGNORECASE):
-                    hdr_cafds.add(m.group(1).lower())
-            except ValueError:
-                pass
+    hdr_sgbmid, hdr_cafds = header_cafd_info(data)
     return hdr_sgbmid, hdr_cafds, size_bytes
 
 

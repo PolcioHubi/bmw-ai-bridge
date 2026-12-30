@@ -672,13 +672,10 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 planned_cfg_str = ""
                 planned_res_str = ""
                 if supplied_ph:
-                    with safety._plan_lock:
-                        rec_abl = safety._plans.get(supplied_ph)
-                        if rec_abl is not None and rec_abl.op == "execute_abl":
-                            rec_params = (rec_abl.payload or {}).get("params") or {}
-                            attempt_tag = str(rec_params.get("attempt_tag") or "").strip()
-                            planned_cfg_str = str(rec_params.get("reserved_config_path") or "").strip()
-                            planned_res_str = str(rec_params.get("reserved_result_dir") or "").strip()
+                    rec_params = safety.plan_params(supplied_ph, op="execute_abl")
+                    attempt_tag = str(rec_params.get("attempt_tag") or "").strip()
+                    planned_cfg_str = str(rec_params.get("reserved_config_path") or "").strip()
+                    planned_res_str = str(rec_params.get("reserved_result_dir") or "").strip()
                 if not supplied_ph or not attempt_tag or not planned_cfg_str or not planned_res_str:
                     return err_response(
                         "ERR_PLAN_HASH_MISMATCH",

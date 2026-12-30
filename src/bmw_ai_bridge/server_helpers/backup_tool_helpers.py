@@ -6,7 +6,7 @@ import copy
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ..bmw_dictionaries import enrich_fsc_output
 from ..file_io import atomic_write_text_durable
@@ -21,11 +21,15 @@ from ..safety import (
     validate_fa_xml_restore_content,
     validate_svt_xml_restore_content,
 )
-from ..safety.backups import (
-    backup_covers_ecus_per_ecu,
-    collect_unique_ncd_manifest_entries,
+from ..safety.backup_assessment import (
+    BackupAssessment,
+    assess_backup,
+    assess_target,
+    operation_requirement,
+    select_protecting_backup,
 )
 from ..vin_policy import is_valid_full_vin
+from ..safety.backups import collect_unique_ncd_manifest_entries
 from .coding_validation import (
     SvtEcuCafdRequirement,
     resolve_svt_ecu_required_cafds,
@@ -383,6 +387,9 @@ def publish_backup_manifest_durable(
                     verification.update(published=False, publication_error=str(exc))
                 else:
                     time.sleep(0.025 * (attempt + 1))
+    else:
+        # `published` False is reserved for a sound backup whose marker could not be removed; this one is corrupt.
+        verification.pop("published", None)
     return manifest_path, verification
 
 
@@ -442,25 +449,6 @@ def validate_manifest_candidate(
     return True, ""
 
 
-def filter_unpublished_backups(list_res: dict[str, Any]) -> dict[str, Any]:
-    """Exclude unpublished in-progress / UNKNOWN backup directories and keep status consistent (#19, #26)."""
-    raw_backups = list_res.get("backups")
-    if not isinstance(raw_backups, list):
-        return list_res
-    filtered = [
-        b for b in raw_backups
-        if not (
-            isinstance(b, dict)
-            and b.get("path")
-            and (Path(str(b["path"])) / ".unpublished").is_file()
-        )
-    ]
-    out = {**list_res, "backups": filtered, "count": len(filtered)}
-    if not filtered and out.get("status") == "ok":
-        out["status"] = "empty_dir"
-    return out
-
-
 def select_rollback_backup_dir(
     *,
     safety: Any,
@@ -473,7 +461,8 @@ def select_rollback_backup_dir(
 ) -> tuple[Path, Path | None]:
     """Select best non-expired verified backup directory with NCD coverage for rollback_plan.
 
-    Returns ``(selected_bdir, selected_over_newer_or_none)``.
+    Returns ``(selected_bdir, selected_over_newer_or_none)``. This picks the files to restore; what protects the restore
+    is judged separately for each step.
     """
     bdir = latest_any
     selected_over_newer: Path | None = None
@@ -488,13 +477,6 @@ def select_rollback_backup_dir(
         if parsed_non_dme:
             hint_ecus = parsed_non_dme
     latest_ver = safety.verify_backup_dir(bdir, expected_vin=vin_clean)
-    latest_age_exact = float(latest_ver.get("age_hours_exact", latest_ver.get("age_hours", 0.0)))
-    latest_fresh = (
-        bool(latest_ver.get("ok"))
-        and bool(latest_ver.get("has_both_fa_and_svt"))
-        and bool(latest_ver.get("created_utc_valid"))
-        and latest_age_exact <= float(backup_max_age_hours)
-    )
     lv_svt_p: Path | None = None
     svt_hint_ecus: set[str] = set()
     if latest_ver.get("ok"):
@@ -527,37 +509,22 @@ def select_rollback_backup_dir(
         check_cafds_map[ea] = list(req_lv.cafd_specs)
     nothing_to_cover = bool(without_cafd) and without_cafd == check_ecus
     check_ecus = check_ecus - without_cafd
-    latest_covers_all = (
-        latest_fresh
-        and not lv_svt_parse_err
-        and (nothing_to_cover or backup_covers_ecus_per_ecu(latest_ver, check_ecus, check_cafds_map))
+    # An ECU set that needs no NCD at all is judged like a write without coding targets.
+    required = (
+        operation_requirement("security_lifecycle", backup_max_age_hours)
+        if nothing_to_cover
+        else operation_requirement("coding", backup_max_age_hours, ecus=check_ecus, cafds_by_ecu=check_cafds_map)
     )
-    if not latest_covers_all:
-        ncd_cand: Path | None = None
-        if check_ecus and not lv_svt_parse_err:
-            for cand_p, cand_info in safety._list_verified_backup_pairs(vin_clean):
-                c_age = float(cand_info.get("age_hours_exact", cand_info.get("age_hours", 0.0)))
-                if (
-                    cand_info.get("ok")
-                    and cand_info.get("has_both_fa_and_svt")
-                    and cand_info.get("created_utc_valid")
-                    and c_age <= float(backup_max_age_hours)
-                    and backup_covers_ecus_per_ecu(cand_info, check_ecus, check_cafds_map)
-                ):
-                    ncd_cand = cand_p
-                    break
-        has_any_l, _, _ = safety._evaluate_backup_ncd_coverage(latest_ver, set(), [])
-        if ncd_cand is None and not lv_svt_parse_err and not explicit_mode and not (latest_fresh and has_any_l):
-            ncd_cand = safety.find_latest_backup(
-                vin_clean,
-                require_both_fa_svt=True,
-                max_age_hours=backup_max_age_hours,
-                require_valid_created_utc=True,
-                require_any_ncd=True,
-            )
-        if ncd_cand is not None and ncd_cand != bdir:
-            selected_over_newer = bdir
-            bdir = ncd_cand
+    if lv_svt_parse_err or assess_backup(latest_ver, required).usable:
+        return bdir, None
+    ncd_cand = safety.find_latest_backup(vin_clean, requirement=required) if check_ecus else None
+    if ncd_cand is None and not explicit_mode:
+        any_ncd = operation_requirement("coding", backup_max_age_hours)
+        if not assess_backup(latest_ver, any_ncd).usable:
+            ncd_cand = safety.find_latest_backup(vin_clean, requirement=any_ncd)
+    if ncd_cand is not None and ncd_cand != bdir:
+        selected_over_newer = bdir
+        bdir = ncd_cand
     return bdir, selected_over_newer
 
 
@@ -603,7 +570,6 @@ def req_cafds_for_ecu(svt_path: Path | None, ecu_norm_h: str) -> SvtEcuCafdRequi
 
 def evaluate_rollback_svt_and_ncd_coverage(
     *,
-    safety: Any,
     ver: dict[str, Any],
     eff_svt_p: Path | None,
     svt_present_ecus: list[str],
@@ -641,20 +607,14 @@ def evaluate_rollback_svt_and_ncd_coverage(
         if not en:
             continue
         req_specs = required_cafd_specs_by_ecu.get(en, [])
-        has_any_e, miss_e, miss_c = safety._evaluate_backup_ncd_coverage(ver, {en}, req_specs)
-        if has_any_e and not miss_e and not miss_c:
+        coverage = assess_target(ver, en, req_specs)
+        if coverage.covered:
             ncd_target_ecus.append(e)
-            for entry in ver.get("verified_ncds") or []:
-                if not isinstance(entry, dict):
-                    continue
-                entry_norm = normalize_ecu_hex(str(entry.get("ecu_norm") or entry.get("ecu_hex") or ""))
-                p_str = str(entry.get("path") or "")
-                if p_str and entry_norm == en:
-                    ncd_files.append(p_str)
+            ncd_files.extend(coverage.ncd_files)
         else:
             missing_ncd_ecus.append(e)
-            if miss_c:
-                missing_ncd_cafds_by_ecu[e] = list(miss_c)
+            if coverage.missing_cafds:
+                missing_ncd_cafds_by_ecu[e] = list(coverage.missing_cafds)
     ncd_files = sorted(dict.fromkeys(ncd_files))
     return {
         "required_cafds_by_ecu": required_cafds_by_ecu,
@@ -668,17 +628,49 @@ def evaluate_rollback_svt_and_ncd_coverage(
     }
 
 
+class RollbackProtection:
+    """Backups that would protect the restore steps, judged with the requirement that the SafetyGate applies to the same step.
+
+    The files to restore may come from any intact archive. A copy of the current state that the SafetyGate accepts must exist too.
+    """
+
+    def __init__(self, safety: Any, vin: str, *, required: bool, max_age_hours: float) -> None:
+        self._safety = safety
+        self._vin = vin
+        self.required = required
+        self.max_age_hours = float(max_age_hours)
+        self._by_step: dict[str, BackupAssessment | None] = {}
+
+    def for_fa(self) -> BackupAssessment | None:
+        return self._judge("restore_vcm_fa", operation_requirement("security_lifecycle", self.max_age_hours))
+
+    def for_coding(self, ecu: str, cafd_specs: list[tuple[str, str]]) -> BackupAssessment | None:
+        return self._judge(
+            f"coding_{ecu}", operation_requirement("coding", self.max_age_hours, ecus=[ecu], cafd_specs=cafd_specs)
+        )
+
+    def _judge(self, step: str, requirement: Any) -> BackupAssessment | None:
+        if step not in self._by_step:
+            self._by_step[step] = select_protecting_backup(self._safety, self._vin, requirement)
+        return self._by_step[step]
+
+    def refusal(self, found: BackupAssessment | None) -> str:
+        return found.explain() if found is not None else f"No verified Golden Backup exists for VIN {self._vin}."
+
+    def to_dict(self) -> dict[str, Any]:
+        return {step: found.to_dict() if found is not None else None for step, found in self._by_step.items()}
+
+
+def _usable(found: BackupAssessment | None) -> BackupAssessment | None:
+    return found if found is not None and found.usable else None
+
+
 def build_rollback_fa_step(
     *,
     fa_p: Path,
-    bdir: Path,
-    ver: dict[str, Any],
-    ver_age_exact: float,
     vin_clean: str,
-    fa_backup_required: bool,
-    selected_backup_fresh: bool,
-    latest_fresh_bdir: Path | None,
-    backup_max_age_hours: float,
+    selected: BackupAssessment,
+    protection: RollbackProtection,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Build step 1 (restore_vcm_fa) and return (step_dict, blocked_steps, warnings)."""
     blocked: list[str] = []
@@ -688,30 +680,27 @@ def build_rollback_fa_step(
         "action": "restore_vcm_fa",
         "tool": "esys_read_vcm",
         "params_preview": {"mode": "batch", "vcm_target": "WRITE_MASTER_FA", "write_file_path": str(fa_p), "vin": vin_clean, "dry_run": True},
+        "ready": True,
+        "blocked_by_safety_policy": False,
     }
-    if not fa_backup_required:
-        fa_step["ready"] = True
-        fa_step["blocked_by_safety_policy"] = False
-    elif latest_fresh_bdir is not None:
-        fa_step["ready"] = True
-        fa_step["blocked_by_safety_policy"] = False
-        fa_step["safety_backup_dir"] = str(latest_fresh_bdir)
-        if selected_backup_fresh:
-            fa_step["note"] = f"Selected backup ({bdir.name}) is verified and fresh enough for SafetyGate."
+    if not protection.required:
+        return fa_step, blocked, warnings
+    found = protection.for_fa()
+    usable = _usable(found)
+    if usable is not None:
+        fa_step["safety_backup_dir"] = str(usable.backup_dir)
+        if selected.usable:
+            fa_step["note"] = f"Selected backup ({selected.backup_dir.name}) is verified and fresh enough for SafetyGate."
         else:
             fa_step["note"] = (
-                f"Selected backup ({bdir.name}) is expired/stale (age={ver_age_exact:.4f}h, max={backup_max_age_hours}h), "
-                f"but non-expired verified backup ({latest_fresh_bdir.name}) satisfies SafetyGate FA freshness."
+                f"The files come from the selected backup ({selected.backup_dir.name}), which SafetyGate does not accept as protection: "
+                f"{selected.explain()} The verified backup ({usable.backup_dir.name}) protects this step."
             )
             warnings.append(str(fa_step["note"]))
     else:
         fa_step["ready"] = False
         fa_step["blocked_by_safety_policy"] = True
-        fa_step["blocker_reason"] = (
-            f"SafetyGate blocks VCM FA restore: selected backup ({bdir.name}) does not satisfy freshness/created_utc requirements "
-            f"(age={ver_age_exact:.4f}h, max={backup_max_age_hours}h, created_utc_valid={ver.get('created_utc_valid')}) "
-            f"and no other non-expired verified Golden Backup exists for VIN {vin_clean}."
-        )
+        fa_step["blocker_reason"] = f"SafetyGate blocks VCM FA restore: {protection.refusal(found)}"
         fa_step["required_before_execution"] = (
             f"Run vehicle_snapshot_backup(vin='{vin_clean}') before restoring VCM FA."
         )
@@ -723,17 +712,10 @@ def build_rollback_fa_step(
 def build_rollback_ncd_step(
     *,
     step_num: int,
-    bdir: Path,
-    ver: dict[str, Any],
-    ver_age_exact: float,
     ncd_target_ecus: list[str],
     ncd_files: list[str],
-    required_cafds_by_ecu: dict[str, list[str]],
     required_cafd_specs_by_ecu: dict[str, list[tuple[str, str]]],
-    ncd_backup_required: bool,
-    selected_backup_fresh: bool,
-    backup_max_age_hours: float,
-    find_fresh_for_ecu: Callable[[str, list[str], list[tuple[str, str]]], tuple[Path | None, list[str]]],
+    protection: RollbackProtection,
     alternate_ncd_backups: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Build restore_ncd_fdl step and return (step_dict, blocked_steps, warnings)."""
@@ -746,44 +728,36 @@ def build_rollback_ncd_step(
         "target_ecus_hex": ncd_target_ecus,
         "available_ncds": ncd_files,
         "note": "Use coding_type='ncd' with the exact ECU's backed-up .ncd file (protected DME addresses excluded by default).",
+        "ready": True,
+        "blocked_by_safety_policy": False,
     }
-    if ncd_backup_required:
-        fresh_dirs_by_ecu: dict[str, str] = {}
-        uncovered_fresh_ecus: list[str] = []
-        for n_ecu in ncd_target_ecus:
-            n_en = normalize_ecu_hex(n_ecu)
-            r_strs_n = [s.lower() for s in required_cafds_by_ecu.get(n_ecu, [])]
-            r_specs_n = required_cafd_specs_by_ecu.get(n_en, [])
-            f_cand, f_ncds = find_fresh_for_ecu(n_en, r_strs_n, r_specs_n)
-            if f_cand is not None:
-                fresh_dirs_by_ecu[n_ecu] = str(f_cand)
-                alternate_ncd_backups[n_ecu] = {"backup_dir": str(f_cand), "ncd_files": f_ncds}
-            else:
-                uncovered_fresh_ecus.append(n_ecu)
-        if not uncovered_fresh_ecus and fresh_dirs_by_ecu:
-            ncd_step["ready"] = True
-            ncd_step["blocked_by_safety_policy"] = False
-            unique_dirs = sorted(set(fresh_dirs_by_ecu.values()))
-            ncd_step["safety_ncd_backup_dir"] = unique_dirs[0] if len(unique_dirs) == 1 else unique_dirs
-        else:
-            ncd_step["ready"] = False
-            ncd_step["blocked_by_safety_policy"] = True
-            ncd_step["missing_ncd_ecus"] = uncovered_fresh_ecus
-            selected_state = (
-                f"Selected backup ({bdir.name}) is fresh but does not contain every required NCD"
-                if selected_backup_fresh
-                else f"Selected backup ({bdir.name}) does not satisfy SafetyGate freshness/created_utc requirements "
-                f"(age={ver_age_exact:.4f}h, max={backup_max_age_hours}h, created_utc_valid={ver.get('created_utc_valid')})"
-            )
-            ncd_step["blocker_reason"] = (
-                f"{selected_state} "
-                f"and no non-expired verified backup covers all required CAFD versions for ECU(s) {uncovered_fresh_ecus}."
-            )
-            blocked.append("restore_ncd_fdl")
-            warnings.append(str(ncd_step["blocker_reason"]))
+    if not protection.required:
+        return ncd_step, blocked, warnings
+    protecting_dirs: set[str] = set()
+    refused: dict[str, str] = {}
+    for n_ecu in ncd_target_ecus:
+        n_en = normalize_ecu_hex(n_ecu)
+        found = protection.for_coding(n_en, required_cafd_specs_by_ecu.get(n_en, []))
+        usable = _usable(found)
+        if usable is None:
+            refused[n_ecu] = protection.refusal(found)
+            continue
+        protecting_dirs.add(str(usable.backup_dir))
+        alternate_ncd_backups[n_ecu] = {
+            "backup_dir": str(usable.backup_dir), "ncd_files": list(usable.targets[n_en].ncd_files),
+        }
+    if refused or not protecting_dirs:
+        ncd_step["ready"] = False
+        ncd_step["blocked_by_safety_policy"] = True
+        ncd_step["missing_ncd_ecus"] = list(refused)
+        ncd_step["blocker_reason"] = "SafetyGate blocks the NCD restore: " + " ".join(
+            f"[{ecu}] {reason}" for ecu, reason in refused.items()
+        )
+        blocked.append("restore_ncd_fdl")
+        warnings.append(str(ncd_step["blocker_reason"]))
     else:
-        ncd_step["ready"] = True
-        ncd_step["blocked_by_safety_policy"] = False
+        unique_dirs = sorted(protecting_dirs)
+        ncd_step["safety_ncd_backup_dir"] = unique_dirs[0] if len(unique_dirs) == 1 else unique_dirs
     return ncd_step, blocked, warnings
 
 
@@ -797,12 +771,9 @@ def build_rollback_vo_steps(
     ncd_files: list[str],
     ncd_target_ecus: list[str],
     vo_eligible_ecus: list[str],
-    required_cafds_by_ecu: dict[str, list[str]],
     required_cafd_specs_by_ecu: dict[str, list[tuple[str, str]]],
     missing_ncd_cafds_by_ecu: dict[str, list[str]],
-    ncd_backup_required: bool,
-    backup_max_age_hours: float,
-    find_fresh_for_ecu: Callable[[str, list[str], list[tuple[str, str]]], tuple[Path | None, list[str]]],
+    protection: RollbackProtection,
     alternate_ncd_backups: dict[str, dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
     """Build per-ECU VO coding fallback steps and return (vo_steps, blocked_steps, warnings)."""
@@ -823,12 +794,8 @@ def build_rollback_vo_steps(
     next_step = start_step_num
     for ecu_addr in vo_eligible_ecus:
         ecu_norm_vo = normalize_ecu_hex(ecu_addr)
-        req_strs_vo = [s.lower() for s in required_cafds_by_ecu.get(ecu_addr, [])]
-        req_specs_vo = required_cafd_specs_by_ecu.get(ecu_norm_vo, [])
-        alt_bdir: Path | None = None
-        alt_ncds_for_ecu: list[str] = []
-        if ncd_backup_required and ecu_norm_vo:
-            alt_bdir, alt_ncds_for_ecu = find_fresh_for_ecu(ecu_norm_vo, req_strs_vo, req_specs_vo)
+        found = protection.for_coding(ecu_norm_vo, required_cafd_specs_by_ecu.get(ecu_norm_vo, [])) if protection.required else None
+        usable = _usable(found)
         action_name = f"restore_vo_coding_{ecu_addr}"
         miss_cafds_vo = missing_ncd_cafds_by_ecu.get(ecu_addr, [])
         vo_step: dict[str, Any] = {
@@ -840,11 +807,13 @@ def build_rollback_vo_steps(
             "params_preview": {"vin": vin_clean, "fa_xml_path": str(fa_p), "svt_xml_path": str(eff_svt_p), "ecu_diag_hex": ecu_addr, "coding_type": "fa", "dry_run": True},
         }
         next_step += 1
-        if not ncd_backup_required:
+        if not protection.required:
             vo_step["ready"] = True
             vo_step["blocked_by_safety_policy"] = False
             vo_step["note"] = fdl_caveat
-        elif alt_bdir is not None:
+        elif usable is not None:
+            alt_bdir = usable.backup_dir
+            alt_ncds_for_ecu = list(usable.targets[ecu_norm_vo].ncd_files)
             vo_step["ready"] = True
             vo_step["blocked_by_safety_policy"] = False
             vo_step["safety_ncd_backup_dir"] = str(alt_bdir)
@@ -869,11 +838,7 @@ def build_rollback_vo_steps(
             vo_step["missing_ncd_ecus"] = [ecu_addr]
             if miss_cafds_vo:
                 vo_step["missing_ncd_cafds"] = miss_cafds_vo
-            cafd_detail = f" (missing required CAFD version(s): {', '.join(miss_cafds_vo)})" if miss_cafds_vo else ""
-            vo_step["blocker_reason"] = (
-                f"SafetyGate blocks coding for {ecu_addr}: no non-expired verified Golden Backup "
-                f"(max age {backup_max_age_hours}h) contains SHA-256-verified NCD(s) for all required CAFD versions on {ecu_addr}{cafd_detail}."
-            )
+            vo_step["blocker_reason"] = f"SafetyGate blocks coding for {ecu_addr}: {protection.refusal(found)}"
             vo_step["required_before_execution"] = (
                 f"Run vehicle_snapshot_backup(vin='{vin_clean}', include_ncds=True) before running esys_coding_execute for {ecu_addr}."
             )

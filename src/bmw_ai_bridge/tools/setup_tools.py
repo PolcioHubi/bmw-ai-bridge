@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import json
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -44,6 +43,7 @@ from ..measurement_policy import (
 from ..operation_outcome import latched_fields
 from ..presets import resolve_bmw_platform
 from ..safety import is_valid_vin
+from ..safety.backup_assessment import operation_requirement, select_protecting_backup
 from ..safety.standstill import is_auto_transmission_sa
 from ..safety.validators import master_ecu_hex
 from ..vin_policy import vins_agree, vins_conflict
@@ -768,55 +768,14 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
             if verified_vin and not prev_known_egs and not gear_probe.get("ok") and not egs_ident_probe.get("ok"):
                 # Cross-check verified Golden Backup FA.xml & SVT_ist.xml for automatic vs confirmed manual transmission (#10)
                 try:
-                    flb_sig = inspect.signature(safety.find_latest_backup)
-                    flb_params = flb_sig.parameters
-                    if "max_age_hours" in flb_params and "require_valid_created_utc" in flb_params:
-                        bkp_fa_dir = safety.find_latest_backup(
-                            verified_vin,
-                            require_both_fa_svt=True,
-                            max_age_hours=float(cfg.safety.backup_max_age_hours),
-                            require_valid_created_utc=True,
-                        )
-                    else:
-                        bkp_fa_dir = safety.find_latest_backup(verified_vin)
-                    if bkp_fa_dir is not None:
-                        bkp_info = safety.verify_backup_dir(bkp_fa_dir, expected_vin=verified_vin)
-                        vpaths = bkp_info.get("verified_file_paths") or {}
-                        fa_p_str = vpaths.get("fa_xml")
-                        # Strictly require direct-ECU SVT_ist (NEVER svt_vcm_xml / vcm_fallback / offline_import / stale) (#10)
-                        svt_ist_p_str = vpaths.get("svt_ist_xml")
-                        man_data: dict[str, Any] = {}
-                        man_path = Path(bkp_fa_dir) / "golden_manifest.json"
-                        if man_path.is_file():
-                            try:
-                                raw_man = json.loads(man_path.read_text(encoding="utf-8"))
-                                if isinstance(raw_man, dict):
-                                    man_data = raw_man
-                            except Exception:
-                                man_data = {}
-                        prov_src = str(bkp_info.get("provenance_source") or man_data.get("provenance_source") or "").strip().lower()
-                        svt_src = str(bkp_info.get("svt_ist_source") or man_data.get("svt_ist_source") or "").strip().lower()
-                        is_offline_import = bool(
-                            bkp_info.get("imported_offline")
-                            or man_data.get("imported_offline")
-                            or "offline" in prov_src
-                            or "import" in prov_src
-                            or "offline" in svt_src
-                            or "import" in svt_src
-                        )
-                        is_vcm_or_unconfirmed = bool(
-                            not bkp_info.get("svt_topology_confirmed")
-                            or bkp_info.get("svt_direct_read_failed")
-                            or svt_src in ("vcm_fallback", "vcm", "unknown_legacy")
-                            or (svt_src and svt_src not in ("ecu_direct", "psdz_ecu_direct", "live_ecu"))
-                        )
-                        age_h = bkp_info.get("age_hours_exact")
-                        is_fresh_backup = bool(
-                            bkp_info.get("created_utc_valid")
-                            and isinstance(age_h, (int, float))
-                            and float(age_h) <= float(cfg.safety.backup_max_age_hours)
-                        )
-                        if bkp_info.get("ok") and fa_p_str and Path(fa_p_str).is_file():
+                    bkp = select_protecting_backup(
+                        safety, verified_vin, operation_requirement("security_lifecycle", cfg.safety.backup_max_age_hours)
+                    )
+                    if bkp is not None and bkp.usable:
+                        fa_p_str = str((bkp.info.get("verified_file_paths") or {}).get("fa_xml") or "")
+                        # Only an SVT read directly from the ECUs proves that a gearbox is absent, never a VCM copy or an import (#10)
+                        svt_ist_p = bkp.topology.path if bkp.topology.confirmed and not bkp.info.get("imported_offline") else None
+                        if fa_p_str and Path(fa_p_str).is_file():
                             fa_r = ET.parse(fa_p_str).getroot()
                             fa_sa_count = 0
                             for el_sa in fa_r.iter():
@@ -830,13 +789,10 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                             if (
                                 not fa_known_auto_egs
                                 and fa_sa_count >= 1
-                                and is_fresh_backup
-                                and not is_offline_import
-                                and not is_vcm_or_unconfirmed
-                                and svt_ist_p_str
-                                and Path(svt_ist_p_str).is_file()
+                                and svt_ist_p is not None
+                                and svt_ist_p.is_file()
                             ):
-                                svt_r = ET.parse(svt_ist_p_str).getroot()
+                                svt_r = ET.parse(svt_ist_p).getroot()
                                 ecu_els = [el for el in svt_r.iter() if el.tag.split("}")[-1].lower() == "ecu"]
                                 distinct_svt_addrs: set[str] = set()
                                 svt_has_egs = False

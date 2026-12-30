@@ -1864,6 +1864,7 @@ def test_wave28_audit_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             vin=VIN_A,
             psdzdata_dir=fake_psdz,
             backups_dir=orch.cfg.paths.backups_dir,
+            safety=orch.safety,
         )
         assert (p_t, v_t) == ("S18A", "S18A"), (p_t, v_t)
         monkeypatch.undo()

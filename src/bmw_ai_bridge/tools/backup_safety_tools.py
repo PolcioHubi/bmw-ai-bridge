@@ -45,8 +45,9 @@ from ..safety import (
     normalize_ecu_hex,
     sha256_file,
 )
-from ..safety.backups import (
-    find_fresh_backup_for_single_ecu,
+from ..safety.backup_assessment import (
+    assess_backup,
+    operation_requirement,
     resolve_rollback_svt_context,
 )
 from ..server_helpers import (
@@ -59,6 +60,7 @@ from ..server_helpers import (
     _resolve_live_ctx,
 )
 from ..server_helpers.backup_tool_helpers import (
+    RollbackProtection,
     apply_dtc_snapshot_manifest_status,
     build_dtc_snapshot_entries,
     build_fsc_status_payload,
@@ -1043,22 +1045,9 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
 
         if act == "rollback_plan":
             fa_backup_required = bool(getattr(cfg.safety, "require_golden_backup", True))
-            ncd_backup_required = (
-                fa_backup_required
-                and bool(getattr(cfg.safety, "require_ncd_backup_for_coding", True))
-            )
             protected_dme = set(_protected_dme_addrs(cfg))
             explicit_mode = target_ecus_hex is not None
             selected_over_newer: Path | None = None
-
-            def _find_fresh_backup_for_single_ecu(
-                ecu_norm_h: str,
-                req_strs: list[str],
-                req_specs: list[tuple[str, str]],
-            ) -> tuple[Path | None, list[str]]:
-                return find_fresh_backup_for_single_ecu(
-                    safety, vin_clean, cfg.safety.backup_max_age_hours, ecu_norm_h, req_strs, req_specs
-                )
 
             if backup_dir:
                 bdir = Path(backup_dir)
@@ -1072,7 +1061,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                         extra={"vin": vin_clean, "status": "permission_denied" if isinstance(exc, PermissionError) else "dir_unreadable", "complete": False},
                     )
                 bdir = latest_any
-                if bdir is not None and ncd_backup_required:
+                if bdir is not None and fa_backup_required:
                     bdir, selected_over_newer = select_rollback_backup_dir(
                         safety=safety,
                         vin_clean=vin_clean,
@@ -1104,13 +1093,12 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                     f"selected non-expired verified backup ({bdir.name}) instead."
                 )
 
-            ver_age_exact = float(ver.get("age_hours_exact", ver.get("age_hours", 0.0)))
-            selected_backup_fresh = (
-                bool(ver.get("ok"))
-                and bool(ver.get("has_both_fa_and_svt"))
-                and bool(ver.get("created_utc_valid"))
-                and ver_age_exact <= float(cfg.safety.backup_max_age_hours)
-                and any(candidate.resolve() == bdir.resolve() for candidate, _ in safety._list_verified_backup_pairs(vin_clean))
+            # The selected backup supplies the files to restore. What protects the restore is judged separately for every step.
+            selected = assess_backup(
+                ver, operation_requirement("security_lifecycle", cfg.safety.backup_max_age_hours)
+            )
+            protection = RollbackProtection(
+                safety, vin_clean, required=fa_backup_required, max_age_hours=cfg.safety.backup_max_age_hours
             )
             # #16: Separate restored FA/NCD artifact source (backup A) from verified current topology source (SVT_ist, e.g. newer backup B)
             svt_ctx = resolve_rollback_svt_context(
@@ -1119,11 +1107,10 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                 bdir,
                 ver,
                 svt_p,
-                selected_backup_fresh,
+                selected.usable,
                 cfg.safety.backup_max_age_hours,
                 compare_svts_fn=compare_svt_metadata_and_software,
             )
-            latest_fresh_bdir: Path | None = svt_ctx["latest_fresh_bdir"]
             current_svt_backup_dir: Path | None = svt_ctx["current_svt_backup_dir"]
             eff_svt_p: Path | None = svt_ctx["eff_svt_p"]
             current_svt_source: str = str(svt_ctx["current_svt_source"])
@@ -1171,7 +1158,6 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
 
             # #17: Extract required CAFD versions per-ECU and evaluate per-ECU NCD coverage
             cov_res = evaluate_rollback_svt_and_ncd_coverage(
-                safety=safety,
                 ver=ver,
                 eff_svt_p=eff_svt_p,
                 svt_present_ecus=svt_present_ecus,
@@ -1202,14 +1188,9 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
             if fa_p is not None and fa_p.exists():
                 fa_step, fa_blocked, fa_warns = build_rollback_fa_step(
                     fa_p=fa_p,
-                    bdir=bdir,
-                    ver=ver,
-                    ver_age_exact=ver_age_exact,
                     vin_clean=vin_clean,
-                    fa_backup_required=fa_backup_required,
-                    selected_backup_fresh=selected_backup_fresh,
-                    latest_fresh_bdir=latest_fresh_bdir,
-                    backup_max_age_hours=float(cfg.safety.backup_max_age_hours),
+                    selected=selected,
+                    protection=protection,
                 )
                 steps.append(fa_step)
                 blocked_steps.extend(fa_blocked)
@@ -1252,17 +1233,10 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
             if ncd_files:
                 ncd_step, ncd_blocked, ncd_warns = build_rollback_ncd_step(
                     step_num=len(steps) + 1,
-                    bdir=bdir,
-                    ver=ver,
-                    ver_age_exact=ver_age_exact,
                     ncd_target_ecus=ncd_target_ecus,
                     ncd_files=ncd_files,
-                    required_cafds_by_ecu=required_cafds_by_ecu,
                     required_cafd_specs_by_ecu=required_cafd_specs_by_ecu,
-                    ncd_backup_required=ncd_backup_required,
-                    selected_backup_fresh=selected_backup_fresh,
-                    backup_max_age_hours=float(cfg.safety.backup_max_age_hours),
-                    find_fresh_for_ecu=_find_fresh_backup_for_single_ecu,
+                    protection=protection,
                     alternate_ncd_backups=alternate_ncd_backups,
                 )
                 steps.append(ncd_step)
@@ -1279,12 +1253,9 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                     ncd_files=ncd_files,
                     ncd_target_ecus=ncd_target_ecus,
                     vo_eligible_ecus=vo_eligible_ecus,
-                    required_cafds_by_ecu=required_cafds_by_ecu,
                     required_cafd_specs_by_ecu=required_cafd_specs_by_ecu,
                     missing_ncd_cafds_by_ecu=missing_ncd_cafds_by_ecu,
-                    ncd_backup_required=ncd_backup_required,
-                    backup_max_age_hours=float(cfg.safety.backup_max_age_hours),
-                    find_fresh_for_ecu=_find_fresh_backup_for_single_ecu,
+                    protection=protection,
                     alternate_ncd_backups=alternate_ncd_backups,
                 )
                 steps.extend(vo_steps)
@@ -1302,8 +1273,9 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                     "Current SVT_ist data is missing or expired; live SVT verification is required before executing rollback steps."
                 )
             offline_complete = bool(
-                ver.get("ok")
-                and ver.get("has_both_fa_and_svt")
+                selected.archive_ok
+                and fa_p is not None
+                and svt_p is not None
                 and not ecus_not_in_svt
                 and not svt_parse_errors_by_ecu
                 and not missing_ncd_ecus
@@ -1320,7 +1292,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                 "current_svt_backup_dir": str(current_svt_backup_dir) if current_svt_backup_dir is not None else "",
                 "current_svt_path": str(eff_svt_p) if eff_svt_p is not None else "",
                 "current_svt_source": current_svt_source,
-                "archival_valid": bool(ver.get("archival_valid", ver.get("ok"))),
+                "archival_valid": selected.archive_ok,
                 "live_topology_confirmed": bool(svt_ctx["current_svt_confirmed"]),
                 "offline_complete": offline_complete,
                 "current_svt_available": current_svt_available,
@@ -1332,6 +1304,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                 **({"blocked_steps": blocked_steps} if blocked_steps else {}),
                 **({"selected_over_newer_incomplete_backup": str(selected_over_newer)} if selected_over_newer is not None else {}),
                 **({"alternate_ncd_backups": alternate_ncd_backups} if alternate_ncd_backups else {}),
+                "backup_assessment": {"files_to_restore": selected.to_dict(), "protection_of_current_state": protection.to_dict()},
                 "verification": ver,
                 "dme_0x12_excluded": "12" in protected_dme,
                 "protected_dme_excluded": [f"0x{a.upper()}" for a in sorted(protected_dme)],

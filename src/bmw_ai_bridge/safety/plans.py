@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -28,10 +31,12 @@ class ExecutionPlanRecord:
     payload: dict[str, Any] = field(default_factory=dict)
     content_hash: str = ""
 
+    def is_due(self, now_mono: float) -> bool:
+        """True when a pending plan has reached its end; the exact end already counts as expired."""
+        return self.status == "pending" and self.expires_at_mono <= now_mono
+
     def to_summary(self, now_mono: float) -> dict[str, Any]:
-        eff_status = self.status
-        if eff_status == "pending" and self.expires_at_mono <= now_mono:
-            eff_status = "expired"
+        eff_status = "expired" if self.is_due(now_mono) else self.status
         rem_s = max(0.0, round(self.expires_at_mono - now_mono, 1)) if eff_status == "pending" else 0.0
         return {
             "plan_hash": self.plan_hash,
@@ -59,9 +64,20 @@ class PlanRegistryFullError(RuntimeError):
 
 
 class PlanLedger:
-    """Thread-safe TTL one-shot execution plan-hash ledger."""
+    """Thread-safe TTL one-shot execution plan-hash ledger, the only place that decides whether a plan is still valid.
 
-    def __init__(self, *, max_records: int = DEFAULT_MAX_PLAN_RECORDS) -> None:
+    States only move away from "pending" and never back: an operation that ended without proof keeps its token consumed.
+    A valid plan is a necessary condition only. The caller still checks the live state of the vehicle before every write.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_records: int = DEFAULT_MAX_PLAN_RECORDS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        # Monotonic, so that setting the PC clock cannot extend a plan. Read under the lock, after any wait for it.
+        self._clock = clock or (lambda: time.monotonic())
         self._plan_lock = threading.Lock()
         self._plans: dict[str, ExecutionPlanRecord] = {}
         self._max_records = max(1, int(max_records))
@@ -72,7 +88,7 @@ class PlanLedger:
 
     def _refresh_expired_locked(self, now_mono: float) -> None:
         for rec in self._plans.values():
-            if rec.status == "pending" and rec.expires_at_mono <= now_mono:
+            if rec.is_due(now_mono):
                 rec.status = "expired"
 
     def _prune_old_plans_locked(
@@ -113,13 +129,17 @@ class PlanLedger:
         slots are occupied by active pending plans (P2-09).
         """
         content_hash = self.compute_plan_hash(payload)
-        now_mono = time.monotonic()
-        now_wall = time.time()
+        # The record keeps its own copy: a caller that edits its payload later must not change what was approved.
+        stored_payload = copy.deepcopy(payload)
         eff_ttl = max(30.0, float(ttl_s))
+        if not math.isfinite(eff_ttl):
+            raise ValueError("An execution plan needs a finite validity period.")
         eff_risk = (risk or str(payload.get("risk") or "")).strip().lower()
         eff_vin = (vin or str(payload.get("vin") or "")).strip().upper()
         op_name = str(payload.get("op") or "unknown")
         with self._plan_lock:
+            now_mono = self._clock()
+            now_wall = time.time()
             self._prune_old_plans_locked(now_mono, reserve_slots=1)
             if len(self._plans) >= self._max_records:
                 raise PlanRegistryFullError(
@@ -140,7 +160,7 @@ class PlanLedger:
                 expires_utc=datetime.fromtimestamp(now_wall + eff_ttl, tz=timezone.utc).isoformat(),
                 ttl_s=eff_ttl,
                 status="pending",
-                payload=dict(payload),
+                payload=stored_payload,
                 content_hash=content_hash,
             )
         return ph
@@ -165,7 +185,7 @@ class PlanLedger:
                 "Missing confirm_plan_hash. Run with dry_run=True first and pass the returned plan_hash.",
             )
         with self._plan_lock:
-            now_mono = time.monotonic()
+            now_mono = self._clock()
             self._prune_old_plans_locked(now_mono)
             rec = self._plans.get(supplied)
             if rec is None:
@@ -198,20 +218,19 @@ class PlanLedger:
                     "",
                     f"Plan '{supplied}' was revoked. Re-run dry_run=True to create a new execution plan.",
                 )
-            if rec.status == "expired" or rec.expires_at_mono <= now_mono:
-                rec.status = "expired"
+            if rec.status != "pending":  # due plans were marked expired by the prune above, at this same instant
                 return (
                     False,
                     "",
                     f"Previewed plan '{supplied}' has expired (>{int(rec.ttl_s // 60)} min). Re-run with dry_run=True first.",
                 )
-            if expected_risk and rec.risk != expected_risk.strip().lower():
+            if expected_risk is not None and rec.risk != expected_risk.strip().lower():
                 return (
                     False,
                     "",
                     f"Plan '{supplied}' risk tier mismatch: registered='{rec.risk}', current='{expected_risk}'. Re-run dry_run=True.",
                 )
-            if expected_vin and rec.vin != expected_vin.strip().upper():
+            if expected_vin is not None and rec.vin != expected_vin.strip().upper():
                 return (
                     False,
                     "",
@@ -222,19 +241,37 @@ class PlanLedger:
                 rec.consumed_utc = datetime.now(timezone.utc).isoformat()
         return True, supplied, ""
 
+    def issued_plan(self, plan_hash: str) -> dict[str, Any]:
+        """Reply fields of a plan that was just registered, with the validity the ledger really granted."""
+        with self._plan_lock:
+            rec = self._plans[plan_hash]
+            return {"plan_hash": rec.plan_hash, "plan_registered": True, "plan_ttl_seconds": int(rec.ttl_s)}
+
+    def plan_params(self, plan_hash: str, *, op: str) -> dict[str, Any]:
+        """Copy of the `params` that were previewed for this token, or {} when no such plan of this operation is known.
+
+        This finds files that the preview reserved. It is no approval: `verify_plan_hash` still decides about the token.
+        """
+        with self._plan_lock:
+            rec = self._plans.get((plan_hash or "").strip().lower())
+            if rec is None or rec.op != op:
+                return {}
+            params = rec.payload.get("params")
+            return copy.deepcopy(params) if isinstance(params, dict) else {}
+
     def mark_plan_outcome(self, plan_hash: str, *, ok: bool, outcome: str = "") -> None:
         ph = (plan_hash or "").strip().lower()
         if not ph:
             return
         with self._plan_lock:
             rec = self._plans.get(ph)
-            if rec is not None:
+            if rec is not None and rec.status == "consumed":  # nothing else was executed
                 rec.execution_ok = bool(ok)
                 rec.execution_outcome = outcome
 
     def list_plans(self, *, include_finished: bool = False) -> list[dict[str, Any]]:
         with self._plan_lock:
-            now_mono = time.monotonic()
+            now_mono = self._clock()
             self._prune_old_plans_locked(now_mono)
             out = []
             for rec in self._plans.values():
@@ -247,7 +284,7 @@ class PlanLedger:
     def revoke_plan(self, plan_hash: str) -> bool:
         ph = (plan_hash or "").strip().lower()
         with self._plan_lock:
-            now_mono = time.monotonic()
+            now_mono = self._clock()
             self._refresh_expired_locked(now_mono)
             rec = self._plans.get(ph)
             if rec is not None and rec.status == "pending":
@@ -258,7 +295,7 @@ class PlanLedger:
     def revoke_all_plans(self) -> int:
         count = 0
         with self._plan_lock:
-            now_mono = time.monotonic()
+            now_mono = self._clock()
             self._refresh_expired_locked(now_mono)
             for rec in self._plans.values():
                 if rec.status == "pending":

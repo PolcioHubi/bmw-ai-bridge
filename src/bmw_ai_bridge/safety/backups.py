@@ -15,6 +15,14 @@ from pathlib import Path
 from typing import Any
 
 from ..config import BridgeConfig
+from ..ncd_header import header_contradicts_cafd
+from .backup_assessment import (
+    BackupRequirement,
+    _evaluate_backup_ncd_coverage as _evaluate_backup_ncd_coverage,
+    _normalize_artifact_source,
+    assess_backup,
+    resolve_rollback_svt_context as resolve_rollback_svt_context,
+)
 from .validators import (
     extract_cafd_id_and_version,
     extract_fa_xml_vins,
@@ -118,52 +126,7 @@ def _backup_sort_key(info: dict[str, Any], backup_dir: Path) -> tuple[int, float
     return (has_valid_created, created_ts, _safe_dir_mtime(backup_dir), backup_dir.name)
 
 
-def _evaluate_backup_ncd_coverage(
-    binfo: dict[str, Any],
-    req_ecus: set[str],
-    req_cafd_specs: list[tuple[str, str]],
-) -> tuple[bool, list[str], list[str]]:
-    """Single Source of Truth for checking verified NCD ECU and CAFD/version coverage in a Golden Backup.
-
-    Returns `(has_any_ncd, missing_ecu_hex_list, missing_cafd_list)`.
-    """
-    have_ncd = {normalize_ecu_hex(x) for x in (binfo.get("verified_ncd_ecus") or []) if normalize_ecu_hex(x)}
-    if not have_ncd:
-        return False, [f"0x{a.upper()}" for a in sorted(req_ecus) if a], []
-    missing_ecus = [f"0x{a.upper()}" for a in sorted(req_ecus) if a and a not in have_ncd]
-    missing_cafds: list[str] = []
-    if req_cafd_specs and not missing_ecus:
-        cafds_map = binfo.get("verified_ncd_cafds_by_ecu") or {}
-        vers_map = binfo.get("verified_ncd_cafd_versions_by_ecu") or {}
-        pool_ecus = req_ecus if req_ecus else (set(cafds_map.keys()) | set(vers_map.keys()))
-        covered_ids: set[str] = set()
-        covered_vers: set[str] = set()
-        for ea in pool_ecus:
-            for c_item in (cafds_map.get(ea) or []):
-                covered_ids.add(str(c_item).lower())
-            for v_item in (vers_map.get(ea) or []):
-                covered_vers.add(str(v_item).lower())
-        for req_cid, req_ver in req_cafd_specs:
-            if req_ver:
-                if f"{req_cid}.{req_ver}" not in covered_vers:
-                    missing_cafds.append(
-                        f"{req_cid.upper()}.{req_ver}" if req_cid in covered_ids else req_cid.upper()
-                    )
-            elif req_cid not in covered_ids:
-                missing_cafds.append(req_cid.upper())
-    return True, missing_ecus, missing_cafds
-
-
 _BACKUP_HMAC_KEY_HEX_LEN = 64
-_VALID_ARTIFACT_SOURCES: frozenset[str] = frozenset(
-    {"ecu_direct", "vcm_fallback", "offline_import", "unknown_legacy"}
-)
-
-
-def _normalize_artifact_source(raw: Any) -> str:
-    """Normalize per-artifact provenance source; missing/unrecognized values default to 'unknown_legacy' (#22)."""
-    s = str(raw or "").strip().lower()
-    return s if s in _VALID_ARTIFACT_SOURCES else "unknown_legacy"
 
 
 def _parse_utc_timestamp_age(raw: Any, now_ts: float) -> tuple[bool, float | None]:
@@ -263,217 +226,6 @@ def collect_unique_ncd_manifest_entries(
         "verified_count": len(files_out),
         "missing_paths": missing_paths,
         "collision_errors": collision_errors,
-    }
-
-
-def backup_covers_ecus_per_ecu(
-    binfo: dict[str, Any],
-    ecus_norm_set: set[str],
-    cafds_by_ecu: dict[str, list[tuple[str, str]]],
-) -> bool:
-    """Checks per-ECU verified NCD and exact CAFD-version coverage without pooling across ECUs."""
-    if not ecus_norm_set:
-        has_any_b, _, _ = _evaluate_backup_ncd_coverage(binfo, set(), [])
-        return has_any_b
-    for ea in sorted(ecus_norm_set):
-        has_any_e, miss_e, miss_c = _evaluate_backup_ncd_coverage(
-            binfo, {ea}, cafds_by_ecu.get(ea, [])
-        )
-        if not has_any_e or miss_e or miss_c:
-            return False
-    return True
-
-
-def find_fresh_backup_for_single_ecu(
-    verifier: Any,
-    vin_clean: str,
-    max_age_hours: float,
-    ecu_norm_h: str,
-    req_strs: list[str],
-    req_specs: list[tuple[str, str]],
-) -> tuple[Path | None, list[str]]:
-    """Finds the newest non-expired verified backup covering a single ECU and its exact CAFD specs."""
-    if not ecu_norm_h:
-        return None, []
-    cand = verifier.find_latest_backup(
-        vin_clean,
-        require_both_fa_svt=True,
-        max_age_hours=max_age_hours,
-        require_valid_created_utc=True,
-        require_any_ncd=True,
-        required_ncd_ecus={ecu_norm_h},
-        required_ncd_cafds=set(req_strs) if req_strs else None,
-    )
-    if cand is None:
-        return None, []
-    c_ver = verifier.verify_backup_dir(cand, expected_vin=vin_clean)
-    c_age = float(c_ver.get("age_hours_exact", c_ver.get("age_hours", 0.0)))
-    has_c, miss_ce, miss_cc = _evaluate_backup_ncd_coverage(c_ver, {ecu_norm_h}, req_specs)
-    if not (
-        c_ver.get("ok")
-        and c_ver.get("has_both_fa_and_svt")
-        and c_ver.get("created_utc_valid")
-        and c_age <= float(max_age_hours)
-        and has_c
-        and not miss_ce
-        and not miss_cc
-    ):
-        return None, []
-    ncd_paths_e: list[str] = []
-    for a_entry in c_ver.get("verified_ncds") or []:
-        if not isinstance(a_entry, dict):
-            continue
-        if normalize_ecu_hex(str(a_entry.get("ecu_norm") or a_entry.get("ecu_hex") or "")) == ecu_norm_h:
-            ap = str(a_entry.get("path") or "")
-            if ap:
-                ncd_paths_e.append(ap)
-    return cand, sorted(dict.fromkeys(ncd_paths_e))
-
-
-def resolve_rollback_svt_context(
-    verifier: Any,
-    vin_clean: str,
-    selected_bdir: Path,
-    selected_ver: dict[str, Any],
-    selected_svt_p: Path | None,
-    selected_backup_fresh: bool,
-    max_age_hours: float,
-    *,
-    compare_svts_fn: Callable[[Path, Path], dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Separates restored artifact source (backup A) from current topology source (SVT_ist, e.g. newer backup B) (#16)."""
-    warnings: list[str] = []
-    latest_fresh_bdir = verifier.find_latest_backup(
-        vin_clean,
-        require_both_fa_svt=True,
-        max_age_hours=max_age_hours,
-        require_valid_created_utc=True,
-    )
-    lf_ver: dict[str, Any] | None = None
-    lf_valid = False
-    if latest_fresh_bdir is not None:
-        lf_ver = (
-            selected_ver
-            if latest_fresh_bdir == selected_bdir
-            else verifier.verify_backup_dir(latest_fresh_bdir, expected_vin=vin_clean)
-        )
-        lf_age_exact = float(lf_ver.get("age_hours_exact", lf_ver.get("age_hours", 0.0)))
-        lf_valid = bool(
-            lf_ver.get("ok")
-            and lf_ver.get("provenance_ok")
-            and str(lf_ver.get("vin") or "").strip().upper() == vin_clean
-            and lf_ver.get("has_both_fa_and_svt")
-            and lf_ver.get("created_utc_valid")
-            and lf_age_exact <= float(max_age_hours)
-        )
-        if not lf_valid:
-            latest_fresh_bdir = None
-            lf_ver = None
-
-    sel_age_exact = float(selected_ver.get("age_hours_exact", selected_ver.get("age_hours", float("inf"))))
-    topo_bdir: Path | None = None
-    topo_ver: dict[str, Any] | None = None
-    if latest_fresh_bdir is not None and lf_ver is not None:
-        lf_age_exact = float(lf_ver.get("age_hours_exact", lf_ver.get("age_hours", float("inf"))))
-        if (
-            selected_backup_fresh
-            and selected_svt_p is not None
-            and selected_svt_p.exists()
-            and sel_age_exact <= lf_age_exact
-        ):
-            topo_bdir = selected_bdir
-            topo_ver = selected_ver
-        else:
-            topo_bdir = latest_fresh_bdir
-            topo_ver = lf_ver
-    elif selected_backup_fresh and selected_svt_p is not None and selected_svt_p.exists():
-        topo_bdir = selected_bdir
-        topo_ver = selected_ver
-
-    current_svt_p: Path | None = None
-    current_svt_source = "none"
-    current_svt_confirmed = False
-    if topo_ver is not None:
-        t_paths = topo_ver.get("verified_file_paths") or {}
-        t_svt_ist = str(t_paths.get("svt_ist_xml") or "")
-        t_svt_vcm = str(t_paths.get("svt_vcm_xml") or "")
-        t_raw = t_svt_ist or t_svt_vcm
-        if t_raw and Path(t_raw).exists():
-            current_svt_p = Path(t_raw)
-            raw_src = _normalize_artifact_source(topo_ver.get("svt_ist_source"))
-            svt_acq_valid = bool(topo_ver.get("svt_acquired_utc_valid", False))
-            svt_age_raw = topo_ver.get("svt_age_hours")
-            svt_acq_fresh = (
-                svt_acq_valid
-                and (svt_age_raw is None or float(svt_age_raw) <= float(max_age_hours))
-            )
-            if raw_src == "vcm_fallback" or bool(topo_ver.get("svt_direct_read_failed")) or not t_svt_ist:
-                current_svt_source = "vcm_fallback"
-                current_svt_confirmed = False
-                warnings.append(
-                    f"Current SVT_ist in '{topo_bdir.name if topo_bdir else 'backup'}' originates from VCM fallback "
-                    "(live ECU topology unconfirmed); live SVT verification is required before execution."
-                )
-            elif raw_src == "offline_import":
-                current_svt_source = "offline_import"
-                current_svt_confirmed = False
-                warnings.append(
-                    f"Current SVT_ist in '{topo_bdir.name if topo_bdir else 'backup'}' originates from offline import "
-                    "(not a live vehicle read); live SVT verification is required before execution."
-                )
-            elif raw_src == "ecu_direct" and svt_acq_fresh and bool(topo_ver.get("live_topology_confirmed", True)):
-                current_svt_source = "ecu_direct"
-                current_svt_confirmed = True
-            elif raw_src == "ecu_direct":
-                current_svt_source = "ecu_direct"
-                current_svt_confirmed = False
-                warnings.append(
-                    f"Current SVT_ist in '{topo_bdir.name if topo_bdir else 'backup'}' lacks a fresh, valid acquisition timestamp "
-                    "(live ECU topology unconfirmed); live SVT verification is required before execution."
-                )
-            else:
-                current_svt_source = "unknown_legacy"
-                current_svt_confirmed = False
-                warnings.append(
-                    f"Current SVT_ist in '{topo_bdir.name if topo_bdir else 'backup'}' originates from a legacy/unattributed backup "
-                    "(source='unknown_legacy', live ECU topology unconfirmed); live SVT verification is required before execution."
-                )
-
-    eff_svt_p = current_svt_p if current_svt_p is not None else selected_svt_p
-    svt_topology_diverged = False
-    if (
-        topo_bdir is not None
-        and topo_bdir != selected_bdir
-        and selected_svt_p is not None
-        and selected_svt_p.exists()
-        and current_svt_p is not None
-        and current_svt_p.exists()
-    ):
-        if compare_svts_fn is not None:
-            cmp_res = compare_svts_fn(selected_svt_p, current_svt_p)
-            if (not cmp_res.get("ok")) or bool(cmp_res.get("has_software_changes")):
-                svt_topology_diverged = True
-        elif sha256_file(selected_svt_p) != sha256_file(current_svt_p):
-            svt_topology_diverged = True
-        if svt_topology_diverged:
-            warnings.append(
-                f"Selected restore backup ({selected_bdir.name}) SVT differs from newer verified current topology "
-                f"backup ({topo_bdir.name}); using newer SVT_ist for evaluation and params_preview, and requiring live verification before execution."
-            )
-
-    current_svt_available = bool(current_svt_p is not None and current_svt_confirmed)
-    current_svt_verified = bool(current_svt_p is not None and current_svt_confirmed and not svt_topology_diverged)
-    return {
-        "latest_fresh_bdir": latest_fresh_bdir,
-        "current_svt_backup_dir": topo_bdir,
-        "current_svt_p": current_svt_p,
-        "eff_svt_p": eff_svt_p,
-        "current_svt_source": current_svt_source,
-        "current_svt_available": current_svt_available,
-        "current_svt_confirmed": current_svt_confirmed,
-        "current_svt_verified": current_svt_verified,
-        "svt_topology_diverged": svt_topology_diverged,
-        "warnings": warnings,
     }
 
 
@@ -592,6 +344,18 @@ class BackupVerifier:
         sig = self._compute_manifest_hmac(manifest)
         manifest["manifest_hmac"] = sig
         return sig
+
+    def _is_in_backup_store(self, backup_dir: Path, vin: str) -> bool:
+        """True for a direct subfolder of `<backups>/<VIN>`, the only place where the SafetyGate looks for backups."""
+        if not is_valid_vin(vin):
+            return False
+        store = self.cfg.paths.backups_dir / vin
+        if _norm_path_ci(os.path.abspath(backup_dir.parent)) == _norm_path_ci(os.path.abspath(store)):
+            return True
+        try:
+            return _norm_path_ci(backup_dir.resolve().parent) == _norm_path_ci(store.resolve())
+        except OSError:
+            return False
 
     def verify_backup_dir(self, backup_dir: Path, *, expected_vin: str = "") -> dict[str, Any]:
         """Thoroughly verifies a Golden Backup directory (manifest, files, SHA-256 hashes, XML validity)."""
@@ -844,6 +608,7 @@ class BackupVerifier:
         verified_ncd_keys = [k for k in verified_files if k.startswith("ncd_")]
         verified_ncds: list[dict[str, str]] = []
         ecu_set: set[str] = set()
+        rejected_ncds: list[dict[str, str]] = []
         cafds_by_ecu: dict[str, set[str]] = {}
         cafd_versions_by_ecu: dict[str, set[str]] = {}
         seen_ncd_paths_ci: dict[str, str] = {}
@@ -876,6 +641,17 @@ class BackupVerifier:
                 continue
             cafd_id = cafd_id or key_id
             cafd_ver = cafd_ver or key_ver
+            # A sound file filed under the wrong CAFD could not undo the coding, so it protects nothing. The rest stays usable.
+            try:
+                wrong_header = header_contradicts_cafd(ncd_p, cafd_id, cafd_ver)
+            except OSError as hdr_err:
+                _note_access(f"artifact_read:{k}", hdr_err)
+                wrong_header = f"header unreadable: {hdr_err}"
+            if wrong_header:
+                rejected_ncds.append({
+                    "key": k, "ecu_norm": ecu_norm, "path": ncd_path_str, "reason": f"NCD file '{ncd_p.name}': {wrong_header}",
+                })
+                continue
             if ecu_norm:
                 ecu_set.add(ecu_norm)
                 if cafd_id:
@@ -990,8 +766,18 @@ class BackupVerifier:
             norm_bw = [f"Invalid backup_warnings field type ({type(raw_bw).__name__}): {raw_bw!r}"]
         else:
             norm_bw = []
+        norm_bw.extend(f"{r['reason']}; it does not count as a backup of this ECU." for r in rejected_ncds)
+        try:
+            published = not is_unpublished_backup_dir(backup_dir)
+        except OSError as marker_err:
+            _note_access("publication_marker", marker_err)
+            published = False
         return {
             "ok": ok,
+            "published": published,
+            "in_backup_store": self._is_in_backup_store(backup_dir, m_vin),
+            "provenance_source": prov_src,
+            "imported_offline": bool(data.get("imported_offline")),
             "archival_valid": archival_valid,
             "live_topology_confirmed": live_topology_confirmed,
             "partial": is_partial,
@@ -1041,6 +827,7 @@ class BackupVerifier:
             "verified_ncd_cafds_by_ecu": verified_ncd_cafds_by_ecu,
             "verified_ncd_cafd_versions_by_ecu": verified_ncd_cafd_versions_by_ecu,
             "verified_ncds": verified_ncds,
+            **({"rejected_ncds": rejected_ncds} if rejected_ncds else {}),
             "verified_files": verified_files,
             "verified_file_paths": verified_file_paths,
             "hash_errors": hash_errors,
@@ -1234,9 +1021,11 @@ class BackupVerifier:
         require_any_ncd: bool = False,
         required_ncd_ecus: set[str] | None = None,
         required_ncd_cafds: set[str] | None = None,
+        requirement: BackupRequirement | None = None,
         raise_on_dir_error: bool = False,
         list_pairs_fn: Callable[..., list[tuple[Path, dict[str, Any]]]] | None = None,
     ) -> Path | None:
+        """Newest backup that meets `requirement`, or the requirement that the single arguments describe."""
         vin_clean = (vin or "").strip().upper()
         do_list = list_pairs_fn if list_pairs_fn is not None else self._list_verified_backup_pairs
         verified_pairs = do_list(vin_clean, raise_on_dir_error=raise_on_dir_error)
@@ -1248,19 +1037,12 @@ class BackupVerifier:
             cid, cver = extract_cafd_id_and_version(str(c))
             if cid:
                 req_cafd_specs.append((cid, cver))
-        for cand, info in verified_pairs:
-            if not info.get("ok"):
-                continue
-            if require_both_fa_svt and not info.get("has_both_fa_and_svt"):
-                continue
-            if require_valid_created_utc and not info.get("created_utc_valid"):
-                continue
-            age_exact = float(info.get("age_hours_exact", info.get("age_hours", 0.0)))
-            if max_age_hours is not None and age_exact > float(max_age_hours):
-                continue
-            if require_any_ncd or req_ecus or req_cafd_specs:
-                has_any, missing_ecus, missing_cafds = _evaluate_backup_ncd_coverage(info, req_ecus, req_cafd_specs)
-                if not has_any or missing_ecus or missing_cafds:
-                    continue
-            return cand
-        return None
+        req = requirement or BackupRequirement(
+            max_age_hours=max_age_hours,
+            fa_and_svt=require_both_fa_svt,
+            valid_created_utc=require_valid_created_utc,
+            any_ncd=require_any_ncd,
+            ecus=frozenset(req_ecus),
+            unassigned_cafds=tuple(req_cafd_specs),
+        )
+        return next((cand for cand, info in verified_pairs if assess_backup(info, req).usable), None)

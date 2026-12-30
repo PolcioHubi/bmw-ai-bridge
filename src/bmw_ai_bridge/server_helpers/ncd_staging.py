@@ -16,6 +16,15 @@ from ..clients.esys_client import (
     is_valid_esys_ncd_filename,
     parse_cafd_sgbmid,
 )
+from ..ncd_header import (
+    _decode_ncd_header_text as _decode_ncd_header_text,
+    _extract_ncd_cafd_sgbmid_from_bytes as _extract_ncd_cafd_sgbmid_from_bytes,
+    _looks_like_xml_ncd_head as _looks_like_xml_ncd_head,
+    _read_ncd_bytes_for_id as _read_ncd_bytes_for_id,
+    _strip_utf8_bom_bytes as _strip_utf8_bom_bytes,
+    _XML_NCD_CAFID_RE as _XML_NCD_CAFID_RE,
+    header_cafd_info,
+)
 from ..safety import normalize_ecu_hex, sha256_file
 from .coding_validation import (
     NcdEcuBinding,
@@ -37,93 +46,6 @@ class VerifiedNcdHandoff:
     sha256: str  # SHA-256 of the verified file bytes
     btld_status: str = "matched"
     snapshot_path: str = ""
-
-
-def _strip_utf8_bom_bytes(raw: bytes) -> bytes:
-    return raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
-
-
-def _looks_like_xml_ncd_head(head: bytes) -> bool:
-    if not head:
-        return False
-    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            return head[:128].decode("utf-16", errors="ignore").lstrip().startswith("<")
-        except UnicodeError:
-            return False
-    return _strip_utf8_bom_bytes(head).lstrip().startswith(b"<")
-
-
-def _decode_ncd_header_text(raw_head: bytes) -> str:
-    """Decodes raw NCD header bytes plus any Motorola S0 hex-record ASCII payload."""
-    if not raw_head:
-        return ""
-    if raw_head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw_head[:4096].decode("utf-16", errors="ignore")
-    clean_head = _strip_utf8_bom_bytes(raw_head)
-    head_txt = clean_head[:4096].decode("latin-1", errors="ignore")
-    parts: list[str] = [head_txt]
-    for line in head_txt.splitlines()[:4]:
-        ls = line.strip()
-        if ls.startswith("S0") and len(ls) >= 12 and re.fullmatch(r"S0[0-9A-Fa-f]+", ls):
-            try:
-                parts.append(bytes.fromhex(ls[8:-2]).decode("latin-1", errors="ignore"))
-            except ValueError:
-                pass
-    return "\n".join(parts)
-
-
-_XML_NCD_CAFID_RE = re.compile(
-    r"<(?:[A-Za-z0-9_-]+:)?cafId\b[^>]*>\s*([0-9A-Fa-f]{14,16})\s*</(?:[A-Za-z0-9_-]+:)?cafId>",
-    re.IGNORECASE,
-)
-
-
-def _read_ncd_bytes_for_id(path: Path, max_xml_bytes: int = 4 * 1024 * 1024) -> bytes:
-    """Reads initial bytes for Coding 1 S0/ASCII NCDs, or full bytes (up to max_xml_bytes) for Coding 2/3 XML NCDs whose <cafId> follows <userData>."""
-    with path.open("rb") as fh:
-        head = fh.read(4096)
-        if _looks_like_xml_ncd_head(head) and len(head) == 4096:
-            rest = fh.read(max(0, max_xml_bytes - len(head)))
-            return head + rest
-        return head
-
-
-def _extract_ncd_cafd_sgbmid_from_bytes(data: bytes) -> tuple[str, int, int, int] | None:
-    """Extracts full (cafd8_lower, main, sub, patch) from Coding 1 Motorola S0, Coding 2/3 XML <cafId>, or ASCII header (RT-2)."""
-    if not data:
-        return None
-    if _looks_like_xml_ncd_head(data):
-        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-            xml_txt = data.decode("utf-16", errors="ignore")
-        else:
-            xml_txt = _strip_utf8_bom_bytes(data).decode("utf-8", errors="ignore")
-        m_caf = _XML_NCD_CAFID_RE.search(xml_txt)
-        if m_caf:
-            try:
-                raw_id = bytes.fromhex(m_caf.group(1))
-                if len(raw_id) == 8 and raw_id[0] == 0x05:
-                    cafd8 = raw_id[1:5].hex().lower()
-                    return (cafd8, int(raw_id[5]), int(raw_id[6]), int(raw_id[7]))
-                if len(raw_id) == 7:
-                    cafd8 = raw_id[:4].hex().lower()
-                    return (cafd8, int(raw_id[4]), int(raw_id[5]), int(raw_id[6]))
-            except ValueError:
-                pass
-    clean_data = _strip_utf8_bom_bytes(data)
-    head_txt = clean_data[:4096].decode("latin-1", errors="ignore")
-    for line in head_txt.splitlines()[:4]:
-        ls = line.strip()
-        if ls.startswith("S0") and len(ls) >= 12 and re.fullmatch(r"S0[0-9A-Fa-f]+", ls):
-            try:
-                s0_bytes = bytes.fromhex(ls[8:-2])
-                if len(s0_bytes) == 7:
-                    # Standard PSdZ Coding 1 S0 payload: [4-byte CAFD ID][main][sub][patch]
-                    cafd8 = s0_bytes[:4].hex().lower()
-                    return (cafd8, int(s0_bytes[4]), int(s0_bytes[5]), int(s0_bytes[6]))
-            except ValueError:
-                pass
-    return parse_cafd_sgbmid(_decode_ncd_header_text(data))
 
 
 def _stage_ncd_files_for_esys(
@@ -589,28 +511,7 @@ def _validate_ncd_files_for_ecu(
         for m in re.finditer(r"cafd[_-]?([0-9a-fA-F]{8})", p.name, re.IGNORECASE):
             name_cafds.add(m.group(1).upper())
 
-        hdr_cafds: set[str] = set()
-        if hdr_sgbmid is not None:
-            hdr_cafds.add(hdr_sgbmid[0].upper())
-        head_txt = (
-            data[:4096].decode("utf-16", errors="ignore")
-            if data.startswith((b"\xff\xfe", b"\xfe\xff"))
-            else _strip_utf8_bom_bytes(data)[:4096].decode("latin-1", errors="ignore")
-        )
-        for m in re.finditer(r"cafd[_-]?([0-9a-fA-F]{8})", head_txt, re.IGNORECASE):
-            hdr_cafds.add(m.group(1).upper())
-        for line in head_txt.splitlines()[:4]:
-            ls = line.strip()
-            if ls.startswith("S0") and len(ls) >= 12 and re.fullmatch(r"S0[0-9A-Fa-f]+", ls):
-                try:
-                    s0_bytes = bytes.fromhex(ls[8:-2])
-                    if len(s0_bytes) == 7:
-                        hdr_cafds.add(s0_bytes[:4].hex().upper())
-                    s0_ascii = s0_bytes.decode("latin-1", errors="ignore")
-                    for m in re.finditer(r"cafd[_-]?([0-9a-fA-F]{8})", s0_ascii, re.IGNORECASE):
-                        hdr_cafds.add(m.group(1).upper())
-                except ValueError:
-                    pass
+        hdr_cafds = {c.upper() for c in header_cafd_info(data)[1]}
 
         if name_cafds and hdr_cafds and hdr_cafds != name_cafds:
             return (

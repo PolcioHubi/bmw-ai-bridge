@@ -6,6 +6,12 @@ import uuid
 from pathlib import Path
 
 from ...vin_policy import has_valid_nhtsa_check_digit
+from ...ncd_header import (
+    _CAFD_SGBMID_BARE_RE as _CAFD_SGBMID_BARE_RE,
+    _CAFD_SGBMID_PREFIXED_RE as _CAFD_SGBMID_PREFIXED_RE,
+    ESYS_NCD_FILENAME_RE as ESYS_NCD_FILENAME_RE,
+    parse_cafd_sgbmid as parse_cafd_sgbmid,
+)
 
 # Official E-Sys 23.10–26.10+ Batch command catalog (verified against batch_instructions.html & BatchParameters/BatchAction.class)
 ESYS_BATCH_CATALOG: dict[str, list[str]] = {
@@ -206,19 +212,6 @@ ESYS_EXIT_CODES = {
 _CMD_META_RE = re.compile(r'[&|<>^%!\r\n"\x00]')
 _GW_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9._-]+(?::\d{1,5})?$")
 _HEX_RE = re.compile(r"^(?:0[xX])?[0-9A-Fa-f]{1,8}$")
-# Exact E-Sys 23.10–26.10+ DomainUtils.buildCafPartIdentificationType() NCD filename contract:
-#   <8-hex BTLD or 00000000>_<8-hex CAFD>.caf.<main>_<sub>_<patch>[suffix].ncd
-# Non-matching NCD names in NCD_LIST throw EsysException("C256") before any vehicle I/O.
-ESYS_NCD_FILENAME_RE = re.compile(
-    r"^([A-Fa-f0-9]{8})_([A-Fa-f0-9]{8})\.(?:CAF|caf)\.(\d{1,3})_(\d{1,3})_(\d{1,3})(?![0-9A-Za-z]).*$"
-)
-_CAFD_SGBMID_PREFIXED_RE = re.compile(
-    r"(?:^|[^0-9A-Fa-f])cafd[_-]?([0-9A-Fa-f]{8})(?:\.(?:caf|CAF)\.|[-_])(\d{1,3})_(\d{1,3})_(\d{1,3})(?![0-9A-Za-z])",
-    re.IGNORECASE,
-)
-_CAFD_SGBMID_BARE_RE = re.compile(
-    r"(?:^|[^0-9A-Fa-f])([0-9A-Fa-f]{8})\.(?:caf|CAF)\.(\d{1,3})_(\d{1,3})_(\d{1,3})(?![0-9A-Za-z])"
-)
 _ATTEMPTED_DOT_CAF_VER_RE = re.compile(r"\.(?:caf|CAF)\.\d+", re.IGNORECASE)
 _BTLD_HEX8_RE = re.compile(r"(?:btld[_-]?)?([0-9A-Fa-f]{8})", re.IGNORECASE)
 
@@ -230,26 +223,6 @@ def is_valid_esys_ncd_filename(name_or_path: str | Path) -> bool:
         return False
     ma, su, pa = int(m.group(3)), int(m.group(4)), int(m.group(5))
     return 0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255
-
-
-def parse_cafd_sgbmid(text: str) -> tuple[str, int, int, int] | None:
-    """Extracts (cafd_hex8_lower, main, sub, patch) from E-Sys/PSdZ CAFD IDs or NCD filenames."""
-    s = str(text or "").strip()
-    if not s:
-        return None
-    m = ESYS_NCD_FILENAME_RE.match(Path(s).name)
-    if m:
-        cafd8, ma, su, pa = m.group(2).lower(), int(m.group(3)), int(m.group(4)), int(m.group(5))
-        if 0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255:
-            return cafd8, ma, su, pa
-        return None
-    for pat in (_CAFD_SGBMID_PREFIXED_RE, _CAFD_SGBMID_BARE_RE):
-        m = pat.search(s)
-        if m:
-            cafd8, ma, su, pa = m.group(1).lower(), int(m.group(2)), int(m.group(3)), int(m.group(4))
-            if 0 <= ma <= 255 and 0 <= su <= 255 and 0 <= pa <= 255:
-                return cafd8, ma, su, pa
-    return None
 
 
 def extract_cafd_id_from_name(text: str) -> str | None:

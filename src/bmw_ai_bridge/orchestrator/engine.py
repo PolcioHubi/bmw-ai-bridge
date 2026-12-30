@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -21,6 +20,7 @@ from ..operation_outcome import classify_operation_outcome
 from ..presets import resolve_bmw_platform
 from ..safety import OperationRisk, PreflightResult, SafetyGate, _extract_sgbd_stem, normalize_ecu_hex
 from ..safety.standstill import evaluate_standstill, resolve_has_egs
+from .dry_run_plan import invalidate_dry_run_plan, register_dry_run_plan
 from .models import (
     GuardedPlanSpec,
     LiveExecutionGrant,
@@ -315,8 +315,9 @@ class ExecutionOrchestrator:
                 return resolve_installed_esys_project(self.cfg.paths.psdzdata_dir, project=ms, vehicle_info=ms)
         if vin and vin.strip():
             bdir = self.safety.find_latest_backup(vin.strip().upper())
-            if bdir is not None and (bdir / "FA.xml").is_file():
-                bkp_ser = extract_series_from_fa(str(bdir / "FA.xml"))
+            info = self.safety.verify_backup_dir(bdir, expected_vin=vin.strip().upper()) if bdir is not None else {}
+            if info.get("ok") and (info.get("verified_file_paths") or {}).get("fa_xml"):
+                bkp_ser = extract_series_from_fa(str(info["verified_file_paths"]["fa_xml"]))
                 if bkp_ser:
                     ms = resolve_bmw_platform(bkp_ser, prefer_chassis=True).get("mainseries", "")
                     if ms:
@@ -687,25 +688,6 @@ class ExecutionOrchestrator:
             },
         }
 
-    _EXECUTE_INSTR_RE = re.compile(r"(?:dry_run\s*=\s*false|confirm_plan_hash)", re.IGNORECASE)
-
-    @classmethod
-    def _scrub_failed_dry_run_instructions(
-        cls,
-        res: dict[str, Any],
-        *,
-        stale_hashes: tuple[str, ...],
-        remediation_next_step: str,
-    ) -> None:
-        """Removes stale execute instructions/hashes from failed/rolled-back dry-run previews while preserving warnings (D01)."""
-        hashes = tuple(h for h in stale_hashes if h)
-        note_val = res.get("note")
-        if isinstance(note_val, str) and (
-            any(h in note_val for h in hashes) or cls._EXECUTE_INSTR_RE.search(note_val)
-        ):
-            res.pop("note", None)
-        res["next_step"] = remediation_next_step
-
     def _execute_dry_run_phase(
         self,
         spec: GuardedPlanSpec,
@@ -762,20 +744,7 @@ class ExecutionOrchestrator:
         registered_hash = ""
         plan_reg_full_err = ""
         if explicit_ok and not failed_steps and not unresolved_dry and not timed_out_dry and preflight.passed and not artifact_drift_err:
-            from ..safety.plans import PlanRegistryFullError
-
-            try:
-                plan_hash = self.safety.register_plan(plan_payload, risk=spec.risk, vin=ctx.vin, ttl_s=spec.ttl_s)
-            except PlanRegistryFullError as reg_exc:
-                plan_reg_full_err = str(reg_exc)
-            else:
-                registered_hash = plan_hash
-                preflight.plan_hash = plan_hash
-                preflight.plan_registered = True
-                preflight.diagnostic_digest = ""
-                res["plan_hash"] = plan_hash
-                res["plan_registered"] = True
-                res["plan_ttl_seconds"] = int(spec.ttl_s)
+            registered_hash, plan_reg_full_err = register_dry_run_plan(self.safety, spec, ctx.vin, plan_payload, res, preflight)
         if not registered_hash:
             remediation_next_step = (
                 "Inspect the dry-run error details and resolve the issue, then re-run with dry_run=True to prepare a new execution plan."
@@ -823,7 +792,8 @@ class ExecutionOrchestrator:
                     "error",
                     f"Dry-run for '{spec.op}' did not explicitly return ok=True; no executable plan_hash was registered.",
                 )
-            self._invalidate_dry_run_plan(
+            invalidate_dry_run_plan(
+                self.safety,
                 res,
                 preflight,
                 stale_hashes=(computed_hash,),
@@ -849,7 +819,8 @@ class ExecutionOrchestrator:
         except OSError as audit_err:
             res["error_code"] = "ERR_AUDIT_WRITE_FAILED"
             res["error"] = f"Audit log write failed during dry-run; registered plan was revoked (fail-closed): {audit_err}"
-            self._invalidate_dry_run_plan(
+            invalidate_dry_run_plan(
+                self.safety,
                 res,
                 preflight,
                 registered_hash=registered_hash,
@@ -931,35 +902,6 @@ class ExecutionOrchestrator:
         if op.startswith("secure_lifecycle_") or op.startswith("secure_diag_"):
             return "esys_secure_diagnostics"
         return ev or op
-
-    def _invalidate_dry_run_plan(
-        self,
-        res: dict[str, Any],
-        preflight: Any,
-        *,
-        registered_hash: str = "",
-        stale_hashes: tuple[str, ...] = (),
-        remediation_next_step: str = "",
-    ) -> None:
-        """Single invalidation path for failed or audit-rolled-back dry-runs (#32, #44)."""
-        if registered_hash:
-            self.safety.revoke_plan(registered_hash)
-        res["ok"] = False
-        res["plan_registered"] = False
-        res.pop("plan_hash", None)
-        res.pop("plan_ttl_seconds", None)
-        preflight.plan_hash = ""
-        preflight.plan_registered = False
-        preflight.diagnostic_digest = ""
-        res["preflight"] = preflight.to_dict()
-        self._scrub_failed_dry_run_instructions(
-            res,
-            stale_hashes=stale_hashes,
-            remediation_next_step=(
-                remediation_next_step
-                or "Resolve the dry-run or registration error, then re-run with dry_run=True to register a new execution plan."
-            ),
-        )
 
     def _check_external_bus_holders(self, spec: GuardedPlanSpec, vin: str) -> dict[str, Any] | None:
         """Blocks live writes when external BMW GUI processes (ISTAGUI/IstaOperation/E-Sys) hold or may hold the bus."""

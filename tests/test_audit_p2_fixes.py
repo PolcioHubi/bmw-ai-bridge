@@ -18,7 +18,8 @@ from bmw_ai_bridge.opencafdmap.fa_options import _norm_opt_code
 from bmw_ai_bridge.opencafdmap.models import NameHit
 from bmw_ai_bridge.presets import F48_ECU_MAP
 from bmw_ai_bridge.safety.standstill import normalize_sa_code
-from bmw_ai_bridge.server_helpers.backup_tool_helpers import build_rollback_fa_step
+from bmw_ai_bridge.safety.backup_assessment import assess_backup, operation_requirement
+from bmw_ai_bridge.server_helpers.backup_tool_helpers import RollbackProtection, build_rollback_fa_step
 from bmw_ai_bridge.server_helpers.cafd_tool_helpers import annotate_missing_fa_codes, missing_fa_remove_codes
 from bmw_ai_bridge.server_helpers.coding_validation import validate_tal_xml_content
 from bmw_ai_bridge.server_helpers.ista_live_helpers import _classify_abl_effective_risk
@@ -192,12 +193,24 @@ def test_abl_inspector_sees_writing_jobs_with_any_prefix() -> None:
 
 @pytest.mark.parametrize("fresh", [True, False])
 def test_rollback_note_matches_the_age_of_the_selected_backup(tmp_path: Path, fresh: bool) -> None:
+    def record(name: str, age: float) -> dict[str, Any]:
+        return {"ok": True, "path": str(tmp_path / name), "name": name, "in_backup_store": True, "published": True,
+                "has_both_fa_and_svt": True, "created_utc_valid": True, "age_hours_exact": age}
+
+    class Store:
+        def find_latest_backup(self, _vin: str, **_kw: Any) -> Path:
+            return tmp_path / ("selected" if fresh else "newer")
+
+        def verify_backup_dir(self, path: Path, *, expected_vin: str) -> dict[str, Any]:
+            return record(path.name, 1.0)
+
+    selected = assess_backup(record("selected", 1.0 if fresh else 30.0), operation_requirement("security_lifecycle", 24.0))
     step, blocked, warnings = build_rollback_fa_step(
-        fa_p=tmp_path / "FA.xml", bdir=tmp_path / "selected", ver={}, ver_age_exact=1.0, vin_clean=VIN_A, fa_backup_required=True,
-        selected_backup_fresh=fresh, latest_fresh_bdir=tmp_path / ("selected" if fresh else "newer"), backup_max_age_hours=24.0,
+        fa_p=tmp_path / "FA.xml", vin_clean=VIN_A, selected=selected,
+        protection=RollbackProtection(Store(), VIN_A, required=True, max_age_hours=24.0),
     )
     assert step["ready"] is True and not blocked
-    assert ("expired" in step["note"]) is not fresh
+    assert ("30.0h old" in step["note"]) is not fresh
     assert bool(warnings) is not fresh
 
 

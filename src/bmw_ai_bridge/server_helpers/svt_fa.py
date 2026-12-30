@@ -1063,75 +1063,15 @@ def _resolve_esys_target(
         if ms:
             return resolve_installed_esys_project(eff_psdz, project=ms, vehicle_info=ms)
     vin_u = (vin or "").strip().upper()
-    if backups_dir is not None and is_valid_vin(vin_u):
-        vin_bdir = backups_dir / vin_u
-        if vin_bdir.is_dir():
-            try:
-                sub_dirs = sorted(
-                    (d for d in vin_bdir.iterdir() if d.is_dir()),
-                    key=lambda d: d.stat().st_mtime,
-                    reverse=True,
-                )
-            except OSError:
-                sub_dirs = []
-            for bd in sub_dirs:
-                # Require a valid, matching Golden Backup manifest & FA SHA-256 + VIN binding + HMAC verification (#554)
-                man_p = bd / "golden_manifest.json"
-                if not man_p.is_file():
-                    continue
-                if safety is not None and hasattr(safety, "verify_backup_dir"):
-                    v_res = safety.verify_backup_dir(bd, expected_vin=vin_u)
-                    if not isinstance(v_res, dict) or not v_res.get("ok"):
-                        continue
-                    v_fa = str((v_res.get("verified_file_paths") or {}).get("fa_xml") or "").strip()
-                    if not v_fa or not Path(v_fa).is_file():
-                        continue
-                    b_fa = Path(v_fa)
-                    fa_vins_v = extract_fa_xml_vins(b_fa)
-                    if not fa_vins_v or fa_vins_match_target(fa_vins_v, vin_u) is not None:
-                        continue
-                    bkp_ser = _extract_series_from_fa(str(b_fa))
-                    if bkp_ser:
-                        ms = resolve_bmw_platform(bkp_ser, prefer_chassis=True).get("mainseries", "")
-                        if ms:
-                            return resolve_installed_esys_project(eff_psdz, project=ms, vehicle_info=ms)
-                    continue
-                try:
-                    man = json.loads(man_p.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if not isinstance(man, dict) or man.get("ok") is not True:
-                    continue
-                if str(man.get("vin") or "").strip().upper() != vin_u:
-                    continue
-                if str(man.get("provenance_source") or "").strip() != "vehicle_snapshot_backup" or not str(man.get("manifest_hmac") or "").strip():
-                    continue
-                raw_mf = man.get("files")
-                man_files: dict[str, Any] = raw_mf if isinstance(raw_mf, dict) else {}
-                raw_ms = man.get("sha256")
-                man_shas: dict[str, Any] = raw_ms if isinstance(raw_ms, dict) else {}
-                raw_fa = str(man_files.get("fa_xml") or "").strip()
-                expected_fa_sha = str(man_shas.get("fa_xml") or "").strip()
-                if not raw_fa or not expected_fa_sha:
-                    continue
-                b_fa = Path(raw_fa) if Path(raw_fa).is_absolute() else (bd / raw_fa)
-                if not b_fa.is_file():
-                    b_fa = bd / Path(raw_fa).name
-                if not b_fa.is_file():
-                    continue
-                try:
-                    b_fa.resolve().relative_to(bd.resolve())
-                except (ValueError, OSError):
-                    continue
-                if sha256_file(b_fa) != expected_fa_sha:
-                    continue
-                fa_vins_b = extract_fa_xml_vins(b_fa)
-                if not fa_vins_b or fa_vins_match_target(fa_vins_b, vin_u) is not None:
-                    continue
-                bkp_ser = _extract_series_from_fa(str(b_fa))
-                if bkp_ser:
-                    ms = resolve_bmw_platform(bkp_ser, prefer_chassis=True).get("mainseries", "")
-                    if ms:
-                        return resolve_installed_esys_project(eff_psdz, project=ms, vehicle_info=ms)
-                # Continue checking older verified backups if this FA series was unrecognized (#555)
+    if safety is not None and backups_dir is not None and is_valid_vin(vin_u):
+        # Only the backup verifier decides what is trusted (#554); an unrecognized series falls through to older backups (#555).
+        for info in safety.list_backups(vin_u):
+            b_fa = str((info.get("verified_file_paths") or {}).get("fa_xml") or "") if info.get("ok") else ""
+            fa_vins_b = extract_fa_xml_vins(Path(b_fa)) if b_fa and Path(b_fa).is_file() else []
+            if not fa_vins_b or fa_vins_match_target(fa_vins_b, vin_u) is not None:
+                continue
+            bkp_ser = _extract_series_from_fa(b_fa)
+            ms = resolve_bmw_platform(bkp_ser, prefer_chassis=True).get("mainseries", "") if bkp_ser else ""
+            if ms:
+                return resolve_installed_esys_project(eff_psdz, project=ms, vehicle_info=ms)
     return "", ""

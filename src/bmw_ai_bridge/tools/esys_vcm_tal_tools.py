@@ -38,6 +38,7 @@ from ..safety import (
     svt_vins_match_target,
     validate_fa_svt_vin_binding,
 )
+from ..safety.backup_assessment import find_confirmed_topology
 from ..server_helpers import (
     _build_psdz_live_params,
     _default_psdz_port,
@@ -394,16 +395,8 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     else:
                         # No VIN embedded in SVT_soll -> strictly cross-check ECU topology against verified Golden Backup SVT_ist!
                         vin_clean = target_vin.strip().upper()
-                        limit_h = float(cfg.safety.backup_max_age_hours)
-                        bkp_svt_path_str = next((
-                            str(info["verified_file_paths"]["svt_ist_xml"])
-                            for _, info in safety._list_verified_backup_pairs(vin_clean)
-                            if info.get("live_topology_confirmed") is True and info.get("created_utc_valid")
-                            and info.get("has_both_fa_and_svt") and info.get("svt_acquired_utc_valid")
-                            and float(info.get("age_hours_exact", float("inf"))) <= limit_h
-                            and float(info.get("svt_age_hours", float("inf"))) <= limit_h
-                        ), "")
-                        if not bkp_svt_path_str:
+                        bkp_svt_path = find_confirmed_topology(safety, vin_clean, cfg.safety.backup_max_age_hours)
+                        if bkp_svt_path is None:
                             return {
                                 "ok": False,
                                 "blocked_by_safety": True,
@@ -413,7 +406,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                                     f"exists for VIN '{vin_clean}' to confirm ECU topology; refusing VCM write."
                                 ),
                             }
-                        bkp_svt_ecus = set(_extract_ecus_from_svt(Path(bkp_svt_path_str)))
+                        bkp_svt_ecus = set(_extract_ecus_from_svt(bkp_svt_path))
                         svt_ecu_set = set(svt_ecus)
                         if not bkp_svt_ecus:
                             return {
