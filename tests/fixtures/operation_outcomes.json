@@ -11,6 +11,8 @@
    "reply": {"ok": false, "blocked_by_safety": true, "ta_process_launched": true}},
   {"id": "success of something never sent", "owner": "esys", "expect": ["UNKNOWN", "NOT_REPORTED", "NOT_REPORTED", "UNPROVEN", "NOT_REPORTED"],
    "reply": {"ok": true, "execution_outcome": "NOT_SENT"}},
+  {"id": "success of something the ECU refused", "owner": "esys", "expect": ["UNKNOWN", "NOT_REPORTED", "NOT_REPORTED", "UNPROVEN", "NOT_REPORTED"],
+   "reply": {"ok": true, "execution_outcome": "CONFIRMED_REJECTED"}},
   {"id": "success with surviving children", "owner": "ista_operation", "expect": ["UNKNOWN", "SENT", "LEFT_RUNNING", "CONFIRMED", "NOT_REPORTED"],
    "reply": {"ok": true, "exit_code": 0, "tree_terminated": false}},
   {"id": "refused before sending", "owner": "ediabas", "expect": ["NOT_SENT", "NOT_SENT", "NOT_REPORTED", "NOT_STARTED", "NOT_REPORTED"],

@@ -677,8 +677,8 @@ def classify_operation_outcome(res: dict[str, Any], *, bus_owner: str = "") -> O
     stated = str(_field("execution_outcome") or "").strip().upper()
     partial = _field("partial_ok") is True or stated.startswith("PARTIAL")
     hit = detect_unresolved_mutating_result(reply, bus_owner=bus_owner)
-    if hit is None and reply.get("ok") is True and stated == "NOT_SENT":
-        hit = reply  # success of something that never left
+    if hit is None and reply.get("ok") is True and stated in ("NOT_SENT", "CONFIRMED_REJECTED"):
+        hit = reply  # success of something that never left or that the ECU refused
     if hit is not None:
         facts = replace(facts, transport=_transport_of(hit), process=_process_of(hit), procedure="UNPROVEN")
     elif reply.get("ok") is True:
