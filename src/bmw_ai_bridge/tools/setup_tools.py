@@ -97,7 +97,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
     def bridge_doctor(
         compact: Annotated[bool, Field(description="Return low-token startup summary instead of full diagnostics.")] = False,
     ) -> str:
-        """Run full environment diagnostics for E-Sys (23.10–26.10+), PSdZData, ISTA+ 4.39+, EDIABAS, compiled workers, external BMW processes, and bus state. Pass `compact=True` for a low-token startup summary."""
+        """Run full environment diagnostics for E-Sys (22.06–26.10+), PSdZData, ISTA+ 4.39+, EDIABAS, compiled workers, external BMW processes, and bus state. Pass `compact=True` for a low-token startup summary."""
         report = run_doctor(cfg)
         bus = arbiter.status(check_external=True)
         kb_h = ista_kb.health()

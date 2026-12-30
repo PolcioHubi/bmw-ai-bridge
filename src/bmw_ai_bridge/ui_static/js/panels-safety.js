@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — View 5: SafetyGate Limits, Arbiter Status & Audit Log
+   BMW AI Bridge Cockpit — View 5: SafetyGate Limits, Arbiter Status & Audit Log
    ========================================================================== */
 (() => {
   "use strict";
@@ -43,7 +43,7 @@
           ? L(`Aktywna (${unres.operation || "nieznana"})`, `Active (${unres.operation || "unknown"})`)
           : L("Brak", "None"),
       ],
-      [L("Tryb serwera UI", "UI server mode"), L("Zero-Write (brak endpointów zapisu)", "Zero-Write (no write endpoints)")],
+      [L("Tryb serwera UI", "UI server mode"), L("Tylko odczyt (brak endpointów zapisu)", "Read-only (no write endpoints)")],
     ];
     $("#arbiter-details").innerHTML = renderKvTable(arbRows);
 

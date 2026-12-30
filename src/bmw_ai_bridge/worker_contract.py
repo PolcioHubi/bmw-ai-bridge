@@ -29,7 +29,7 @@ ERR_HANDSHAKE_FAILED = "ERR_WORKER_HANDSHAKE_FAILED"
 ERR_REPLY_INVALID = "ERR_WORKER_REPLY_INVALID"
 ERR_PSDZ_INIT_FAILED = "ERR_PSDZ_INIT_FAILED"
 
-REBUILD_REMEDIATION = "Rebuild the native workers with setup.ps1, restart the bridge and run `bmw-bridge doctor`."
+REBUILD_REMEDIATION = "Rebuild the native workers with setup.ps1, restart the bridge and run `bmw-ai-bridge doctor`."
 
 CommandClass = Literal["lifecycle", "offline_read", "offline_write", "live_read", "mutating"]
 

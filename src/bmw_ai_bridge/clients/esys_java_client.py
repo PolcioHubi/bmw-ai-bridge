@@ -443,7 +443,7 @@ class EsysJavaWorkerClient(WorkerContractMixin, BusGuardMixin):
         self._cleanup_handles(kill_if_alive=True)
         return {
             **not_sent_reply(code, f"PSdZ was not ready for '{cmd}': {why}"),
-            "remediation": "Check the PSdZ and E-Sys paths with `bmw-bridge doctor`, then measure again and create a new plan.",
+            "remediation": "Check the PSdZ and E-Sys paths with `bmw-ai-bridge doctor`, then measure again and create a new plan.",
         }
 
     def _call_unlocked(

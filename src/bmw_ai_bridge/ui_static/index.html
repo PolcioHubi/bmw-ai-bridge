@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BMW AI COCKPIT (ZERO-WRITE)</title>
+  <title>BMW AI Bridge Cockpit (read-only)</title>
   <link rel="stylesheet" href="styles.css" />
   <!-- #7: resolves the cockpit language before first paint so <html lang> is never wrong.
        Must be an external file: the UI server's CSP is `default-src 'self'`, which blocks inline
@@ -21,7 +21,7 @@
         <rect x="2" y="12" width="10" height="10" fill="currentColor" opacity="0.28" />
       </svg>
       <div class="brand-copy">
-        <span class="brand-name">BMW Bridge</span>
+        <span class="brand-name">BMW AI Bridge</span>
         <span class="readonly-tag" data-i18n="readonly_tag" data-i18n-title="readonly_tag_title" title="Serwer UI nie zawiera żadnych endpointów zapisu do pojazdu">Tylko odczyt</span>
       </div>
     </div>

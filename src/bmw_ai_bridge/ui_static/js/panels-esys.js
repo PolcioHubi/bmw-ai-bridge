@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — View 4: E-Sys Offline Explorer (SVT, Cheat Sheets, OCM, Files, FSC/SFA)
+   BMW AI Bridge Cockpit — View 4: E-Sys Offline Explorer (SVT, Cheat Sheets, OCM, Files, FSC/SFA)
    ========================================================================== */
 (() => {
   "use strict";

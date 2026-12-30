@@ -641,7 +641,7 @@ def run_doctor(cfg: BridgeConfig) -> dict[str, Any]:
             }
         )
 
-    # 1. E-Sys (23.10-26.10+)
+    # 1. E-Sys (22.06-26.10+)
     esys_bat = cfg.paths.esys_bat
     psdz_dir = _find_psdz_lib_dir(cfg.paths.esys_home)
     psdz_jars = [p for p in _safe_iterdir(psdz_dir) if p.is_file() and p.suffix.lower() == ".jar"] if psdz_dir is not None else []

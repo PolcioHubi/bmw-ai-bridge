@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — View 1: Overview, ECU Matrix, Spotlight & MCP Stream
+   BMW AI Bridge Cockpit — View 1: Overview, ECU Matrix, Spotlight & MCP Stream
    ========================================================================== */
 (() => {
   "use strict";

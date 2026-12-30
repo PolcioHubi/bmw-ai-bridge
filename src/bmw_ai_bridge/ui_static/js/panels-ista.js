@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — View 2: ISTA+ Search, Repair Images, SVG Pan/Zoom & Modal
+   BMW AI Bridge Cockpit — View 2: ISTA+ Search, Repair Images, SVG Pan/Zoom & Modal
    ========================================================================== */
 (() => {
   "use strict";

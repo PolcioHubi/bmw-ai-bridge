@@ -129,7 +129,7 @@ def create_ui_app(
     ista_net: IstaDotNetClient | None = None,
     event_bus: McpUiEventBus | None = None,
 ) -> Starlette:
-    """Creates the strictly ZERO-WRITE Black & Purple BMW AI Cockpit Starlette ASGI app."""
+    """Creates the strictly read-only BMW AI Bridge Cockpit Starlette ASGI app."""
     eff_arbiter = arbiter or VehicleBusArbiter(
         mutex_name=cfg.safety.bus_mutex_name,
         state_file=Path(cfg.safety.bus_state_file) if cfg.safety.bus_state_file else None,
@@ -316,7 +316,7 @@ def create_ui_app(
     async def index_page(_request: Request) -> Response:
         idx = STATIC_DIR / "index.html"
         if not idx.is_file():
-            return HTMLResponse("<h1>BMW AI Cockpit UI assets not found</h1>", status_code=500)
+            return HTMLResponse("<h1>BMW AI Bridge Cockpit assets not found</h1>", status_code=500)
         return FileResponse(idx, media_type="text/html; charset=utf-8")
 
     async def static_asset(request: Request) -> Response:
@@ -381,10 +381,10 @@ def run_ui_server(
     port: int = 8765,
     open_browser: bool = False,
 ) -> int:
-    """Starts the strictly loopback-only Zero-Write BMW AI Cockpit Web UI server."""
+    """Starts the strictly loopback-only, read-only BMW AI Bridge Cockpit server."""
     h = (host or "127.0.0.1").strip().lower()
     if h not in _ALLOWED_LOOPBACK_HOSTS:
-        raise ValueError(f"Refusing to bind BMW AI Cockpit UI to non-loopback host '{host}'. Allowed: 127.0.0.1, localhost, ::1.")
+        raise ValueError(f"Refusing to bind BMW AI Bridge Cockpit to non-loopback host '{host}'. Allowed: 127.0.0.1, localhost, ::1.")
     p = int(port)
     if not (1024 <= p <= 65535):
         raise ValueError(f"Port {p} is outside safe range [1024, 65535].")
@@ -400,7 +400,7 @@ def run_ui_server(
         async def startup(self, sockets: list[Any] | None = None) -> None:
             await super().startup(sockets=sockets)
             if self.started:
-                print(f"[BMW AI Cockpit • ZERO-WRITE] Listening on {url} (Ctrl+C to stop)")
+                print(f"[BMW AI Bridge Cockpit, read-only] Listening on {url} (Ctrl+C to stop)")
                 if open_browser:
                     threading.Timer(0.4, lambda: webbrowser.open(url)).start()
 

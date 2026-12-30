@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bmw-ai-bridge"
 version = "0.4.1"
-description = "Native AI MCP Bridge for BMW E-Sys 25.10 + PSdZData 4.62 + ISTA+ 4.62 + EDIABAS"
+description = "Local MCP server that connects AI assistants to BMW E-Sys, PSdZData, ISTA+ and EDIABAS"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.0.0,<3.0.0",
@@ -22,6 +22,7 @@ dev = [
 ]
 
 [project.scripts]
+bmw-ai-bridge = "bmw_ai_bridge.cli:main"
 bmw-bridge = "bmw_ai_bridge.cli:main"
 
 [tool.setuptools.packages.find]

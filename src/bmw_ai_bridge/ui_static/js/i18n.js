@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — Localization Dictionaries & Text Helpers (Zero-Write UI)
+   BMW AI Bridge Cockpit — Localization Dictionaries & Text Helpers (Zero-Write UI)
    ========================================================================== */
 (() => {
   "use strict";
@@ -186,7 +186,7 @@
       nav_esys: "E-Sys Offline",
       nav_safety: "Safety",
       sse_connecting: "Connecting stream",
-      rail_caption: "Local 127.0.0.1 read-only cockpit with zero ECU write endpoints. All writes go through MCP with SafetyGate.",
+      rail_caption: "Local 127.0.0.1 read-only Cockpit with zero ECU write endpoints. All writes go through MCP with SafetyGate.",
       h1_overview: "AI Diagnostic Workbench",
       lead_overview: "Passive MCP event stream monitor. Tool calls appear live as the assistant works.",
       dme_protected: "DME 0x12 / 0x13 protected",

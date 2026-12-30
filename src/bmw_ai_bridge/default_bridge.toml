@@ -1,5 +1,5 @@
-# Default bmw-ai-bridge configuration template (E-Sys 23.10–26.10+ / Java 11–17+, ISTA+, EDIABAS).
-# Adjust esys_home and java_home for your installed E-Sys version (JDK 11+ for 23.10/25.10, JDK 17+ for 26.10+).
+# Default bmw-ai-bridge configuration template (E-Sys 22.06–26.10+ / Java 11–17+, ISTA+, EDIABAS).
+# Adjust esys_home and java_home for your installed E-Sys version (JDK 11+ for 22.06 to 25.10, JDK 17+ for 26.10+).
 [paths]
 esys_home = "C:\\EC-APPS\\E-Sys2510"
 psdz_home = "C:\\Data"
@@ -44,7 +44,7 @@ tester_serial = ""
 tester_usage_code = ""
 programming_use_case = ""
 
-# Zero-Write Cockpit UI preferences (#7)
+# BMW AI Bridge Cockpit preferences (#7)
 # language: install-wide default cockpit language, "pl" or "en".
 # Precedence at runtime: ?lang= URL param > operator's saved choice (localStorage) > this value > browser language > "pl".
 [ui]

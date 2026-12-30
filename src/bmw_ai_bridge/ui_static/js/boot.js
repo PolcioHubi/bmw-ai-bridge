@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — Localization Switch, SSE Lifecycle, Event Wiring & Boot
+   BMW AI Bridge Cockpit — Localization Switch, SSE Lifecycle, Event Wiring & Boot
    ========================================================================== */
 (() => {
   "use strict";

@@ -182,7 +182,7 @@ def _validate_ui_enet_target(interface: str, target: str) -> str | None:
     except ValueError:
         return f"Invalid IP address target '{target}' for UI live telemetry."
     if ip.is_unspecified or ip.is_multicast or not (ip.is_private or ip.is_link_local or ip.is_loopback):
-        return f"Refusing non-local/public IP target '{target}' from Zero-Write UI."
+        return f"Refusing non-local/public IP target '{target}' from the read-only Cockpit."
     return None
 
 

@@ -318,7 +318,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         use_server: UseServerParam = False,
         dry_run: DryRunParam = True,
     ) -> str:
-        """Full VCM Master & Backup manager (universal across all BMW series, E-Sys 23.10–26.10+): read FA/SVT/SVT_REF/SVT_SMAC/FP/ISTUFEN/SVTSOLL/VIN/STATUS/VERSIONS/VPC|VCP/BACKUP_* (or DISCOVER with optional `smart_vehicle_finder`) or write FA/ISTUFEN/SVTSOLL (write requires mode='batch' + SafetyGate preflight)."""
+        """Full VCM Master & Backup manager (universal across all BMW series, E-Sys 22.06–26.10+): read FA/SVT/SVT_REF/SVT_SMAC/FP/ISTUFEN/SVTSOLL/VIN/STATUS/VERSIONS/VPC|VCP/BACKUP_* (or DISCOVER with optional `smart_vehicle_finder`) or write FA/ISTUFEN/SVTSOLL (write requires mode='batch' + SafetyGate preflight)."""
         vt = vcm_target.upper().strip()
         m_mode = mode.strip().lower()
         if m_mode not in ("java_psdz", "psdz_live", "batch"):

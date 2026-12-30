@@ -525,8 +525,8 @@ def narrate_mcp_event(
         badge = "TELEMETRY"
         title_pl = f"Odczyt telemetrii live EDIABAS ({kw.get('preset') or ecu or 'multi'})"
         title_en = f"Reading live EDIABAS telemetry ({kw.get('preset') or ecu or 'multi'})"
-        detail_pl = "Zbieranie parametrów pracy sterowników (wyniki trafiają prosto do kokpitu)."
-        detail_en = "Collecting control unit operating parameters (results stream straight into the cockpit)."
+        detail_pl = "Zbieranie parametrów pracy sterowników (wyniki trafiają prosto do Cockpitu)."
+        detail_en = "Collecting control unit operating parameters (results stream straight into the Cockpit)."
     elif t == "ediabas_run_job":
         job = str(kw.get("job") or "").strip().upper()
         phase = "SERVICE_LIVE" if is_live_write else "DIAGNOSIS"

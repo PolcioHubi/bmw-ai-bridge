@@ -125,7 +125,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
         use_server: UseServerParam = False,
         dry_run: DryRunParam = True,
     ) -> str:
-        """Full BMW FSC/SWT manager via official E-Sys 23.10–26.10+ Batch + offline FSC AppID descriptions: `describe` (offline FSC AppID lookup), `status` (`-swtstatus` enriched with FSC descriptions) or `write_vin|store|update|upgrade|deactivate` (auto-generates official `swtaction.properties` with DME 0x12/0x13 lock & FA VIN binding)."""
+        """Full BMW FSC/SWT manager via official E-Sys 22.06–26.10+ Batch + offline FSC AppID descriptions: `describe` (offline FSC AppID lookup), `status` (`-swtstatus` enriched with FSC descriptions) or `write_vin|store|update|upgrade|deactivate` (auto-generates official `swtaction.properties` with DME 0x12/0x13 lock & FA VIN binding)."""
         act = action.lower().strip()
         if act == "describe":
             if application_number and application_number.strip():
@@ -347,7 +347,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
         use_server: UseServerParam = False,
         dry_run: DryRunParam = True,
     ) -> str:
-        """100% E-Sys 23.10–26.10+ advanced & server controller: `server_start|server_check|server_open|server_close|server_abort_tal|server_stop|server_reset_lock`, `compare_cvn`, `cvn_calc`, `list_pdx_swe_versions`, `ncd_to_fwl_batch`, `pdx_edit`, or ANY official `-<batch_command>` (blocks `-talexecution`/`-swtaction`, enforces SafetyGate + DME lock)."""
+        """100% E-Sys 22.06–26.10+ advanced & server controller: `server_start|server_check|server_open|server_close|server_abort_tal|server_stop|server_reset_lock`, `compare_cvn`, `cvn_calc`, `list_pdx_swe_versions`, `ncd_to_fwl_batch`, `pdx_edit`, or ANY official `-<batch_command>` (blocks `-talexecution`/`-swtaction`, enforces SafetyGate + DME lock)."""
         raw_cmd = batch_command.strip()
         lc = raw_cmd.lower()
         extras = list(extra_args or [])
@@ -1024,7 +1024,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
         use_server: UseServerParam = False,
         dry_run: DryRunParam = True,
     ) -> str:
-        """First-class BMW Secure Diagnostics manager (PSdZ + E-Sys 23.10–26.10+ + offline SFA Token descriptions): `action='describe_sfa'` (offline SFA Feature ID lookup); `action='status'` (SecOC, IPsec, MACsec, ACL, SFA with human-readable descriptions, ECU modes/UIDs, CA/CRL certs `cert_ca`/`cert_crl`, NCD2 qualification `ncd_qual`, Service 29); `action='kds_check'` (read-only PSdZ KDS component protection/refurbish check + optional `read_kds_data`); `action='token_request'` (legal offline ProgrammingTokenManagement request export); `action='batch_read'`; `action='lifecycle'` (guarded `security_lifecycle` operations requiring >=13.2V, live measured telemetry, DME protection, Golden Backup & `confirm_plan_hash`)."""
+        """First-class BMW Secure Diagnostics manager (PSdZ + E-Sys 22.06–26.10+ + offline SFA Token descriptions): `action='describe_sfa'` (offline SFA Feature ID lookup); `action='status'` (SecOC, IPsec, MACsec, ACL, SFA with human-readable descriptions, ECU modes/UIDs, CA/CRL certs `cert_ca`/`cert_crl`, NCD2 qualification `ncd_qual`, Service 29); `action='kds_check'` (read-only PSdZ KDS component protection/refurbish check + optional `read_kds_data`); `action='token_request'` (legal offline ProgrammingTokenManagement request export); `action='batch_read'`; `action='lifecycle'` (guarded `security_lifecycle` operations requiring >=13.2V, live measured telemetry, DME protection, Golden Backup & `confirm_plan_hash`)."""
         live_status_sections = _LIVE_STATUS_SECTIONS
         valid_live_sections = _VALID_LIVE_STATUS_SECTIONS
         act = (action or "status").strip().lower()

@@ -335,7 +335,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
         verify_after_write: Annotated[bool, Field(description="Read back ECU NCD after coding write and verify changes stuck (default True).")] = True,
         dry_run: DryRunParam = True,
     ) -> str:
-        """Execute VO (`coding_type='fa'`) or FDL (`coding_type='ncd'`) coding across ANY BMW series via official E-Sys 23.10–26.10+ `-talexecution` with strict `cdDeploy`-only `TAL_FILTER`, DME 0x12/0x13 protection, and SHA-256 content-bound `plan_hash`."""
+        """Execute VO (`coding_type='fa'`) or FDL (`coding_type='ncd'`) coding across ANY BMW series via official E-Sys 22.06–26.10+ `-talexecution` with strict `cdDeploy`-only `TAL_FILTER`, DME 0x12/0x13 protection, and SHA-256 content-bound `plan_hash`."""
         ecu_norm = normalize_ecu_hex(ecu_diag_hex)
         if not ecu_norm:
             return err_response("ERR_INVALID_INPUT", f"ecu_diag_hex must be a valid 1-byte ECU diagnostic hex address (e.g. '0x40' or '63'); got {ecu_diag_hex!r}")
@@ -982,7 +982,7 @@ def register_esys_coding_flash_tools(mcp: Any, ctx: ServerContext) -> None:
         use_server: UseServerParam = False,
         dry_run: DryRunParam = True,
     ) -> str:
-        """Execute headless E-Sys 23.10–26.10+ TAL flashing across ANY BMW series with XSD-valid `TAL_FILTER`, mandatory DME 0x12 & 0x13 protection, mandatory SHA-256 content-bound `confirm_plan_hash` on live flash, and full granular flash controls."""
+        """Execute headless E-Sys 22.06–26.10+ TAL flashing across ANY BMW series with XSD-valid `TAL_FILTER`, mandatory DME 0x12 & 0x13 protection, mandatory SHA-256 content-bound `confirm_plan_hash` on live flash, and full granular flash controls."""
         for raw_p, lbl in (
             (tal_xml_path, "tal_xml_path"),
             (fa_xml_path, "fa_xml_path"),

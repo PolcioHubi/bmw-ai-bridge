@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — pre-paint cockpit language resolver (#7)
+   BMW AI Bridge Cockpit — pre-paint cockpit language resolver (#7)
 
    Loaded synchronously from <head> so `<html lang>` is correct on the very first paint. index.html
    previously hardcoded `lang="pl"` and only applyUiLang() corrected it once boot() had run, so the

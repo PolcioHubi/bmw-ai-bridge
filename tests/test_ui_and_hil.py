@@ -9,7 +9,7 @@ import pytest
 
 
 def test_wave14_zero_write_ui_cockpit_and_ai_shield(cfg, tmp_path, monkeypatch):
-    """Wave 14: Zero-Write Black & Purple BMW AI Cockpit UI + AI-Priority Yield + MCP Narrator + Path Safety."""
+    """Wave 14: read-only BMW AI Bridge Cockpit + AI-Priority Yield + MCP Narrator + Path Safety."""
     import copy
     import time
     from starlette.testclient import TestClient
@@ -82,7 +82,7 @@ def test_wave14_zero_write_ui_cockpit_and_ai_shield(cfg, tmp_path, monkeypatch):
 
         # 3. Static assets + security headers
         r_idx = client.get("/")
-        assert r_idx.status_code == 200 and "BMW AI COCKPIT" in r_idx.text and "ZERO-WRITE" in r_idx.text
+        assert r_idx.status_code == 200 and "BMW AI Bridge Cockpit (read-only)" in r_idx.text and "BMW AI Bridge</span>" in r_idx.text
         assert r_idx.headers.get("x-content-type-options") == "nosniff"
         assert r_idx.headers.get("x-frame-options") == "DENY"
         assert client.get("/static/styles.css").status_code == 200

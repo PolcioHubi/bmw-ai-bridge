@@ -219,7 +219,7 @@ def build_live_routes(ctx: LiveRouteContext) -> list[Route]:
                     {
                         "ok": False,
                         "error_code": "ERR_SAFETY_BLOCKED",
-                        "error": f"Zero-Write UI blocked non-read-only EDIABAS job '{sgbd}.{job}'.",
+                        "error": f"The read-only Cockpit blocked non-read-only EDIABAS job '{sgbd}.{job}'.",
                         "zero_write_enforced": True,
                     },
                     status_code=403,

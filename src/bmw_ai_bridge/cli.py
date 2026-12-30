@@ -19,8 +19,8 @@ def main(argv: list[str] | None = None) -> int:
     common_cfg = argparse.ArgumentParser(add_help=False)
     common_cfg.add_argument("--config", dest="sub_config", default=argparse.SUPPRESS, help="Optional path to bridge.toml")
     parser = argparse.ArgumentParser(
-        prog="bmw-bridge",
-        description="bmw-ai-bridge: 100% Native MCP Bridge for BMW E-Sys 25.10 + ISTA+ 4.62.11 + EDIABAS",
+        prog="bmw-ai-bridge",
+        description="BMW AI Bridge: local MCP server for BMW E-Sys, PSdZData, ISTA+ and EDIABAS",
     )
     parser.add_argument("--config", default=None, help="Optional path to bridge.toml")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -36,10 +36,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("serve", parents=[common_cfg], help="Run the MCP stdio server")
 
-    ui_p = sub.add_parser("ui", parents=[common_cfg], help="Run the local Zero-Write Black & Purple BMW AI Cockpit Web UI (127.0.0.1 only)")
+    ui_p = sub.add_parser("ui", parents=[common_cfg], help="Run the BMW AI Bridge Cockpit, the read-only web panel (127.0.0.1 only)")
     ui_p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
     ui_p.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
-    ui_p.add_argument("--open", dest="open_browser", action="store_true", help="Automatically open Cockpit in default browser")
+    ui_p.add_argument("--open", dest="open_browser", action="store_true", help="Automatically open the Cockpit in the default browser")
 
     args = parser.parse_args(argv)
     sub_cfg = getattr(args, "sub_config", None)

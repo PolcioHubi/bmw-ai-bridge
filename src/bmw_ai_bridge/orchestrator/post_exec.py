@@ -326,7 +326,7 @@ def run_live_or_prove_not_sent(live_fn: Callable[[], dict[str, Any]]) -> dict[st
         return not_sent(
             error_code="ERR_WORKER_NOT_STARTED",
             error=f"Nothing was sent to the vehicle: {exc}",
-            remediation="Build or install the missing worker (run `bmw-bridge doctor`), then create a new plan.",
+            remediation="Build or install the missing worker (run `bmw-ai-bridge doctor`), then create a new plan.",
         )
 
 

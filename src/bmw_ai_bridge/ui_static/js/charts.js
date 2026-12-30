@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — Precision Instruments & Multi-Series Canvas Charts
+   BMW AI Bridge Cockpit — Precision Instruments & Multi-Series Canvas Charts
    ========================================================================== */
 (() => {
   "use strict";

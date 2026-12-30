@@ -1,6 +1,6 @@
 # AGENTS.md — Agent & Contributor Guide
 
-This repository (`bmw-ai-bridge`, v0.4.1) is a native **Windows x64 AI MCP server** for BMW E-Sys 22.06–26.10 / PSdZData 4.62, ISTA+ 4.39–4.62 (x86/x64), and EDIABAS 7.3.0 / 7.7.3. It exposes **exactly 40 MCP tools, 10 resources, and 6 prompts** to MCP clients (Claude Desktop, Cursor, Codex, Antigravity, …) and ships a local **Zero-Write Web UI Cockpit** (`http://127.0.0.1:8765`, PL / EN).
+This repository (`bmw-ai-bridge`, v0.4.1) is a native **Windows x64 AI MCP server** for BMW E-Sys 22.06–26.10 / PSdZData 4.62, ISTA+ 4.39–4.62 (x86/x64), and EDIABAS 7.3.0 / 7.7.3. It exposes **exactly 40 MCP tools, 10 resources, and 6 prompts** to MCP clients (Claude Desktop, Cursor, Codex, Antigravity, …) and ships the local, read-only **BMW AI Bridge Cockpit** (`http://127.0.0.1:8765`, PL / EN).
 
 - **Stack:** Python 3.11+ · Java 11 PSdZ worker · C# .NET Framework 4.8 x64 worker · Windows x64
 - **License:** PolyForm Noncommercial 1.0.0 (`LICENSE`)
@@ -9,7 +9,7 @@ This repository (`bmw-ai-bridge`, v0.4.1) is a native **Windows x64 AI MCP serve
 The repository follows strict Single Responsibility Principle (SRP) boundaries established during the Wave 1–4 enterprise modularization:
 
 - **Python 3.11+ MCP Server & Core** (`src/bmw_ai_bridge/`, 138 modular `.py` files): 40 MCP tools across 11 domain modules (`tools/`), 10 resources & 6 prompts (`mcp_resources_prompts.py`), fail-closed `SafetyGate` (`safety/`), cross-process `VehicleBusArbiter` (`arbiter/`), `ExecutionOrchestrator` (`orchestrator/`), diagnostics (`diagnostics/`), MCP helpers (`mcp_helpers/`), server domain helpers (`server_helpers/`), engine clients (`clients/{esys,ista,ista_kb}/`), offline OpenCAFDMap (`opencafdmap/`), and XML Cheat Sheets (`cheatsheets/`).
-- **Zero-Write Web UI Cockpit** (`src/bmw_ai_bridge/ui/`, thin facades `ui_server.py` / `ui_events.py`, `ui_static/`): Local `127.0.0.1:8765` bilingual (PL / EN) SSE read-only companion dashboard with 8 backend Python modules, 9 modular CSP-safe JS files (`ui_static/js/`), and 4 modular CSS stylesheets (`ui_static/css/`).
+- **BMW AI Bridge Cockpit** (zero-write web UI, `src/bmw_ai_bridge/ui/`, thin facades `ui_server.py` / `ui_events.py`, `ui_static/`): Local `127.0.0.1:8765` bilingual (PL / EN) SSE read-only companion dashboard with 8 backend Python modules, 9 modular CSP-safe JS files (`ui_static/js/`), and 4 modular CSS stylesheets (`ui_static/css/`).
 - **Native Windows x64 Workers**:
   - **C# `.NET Framework 4.8` x64** (`workers/ista-dotnet/`, 19 `.cs` files): `Program.cs` + modular `Safety/` (`WorkerSafetyGuard`, `WorkerAuthHmac`, `TestAutomationClassifier`), `Ediabas/` (`EdiabasBridge.*.cs` partial classes), `Ista/` (`IstaOperationBridge.*.cs` partial classes), and `Db/ConWoyDbBridge.cs`.
   - **Java 11 PSdZ** (`workers/esys-java/`, 14 `.java` files): Default-package `EsysPsdzWorker.java` dispatcher + cohesive `Psdz*.java` service classes (`PsdzSessionManager`, `PsdzSecurityService`, `PsdzPathXmlUtils`, `PsdzFaService`, `PsdzSvtTalKisService`, `PsdzCafdInspector`, `PsdzNcdBlocks`, `PsdzNcdDiffService`, `PsdzFdlDiffHelper`, `PsdzNcdPatcher`, `PsdzLiveVehicleService`).
@@ -94,7 +94,7 @@ python -m venv .venv
 
 Runtime dependencies are only `mcp`, `pydantic`, `starlette`, `uvicorn` (`pyproject.toml`). On any platform (Linux / macOS / Android Linux userspace) the editable install works the same way with `python3 -m venv .venv` and `.venv/bin/pip install -e ".[dev]"`.
 
-### 2.4 CLI entry points (`bmw_ai_bridge.cli`, also installed as `bmw-bridge`)
+### 2.4 CLI entry points (`bmw_ai_bridge.cli`, installed as the `bmw-ai-bridge` command; `bmw-bridge` stays as an alias)
 
 ```powershell
 # Verify environment, paths, workers, local databases (exit 1 if unhealthy)
@@ -106,7 +106,7 @@ Runtime dependencies are only `mcp`, `pydantic`, `starlette`, `uvicorn` (`pyproj
 # Run the MCP stdio server (what MCP clients launch)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli serve
 
-# Start the Zero-Write Web UI Cockpit (http://127.0.0.1:8765, PL / EN)
+# Start the read-only BMW AI Bridge Cockpit (http://127.0.0.1:8765, PL / EN)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 ```
 
@@ -162,7 +162,7 @@ Compiled artifacts (`bin/`, `obj/`, `build/`, `*.class`) are gitignored — neve
 - **Dependencies:** prefer the standard library and what is already installed. `pyproject.toml` is coordinator-owned — do not add dependencies unless asked.
 - **Comments/docstrings in English**, one-line module docstrings stating the domain; comments explain "why", not "what".
 
-### 3.2 Zero-Write Cockpit UI (`src/bmw_ai_bridge/ui/**`, `ui_static/**`)
+### 3.2 BMW AI Bridge Cockpit, zero-write (`src/bmw_ai_bridge/ui/**`, `ui_static/**`)
 
 - **CSP `default-src 'self'`** — no inline `<script>`, no remote fonts/CDNs; all assets from `ui_static/`.
 - JS modules are `"use strict"` IIFEs registering onto `window.BmwCockpit` (`const C = (window.BmwCockpit = window.BmwCockpit || {})`); `node --check` must pass on `ui_static/app.js`, `ui_static/boot-lang.js`, and every `ui_static/js/*.js`.

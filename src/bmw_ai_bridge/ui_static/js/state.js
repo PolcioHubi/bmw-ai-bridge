@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — Shared State, DOM Utilities & Navigation Helpers
+   BMW AI Bridge Cockpit — Shared State, DOM Utilities & Navigation Helpers
    ========================================================================== */
 (() => {
   "use strict";

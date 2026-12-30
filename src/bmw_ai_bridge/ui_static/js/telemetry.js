@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — View 3: Live Polling, Desk Simulation, Presets & CSV Export
+   BMW AI Bridge Cockpit — View 3: Live Polling, Desk Simulation, Presets & CSV Export
    ========================================================================== */
 (() => {
   "use strict";

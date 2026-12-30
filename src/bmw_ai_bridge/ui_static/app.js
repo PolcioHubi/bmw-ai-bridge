@@ -1,5 +1,5 @@
 /* ==========================================================================
-   BMW Bridge — Legacy app.js Manifest Shim (Zero-Write UI)
+   BMW AI Bridge Cockpit — Legacy app.js Manifest Shim (Zero-Write UI)
    index.html loads the modular CSP-safe <script defer> bundle under js/*.js.
    ========================================================================== */
 (() => {

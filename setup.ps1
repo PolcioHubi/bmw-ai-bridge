@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-    One-command setup script for bmw-ai-bridge (Windows x64).
-    Auto-detects E-Sys (23.10-26.10+), PSdZData, ISTA+, EDIABAS, Python, JDK 11/17+, and .NET SDK,
+    One-command setup script for BMW AI Bridge (Windows x64).
+    Auto-detects E-Sys (22.06-26.10+), PSdZData, ISTA+, EDIABAS, Python, JDK 11/17+, and .NET SDK,
     builds both native workers (C# .NET 4.8 x64 + Java PSdZ), generates
     config/bridge.toml, and runs bridge doctor.
 
@@ -501,7 +501,7 @@ function Prompt-Path([string]$Label, [string]$Detected, [string]$Fallback) {
 }
 
 Write-Host "============================================================" -ForegroundColor White
-Write-Host "  bmw-ai-bridge Setup (Windows x64 / MCP + C# + Java 11/17+)" -ForegroundColor White
+Write-Host "  BMW AI Bridge Setup (Windows x64 / MCP + C# + Java 11/17+)" -ForegroundColor White
 Write-Host "============================================================" -ForegroundColor White
 
 # 1. Auto-detect BMW software installations
@@ -660,7 +660,7 @@ if (-not $SkipBuild) {
     if ($runningWorkers.Count -gt 0) {
         Write-Host "`n[ERROR] The bridge is running, so its workers cannot be replaced:" -ForegroundColor Red
         foreach ($rw in $runningWorkers) { Write-Host "  $($rw.Name) (PID $($rw.ProcessId))" -ForegroundColor Red }
-        Write-Host "Close the MCP client (Claude Desktop, Cursor, ...) and the Web UI Cockpit, then run setup.ps1 again. Nothing was changed." -ForegroundColor Red
+        Write-Host "Close the MCP client (Claude Desktop, Cursor, ...) and the Cockpit, then run setup.ps1 again. Nothing was changed." -ForegroundColor Red
         exit 1
     }
 }
@@ -711,7 +711,7 @@ if (-not $SkipVenv) {
     & $PythonExe -m pip install --upgrade pip
     & $PythonExe -m pip install -e $RepoRoot
     if ($LASTEXITCODE -ne 0) { throw "pip install -e . failed" }
-    Write-Ok "Installed bmw-ai-bridge into .venv ($PythonExe)"
+    Write-Ok "Installed BMW AI Bridge into .venv ($PythonExe)"
 } else {
     $PythonExe = Find-SystemPython
     if (-not $PythonExe) { throw "Python 3.11+ (64-bit) not found in PATH." }
@@ -824,7 +824,7 @@ if (-not $SkipBuild) {
         Write-Warn "No E-Sys JAR files found under '$esysLibDir' — skipping Java PSdZ worker build."
     } elseif ($psdzLegacy3x) {
         Write-Warn "Detected legacy E-Sys 3.x psdz-api.jar ('$psdzApiJar' lacks com.bmw.psdz.api.SecureCoding / PSdZ 5.x packages)."
-        Write-Warn "Skipping Java PSdZ worker build (requires E-Sys 23.10-26.10+ / Java 11-17+). All ISTA+, EDIABAS, Live Telemetry, Health Report, Pre-Purchase Audit & Web UI Cockpit features work normally!"
+        Write-Warn "Skipping Java PSdZ worker build (requires E-Sys 22.06-26.10+ / Java 11-17+). All ISTA+, EDIABAS, Live Telemetry, Health Report, Pre-Purchase Audit & Cockpit features work normally!"
     } else {
         $cp = ($jars -join ";")
         $javaSrcDir = Join-Path $RepoRoot "workers\esys-java"
@@ -988,7 +988,7 @@ Write-Host @"
 }
 "@ -ForegroundColor White
 
-Write-Host "`nOptional Zero-Write Web UI Cockpit (127.0.0.1:8765):" -ForegroundColor Cyan
+Write-Host "`nOptional: BMW AI Bridge Cockpit, the read-only web panel (http://127.0.0.1:8765):" -ForegroundColor Cyan
 Write-Host "  `"$PythonExe`" -X utf8 -m bmw_ai_bridge.cli ui" -ForegroundColor White
 
 if ($configChanges.Count -gt 0) {
