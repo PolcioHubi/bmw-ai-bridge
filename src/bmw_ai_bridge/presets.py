@@ -236,26 +236,27 @@ UNIVERSAL_SCAN_GROUPS: dict[str, list[str]] = {
 # Verified against C:\Data\psdzdata\mainseries\F056\...\F056.odx-v and D:\BMW\ISPI\TRIC\ISTA\Ecu\t_grtb.prg
 # =============================================================================
 
+# `cafd_ids` come from BMW's KIS database for F056 (kiswb/F056 1.22.200, CAFMAPPING per diagnostic address), all F48 engines/variants.
 F48_ECU_MAP: list[dict[str, Any]] = [
-    {"diag_hex": "0x01", "name": "ACSM2", "grp": "g_airbag", "prg": "acsm4i", "cafd_ids": ["00000909", "000011AB", "00000911"], "role": "Airbag / Crash Safety Module", "protected": False},
-    {"diag_hex": "0x06", "name": "ICAM2", "grp": "g_trsvc", "prg": "icam2", "cafd_ids": ["000017BC"], "role": "Rear View Camera", "protected": False},
-    {"diag_hex": "0x0D", "name": "HKFM", "grp": "g_hkfm", "prg": "hkfm11", "cafd_ids": ["000007C8", "00002098"], "role": "Power Tailgate Module", "protected": False},
-    {"diag_hex": "0x12", "name": "DME_BAC2 (MEVD17.2.3 / B48)", "grp": "g_motor", "prg": "dme_bx8", "cafd_ids": ["00000B0A", "00002742"], "role": "Engine Control Unit [PROTECTED BY DEFAULT]", "protected": True},
-    {"diag_hex": "0x18", "name": "EGS (Aisin GA8F22AW)", "grp": "g_egs", "prg": "gsaw01", "cafd_ids": ["0000023F"], "role": "8-Speed Automatic Transmission", "protected": False},
-    {"diag_hex": "0x19", "name": "LMV (Haldex Gen 5)", "grp": "g_lmv", "prg": "lmv_f45", "cafd_ids": [], "role": "xDrive Hang-On Clutch / AWD", "protected": False},
-    {"diag_hex": "0x29", "name": "DSC2 (MK100 + EMF)", "grp": "g_dsc", "prg": "dsc_i1", "cafd_ids": ["00000C18", "000019CC"], "role": "Dynamic Stability Control & Electric Parking Brake", "protected": False},
-    {"diag_hex": "0x2C", "name": "PMA2", "grp": "g_pma", "prg": "pma_15", "cafd_ids": ["000022D3"], "role": "Parking Maneuvering Assistant / PDC", "protected": False},
-    {"diag_hex": "0x30", "name": "EPS", "grp": "g_eps", "prg": "eps_i1", "cafd_ids": ["00000C77"], "role": "Electric Power Steering", "protected": False},
+    {"diag_hex": "0x01", "name": "ACSM2", "grp": "g_airbag", "prg": "acsm4i", "cafd_ids": ["000011AB", "000011AC", "000011AD"], "role": "Airbag / Crash Safety Module", "protected": False},
+    {"diag_hex": "0x06", "name": "ICAM2", "grp": "g_trsvc", "prg": "icam2", "cafd_ids": ["00001D75"], "role": "Rear View Camera", "protected": False},
+    {"diag_hex": "0x0D", "name": "HKFM", "grp": "g_hkfm", "prg": "hkfm11", "cafd_ids": ["000007C8", "00002098", "00005710"], "role": "Power Tailgate Module", "protected": False},
+    {"diag_hex": "0x12", "name": "DME_BAC2 (MEVD17.2.3 / B48)", "grp": "g_motor", "prg": "dme_bx8", "cafd_ids": ["00000B0A", "00002742", "000001A7", "000029B7"], "role": "Engine Control Unit [PROTECTED BY DEFAULT]", "protected": True},
+    {"diag_hex": "0x18", "name": "EGS (Aisin GA8F22AW)", "grp": "g_egs", "prg": "gsaw01", "cafd_ids": ["0000114B", "000031C9", "000030F5"], "role": "8-Speed Automatic Transmission", "protected": False},
+    {"diag_hex": "0x19", "name": "LMV (Haldex Gen 5)", "grp": "g_lmv", "prg": "lmv_f45", "cafd_ids": ["00002ACA"], "role": "xDrive Hang-On Clutch / AWD", "protected": False},
+    {"diag_hex": "0x29", "name": "DSC2 (MK100 + EMF)", "grp": "g_dsc", "prg": "dsc_i1", "cafd_ids": ["0000121C", "0000297A"], "role": "Dynamic Stability Control & Electric Parking Brake", "protected": False},
+    {"diag_hex": "0x2C", "name": "PMA2", "grp": "g_pma", "prg": "pma_15", "cafd_ids": ["00001AB7", "0000146B"], "role": "Parking Maneuvering Assistant / PDC", "protected": False},
+    {"diag_hex": "0x30", "name": "EPS", "grp": "g_eps", "prg": "eps_i1", "cafd_ids": ["0000123C"], "role": "Electric Power Steering", "protected": False},
     {"diag_hex": "0x40", "name": "BDC_BODY", "grp": "g_cas", "prg": "bdc", "cafd_ids": ["000017BE"], "role": "Body Domain Controller (Gateway, Lighting, Locks, Comfort)", "protected": False},
-    {"diag_hex": "0x43", "name": "FLEL", "grp": "g_lhm_l", "prg": "fle_l", "cafd_ids": ["000024C3"], "role": "Left Full-LED Headlight Driver (SA 5A4)", "protected": False},
-    {"diag_hex": "0x44", "name": "FLER", "grp": "g_lhm_r", "prg": "fle_r", "cafd_ids": ["000024C3"], "role": "Right Full-LED Headlight Driver (SA 5A4)", "protected": False},
-    {"diag_hex": "0x56", "name": "FZD", "grp": "g_fzd", "prg": "fzd_f15", "cafd_ids": ["00000A07", "0000106D"], "role": "Roof Function Center / Sunroof / Alarm", "protected": False},
+    {"diag_hex": "0x43", "name": "FLEL", "grp": "g_lhm_l", "prg": "fle_l", "cafd_ids": ["0000180B", "000024C3"], "role": "Left Full-LED Headlight Driver (SA 5A4)", "protected": False},
+    {"diag_hex": "0x44", "name": "FLER", "grp": "g_lhm_r", "prg": "fle_r", "cafd_ids": ["0000180B", "000024C3"], "role": "Right Full-LED Headlight Driver (SA 5A4)", "protected": False},
+    {"diag_hex": "0x56", "name": "FZD", "grp": "g_fzd", "prg": "fzd_f15", "cafd_ids": ["00001412", "00001413"], "role": "Roof Function Center / Sunroof / Alarm", "protected": False},
     {"diag_hex": "0x5D", "name": "KAFAS2", "grp": "g_kafas", "prg": "kafas20", "cafd_ids": ["00001148"], "role": "Camera-Based Driver Assistance", "protected": False},
-    {"diag_hex": "0x60", "name": "BKOMBI / KOMBI", "grp": "g_kombi", "prg": "komb25", "cafd_ids": ["000009C8", "00004508"], "role": "Instrument Cluster & CBS Master", "protected": False},
-    {"diag_hex": "0x61", "name": "TCB / ATM", "grp": "g_ecall", "prg": "tcb1", "cafd_ids": ["00000DDC"], "role": "Telematics / ConnectedDrive / eCall", "protected": False},
-    {"diag_hex": "0x63", "name": "HU_ENTRYNAV / EVO", "grp": "g_mmi", "prg": "entrynav", "cafd_ids": ["00000DED", "00001EF6", "00003E52"], "role": "Head Unit / iDrive / Navigation", "protected": False},
+    {"diag_hex": "0x60", "name": "BKOMBI / KOMBI", "grp": "g_kombi", "prg": "komb25", "cafd_ids": ["000009C8", "00000760", "00003C3B"], "role": "Instrument Cluster & CBS Master", "protected": False},
+    {"diag_hex": "0x61", "name": "TCB / ATM", "grp": "g_ecall", "prg": "tcb1", "cafd_ids": ["00001F61", "00000DDC", "0000184A", "00004579"], "role": "Telematics / ConnectedDrive / eCall", "protected": False},
+    {"diag_hex": "0x63", "name": "HU_ENTRYNAV / EVO", "grp": "g_mmi", "prg": "entrynav", "cafd_ids": ["00000DED", "00001EF6", "000014CA"], "role": "Head Unit / iDrive / Navigation", "protected": False},
     {"diag_hex": "0x6D", "name": "SM2 / FAS", "grp": "g_fas", "prg": "fas_01", "cafd_ids": ["000000B5"], "role": "Driver Seat Memory Module", "protected": False},
-    {"diag_hex": "0x78", "name": "IHKA3", "grp": "g_klima", "prg": "ihx_i1", "cafd_ids": ["000016EE", "00000A3F"], "role": "Automatic Climate Control", "protected": False},
+    {"diag_hex": "0x78", "name": "IHKA3", "grp": "g_klima", "prg": "ihx_i1", "cafd_ids": ["000016EE"], "role": "Automatic Climate Control", "protected": False},
 ]
 
 F48_UKL2_GROUPS = [

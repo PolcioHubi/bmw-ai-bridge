@@ -7,6 +7,8 @@ import zlib
 from typing import Any
 
 from ...presets import normalize_chassis_code
+from .model_facts import assess_expression
+from .validity_expr import looks_like_validity_expression, parse_validity
 
 _GENERIC_HEADINGS = {
     "bmw service",
@@ -30,6 +32,26 @@ _XML_DECL_STR_RE = re.compile(r"^(<\?xml\b[^?]*?\?>)", re.IGNORECASE)
 _XML_DECL_ENC_STR_RE = re.compile(r'(\bencoding\s*=\s*)(["\'])([A-Za-z0-9._-]+)\2', re.IGNORECASE)
 
 _VALIDITYINFO_ATTR_RE = re.compile(r'\b(?:VALIDITYINFO|VALIDITIES|VALIDITY)\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', re.IGNORECASE)
+
+
+# In these documents the code in front of a title names a component, not a car or an engine: "Fuse F58", "N47 Satellite receiver".
+_COMPONENT_TITLE_DOC_TYPES = frozenset({"PIB", "EBO", "CON", "SSP"})
+
+
+class ValidityText(str):
+    """Validity shortened for display. `full` keeps the whole text, because a cut expression can no longer be evaluated."""
+
+    full: str
+
+    def __new__(cls, text: str, limit: int) -> ValidityText:
+        self = super().__new__(cls, text if len(text) <= limit else text[: limit - 3] + "...")
+        self.full = text
+        return self
+
+
+def full_validity(value: Any) -> str:
+    """The uncut validity text behind a displayed value."""
+    return str(getattr(value, "full", value) or "")
 
 
 class XmlDecodeError(ValueError):
@@ -492,7 +514,7 @@ def _extract_doc_meta(xml_text: str) -> dict[str, str]:
         "root_tag": root_tag,
         "doc_type": doc_type,
         "title": title[:240],
-        "validity": validity[:240],
+        "validity": ValidityText(validity, 240),
         "aw_number": aw_number[:64],
     }
 
@@ -668,6 +690,21 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     req_lci = bool(_POS_LCI_RE.search(mf)) and not req_pre_lci
     val_txt = validity_text or ""
     title_txt = doc_title or ""
+
+    m_new = re.search(r"\b(?:NA|RR)\d\b", mf) if m_req is None and m_req_fam is None else None
+    if looks_like_validity_expression(val_txt) and (m_req or m_req_fam or m_new or req_engines):
+        if title_txt and _assess_model_validity("", title_txt, mf) == "mismatch":
+            return "mismatch"
+        node = parse_validity(val_txt)
+        if node is None:
+            return "unverified"  # cut off or damaged: the missing part may name any car
+        code = m_req.group(1) if m_req else m_new.group(0) if m_new else ""
+        return assess_expression(
+            node,
+            chassis=_norm_chassis_code(code),
+            family_prefix=m_req_fam.group(1).upper()[:-1] if m_req_fam else "",
+            engines=req_engines,
+        )
 
     ex_c_val, ex_f_val, ex_e_val = _extract_excluded_tokens(val_txt)
     ex_c_t, ex_f_t, ex_e_t = _extract_excluded_tokens(title_txt)
@@ -889,6 +926,12 @@ def _assess_model_validity(validity_text: str, doc_title: str, model_filter: str
     if row_excluded_others_only:
         return "unverified" if eng_subvariant_excluded else "match"
     return "unverified"
+
+
+def assess_document(doc: dict[str, Any], model_filter: str) -> str:
+    """Model status of a search hit, from its uncut validity and, unless it names a component, its title."""
+    title = "" if doc.get("doc_type") in _COMPONENT_TITLE_DOC_TYPES else str(doc.get("title") or "")
+    return _assess_model_validity(full_validity(doc.get("validity")), title, model_filter)
 
 
 def _assess_conjunctive_validity(

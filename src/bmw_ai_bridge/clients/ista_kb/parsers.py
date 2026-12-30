@@ -521,6 +521,13 @@ _TT_TOKEN_RE = re.compile(
 )
 
 
+# Some tables put a procedure step into the SCREW column ("2. Loosen screws"); that is not a new screw position
+_SCREW_STEP_RE = re.compile(
+    r"\d{1,2}\s*[.)]\s*(?:re-?)?(?:loosen|slacken|release|unscrew|undo|tighten|turn|(?:schrauben?\s+)?(?:l\u00f6sen|anziehen))\b",
+    re.IGNORECASE,
+)
+
+
 def _merge_validity_levels(*groups: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     """Combines multi-level validity strings outer-to-inner, deduplicating while preserving order (#48)."""
     out: list[str] = []
@@ -763,6 +770,8 @@ def _extract_torques_from_xml(
 
         current_entry: dict[str, Any] | None = None
         current_row_own_vals: tuple[str, ...] = ()
+        # Position opened by a row that has only SCREW / ADDRESS / validity; its torque steps follow in later rows
+        pending: tuple[str, str, tuple[str, ...], tuple[str, ...]] | None = None
         container_stack: list[tuple[str, tuple[str, ...]]] = []
 
         for m_tok in _TT_TOKEN_RE.finditer(tt_xml):
@@ -774,6 +783,7 @@ def _extract_torques_from_xml(
                 is_self = bool(m_tok.group(6))
                 # Always reset merge context at table/tbody/thead/section boundaries (#49)
                 current_entry = None
+                pending = None
                 current_row_own_vals = ()
                 if is_self:
                     continue
@@ -792,6 +802,7 @@ def _extract_torques_from_xml(
             if re.search(r"<(?:[A-Za-z0-9_-]+:)?(?:TYPEHEADER|TORQUEHEADER)\b", row_xml, re.IGNORECASE):
                 # Reset merge context at header rows so subsequent rows never merge across headers (#49)
                 current_entry = None
+                pending = None
                 current_row_own_vals = ()
                 continue
             rel = _tag_text(row_xml, "RELATION")
@@ -827,7 +838,24 @@ def _extract_torques_from_xml(
                         t_vals.append(cleaned)
             torque = " ".join(t_vals)
             if not (rel or torque or op_step):
+                if (addr or screw or row_own_vals) and not _SCREW_STEP_RE.match(screw):
+                    current_entry = None
+                    current_row_own_vals = ()
+                    pending = (addr, screw, row_levels, row_own_vals)
                 continue
+
+            position_unclear = False
+            if pending is not None:
+                p_addr, p_screw, p_levels, p_own_vals = pending
+                pending = None
+                if not rel and not screw and (not addr or addr == p_addr):
+                    if not row_own_vals or [v.lower() for v in row_own_vals] == [v.lower() for v in p_own_vals]:
+                        addr, screw = addr or p_addr, p_screw
+                        row_levels, row_own_vals = p_levels, p_own_vals
+                        validities = "; ".join(row_levels)
+                        position_unclear = not (addr or screw)
+                    else:
+                        position_unclear = True
 
             # Merge multi-step continuation rows (empty RELATION & empty SCREW) into the previous torque entry
             # ONLY when:
@@ -887,6 +915,8 @@ def _extract_torques_from_xml(
                 "_validity_levels": row_levels,
                 "_score": score,
             }
+            if position_unclear:
+                entry["position_unclear"] = "The source rows do not state which bolt this value belongs to; check the document."
             entries.append(entry)
             current_entry = entry
             current_row_own_vals = row_own_vals

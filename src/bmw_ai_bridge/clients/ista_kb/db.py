@@ -8,8 +8,9 @@ import time
 import weakref
 import xml.etree.ElementTree as ET
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from ...cafd_norm import parse_strict_int
 from ...config import BridgeConfig
@@ -17,7 +18,7 @@ from ...file_io import atomic_write_bytes
 from .svg import sanitize_svg_bytes
 from .xml_decode import (
     XmlDecodeError,
-    _assess_model_validity,
+    assess_document,
     _decode_xml_payload_strict,
     _decompress_capped,
     _extract_doc_meta,
@@ -101,6 +102,28 @@ class IstaDbBase:
     @property
     def stream_engb_path(self) -> Path:
         return self.cfg.paths.ista_sqlitedbs / f"streamdataprimitive_{self._lang}.sqlite"
+
+    @contextmanager
+    def search_deadline(self, deadline_mono: float | None) -> Iterator[None]:
+        """Caps every `_search_db` call this thread makes inside the block at one shared monotonic deadline."""
+        previous = getattr(self._local, "search_deadline", None)
+        self._local.search_deadline = deadline_mono
+        try:
+            yield
+        finally:
+            self._local.search_deadline = previous
+
+    def _search_connections(self, db_path: Path) -> list[sqlite3.Connection]:
+        """The searched DB and the ones consulted for newer revisions; an unreadable one is reported where it is queried."""
+        cons = [self._get_conn(db_path)]
+        for _label, path in self._attached_xml_dbs():
+            try:
+                con = self._get_conn(path) if path.exists() else None
+            except (OSError, sqlite3.Error):
+                continue
+            if con is not None and all(con is not c for c in cons):
+                cons.append(con)
+        return cons
 
     def _get_conn(self, path: Path) -> sqlite3.Connection:
         """Returns a thread-local cached read-only SQLite connection for `path` (reaping dead-thread handles)."""
@@ -368,6 +391,7 @@ class IstaDbBase:
                     limit=limit,
                     source_label=lbl,
                     cross_db_errors=cross_errs,
+                    model_filter=model_filter,
                 )
             except sqlite3.DatabaseError as exc:
                 err_s = f"{lbl}: {exc}"
@@ -379,12 +403,6 @@ class IstaDbBase:
             for ce in cross_errs:
                 if ce not in db_errors:
                     db_errors.append(ce)
-            if model_filter:
-                hits = [
-                    h
-                    for h in hits
-                    if _assess_model_validity(str(h.get("validity") or ""), h.get("title") or "", model_filter) != "mismatch"
-                ]
             if source_outcomes is not None:
                 source_outcomes.append((lbl, True, len(hits), "; ".join(cross_errs), bool(cross_errs)))
             for h in hits:
@@ -412,11 +430,17 @@ class IstaDbBase:
         limit: int = 20,
         source_label: str = "",
         cross_db_errors: list[str] | None = None,
+        model_filter: str = "",
     ) -> list[dict[str, Any]]:
+        """Best `limit` live documents. Documents of another model are skipped here, so they never use up the limit."""
         if not db_path.exists() or not fts_q:
             return []
         label = source_label or self.xml_engb_label
-        con = self._get_conn(db_path)
+        shared_deadline = getattr(self._local, "search_deadline", None)
+        if shared_deadline is not None and time.monotonic() >= shared_deadline:
+            raise sqlite3.OperationalError("search time budget exhausted")
+        cons = self._search_connections(db_path)
+        con = cons[0]
         lim = max(1, min(limit, 50))
         if want_type in ("TOOL", "INTRO", "HINT"):
             fetch_lim = min(max(lim * 10, 40), 120)
@@ -433,7 +457,10 @@ class IstaDbBase:
         seen_ids: set[str] = set()
         batch_lim = fetch_lim
         query_deadline = time.monotonic() + 15.0
-        con.set_progress_handler(lambda: 1 if time.monotonic() >= query_deadline else 0, 50000)
+        if shared_deadline is not None:
+            query_deadline = min(query_deadline, shared_deadline)
+        for c in cons:
+            c.set_progress_handler(lambda: 1 if time.monotonic() >= query_deadline else 0, 50000)
         try:
             for _pass in range(3):
                 rowid_rows = con.execute(
@@ -461,6 +488,14 @@ class IstaDbBase:
                 for rid in rids:
                     if rid in processed_rids:
                         continue
+                    if shared_deadline is not None and time.monotonic() >= shared_deadline:
+                        # Many short queries never trip the progress handler; keep the hits found so far and say so.
+                        budget_msg = f"{label}: search time budget exhausted"
+                        if cross_db_errors is None or not results:
+                            raise sqlite3.OperationalError("search time budget exhausted")
+                        if budget_msg not in cross_db_errors:
+                            cross_db_errors.append(budget_msg)
+                        return results
                     processed_rids.add(rid)
                     row = by_rowid.get(rid)
                     if row is None:
@@ -589,6 +624,8 @@ class IstaDbBase:
                         item["validity"] = meta["validity"]
                     if meta["aw_number"]:
                         item["aw_number"] = meta["aw_number"]
+                    if model_filter and assess_document(item, model_filter) == "mismatch":
+                        continue
                     results.append(item)
                     if len(results) >= lim:
                         break
@@ -597,7 +634,8 @@ class IstaDbBase:
                     break
                 batch_lim = min(batch_lim * 4, 800)
         finally:
-            con.set_progress_handler(None, 0)
+            for c in cons:
+                c.set_progress_handler(None, 0)
         return results
 
     def export_stream_asset(

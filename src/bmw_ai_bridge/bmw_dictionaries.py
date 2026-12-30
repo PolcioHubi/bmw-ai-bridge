@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import io
 import os
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from .file_io import atomic_write_xml
+from .file_io import atomic_write_bytes, xml_local_tag
 from .safety import extract_svt_xml_vins, is_valid_vin, normalize_ecu_hex
+from .safety.validators import master_ecu_hex, normalize_diag_address
+from .xml_namespaces import is_generated_prefix, redefined_prefixes, scan_xml_ns_and_qnames, scoped_namespace_prefixes
 
 # =============================================================================
 # 1. Offline BMW FSC / SWT Application ID Descriptions (4-hex AppID)
@@ -81,6 +84,9 @@ FSC_DESCRIPTIONS: dict[str, dict[str, str]] = {
 # =============================================================================
 # 2. Offline BMW SFA (Secure Feature Activation) Token Descriptions
 # =============================================================================
+SFA_UNVERIFIED_NOTE = (
+    "Name comes from an unsourced offline list, not from BMW data. Do not base token or activation decisions on it."
+)
 SFA_TOKEN_DESCRIPTIONS: dict[str, dict[str, str]] = {
     "001001": {"name": "High Beam Assistant (5AC)", "category": "lighting"},
     "001002": {"name": "Active Cruise Control with Stop&Go (5DF)", "category": "adas"},
@@ -341,12 +347,15 @@ def lookup_sfa_description(feature_id: Any) -> dict[str, Any]:
         return {
             "feature_id": f"0x{code}",
             "known": True,
+            "verified": False,
+            "note": SFA_UNVERIFIED_NOTE,
             "name": info["name"],
             "category": info["category"],
         }
     return {
         "feature_id": f"0x{code}" if code else "",
         "known": False,
+        "verified": False,
         "name": f"Unknown BMW SFA Feature 0x{code}" if code else "Unknown SFA Feature",
         "category": "unknown",
     }
@@ -398,6 +407,17 @@ def lookup_ecu_description(diag_addr_hex: Any, base_variant: str = "") -> dict[s
     """Returns human-readable BMW ECU description from 1-byte diagnostic hex address (or int) + optional baseVariant."""
     raw_addr = diag_addr_hex.strip() if isinstance(diag_addr_hex, str) else diag_addr_hex
     norm = normalize_ecu_hex(raw_addr)
+    actuator = "" if norm else normalize_diag_address(raw_addr)
+    if actuator:
+        master = f"0x{master_ecu_hex(actuator).upper()}"
+        return {
+            "diag_hex": f"0x{actuator.upper()}",
+            "short": base_variant or f"SMAC_{actuator.upper()}",
+            "name": f"Smart actuator behind ECU {master}",
+            "base_variant": base_variant,
+            "protected_dme": master in ("0x12", "0x13"),
+            "smart_actuator_master_hex": master,
+        }
     info = SVT_ECU_DESCRIPTIONS.get(norm.upper()) if norm else None
     if info:
         return {
@@ -416,18 +436,16 @@ def lookup_ecu_description(diag_addr_hex: Any, base_variant: str = "") -> dict[s
     }
 
 
-def _parse_ascii_dec_byte(raw: str) -> str:
-    """Safely parses an ASCII decimal byte 0..255 into 2-char lowercase hex (rejects superscript digits like '²', #570)."""
+def _parse_ascii_dec_address(raw: str) -> str:
+    """Parses an ASCII decimal ECU or smart actuator address into lowercase hex (rejects superscript digits like '²', #570)."""
     s = (raw or "").strip()
     if s and s.isascii() and s.isdigit():
-        iv = int(s, 10)
-        if 0 <= iv <= 0xFF:
-            return f"{iv:02x}"
+        return normalize_diag_address(int(s, 10))
     return ""
 
 
 def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
-    """Extracts canonical lowercase 2-hex diagnostic address (0x00..0xFF) from a BMW SVT <ecu> XML node per svt.xsd.
+    """Extracts the canonical lowercase address from a BMW SVT <ecu> XML node per svt.xsd: 2 hex digits, or 6 for a smart actuator.
 
     Detects conflicts between attribute and child <diagnosticAddress> forms (#569) and handles non-ASCII digits safely (#570).
     """
@@ -439,7 +457,7 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
             continue
         raw_attr = (attr_val or "").strip()
         if raw_attr:
-            n = normalize_ecu_hex(raw_attr)
+            n = normalize_diag_address(raw_attr)
             if not n:
                 return ""
             candidates.add(n)
@@ -452,27 +470,27 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
                 if not raw_v:
                     continue
                 if ak_l in ("physicaloffsetashex", "offsetashex"):
-                    n = normalize_ecu_hex(raw_v)
+                    n = normalize_diag_address(raw_v)
                     if not n:
                         return ""
                     candidates.add(n)
                 elif ak_l in ("physicaloffset", "offset"):
-                    dec_cand = _parse_ascii_dec_byte(raw_v)
+                    dec_cand = _parse_ascii_dec_address(raw_v)
                     if not dec_cand:
                         return ""
                     candidates.add(dec_cand)
             txt = (child.text or "").strip()
             if txt:
                 if txt.lower().startswith("0x"):
-                    n = normalize_ecu_hex(txt)
+                    n = normalize_diag_address(txt)
                     if not n:
                         return ""
                     candidates.add(n)
                 else:
                     # Per BMW svt.xsd, bare <diagnosticAddress> text is xsd:unsignedByte (decimal) — parse decimal FIRST
                     # so <ecu diagAddress="0x18"><diagnosticAddress>18</diagnosticAddress></ecu> detects 0x18 vs 0x12 conflict!
-                    dec_txt = _parse_ascii_dec_byte(txt)
-                    n_hex = normalize_ecu_hex(txt)
+                    dec_txt = _parse_ascii_dec_address(txt)
+                    n_hex = normalize_diag_address(txt)
                     if dec_txt:
                         candidates.add(dec_txt)
                     elif n_hex:
@@ -482,7 +500,7 @@ def _extract_ecu_diag_from_element(ecu_el: ET.Element) -> str:
         elif tag in ("diagaddress", "diagaddr"):
             txt = (child.text or "").strip()
             if txt:
-                n = normalize_ecu_hex(txt)
+                n = normalize_diag_address(txt)
                 if not n:
                     return ""
                 candidates.add(n)
@@ -589,6 +607,8 @@ def describe_svt_xml(svt_xml_path: Path | str, *, include_swes: bool = True) -> 
             "swe_count": len(swes),
             "cafd_ids": cafds,
         }
+        if "smart_actuator_master_hex" in desc:
+            rec["smart_actuator_master_hex"] = desc["smart_actuator_master_hex"]
         if include_swes:
             rec["swes"] = swes
         ecus.append(rec)
@@ -609,6 +629,139 @@ def describe_svt_xml(svt_xml_path: Path | str, *, include_swes: bool = True) -> 
             f"(containing {sum(s['swe_count'] for s in skipped_ecus)} SWE(s))."
         ]
     return out_desc
+
+
+# Elements that describe one software part of an ECU.
+_SVT_PART_TAGS = frozenset({"partidentification", "id", "sgbmid", "standardsgbmid", "cafd"})
+
+
+def _process_class_of(el: ET.Element) -> str:
+    """Process class stated by one element: a part with a processClass child, or a separate `<cafd>` entry."""
+    tag = xml_local_tag(el.tag)
+    if tag == "cafd":
+        return "CAFD"
+    if tag == "processclass":
+        return ""
+    stated = next((c.text for c in el if xml_local_tag(c.tag) == "processclass"), None)
+    if stated is None:
+        stated = next((v for k, v in el.attrib.items() if xml_local_tag(k) == "processclass"), None)
+    return (stated or "").strip().upper()
+
+
+def _strip_process_classes(ecu_el: ET.Element, classes: set[str]) -> int:
+    """Removes the software parts of the given process classes below one ECU and returns their number."""
+    removed = 0
+    for child in list(ecu_el):
+        if xml_local_tag(child.tag) in _SVT_PART_TAGS and _process_class_of(child) in classes:
+            ecu_el.remove(child)
+            removed += 1
+        else:
+            removed += _strip_process_classes(child, classes)
+    return removed
+
+
+def _find_process_classes(root: ET.Element, classes: set[str]) -> list[str]:
+    """Lists what still states one of the classes inside an ECU, in any form."""
+    return [
+        f"<{xml_local_tag(el.tag)}> {_process_class_of(el)}"
+        for ecu_el in root.iter()
+        if xml_local_tag(ecu_el.tag) == "ecu"
+        for el in ecu_el.iter()
+        if _process_class_of(el) in classes
+    ] if classes else []
+
+
+def _serialize_svt(
+    tree: ET.ElementTree[Any],
+    prefix_uris: dict[str, set[str]],
+    uri_prefixes: dict[str, list[str]],
+    src_type_bindings: list[tuple[str, str, str, str]],
+    src_name: str,
+) -> bytes:
+    """Serializes an edited SVT with the prefixes of its source and proves that every xsi:type still names the same type."""
+    root = tree.getroot()
+    ns_map = {p: next(iter(uris)) for p, uris in prefix_uris.items() if p}
+    registered: dict[str, str] = {}
+    for uri, prefixes in uri_prefixes.items():
+        own = [p for p in prefixes if not is_generated_prefix(p)]
+        if own:
+            registered[uri] = own[0]
+
+    with scoped_namespace_prefixes(registered):
+        global_ns_map: dict[str, str] = dict(getattr(ET, "_namespace_map", {}))
+        # Explicitly re-attach xmlns:<prefix> declarations for prefixes referenced in xsi:type values
+        # when either the URI is unused in tags/attrs OR a different alias prefix will be emitted for that URI (#573).
+        # Mirror ElementTree._namespaces() in document order so auto-assigned `ns0`, `ns1`, ... prefixes
+        # never collide with manual `root.set("xmlns:nsN", ...)` (which causes ET.ParseError: duplicate attribute).
+        et_uri_to_prefix: dict[str, str] = {}
+        xsi_prefixes: set[str] = set()
+
+        def _track_qname_uri(qname: str) -> None:
+            if qname.startswith("{") and "}" in qname:
+                u = qname[1 : qname.rindex("}")]
+                if u not in et_uri_to_prefix:
+                    pfx_et = global_ns_map.get(u)
+                    if pfx_et is None:
+                        pfx_et = f"ns{len(et_uri_to_prefix)}"
+                    if pfx_et != "xml":
+                        et_uri_to_prefix[u] = pfx_et
+
+        for el_ns in root.iter():
+            if isinstance(el_ns.tag, str):
+                _track_qname_uri(el_ns.tag)
+            for ak, av in el_ns.items():
+                if isinstance(ak, str):
+                    _track_qname_uri(ak)
+                    if ak.endswith("}type") or ak.lower() == "xsi:type":
+                        if isinstance(av, str) and ":" in av:
+                            xsi_prefixes.add(av.split(":", 1)[0].strip())
+        et_emitted_prefixes: set[str] = set(et_uri_to_prefix.values())
+        used_prefixes: set[str] = set(et_emitted_prefixes) | set(xsi_prefixes) | set(ns_map.keys())
+        allocated_uri_to_prefix: dict[str, str] = {}
+        prefix_remap: dict[str, str] = {}
+        for xp in sorted(xsi_prefixes):
+            if xp and xp in ns_map and f"xmlns:{xp}" not in root.attrib:
+                uri = ns_map[xp]
+                mapped_pfx = et_uri_to_prefix.get(uri)
+                if mapped_pfx == xp:
+                    continue
+                if xp in et_emitted_prefixes:
+                    reused_pfx = mapped_pfx or allocated_uri_to_prefix.get(uri)
+                    if reused_pfx:
+                        prefix_remap[xp] = reused_pfx
+                    else:
+                        new_pfx = f"xsi_{xp}"
+                        suffix = 1
+                        while new_pfx in used_prefixes or f"xmlns:{new_pfx}" in root.attrib:
+                            new_pfx = f"xsi_{xp}_{suffix}"
+                            suffix += 1
+                        root.set(f"xmlns:{new_pfx}", uri)
+                        used_prefixes.add(new_pfx)
+                        allocated_uri_to_prefix[uri] = new_pfx
+                        prefix_remap[xp] = new_pfx
+                    continue
+                root.set(f"xmlns:{xp}", uri)
+                used_prefixes.add(xp)
+
+        if prefix_remap:
+            for el_ns in root.iter():
+                for ak, av in list(el_ns.items()):
+                    if isinstance(ak, str) and (ak.endswith("}type") or ak.lower() == "xsi:type"):
+                        if isinstance(av, str) and ":" in av:
+                            raw_pfx, local_t = av.split(":", 1)
+                            remapped_pfx = prefix_remap.get(raw_pfx.strip())
+                            if remapped_pfx:
+                                el_ns.set(ak, f"{remapped_pfx}:{local_t}")
+
+        buf = io.BytesIO()
+        tree.write(buf, encoding="utf-8", xml_declaration=True)
+
+    data = buf.getvalue()
+    known = {(tag, local, uri) for tag, _prefix, local, uri in src_type_bindings}
+    for tag, prefix, local, uri in scan_xml_ns_and_qnames(io.BytesIO(data))[2]:
+        if (tag, local, uri) not in known:
+            raise ValueError(f"Saving '{src_name}' would change the meaning of xsi:type='{prefix}:{local}'; nothing was written.")
+    return data
 
 
 def edit_svt_xml(
@@ -683,23 +836,11 @@ def edit_svt_xml(
     if vin_clean and not is_valid_vin(vin_clean):
         raise ValueError(f"Invalid set_vin '{set_vin}' (must be 17 alphanumeric characters).")
 
-    # Preserve namespace prefixes from source XML (including alias prefixes in xsi:type and avoiding global collisions on locally redefined prefixes, #359, #573)
-    ns_map: dict[str, str] = {}
-    prefix_uris: dict[str, set[str]] = {}
-    uri_to_registered_prefix: dict[str, str] = {}
-    for _, elem_ns in ET.iterparse(src, events=("start-ns",)):
-        prefix, uri = elem_ns
-        if prefix and prefix not in ns_map:
-            ns_map[prefix] = uri
-        if re.fullmatch(r"ns\d+", prefix or ""):
-            continue
-        prefix_uris.setdefault(prefix, set()).add(uri)
-    for pfx, uris in prefix_uris.items():
-        if len(uris) == 1:
-            uri = next(iter(uris))
-            if uri not in uri_to_registered_prefix:
-                uri_to_registered_prefix[uri] = pfx
-                ET.register_namespace(pfx, uri)
+    prefix_uris, uri_prefixes, src_type_bindings = scan_xml_ns_and_qnames(src)
+    redefined = redefined_prefixes(prefix_uris)
+    if redefined:
+        # ElementTree forgets where a prefix was declared, so text such as xsi:type="a:X" could name another type after saving.
+        raise ValueError(f"Unsupported local XML namespace prefix redefinition in '{src.name}': {redefined}; nothing was written.")
 
     tree = ET.parse(src)
     root = tree.getroot()
@@ -731,14 +872,17 @@ def edit_svt_xml(
                     })
             else:
                 ecus_kept.append("<unnamed>")
+                swes_removed_count += _strip_process_classes(ecu_el, rem_pclasses)
             continue
         hex_lbl = f"0x{norm_addr.upper()}" if norm_addr else bv
         ecus_before.append(hex_lbl)
 
+        # PSdZ cannot load an SVT that keeps a smart actuator without its master, so actuators follow the master's fate.
+        deciding_addr = master_ecu_hex(norm_addr)
         should_remove = False
-        if rem_set and norm_addr in rem_set:
+        if rem_set and deciding_addr in rem_set:
             should_remove = True
-        if keep_set and norm_addr not in keep_set:
+        if keep_set and deciding_addr not in keep_set:
             should_remove = True
 
         if should_remove:
@@ -754,16 +898,14 @@ def edit_svt_xml(
             continue
 
         ecus_kept.append(hex_lbl)
-        if rem_pclasses:
-            for id_el in list(ecu_el.iter()):
-                if id_el.tag.split("}")[-1].lower() not in ("partidentification", "id", "sgbmid"):
-                    continue
-                pc_el = next((c for c in id_el if c.tag.split("}")[-1].lower() == "processclass"), None)
-                if pc_el is not None and (pc_el.text or "").strip().upper() in rem_pclasses:
-                    id_par = parent_map.get(id_el)
-                    if id_par is not None:
-                        id_par.remove(id_el)
-                        swes_removed_count += 1
+        swes_removed_count += _strip_process_classes(ecu_el, rem_pclasses)
+
+    leftover = _find_process_classes(root, rem_pclasses)
+    if leftover:
+        raise ValueError(
+            f"Cannot remove process class(es) {sorted(rem_pclasses)} completely: '{src.name}' also stores them as {leftover[:5]}, "
+            "a form this editor does not support; nothing was written."
+        )
 
     if vin_clean:
         # Update ALL supported VIN attributes/elements (root attributes, <header>, <vin>) so old and new VINs never coexist.
@@ -789,72 +931,8 @@ def edit_svt_xml(
             hdr_el = ET.Element(hdr_tag, {"vinLong": vin_clean})
             root.insert(0, hdr_el)
 
-    # Explicitly re-attach xmlns:<prefix> declarations for prefixes referenced in xsi:type values
-    # when either the URI is unused in tags/attrs OR a different alias prefix will be emitted for that URI (#573).
-    # Mirror ElementTree._namespaces() in document order so auto-assigned `ns0`, `ns1`, ... prefixes
-    # never collide with manual `root.set("xmlns:nsN", ...)` (which causes ET.ParseError: duplicate attribute).
-    global_ns_map: dict[str, str] = dict(getattr(ET, "_namespace_map", {}))
-    et_uri_to_prefix: dict[str, str] = {}
-    xsi_prefixes: set[str] = set()
-
-    def _track_qname_uri(qname: str) -> None:
-        if qname.startswith("{") and "}" in qname:
-            u = qname[1 : qname.rindex("}")]
-            if u not in et_uri_to_prefix:
-                pfx_et = global_ns_map.get(u)
-                if pfx_et is None:
-                    pfx_et = f"ns{len(et_uri_to_prefix)}"
-                if pfx_et != "xml":
-                    et_uri_to_prefix[u] = pfx_et
-
-    for el_ns in root.iter():
-        if isinstance(el_ns.tag, str):
-            _track_qname_uri(el_ns.tag)
-        for ak, av in el_ns.items():
-            if isinstance(ak, str):
-                _track_qname_uri(ak)
-                if ak.endswith("}type") or ak.lower() == "xsi:type":
-                    if isinstance(av, str) and ":" in av:
-                        xsi_prefixes.add(av.split(":", 1)[0].strip())
-    et_emitted_prefixes: set[str] = set(et_uri_to_prefix.values())
-    used_prefixes: set[str] = set(et_emitted_prefixes) | set(xsi_prefixes) | set(ns_map.keys())
-    allocated_uri_to_prefix: dict[str, str] = {}
-    prefix_remap: dict[str, str] = {}
-    for xp in sorted(xsi_prefixes):
-        if xp and xp in ns_map and f"xmlns:{xp}" not in root.attrib:
-            uri = ns_map[xp]
-            mapped_pfx = et_uri_to_prefix.get(uri)
-            if mapped_pfx == xp:
-                continue
-            if xp in et_emitted_prefixes:
-                reused_pfx = mapped_pfx or allocated_uri_to_prefix.get(uri)
-                if reused_pfx:
-                    prefix_remap[xp] = reused_pfx
-                else:
-                    new_pfx = f"xsi_{xp}"
-                    suffix = 1
-                    while new_pfx in used_prefixes or f"xmlns:{new_pfx}" in root.attrib:
-                        new_pfx = f"xsi_{xp}_{suffix}"
-                        suffix += 1
-                    root.set(f"xmlns:{new_pfx}", uri)
-                    used_prefixes.add(new_pfx)
-                    allocated_uri_to_prefix[uri] = new_pfx
-                    prefix_remap[xp] = new_pfx
-                continue
-            root.set(f"xmlns:{xp}", uri)
-            used_prefixes.add(xp)
-
-    if prefix_remap:
-        for el_ns in root.iter():
-            for ak, av in list(el_ns.items()):
-                if isinstance(ak, str) and (ak.endswith("}type") or ak.lower() == "xsi:type"):
-                    if isinstance(av, str) and ":" in av:
-                        raw_pfx, local_t = av.split(":", 1)
-                        remapped_pfx = prefix_remap.get(raw_pfx.strip())
-                        if remapped_pfx:
-                            el_ns.set(ak, f"{remapped_pfx}:{local_t}")
-
-    atomic_write_xml(dst, tree, verify_parse=True)
+    svt_bytes = _serialize_svt(tree, prefix_uris, uri_prefixes, src_type_bindings, src.name)
+    atomic_write_bytes(dst, svt_bytes)
 
     return {
         "ok": True,

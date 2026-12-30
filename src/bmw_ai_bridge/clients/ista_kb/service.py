@@ -30,11 +30,18 @@ from .xml_decode import (
     _ENGINE_CODE_RE,
     _assess_conjunctive_validity,
     _assess_model_validity,
+    assess_document,
+    full_validity,
     _doc_header_slice,
     _extract_all_validity_attrs,
     _extract_all_validity_tags,
     _norm_chassis_code,
 )
+
+
+# Torque and fluid searches read whole documents: stop after enough useful ones, and in any case after this many.
+_MAX_PRODUCTIVE_DOCS = 6
+_MAX_DOCS_PARSED = 12
 
 
 class IstaKnowledgeBase(IstaDbBase):
@@ -112,7 +119,9 @@ class IstaKnowledgeBase(IstaDbBase):
         info_type: str = "",
         model_filter: str = "",
         limit: int = 20,
+        exclude_other_models: str = "",
     ) -> dict[str, Any]:
+        """Full-text search. `exclude_other_models` skips documents proven to belong to another car without requiring its name."""
         limit = max(1, min(int(limit), 50))
         q_fts = _fts_sanitize(query)
         m_fts = _expand_model_filter_fts(model_filter)
@@ -167,6 +176,7 @@ class IstaKnowledgeBase(IstaDbBase):
                     limit=limit,
                     source_label=lbl,
                     cross_db_errors=cross_errs,
+                    model_filter=model_filter or exclude_other_models,
                 )
             except sqlite3.DatabaseError as exc:
                 err_s = f"{lbl}: {exc}"
@@ -384,7 +394,14 @@ class IstaKnowledgeBase(IstaDbBase):
             }
         )
 
-    def lookup_fault_in_kb(self, fault_hex: str, model_filter: str = "", limit: int = 15) -> dict[str, Any]:
+    def lookup_fault_in_kb(
+        self, fault_hex: str, model_filter: str = "", limit: int = 15, *, deadline_mono: float | None = None
+    ) -> dict[str, Any]:
+        """Fault search bounded as a whole: one lookup runs up to a dozen SQLite searches, each with its own 15 s limit."""
+        with self.search_deadline(deadline_mono):
+            return self._lookup_fault_in_kb(fault_hex, model_filter, limit)
+
+    def _lookup_fault_in_kb(self, fault_hex: str, model_filter: str, limit: int) -> dict[str, Any]:
         """Searches ISTA XML KB by BOTH hex code (e.g. 8041B6, 002B15/2B15, 00002AAF) AND decimal (8405430), prioritizing hex & FEB/FKB first (#528-#530)."""
         limit = max(1, min(int(limit), 50))
         parse_err, display_hex, dec_str, terms = parse_fault_hex_query(fault_hex)
@@ -399,11 +416,7 @@ class IstaKnowledgeBase(IstaDbBase):
         def _accept_doc(item: dict[str, Any]) -> bool:
             m_st = "unverified"
             if model_filter:
-                m_st = _assess_model_validity(
-                    str(item.get("validity") or ""),
-                    str(item.get("title") or ""),
-                    model_filter,
-                )
+                m_st = assess_document(item, model_filter)
                 if m_st == "mismatch":
                     return False
                 item = dict(item, model_match=m_st)
@@ -421,13 +434,14 @@ class IstaKnowledgeBase(IstaDbBase):
 
         def _run_search(term: str, *, info_type: str = "", mf: str = "", relaxed: bool = False) -> None:
             src_name = info_type or "general"
-            res = self.search_documents(term, info_type=info_type, model_filter=mf, limit=limit)
+            other_models = {"exclude_other_models": model_filter} if relaxed and model_filter else {}
+            res = self.search_documents(term, info_type=info_type, model_filter=mf, limit=limit, **other_models)
             raw_hits = list(res.get("results") or [])
             if res.get("ok") and relaxed and model_filter:
                 raw_hits = [
                     h
                     for h in raw_hits
-                    if _assess_model_validity(str(h.get("validity") or ""), str(h.get("title") or ""), model_filter) != "mismatch"
+                    if assess_document(h, model_filter) != "mismatch"
                 ]
             tagged = agg.record_subresult(
                 src_name,
@@ -585,13 +599,14 @@ class IstaKnowledgeBase(IstaDbBase):
             return [
                 h
                 for h in hits
-                if _assess_model_validity(str(h.get("validity") or ""), str(h.get("title") or ""), model_filter) != "mismatch"
+                if assess_document(h, model_filter) != "mismatch"
             ]
 
         agg = _SourceAggregator()
 
         def _comp_search(q_txt: str, *, info_type: str, mf: str = "", relaxed: bool = False) -> list[dict[str, Any]]:
-            r = self.search_documents(q_txt, info_type=info_type, model_filter=mf, limit=lim)
+            other_models = {"exclude_other_models": model_filter} if relaxed and model_filter else {}
+            r = self.search_documents(q_txt, info_type=info_type, model_filter=mf, limit=lim, **other_models)
             if r.get("ok") and relaxed and model_filter:
                 filtered = _filter_relaxed_model(list(r.get("results") or []))
                 return agg.record_subresult(
@@ -633,6 +648,7 @@ class IstaKnowledgeBase(IstaDbBase):
                     limit=lim,
                     source_label=self.xml_engb_label,
                     cross_db_errors=cross_1b,
+                    model_filter=model_filter,
                 )
                 if not hits_1b and m_fts:
                     hits_1b = self._search_db(
@@ -642,10 +658,9 @@ class IstaKnowledgeBase(IstaDbBase):
                         limit=lim,
                         source_label=self.xml_engb_label,
                         cross_db_errors=cross_1b,
+                        model_filter=model_filter,
                     )
-                    if hits_1b:
-                        hits_1b = _filter_relaxed_model(hits_1b)
-                        relaxed_1b = bool(hits_1b)
+                    relaxed_1b = bool(hits_1b)
                 warn_1b: list[str] = []
                 if cross_1b:
                     warn_1b.append(
@@ -692,7 +707,7 @@ class IstaKnowledgeBase(IstaDbBase):
 
         def _pib_rank(item: dict[str, Any]) -> tuple[int, int, int]:
             t_up = (item.get("title") or "").upper()
-            v_up = (item.get("validity") or "").upper()
+            v_up = full_validity(item.get("validity")).upper()
             s_up = (item.get("snippet") or "").upper()
             starts_exact = 0 if (t_up.startswith(comp + " ") or t_up == comp or t_up.startswith(base_comp + " ")) else 1
             model_hit = 0 if (not mf_up or mf_up in t_up or mf_up in v_up or mf_up in s_up) else 1
@@ -704,7 +719,7 @@ class IstaKnowledgeBase(IstaDbBase):
         if model_filter:
             compatible_pibs: list[dict[str, Any]] = []
             for h in pib_candidates:
-                m_st = _assess_model_validity(str(h.get("validity") or ""), str(h.get("title") or ""), model_filter)
+                m_st = assess_document(h, model_filter)
                 if m_st == "mismatch":
                     excluded_pib_other_models += 1
                     continue
@@ -722,15 +737,12 @@ class IstaKnowledgeBase(IstaDbBase):
         exact_connector_found: bool | None = None
         pin_cap = max(1, min(int(max_pinout_rows), 200))
 
-        def _pin_matches_model(pin_row: dict[str, Any], card_title: str) -> bool:
-            if not model_filter:
-                return True
-            if _assess_model_validity(str(pin_row.get("validity") or ""), card_title, model_filter) == "mismatch":
-                return False
-            for pv in pin_row.get("_parent_validities") or ():
-                if _assess_model_validity(str(pv), card_title, model_filter) == "mismatch":
-                    return False
-            return True
+        def _pin_matches_model(pin_row: dict[str, Any]) -> bool:
+            # The card title is left out on purpose: in a PIB it starts with the component ID ("N47 Satellite receiver").
+            levels = [pin_row.get("validity"), *(pin_row.get("_parent_validities") or ())]
+            return not model_filter or all(
+                _assess_model_validity(full_validity(v), "", model_filter) != "mismatch" for v in levels
+            )
 
         def _strip_pin_internal(pin_row: dict[str, Any]) -> dict[str, Any]:
             return {k: v for k, v in pin_row.items() if not k.startswith("_")}
@@ -751,7 +763,7 @@ class IstaKnowledgeBase(IstaDbBase):
                         if not c_xml:
                             continue
                         any_pib_loaded = True
-                        c_pins = [p for p in parse_pinout_table(c_xml) if _pin_matches_model(p, str(card.get("title") or ""))]
+                        c_pins = [p for p in parse_pinout_table(c_xml) if _pin_matches_model(p)]
                         filtered = [_strip_pin_internal(p) for p in c_pins if (p.get("connector") or "").upper() == comp]
                         if filtered:
                             if c_errs:
@@ -798,7 +810,7 @@ class IstaKnowledgeBase(IstaDbBase):
                     eff_pins = [
                         _strip_pin_internal(p)
                         for p in parse_pinout_table(top_xml)
-                        if _pin_matches_model(p, str(card.get("title") or ""))
+                        if _pin_matches_model(p)
                     ]
                     if eff_pins:
                         if top_errs:
@@ -931,7 +943,7 @@ class IstaKnowledgeBase(IstaDbBase):
         search_res = self.search_documents(query, info_type="AZD", model_filter=model_filter, limit=lim)
         docs = agg.record_subresult("AZD", search_res, model_filter=model_filter)
         if not docs and model_filter:
-            fb_res = self.search_documents(query, info_type="AZD", limit=lim)
+            fb_res = self.search_documents(query, info_type="AZD", limit=lim, exclude_other_models=model_filter)
             docs = agg.record_subresult("AZD", fb_res, relaxed_override=True, model_filter=model_filter)
 
         # Also check standalone <TIGHTENINGTORQUES> tables (fast ~0.01s) if not already at top
@@ -947,6 +959,7 @@ class IstaKnowledgeBase(IstaDbBase):
                     limit=4,
                     source_label=self.xml_engb_label,
                     cross_db_errors=tt_cross_errs,
+                    model_filter=model_filter,
                 )
                 tt_warn = (
                     [f"Source 'TIGHTENINGTORQUES' could not verify revisions against all ISTA databases: {'; '.join(tt_cross_errs)}"]
@@ -996,8 +1009,11 @@ class IstaKnowledgeBase(IstaDbBase):
 
         torque_fetch_errors: list[str] = []
         torque_docs_loaded = 0
-        # Parse top matching documents (cap at 6 docs to guarantee < 2s latency), preserving source_db (#260, #24)
-        for doc in docs[: min(lim, 6)]:
+        # Parse documents until 6 gave usable rows (bounded to keep latency low), preserving source_db (#260, #24)
+        productive_docs = 0
+        for doc in docs[: min(lim, _MAX_DOCS_PARSED)]:
+            if productive_docs >= _MAX_PRODUCTIVE_DOCS:
+                break
             xml_text, actual_db, doc_fetch_errs = self._fetch_doc_for_extract(doc, torque_fetch_errors)
             if not xml_text:
                 continue
@@ -1007,7 +1023,7 @@ class IstaKnowledgeBase(IstaDbBase):
             for v in (
                 _extract_all_validity_attrs(doc_hdr, collapse_ws=True)
                 + _extract_all_validity_tags(doc_hdr)
-                + ([str(doc.get("validity") or "")] if doc.get("validity") else [])
+                + [full_validity(doc.get("validity"))]
             ):
                 vs = str(v or "").strip()
                 if vs and vs not in doc_val_levels:
@@ -1019,6 +1035,7 @@ class IstaKnowledgeBase(IstaDbBase):
                 q_tokens,
                 m_tokens,
             )
+            kept_before = len(all_torques)
             for t in parsed:
                 if actual_db or doc.get("source_db"):
                     t["source_db"] = actual_db or doc["source_db"]
@@ -1060,6 +1077,7 @@ class IstaKnowledgeBase(IstaDbBase):
                     continue
                 seen_keys.add(key)
                 all_torques.append(t)
+            productive_docs += len(all_torques) > kept_before
 
         # Rank best-matching torque rows first, then strip internal keys
         all_torques.sort(key=lambda x: (1 if x.get("model_match") == "match" else 0, x.get("_score", 0)), reverse=True)
@@ -1151,6 +1169,7 @@ class IstaKnowledgeBase(IstaDbBase):
                         limit=q_lim,
                         source_label=lbl,
                         cross_db_errors=cross_errs,
+                        model_filter=model_filter,
                     )
                     src_any_ok = True
                     for ce in cross_errs:
@@ -1251,8 +1270,11 @@ class IstaKnowledgeBase(IstaDbBase):
         excluded_other_models: list[dict[str, Any]] = []
         fluid_fetch_errors: list[str] = []
         fluid_docs_loaded = 0
-        # Parse top 6 highest-priority docs to keep total latency < 1.5s, preserving source_db (#260, #24)
-        for doc in merged_docs[: min(lim, 6)]:
+        # Parse documents until 6 gave usable rows (bounded to keep latency low), preserving source_db (#260, #24)
+        productive_docs = 0
+        for doc in merged_docs[: min(lim, _MAX_DOCS_PARSED)]:
+            if productive_docs >= _MAX_PRODUCTIVE_DOCS:
+                break
             xml_text, actual_db, doc_fetch_errs = self._fetch_doc_for_extract(doc, fluid_fetch_errors)
             if not xml_text:
                 continue
@@ -1262,7 +1284,7 @@ class IstaKnowledgeBase(IstaDbBase):
             for v in (
                 _extract_all_validity_attrs(doc_hdr, collapse_ws=True)
                 + _extract_all_validity_tags(doc_hdr)
-                + ([str(doc.get("validity") or "")] if doc.get("validity") else [])
+                + [full_validity(doc.get("validity"))]
             ):
                 vs = str(v or "").strip()
                 if vs and vs not in doc_val_levels:
@@ -1275,6 +1297,7 @@ class IstaKnowledgeBase(IstaDbBase):
                 q_tokens,
                 m_tokens,
             )
+            kept_before = len(all_specs)
             for sp in parsed:
                 if actual_db or doc.get("source_db"):
                     sp["source_db"] = actual_db or doc["source_db"]
@@ -1304,6 +1327,7 @@ class IstaKnowledgeBase(IstaDbBase):
                         excluded_other_models.append({k: v for k, v in sp.items() if not k.startswith("_")})
                         continue
                 all_specs.append(sp)
+            productive_docs += len(all_specs) > kept_before
 
         all_specs.sort(key=lambda x: (1 if x.get("model_match") == "match" else 0, x.get("_score", 0)), reverse=True)
         final_specs = [{k: v for k, v in s.items() if not k.startswith("_")} for s in all_specs[:lim]]

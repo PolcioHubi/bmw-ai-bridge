@@ -8,6 +8,7 @@ from typing import Any
 from xml.parsers import expat
 
 from ...file_io import atomic_write_text, xml_local_tag
+from ...xml_namespaces import scoped_namespace_prefixes
 from .xml_decode import _decode_xml_bytes, _tag_text, _unique_doc_slug
 
 _SVG_FORBIDDEN_TAGS = frozenset({"script", "foreignobject", "iframe", "object", "embed"})
@@ -116,9 +117,8 @@ def _sanitize_svg_tree(root: ET.Element) -> None:
 
 
 def _serialize_svg_root(root: ET.Element) -> str:
-    ET.register_namespace("", "http://www.w3.org/2000/svg")
-    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
-    return ET.tostring(root, encoding="unicode")
+    with scoped_namespace_prefixes({"http://www.w3.org/2000/svg": "", "http://www.w3.org/1999/xlink": "xlink"}):
+        return ET.tostring(root, encoding="unicode")
 
 
 def sanitize_svg_xml(svg_text: str) -> str:
