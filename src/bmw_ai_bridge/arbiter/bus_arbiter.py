@@ -45,6 +45,12 @@ from .state_store import (
     read_shared_state_file,
     write_shared_state_file,
 )
+from .telemetry_context import (
+    drop_samples,
+    has_unproven_dual_dme_zero,
+    interface_family,
+    is_unproven_dual_dme_zero,
+)
 from .win32_sync import _DEFAULT_MUTEX_NAME, _CrossProcessBusMutex
 
 BusOwner = Literal["none", "esys", "ista_operation", "ediabas"]
@@ -301,8 +307,10 @@ class VehicleBusArbiter:
         data = self._read_shared_state()
         if data is None or not data:
             return
-        # If a previous write failed, NEVER let stale on-disk JSON overwrite our stricter in-memory safety latch!
+        # After a failed write the disk is stale for our own latch, but it may hold a newer latch of another process.
+        # Take the union: the next successful write must never drop either of them.
         if self._persist_failure_error:
+            self._sync_union_from_disk_for_reset()
             return
         if "esys_server_connection_open" in data:
             self._esys_server_connection_open = bool(data.get("esys_server_connection_open"))
@@ -623,6 +631,14 @@ class VehicleBusArbiter:
         """Clears cached vehicle identity and telemetry (e.g., before starting a new vehicle_connect attempt)."""
         with self._lock:
             self._last_vehicle.clear()
+
+    def invalidate_measurements(self, *, voltage: bool = True, rpm: bool = True) -> None:
+        """Drops cached voltage/RPM before they are measured again, so an aborted refresh leaves no older evidence.
+
+        Vehicle identity, equipment knowledge and samples that are not being refreshed (speed, gear) keep their own time.
+        """
+        with self._lock:
+            drop_samples(self._last_vehicle, voltage=voltage, rpm=rpm)
 
     def get_esys_server_session(self) -> dict[str, str]:
         with self._lock:
@@ -1069,20 +1085,8 @@ class VehicleBusArbiter:
             prev_ip = str(self._last_vehicle.get("target_ip") or "").strip()
             new_ip = (target_ip or "").strip()
 
-            def _iface_family(raw_if: str) -> str:
-                low = (raw_if or "").strip().lower()
-                if not low:
-                    return ""
-                if low in ("dcan", "k+dcan", "std:obd", "obd", "kcan", "kdcan", "omitec", "serial"):
-                    return "dcan"
-                if "icom" in low:
-                    return "icom"
-                if low in ("enet", "ethernet", "doip"):
-                    return "enet"
-                return low
-
-            prev_if_fam = _iface_family(str(self._last_vehicle.get("interface") or ""))
-            new_if_fam = _iface_family(interface)
+            prev_if_fam = interface_family(str(self._last_vehicle.get("interface") or ""))
+            new_if_fam = interface_family(interface)
 
             # Prevent cross-vehicle context poisoning when VIN changes, blank VIN acquires a VIN, IP changes,
             # VIN-less call has blank-vs-non-blank IP mismatch or unverified telemetry against VIN-bound context,
@@ -1108,8 +1112,15 @@ class VehicleBusArbiter:
                 or (bool(new_if_fam) and bool(prev_if_fam) and new_if_fam != prev_if_fam and (not clean_vin or clean_vin != prev_vin))
                 or (reset_if_vin_missing and not clean_vin)
             )
+            channel_changed = (bool(new_ip) and bool(prev_ip) and new_ip.lower() != prev_ip.lower()) or (
+                bool(new_if_fam) and bool(prev_if_fam) and new_if_fam != prev_if_fam
+            )
             if vehicle_changed:
                 self._last_vehicle.clear()
+            elif channel_changed:
+                # Same VIN on another transport or address: the samples were read through the previous channel, so
+                # keeping them would let the write gate compare them with an address they never came from.
+                drop_samples(self._last_vehicle, voltage=True, rpm=True, speed=True, gear=True)
 
             def _valid_finite_num(val: float | None) -> float | None:
                 if val is None or isinstance(val, bool):
@@ -1179,22 +1190,25 @@ class VehicleBusArbiter:
                 self._last_vehicle["voltage_updated_mono"] = _eff_mono(voltage_measured_mono)
                 self._last_vehicle["voltage_source"] = (telemetry_source or "unknown").strip().lower()
             elif eff_clear_v:
-                self._last_vehicle.pop("voltage_v", None)
-                self._last_vehicle.pop("voltage_min_v", None)
-                self._last_vehicle.pop("voltage_max_v", None)
-                self._last_vehicle.pop("voltage_updated_mono", None)
-                self._last_vehicle.pop("voltage_source", None)
+                drop_samples(self._last_vehicle, voltage=True)
             if clean_rpm_conflict is not None:
                 # Conflicting RPM readings: record conflict and clear any stale RPM until a new consistent reading (#07)
                 self._last_vehicle["rpm_conflict"] = clean_rpm_conflict
                 self._last_vehicle["rpm_conflict_updated_mono"] = _eff_mono(
                     rpm_conflict_measured_mono if rpm_conflict_measured_mono is not None else rpm_measured_mono
                 )
-                self._last_vehicle.pop("rpm", None)
-                self._last_vehicle.pop("rpm_updated_mono", None)
-                self._last_vehicle.pop("rpm_source", None)
-                self._last_vehicle.pop("rpm_bank1_updated_mono", None)
-                self._last_vehicle.pop("rpm_bank2_updated_mono", None)
+                drop_samples(self._last_vehicle, rpm=True)
+            elif eff_rpm is not None and self._last_vehicle.get("dual_dme") is True and is_unproven_dual_dme_zero(
+                eff_rpm, rpm_bank1_measured_mono, rpm_bank2_measured_mono
+            ):
+                # One bank at zero says nothing about the other engine ECU: it neither replaces a zero that both banks
+                # confirmed (which keeps its own age) nor lifts an rpm_conflict, and any other older sample is void.
+                if (
+                    eff_clear_rpm
+                    or self._last_vehicle.get("rpm", 0.0) > 0.0
+                    or has_unproven_dual_dme_zero(self._last_vehicle)
+                ):
+                    drop_samples(self._last_vehicle, rpm=True)
             elif eff_rpm is not None:
                 rpm_ts_cands = [
                     m
@@ -1218,19 +1232,13 @@ class VehicleBusArbiter:
                 else:
                     self._last_vehicle.pop("rpm_bank2_updated_mono", None)
             elif eff_clear_rpm:
-                self._last_vehicle.pop("rpm", None)
-                self._last_vehicle.pop("rpm_updated_mono", None)
-                self._last_vehicle.pop("rpm_source", None)
-                self._last_vehicle.pop("rpm_bank1_updated_mono", None)
-                self._last_vehicle.pop("rpm_bank2_updated_mono", None)
+                drop_samples(self._last_vehicle, rpm=True)
             if eff_spd is not None:
                 self._last_vehicle["vehicle_speed_kmh"] = eff_spd
                 self._last_vehicle["speed_updated_mono"] = _eff_mono(speed_measured_mono)
                 self._last_vehicle["speed_source"] = (telemetry_source or "unknown").strip().lower()
             elif clear_missing_telemetry:
-                self._last_vehicle.pop("vehicle_speed_kmh", None)
-                self._last_vehicle.pop("speed_updated_mono", None)
-                self._last_vehicle.pop("speed_source", None)
+                drop_samples(self._last_vehicle, speed=True)
             if clean_gear_conflict is not None:
                 # Conflicting gear readings (e.g. P+D, N+R): store conflict and clear stale unambiguous gear (B01).
                 self._last_vehicle["gear_conflict"] = clean_gear_conflict
@@ -1238,9 +1246,7 @@ class VehicleBusArbiter:
                     gear_conflict_measured_mono if gear_conflict_measured_mono is not None else gear_measured_mono
                 )
                 self._last_vehicle["gear_conflict_source"] = (gear_conflict_source or telemetry_source or "unknown").strip().lower()
-                self._last_vehicle.pop("gear_position", None)
-                self._last_vehicle.pop("gear_updated_mono", None)
-                self._last_vehicle.pop("gear_source", None)
+                drop_samples(self._last_vehicle, gear=True)
             elif gear_position and gear_position.strip():
                 # Only a fresh unambiguous gear_position clears an active gear_conflict (B01)!
                 self._last_vehicle["gear_position"] = gear_position.strip().upper()
@@ -1250,9 +1256,10 @@ class VehicleBusArbiter:
                 self._last_vehicle.pop("gear_conflict_updated_mono", None)
                 self._last_vehicle.pop("gear_conflict_source", None)
             elif clear_missing_telemetry:
-                self._last_vehicle.pop("gear_position", None)
-                self._last_vehicle.pop("gear_updated_mono", None)
-                self._last_vehicle.pop("gear_source", None)
+                drop_samples(self._last_vehicle, gear=True)
+            if self._last_vehicle.get("dual_dme") is True and has_unproven_dual_dme_zero(self._last_vehicle):
+                # The second engine ECU became known only now; the zero stored earlier came from one bank.
+                drop_samples(self._last_vehicle, rpm=True)
             self._last_vehicle["updated_mono"] = now_mono
             self._last_vehicle["updated_at"] = now_wall
 
@@ -1311,6 +1318,8 @@ class VehicleBusArbiter:
             if isinstance(ctx.get(k), (int, float)) and not isinstance(ctx.get(k), bool)
         ]
         r_mono = min(rpm_monos) if rpm_monos else None
+        if out["dual_dme"] is True and has_unproven_dual_dme_zero(ctx):
+            r_mono = None
         if r_mono is not None and (now_mono - r_mono) <= rpm_max_age_s and "rpm" in ctx:
             out["rpm"] = ctx["rpm"]
             out["rpm_age_s"] = round(max(0.0, now_mono - r_mono), 1)

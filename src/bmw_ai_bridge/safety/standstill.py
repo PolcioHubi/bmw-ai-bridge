@@ -20,7 +20,7 @@ AUTO_TRANSMISSION_SA_CODES = frozenset({"205", "206", "2TB", "2TC", "2TE", "2TF"
 
 
 def normalize_sa_code(code: str) -> str:
-    """Canonicalizes BMW FA SA/SALAPA option codes so e.g. '0205', '205', 'S0205A', 'SA0205' all map to '205' (#10)."""
+    """Canonicalizes BMW FA SA/SALAPA option codes so e.g. '0205', '205', 'S0205A', 'S205A', 'SA0205' all map to '205' (#10)."""
     c = str(code or "").strip().upper().lstrip("$+-")
     if len(c) == 6 and c.startswith("S0") and c.endswith("A"):
         c = c[2:-1]
@@ -30,6 +30,8 @@ def normalize_sa_code(code: str) -> str:
         c = c[2:]
     elif len(c) == 5 and c.startswith("SA"):
         c = c[2:]
+    elif len(c) == 5 and c[0] == "S" and c[-1] == "A":
+        c = c[1:-1]
     elif len(c) == 4 and c[0] in ("S", "0"):
         c = c[1:]
     return c

@@ -6,11 +6,18 @@ import hashlib
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, cast
 
+from ..diagnostics import is_ecu_not_fitted_response, is_ecu_transport_error
 from ..mcp_helpers import (
     classify_test_automation_config,
+    extract_first_value,
     validate_test_automation_target_binding,
+)
+from ..mcp_helpers.ediabas_classifier import (
+    CODING_JOB_TOKENS,
+    classify_ediabas_mutating_risk,
+    is_ediabas_job_mutating,
 )
 from ..mcp_helpers.ta_classifier import extract_test_automation_result_dir
 from ..orchestrator import (
@@ -22,6 +29,7 @@ from ..safety import (
     _extract_sgbd_stem,
     is_dme_sgbd,
 )
+from ..telemetry_completeness import assess_ediabas_telemetry_completeness
 from .esys_properties import _resolve_safe_export_path
 
 _TA_CONFIG_MAX_BYTES = 16 * 1024 * 1024
@@ -126,6 +134,7 @@ def _read_bounded_ta_config(path: Path, max_bytes: int = _TA_CONFIG_MAX_BYTES) -
     return raw
 
 
+# Files that may confirm a run. Keep identical to ConfirmingReportExtensions in IstaOperationBridge.ReportStatus.cs.
 _TA_REPORT_EXTENSIONS: frozenset[str] = frozenset({".xml", ".json", ".html", ".htm"})
 
 
@@ -461,6 +470,9 @@ def _enforce_new_ta_report_artifact(
     bound_report_paths = _extract_bound_report_paths(run_res, result_dir)
 
     out = dict(run_res)
+    worker_outcome = out.get("execution_outcome")
+    if not is_mutating and worker_outcome == "CONFIRMED_OK":
+        out["execution_outcome"] = "INCOMPLETE"  # a reply refused below must not keep the worker's confirmation
     out["pre_launch_file_count"] = len(pre_files)
     out["pre_snapshot_complete"] = pre_complete
     out["post_snapshot_complete"] = post_complete
@@ -538,6 +550,8 @@ def _enforce_new_ta_report_artifact(
         out["ta_process_launched"] = True
         out["execution_outcome"] = "CONFIRMED_OK"
         out["unresolved"] = False
+    elif worker_outcome is not None:
+        out["execution_outcome"] = worker_outcome
     return out
 
 
@@ -555,7 +569,7 @@ def _partition_reboot_targets(
     """Deduplicates reboot targets, excludes protected DME/DDE SGBDs unless authorized, and orders central gateways last."""
     dyn_dme_rb = {
         _extract_sgbd_stem(str(discovered_ecus.get(k) or ""))
-        for k in ("g_motor", "g_motor2", "d_motor", "d_motor2", "g_mrmot", "d_mrmot", "g_re_dme", "d_0012", "d_0013")
+        for k in ("g_motor", "g_motor2", "d_motor", "d_motor2", "g_mrmot", "d_mrmot", "g_re_dme", "d_0012", "d_0013", "d_0010", "d_0014", "g_tee4")
         if discovered_ecus.get(k)
     }
     dyn_dme_rb.discard("")
@@ -593,6 +607,58 @@ def _partition_reboot_targets(
     return non_gw_sgbds + gw_sgbds, excluded_dme_sgbds
 
 
+_GATEWAY_ALTERNATIVES = {"g_cas": "g_zgw", "g_zgw": "g_cas"}
+
+
+def _ident_confirms_ecu(reply: Any) -> bool:
+    return isinstance(reply, dict) and reply.get("ok") is True and assess_ediabas_telemetry_completeness(reply).trusted
+
+
+def _plan_reboot_gateways(
+    target_sgbds: list[str],
+    discovered_ecus: dict[str, Any],
+    ident: Callable[[str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Settles which gateway a car has before the first reset of a reboot of all ECUs.
+
+    Gateways are reset last, so a missing one used to show up only after every other ECU had been reset. A car has g_cas
+    or g_zgw, and the absent one may be skipped only when the other one proves itself; g_zgw replaces g_cas only on cars
+    with a BCP/IPB (same rule as EdiabasScanner). Returns `not_fitted` (group -> its IDENT reply), or `failed` with `reply`
+    and `error_kind` when the equipment stays unclear, in which case nothing may be reset.
+    """
+    wanted = [sg for sg in target_sgbds if sg.strip().lower() in (*_GATEWAY_ALTERNATIVES, "d_cas")]
+    known = {str(x).strip().lower() for pair in discovered_ecus.items() for x in pair}
+    replies: dict[str, dict[str, Any]] = {}
+
+    def _reply(group: str) -> dict[str, Any]:
+        if group not in replies:
+            replies[group] = ident(group)
+        return replies[group]
+
+    not_fitted: dict[str, dict[str, Any]] = {}
+    for sg in wanted:
+        group = sg.strip().lower()
+        reply = _reply(group)
+        if _detect_unresolved_execution(reply) is not None:
+            return {"failed": sg, "reply": reply, "error_kind": "unknown", "not_fitted": {}}
+        if _ident_confirms_ecu(reply):
+            continue
+        other = _GATEWAY_ALTERNATIVES.get(group)
+        if other is not None and group not in known and is_ecu_not_fitted_response(reply):
+            other_reply = _reply(other)
+            if _detect_unresolved_execution(other_reply) is not None:
+                return {"failed": other, "reply": other_reply, "error_kind": "unknown", "not_fitted": {}}
+            variant = str(extract_first_value(other_reply, ("VARIANTE", "ECU_SGBD")) or "").strip().lower()
+            if _ident_confirms_ecu(other_reply) and (other == "g_cas" or variant.startswith(("bcp", "ipb"))):
+                not_fitted[group] = reply
+                continue
+            if is_ecu_transport_error(other_reply):
+                return {"failed": other, "reply": other_reply, "error_kind": "transport_error", "not_fitted": {}}
+        kind = "transport_error" if is_ecu_transport_error(reply) else "ident_read_error"
+        return {"failed": sg, "reply": reply, "error_kind": kind, "not_fitted": {}}
+    return {"not_fitted": not_fitted}
+
+
 def _classify_abl_effective_risk(
     t_risk: OperationRisk,
     abl_real_name: str,
@@ -628,6 +694,17 @@ def _classify_abl_effective_risk(
     if any(k in abl_upper or k in ref_jobs_upper for k in ("CODIER", "CODING", "CAFD", "FA_SCHREIBEN")):
         if risk_rank["coding"] > risk_rank[eff_abl_risk]:
             eff_abl_risk = "coding"
+    # An ABL must not rank below a job it calls. The classifier's "coding" default for unknown names is not evidence
+    # (nearly every ABL names some STATUS_/STEUERN_ job), so "coding" counts only when the name itself says so.
+    for raw_job in insp.get("referenced_ediabas_jobs") or []:
+        job = str(raw_job).strip().upper()
+        if not is_ediabas_job_mutating(job):
+            continue
+        job_risk = classify_ediabas_mutating_risk(job)
+        if job_risk == "coding" and not any(tok in job for tok in CODING_JOB_TOKENS):
+            continue
+        if risk_rank.get(job_risk, 5) > risk_rank[eff_abl_risk]:
+            eff_abl_risk = cast(OperationRisk, job_risk)
     abl_jobs_truncated = bool(insp.get("referenced_ediabas_jobs_truncated"))
     if abl_jobs_truncated:
         if risk_rank["security_lifecycle"] > risk_rank[eff_abl_risk]:

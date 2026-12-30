@@ -14,6 +14,8 @@ from typing import Any, Callable, TextIO
 from ..config import BridgeConfig
 from ._worker_ipc import (
     BusGuardMixin,
+    GuardedStdinWrite,
+    WorkerNotStartedError,
     close_proc_streams,
     make_unknown_state_result,
     read_log_tail as _read_log_tail,
@@ -56,7 +58,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
         found = shutil.which("java")
         if found:
             return Path(found)
-        raise FileNotFoundError("Java runtime not found")
+        raise WorkerNotStartedError("Java runtime not found")
 
     def _classpath(self) -> str:
         lib = self.cfg.paths.esys_home / "lib"
@@ -195,7 +197,7 @@ class EsysJavaWorkerClient(BusGuardMixin):
         self._cleanup_handles(kill_if_alive=True)
         cls_file = self.cfg.workers.esys_java_classes / "EsysPsdzWorker.class"
         if not cls_file.exists():
-            raise FileNotFoundError(
+            raise WorkerNotStartedError(
                 f"EsysPsdzWorker.class not compiled at {cls_file}. Compile workers/esys-java first."
             )
 
@@ -462,15 +464,6 @@ class EsysJavaWorkerClient(BusGuardMixin):
                 # Construct with `cmd` and `_req_id` last so params cannot overwrite them
                 payload = {**norm_params, "cmd": cmd, "_req_id": req_id}
                 line_out = json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
-                # #05: Re-check original telemetry freshness AFTER lock acquisition, JVM start/restart,
-                # and payload prep — immediately BEFORE writing to stdin!
-                if assert_fresh is not None:
-                    stale_pre_write = assert_fresh()
-                    if stale_pre_write is not None:
-                        out_stale = dict(stale_pre_write)
-                        out_stale.setdefault("execution_outcome", "NOT_SENT")
-                        out_stale.setdefault("completed_steps", [])
-                        return out_stale
                 write_err: list[BaseException] = []
 
                 def _write_stdin() -> None:
@@ -481,12 +474,20 @@ class EsysJavaWorkerClient(BusGuardMixin):
                     except BaseException as we:
                         write_err.append(we)
 
-                wt: threading.Thread | None = None
+                sender = GuardedStdinWrite(
+                    _write_stdin,
+                    name="esys-java-stdin-write",
+                    assert_fresh=assert_fresh,
+                )
+                send_deadline = total_deadline
                 try:
-                    # Bound stdin write so >4KB payloads cannot deadlock on Windows 4KB pipe buffer if initPsdz() stalls
-                    wt = threading.Thread(target=_write_stdin, daemon=True, name="esys-java-stdin-write")
-                    wt.start()
-                    wt.join(timeout=max(0.5, total_deadline - time.monotonic()))
+                    # The final freshness check runs inside send(), after everything else is prepared, right before the first byte.
+                    # Bound stdin write so >4KB payloads cannot deadlock on Windows 4KB pipe buffer if the worker stalls
+                    not_sent = sender.send(lambda: max(0.5, send_deadline - time.monotonic()))
+                    if not_sent is not None:
+                        return not_sent
+                    wt = sender.thread
+                    assert wt is not None
                     if wt.is_alive():
                         err_tail = _read_log_tail(self._stderr_log_path, 2048)
                         detached_reader = self._reader_thread
@@ -712,7 +713,8 @@ class EsysJavaWorkerClient(BusGuardMixin):
                                 unmatched_deadline = min(total_deadline, time.monotonic() + 0.5)
                             continue
                 except BaseException as exc:
-                    if not isinstance(exc, (TimeoutError, RuntimeError)):
+                    wt = sender.thread
+                    if not isinstance(exc, (TimeoutError, RuntimeError)) and not sender.abandon():
                         wt_alive = wt is not None and wt.is_alive()
                         detached_reader = self._reader_thread
                         detached_stderr = self._stderr_file

@@ -15,9 +15,45 @@ from pathlib import Path
 from typing import Any
 
 
-def xml_local_tag(tag: str) -> str:
-    """Strips optional XML namespace `{uri}Tag` and returns lowercase local tag name."""
-    return tag.split("}")[-1].lower()
+def xml_local_tag(tag: Any) -> str:
+    """Strips optional XML namespace `{uri}Tag` and returns lowercase local tag name ("" for comments, whose tag is a function)."""
+    return tag.split("}")[-1].lower() if isinstance(tag, str) else ""
+
+
+class _CommentKeepingBuilder(ET.TreeBuilder):
+    """TreeBuilder that keeps comments; the ones outside the root element are moved to the start/end of the root."""
+
+    def __init__(self) -> None:
+        super().__init__(insert_comments=True)
+        self._root: ET.Element | None = None
+        self._depth = 0
+        self._before_root: list[str] = []
+
+    def start(self, tag: Any, attrs: Any, /) -> Any:
+        el = super().start(tag, attrs)
+        if self._root is None:
+            self._root = el
+            el.extend(ET.Comment(text) for text in self._before_root)
+        self._depth += 1
+        return el
+
+    def end(self, tag: str, /) -> Any:
+        self._depth -= 1
+        return super().end(tag)
+
+    def comment(self, text: str | None, /) -> Any:
+        if self._depth:
+            return super().comment(text)
+        if self._root is None:
+            self._before_root.append(text or "")
+        else:
+            self._root.append(ET.Comment(text))
+        return ET.Comment(text)
+
+
+def parse_xml_keep_comments(path: Path) -> ET.ElementTree[Any]:
+    """Parses XML that will be edited and written back; plain `ET.parse` silently drops every comment."""
+    return ET.parse(path, parser=ET.XMLParser(target=_CommentKeepingBuilder()))
 
 
 @contextlib.contextmanager

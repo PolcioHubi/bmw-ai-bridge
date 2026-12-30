@@ -9,6 +9,7 @@ import time
 from typing import Any, Literal
 
 from ..bmw_dictionaries import lookup_ecu_description
+from ..diagnostics.powertrain import assess_powertrain_coverage
 from ..mcp_helpers import (
     err_response,
     extract_first_value,
@@ -28,7 +29,7 @@ from .prepurchase_helpers import (
     count_independent_vin17_sources,
     evaluate_prepurchase_dtc_verdict,
 )
-from .vin_telemetry import _normalize_ecu_vin
+from .vin_telemetry import _normalize_ecu_vin, classify_vin_candidates
 
 
 def resolve_health_report_scan_targets(sm: str, arch: str) -> tuple[list[str], str]:
@@ -178,7 +179,10 @@ def evaluate_health_report_vin_consistency(
     hr_unique_vins: dict[str, list[str]] = {}
     for ecu_v_k, ecu_v_val in hr_ecu_vins.items():
         hr_unique_vins.setdefault(ecu_v_val, []).append(ecu_v_k)
-    hr_vin_mismatch = len(hr_unique_vins) > 1
+    hr_agreement = classify_vin_candidates(
+        [v for v in hr_unique_vins if len(v) == 17], [v for v in hr_unique_vins if len(v) == 7]
+    )
+    hr_vin_mismatch = bool(hr_agreement["vin_conflict"] or hr_agreement["vin_suffix_conflict"])
     should_clear = False
     if hr_ecu_vins:
         report["ecu_vins"] = hr_ecu_vins
@@ -196,6 +200,7 @@ def evaluate_health_report_vin_consistency(
         if req_hr_vin_hint:
             hint_matches_any = any(
                 (len(req_hr_vin_hint) == 17 and uv == req_hr_vin_hint)
+                or (len(req_hr_vin_hint) == 17 and len(uv) == 7 and req_hr_vin_hint.endswith(uv))
                 or (len(req_hr_vin_hint) == 7 and uv.endswith(req_hr_vin_hint))
                 or (len(req_hr_vin_hint) not in (7, 17) and uv == req_hr_vin_hint)
                 for uv in hr_unique_vins
@@ -285,7 +290,13 @@ def render_health_report_markdown(
             md_lines.append("- No faults recorded across responding ECUs.")
     else:
         for f in report["faults_summary"]:
-            kb_titles = "; ".join(k["title"] for k in (f.get("ista_kb_top") or []) if isinstance(k, dict) and k.get("title"))
+            kb_titles = "; ".join(
+                f"{k['title']}{' [model filter relaxed]' if k.get('model_filter_relaxed') else ''}"
+                for k in (f.get("ista_kb_top") or [])
+                if isinstance(k, dict) and k.get("title")
+            )
+            if (f.get("ista_kb_status") or {}).get("partial"):
+                kb_titles = f"{kb_titles or 'n/a'} (KB lookup incomplete)"
             code_disp = (
                 f"UNPARSED({f.get('raw_code') or 'unknown'})"
                 if f.get("unparsed_dtc")
@@ -331,18 +342,36 @@ def _measurements(sets: Any) -> list[tuple[str, float, str]]:
     return readings
 
 
+# Result names as they appear in BMW's own SGBDs (bdc/bcp history, sme* state of health and isolation), without `_WERT`.
+_HISTORY_COUNT_RE = re.compile(r"STAT_ANZAHL_ERGEBNISSAETZE|STAT_IBS_USFG_HAEUFIGKEITSZAEHLER")
+_SOH_RE = re.compile(
+    r"(?:STAT_)?(?:HV_)?(?:SOH|ALTERUNG_(?:EL_)?KAPAZITAET)(?:_TS|_HVS)?|STAT_ALTERUNG_KAPA_(?:MIN|MEAN|MAX)_HVS"
+)
+_ISOLATION_RE = re.compile(
+    r"(?:STAT_)?(?:HV_)?(?:ISO|ISOLATION(?:SWIDERSTAND)?|ISOLIERWIDERSTAND)(?:_G2X)?"
+    r"|STAT_ISOWIDERSTAND(?:_EXT_TRG|_EXT_STD|_INT|_INTERN|_GESAMT)?"
+)
+
+
+def battery_history_count(sets: Any) -> float:
+    """Highest number of recorded battery pre-damage events (0 when none was reported)."""
+    return max((v for name, v, _ in _measurements(sets) if _HISTORY_COUNT_RE.fullmatch(name)), default=0.0)
+
+
 def has_battery_measurement(sets: Any, probe: str) -> bool:
     """Require a numeric value for the requested diagnostic channel."""
     for name, value, unit in _measurements(sets):
         if value < 0:
             continue
-        if probe == "soh" and re.fullmatch(r"(?:STAT_)?(?:HV_)?(?:SOH|ALTERUNG_(?:EL_)?KAPAZITAET)(?:_TS|_HVS)?", name):
+        if probe == "soh" and _SOH_RE.fullmatch(name):
             if value <= 100 and unit in ("", "%", "percent", "prozent"):
                 return True
-        if probe == "isolation" and re.fullmatch(r"(?:STAT_)?(?:HV_)?(?:ISO|ISOLATION(?:SWIDERSTAND)?|ISOLIERWIDERSTAND)(?:_G2X)?", name):
+        if probe == "isolation" and _ISOLATION_RE.fullmatch(name):
             if unit in ("", "ohm", "kohm", "mohm", "ω", "kω", "mω"):
                 return True
-        if probe == "history" and ("VORSCHAEDIGUNG" in name or "TIEFENTLADUNG" in name or name == "STAT_BATT_HIST"):
+        if probe == "history" and (
+            "VORSCHAEDIGUNG" in name or "TIEFENTLADUNG" in name or name == "STAT_BATT_HIST" or _HISTORY_COUNT_RE.fullmatch(name)
+        ):
             return True
     return False
 
@@ -630,10 +659,14 @@ def evaluate_psdz_forensics_result(
             f"PSdZ ECU programming counter read failed or returned empty ecu_context ({ecu_ctx_err or 'empty ecu_context'}); flash cycle counts could NOT be verified.",
         )
     else:
+        # Expect the DMEs this car must have, not only those the EDIABAS scan happened to reach: otherwise a silent
+        # DME would also excuse its missing flash counter. Only a confirmed BEV has none.
+        powertrain = audit.get("powertrain") or {}
+        missing_engine_ecus = powertrain.get("missing_engine_ecus") or []
         expected_dme_addrs: set[str] = set()
-        if motor_grp in discovered_prgs:
+        if motor_grp in discovered_prgs or powertrain.get("topology") != "bev":
             expected_dme_addrs.add("12")
-        if ("g_motor2" in discovered_prgs) or ("d_motor2" in discovered_prgs):
+        if any(g in discovered_prgs or g in missing_engine_ecus for g in ("g_motor2", "d_motor2")):
             expected_dme_addrs.add("13")
         dme_addrs_seen: set[str] = set()
         dme_counter_missing = False
@@ -742,19 +775,26 @@ def finalize_prepurchase_verdict(
     ecu_vin_identities: dict[str, tuple[str, str] | None],
 ) -> None:
     """Evaluate powertrain/odometer/VIN17/DTC/coverage checks and populate final verdict fields on audit."""
-    engine_ecu_responded = (
-        (motor_grp in discovered_prgs)
-        or ("g_eme" in discovered_prgs)
-        or ("g_sme" in discovered_prgs)
-        or ("g_mrsme" in discovered_prgs)
-    )
+    # `audit["powertrain"]` comes from the scan; without it only the answering groups are known, not the topology.
+    powertrain = audit.get("powertrain") or assess_powertrain_coverage(
+        discovered_prgs, topology="unknown", primary_group=motor_grp
+    ).to_dict()
+    engine_ecu_responded = bool(powertrain["complete"])
     audit["engine_ecu_responded"] = engine_ecu_responded
     if audit["ok"]:
+        hv_note = (
+            f" An HV ECU answered, but the drivetrain topology is '{powertrain['topology']}', and only a confirmed BEV has no engine ECU."
+            if powertrain["hv_responded"]
+            else ""
+        )
         vb.require(
             "engine_ecu_responded",
             engine_ecu_responded,
             ok_message="Powertrain ECU responded.",
-            fail_message=f"Engine / powertrain ECU ({motor_grp}/g_eme/g_sme/g_mrsme) did not respond to IDENT; powertrain VIN/faults could NOT be verified.",
+            fail_message=(
+                f"Engine / powertrain ECU ({'/'.join(powertrain['missing_engine_ecus']) or motor_grp}) did not respond to IDENT; "
+                f"powertrain VIN/faults could NOT be verified.{hv_note}"
+            ),
             unavailable_on_fail=True,
         )
         vb.require(

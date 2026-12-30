@@ -12,7 +12,8 @@ from typing import Annotated, Any, Callable
 
 from pydantic import Field
 
-from ..diagnostics import is_ecu_not_fitted_response, is_ecu_transport_error
+from ..arbiter.telemetry_context import interface_family
+from ..diagnostics import VehicleFacts, is_ecu_not_fitted_response, is_ecu_transport_error
 from ..diagnostics.completeness import OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS
 from ..telemetry_completeness import assess_ediabas_telemetry_completeness
 from ..diagnostics.scanner import project_decoded_dtc
@@ -66,6 +67,7 @@ from ..server_helpers.ista_live_helpers import (
     _norm_abl_identifier as _norm_abl_identifier,
     _normalize_reset_target_key as _normalize_reset_target_key,
     _partition_reboot_targets,
+    _plan_reboot_gateways,
     _read_bounded_ta_config as _read_bounded_ta_config,
     _read_live_ta_bytes as _read_live_ta_bytes,
     _resolve_existing_ta_workflow_config,
@@ -210,6 +212,13 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
             else:
                 targets = list(UNIVERSAL_SCAN_GROUPS.get(arch, UNIVERSAL_SCAN_GROUPS["BN2020"]))
 
+            # Only a VIN read moments ago over this same connection says which engine ECUs the car must have.
+            same_channel = (
+                bool(eff_ip)
+                and str(ctx_now.get("target_ip") or "").strip().lower() == eff_ip.lower()
+                and interface_family(str(ctx_now.get("interface") or "")) == interface_family(interface)
+            )
+            vt_vin = str(ctx_now.get("vin") or "").strip().upper() if same_channel else ""
             vt_scanner = orch.make_scanner(owner="ista_operation")
             vt_scan = vt_scanner.scan_ecus(
                 targets,
@@ -222,6 +231,7 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 include_freeze_frames=include_freeze_frames,
                 decode_prg_dtcs=decode_faults,
                 decode_kb_dtcs=False,
+                vehicle_facts=lambda: VehicleFacts(vt_vin, arbiter.is_known_dual_dme(vt_vin)),
             )
             dtc_reads_ok = vt_scan.dtc_reads_ok
             dtc_reads_failed = vt_scan.dtc_reads_failed
@@ -418,10 +428,63 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                 if stale_after_init is not None:
                     return _rb_stale_abort(stale_after_init, idx=0, aborted_sg=target_sgbds[0])
 
+                def _rb_ident(sg: str) -> dict[str, Any]:
+                    return ista_net.call("ediabas_job", {"sgbd": sg, "job": "IDENT", "interface": ctx.interface, "remote_host": ctx.enet_ip})
+
+                absent_gateways: dict[str, dict[str, Any]] = {}
+                if is_all_reboot:
+                    gw_plan = _plan_reboot_gateways(target_sgbds, disc_rb, _rb_ident)
+                    if gw_plan.get("failed"):
+                        gw_sg, gw_reply, gw_kind = str(gw_plan["failed"]), gw_plan["reply"], str(gw_plan["error_kind"])
+                        gw_err = str(gw_reply.get("error_text") or gw_reply.get("error") or "IDENT failed")
+                        gw_unknown = gw_kind == "unknown"
+                        return {
+                            "ok": False,
+                            "action": "reboot_ecus",
+                            "error_code": (
+                                "ERR_EXECUTION_STATE_UNKNOWN"
+                                if gw_unknown
+                                else ("ERR_TRANSPORT_ERROR" if gw_kind == "transport_error" else "ERR_IDENT_FAILED")
+                            ),
+                            "error": (
+                                f"The gateway of this car could not be determined (IDENT on '{gw_sg}': {gw_kind}: {gw_err}); no ECU was reset. "
+                                "Check the connection, or name the ECUs in ecu_sgbds instead of ALL."
+                            ),
+                            **(
+                                {
+                                    "execution_state": "UNKNOWN",
+                                    "process_left_running": bool(gw_reply.get("process_left_running")),
+                                    "pid": gw_reply.get("pid"),
+                                    "process_name": gw_reply.get("process_name") or "BmwIstaBridge.exe",
+                                }
+                                if gw_unknown
+                                else {"execution_outcome": "NOT_SENT"}
+                            ),
+                            "partial_ok": False,
+                            "rebooted_ok": 0,
+                            "rebooted_failed": 0,
+                            "attempted_targets": [],
+                            "completed_steps": [],
+                            "unexecuted_targets": list(target_sgbds),
+                            "aborted_at_sgbd": gw_sg,
+                            "excluded_dme_sgbds": excluded_dme_sgbds,
+                            "results": [{"sgbd": gw_sg, "ok": False, "stage": "IDENT", "error_kind": gw_kind, "error": gw_err}],
+                        }
+                    absent_gateways = gw_plan["not_fitted"]
+
                 for idx, sg in enumerate(target_sgbds):
+                    if sg.lower() in absent_gateways:
+                        gw_absent = absent_gateways[sg.lower()]
+                        results_rb.append({
+                            "sgbd": sg,
+                            "skipped": True,
+                            "reason": "optional_ecu_not_fitted",
+                            "error": gw_absent.get("error_text") or gw_absent.get("error"),
+                        })
+                        continue
                     if is_all_reboot:
                         # Only reset actually fitted/responding ECUs when rebooting ALL
-                        id_r = ista_net.call("ediabas_job", {"sgbd": sg, "job": "IDENT", "interface": ctx.interface, "remote_host": ctx.enet_ip})
+                        id_r = _rb_ident(sg)
                         unres_id = _detect_unresolved_execution(id_r)
                         if unres_id is not None:
                             results_rb.append({"sgbd": sg, "ok": False, "execution_state": "UNKNOWN", "error": unres_id.get("error_text") or unres_id.get("error")})
@@ -434,15 +497,20 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                                 "pid": unres_id.get("pid"),
                                 "process_name": unres_id.get("process_name") or "BmwIstaBridge.exe",
                                 "error": f"IDENT on '{sg}' returned UNKNOWN/process_left_running; aborted remaining ECU reboots.",
+                                "attempted_targets": list(attempted),
+                                "do_not_retry_vehicle_operation": True,
+                                "completed_steps": [str(i.get("sgbd") or "") for i in results_rb if i.get("ok") is True],
+                                "unexecuted_targets": list(target_sgbds[idx:]),
                                 "rebooted_ok": ok_cnt,
                                 "rebooted_failed": fail_cnt + 1,
                                 "excluded_dme_sgbds": excluded_dme_sgbds,
                                 "results": results_rb,
                             }
                         if not id_r.get("ok") or not assess_ediabas_telemetry_completeness(id_r).trusted:
-                            if (is_ecu_not_fitted_response(id_r) and sg.lower() in (OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS | {"g_mmi"})
+                            if (is_ecu_not_fitted_response(id_r)
                                     and sg.lower() not in {str(k).lower() for k in disc_rb}
-                                    and sg.lower() not in {str(v).lower() for v in disc_rb.values()}):
+                                    and sg.lower() not in {str(v).lower() for v in disc_rb.values()}
+                                    and sg.lower() in (OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS | {"g_mmi"})):
                                 results_rb.append({
                                     "sgbd": sg,
                                     "skipped": True,
@@ -469,6 +537,9 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                                 "error_code": "ERR_TRANSPORT_ERROR" if is_transport_err else "ERR_IDENT_FAILED",
                                 "error": f"IDENT on '{sg}' failed ({err_kind}: {err_msg}); aborted remaining ECU reboots.",
                                 "partial_ok": ok_cnt > 0,
+                                **({} if attempted else {"execution_outcome": "NOT_SENT"}),
+                                "attempted_targets": list(attempted),
+                                "do_not_retry_vehicle_operation": bool(attempted),
                                 "rebooted_ok": ok_cnt,
                                 "rebooted_failed": fail_cnt,
                                 "completed_steps": completed_ecus,
@@ -511,6 +582,9 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                             "pid": r_rst.get("pid") or (unres_rst.get("pid") if unres_rst else None),
                             "process_name": r_rst.get("process_name") or (unres_rst.get("process_name") if unres_rst else "BmwIstaBridge.exe"),
                             "error": f"STEUERGERAETE_RESET on '{sg}' ended in UNKNOWN state; aborted remaining ECU reboots.",
+                            "attempted_targets": list(attempted),
+                            "completed_steps": [str(i.get("sgbd") or "") for i in results_rb if i.get("ok") is True],
+                            "unexecuted_targets": list(target_sgbds[idx + 1 :]),
                             "rebooted_ok": ok_cnt,
                             "rebooted_failed": fail_cnt,
                             "excluded_dme_sgbds": excluded_dme_sgbds,
@@ -1268,8 +1342,9 @@ def register_ista_live_tools(mcp: Any, ctx: ServerContext) -> None:
                     (not res.get("timed_out"))
                     and (not res.get("job_status"))
                     and (
-                        res.get("error_code") in (92, 95, 110)
+                        res.get("error_code") in (92, 95, 98, 110)
                         or "SYS-0002" in err_txt
+                        or "SYS-0008" in err_txt
                         or "SYS-0005" in err_txt
                         or "OBJECT FILE NOT FOUND" in err_txt
                         or "SGBD FILE NOT FOUND" in err_txt

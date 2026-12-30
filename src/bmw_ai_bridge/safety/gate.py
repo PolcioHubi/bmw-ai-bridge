@@ -19,6 +19,7 @@ from ..config import (
     effective_min_voltage_v,
     resolve_voltage_bounds,
 )
+from ..file_io import cross_process_file_lock
 from .backups import (
     BackupVerifier,
     _backup_sort_key,
@@ -797,7 +798,8 @@ class SafetyGate:
             "payload": payload,
         }
         line = json.dumps(entry, ensure_ascii=False, default=str) + "\n"
-        with self._audit_lock:
+        # Appending is seek + write on Windows, so two server processes can overwrite each other's line without this lock.
+        with self._audit_lock, cross_process_file_lock(self.cfg.paths.audit_dir / "audit.lock", timeout_s=5.0):
             last_err: OSError | None = None
             for attempt in range(5):
                 try:

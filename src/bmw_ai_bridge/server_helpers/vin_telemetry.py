@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from ..config import (
     ELEVATED_VOLTAGE_WARN_V,
@@ -14,7 +15,9 @@ from ..config import (
 )
 from ..mcp_helpers.responses import (
     _VIN_EXTRACT_KEYS_ORDERED as _VIN_EXTRACT_KEYS_ORDERED,
+    classify_vin_candidates,
     collect_ediabas_vin_candidates as collect_ediabas_vin_candidates,
+    err_response,
     normalize_ecu_vin as normalize_ecu_vin,
 )
 from ..telemetry_completeness import (
@@ -25,18 +28,80 @@ from ..telemetry_completeness import (
 )
 
 # Universal engine group keys (ICE, dual-DME V8/V12, E-series, Motorrad, i3 REx, generic DME/DDE addresses)
-_ENGINE_GROUP_KEYS = ("g_motor", "g_motor2", "d_motor", "d_motor2", "g_mrmot", "d_mrmot", "g_re_dme", "d_0012", "d_0013")
+_ENGINE_GROUP_KEYS = ("g_motor", "g_motor2", "d_motor", "d_motor2", "g_mrmot", "d_mrmot", "g_re_dme", "d_0012", "d_0013", "d_0010", "d_0014", "g_tee4")
 
 
 def extract_ecu_vin_info(res: Any) -> dict[str, Any]:
-    """Collects ALL valid VIN candidates across EDIABAS sets and flags `vin_conflict` when distinct full VINs appear (#41)."""
+    """All VIN candidates of one EDIABAS response with their agreement flags and, if earned, `verified_vin` (#41)."""
     return collect_ediabas_vin_candidates(res)
 
 
 def _extract_ecu_vin_from_result(res: Any) -> str:
-    """Extracts the best normalized VIN from an EDIABAS result, returning '' on conflicting full VINs (#41)."""
+    """Extracts the best observed VIN from an EDIABAS result, returning '' when the candidates contradict each other (#41)."""
     info = collect_ediabas_vin_candidates(res)
     return str(info.get("best_vin") or "")
+
+
+@dataclass
+class VinObservations:
+    """VIN readings gathered over several probes of one vehicle or ECU.
+
+    Incomplete responses and short VINs verify nothing, but they stay on record: a value that contradicts the VIN
+    accepted in the end must still be reported.
+    """
+
+    full_vins: list[str] = field(default_factory=list)
+    short_vins: list[str] = field(default_factory=list)
+    incomplete_reads: list[str] = field(default_factory=list)
+
+    def add(self, info: dict[str, Any], *, source: str = "") -> None:
+        self.full_vins += [v for v in info["full_vins"] if v not in self.full_vins]
+        self.short_vins += [v for v in info["short_vins"] if v not in self.short_vins]
+        if not info["read_complete"] and (info["full_vins"] or info["short_vins"]):
+            self.incomplete_reads.append(f"{source}: {info['read_loss_reason']}")
+
+    @property
+    def all_vins(self) -> list[str]:
+        return [*self.full_vins, *self.short_vins]
+
+    def classify(self, *references: str) -> dict[str, Any]:
+        """Agreement of everything observed, together with reference VINs known from elsewhere (discovery, hint)."""
+        refs = [r for r in references if r]
+        return classify_vin_candidates(
+            [*self.full_vins, *(r for r in refs if len(r) == 17)],
+            [*self.short_vins, *(r for r in refs if len(r) == 7)],
+        )
+
+
+def ecu_vin_conflict_error(info: dict[str, Any], *, source: str = "", detail: str = "within one ECU response") -> str | None:
+    """ERR_VIN_MISMATCH response when VIN candidates contradict each other, else None."""
+    if not info["vin_conflict"] and not info["vin_suffix_conflict"]:
+        return None
+    kind = "full VINs" if info["vin_conflict"] else "VIN suffixes (last 7 characters)"
+    return err_response(
+        "ERR_VIN_MISMATCH",
+        f"Conflicting {kind} {detail}{f' ({source})' if source else ''}: {[*info['full_vins'], *info['short_vins']]}.",
+        extra={
+            "vin_conflict": True,
+            "vin_suffix_conflict": bool(info["vin_suffix_conflict"]),
+            "full_vins": info["full_vins"],
+            "short_vins": info["short_vins"],
+        },
+    )
+
+
+GearEvidence = Literal["not_applicable", "measured", "conflict", "not_measured", "egs_unknown"]
+
+
+def classify_gear_evidence(has_egs: bool | None, gear_position: str, gear_conflict: Any = None) -> GearEvidence:
+    """Keeps "this car has no EGS" apart from "EGS presence unknown" and "EGS fitted, selector not measured"."""
+    if gear_conflict:
+        return "conflict"
+    if (gear_position or "").strip():
+        return "measured"
+    if has_egs is None:
+        return "egs_unknown"
+    return "not_measured" if has_egs else "not_applicable"
 
 
 def _is_hard_ediabas_init_error(res: Any) -> bool:

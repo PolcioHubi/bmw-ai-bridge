@@ -20,8 +20,10 @@ from ...config import BridgeConfig
 from .._worker_ipc import (
     BusGuardMixin,
     close_proc_streams_nonblocking as _close_proc_streams_nonblocking,
+    note_request_sent,
     terminate_and_reap_process as _terminate_and_reap,
 )
+from .batch_log import client_server_fields, write_batch_log
 from .constants import (
     ESYS_EXIT_CODES,
     HIGH_RISK_BATCH_COMMANDS,
@@ -33,6 +35,7 @@ from .constants import (
 )
 from .properties import EsysPropertiesMixin, _resolve_safe_local_path
 from .tal_filter import build_tal_filter_xml as _build_tal_filter_xml
+from .tal_status import apply_tal_status
 
 _ESYS_SERVER_START_LOCK = threading.Lock()
 _LEGACY_REMOVED_BATCH_ACTIONS = frozenset({"-addtlscertificate", "-service29csr"})
@@ -951,16 +954,20 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
         self.cfg.paths.audit_dir.mkdir(parents=True, exist_ok=True)
         tag = _unique_tag()
         log_file = self.cfg.paths.audit_dir / f"{log_prefix}_{tag}.log"
-        # #05: Final pre-dispatch telemetry freshness check AFTER CLI/properties/dir prep
-        # and immediately BEFORE subprocess.Popen!
         eff_assert_fresh = assert_fresh if assert_fresh is not None else getattr(self._freshness_tls, "checker", None)
-        if eff_assert_fresh is not None:
-            stale_pre_popen = eff_assert_fresh()
-            if stale_pre_popen is not None:
-                out_stale = dict(stale_pre_popen)
-                out_stale.setdefault("execution_outcome", "NOT_SENT")
-                out_stale.setdefault("completed_steps", [])
-                return out_stale
+        child_env = os.environ.copy()
+
+        def _stale_refusal() -> dict[str, Any] | None:
+            # #05: Final telemetry freshness check. Everything slow (properties, directories, log files) comes before it,
+            # so that only the process start itself follows.
+            stale_pre_popen = eff_assert_fresh() if eff_assert_fresh is not None else None
+            if stale_pre_popen is None:
+                return None
+            out_stale = dict(stale_pre_popen)
+            out_stale.setdefault("execution_outcome", "NOT_SENT")
+            out_stale.setdefault("completed_steps", [])
+            return out_stale
+
         timed_out = False
         process_left_running = False
         stdout = ""
@@ -979,24 +986,35 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             )
             out_f = None
             err_f = None
+            stale_refusal: dict[str, Any] | None = None
             try:
                 out_f = stdout_path.open("w", encoding="cp850", errors="replace")
                 err_f = stderr_path.open("w", encoding="cp850", errors="replace")
-                proc: subprocess.Popen[Any] = subprocess.Popen(
-                    full_args,
-                    stdout=out_f,
-                    stderr=err_f,
-                    stdin=subprocess.DEVNULL,
-                    cwd=str(self.cfg.paths.esys_home),
-                    env=os.environ.copy(),
-                    creationflags=creation_flags,
-                )
+                stale_refusal = _stale_refusal()
+                if stale_refusal is None:
+                    note_request_sent()
+                    proc: subprocess.Popen[Any] = subprocess.Popen(
+                        full_args,
+                        stdout=out_f,
+                        stderr=err_f,
+                        stdin=subprocess.DEVNULL,
+                        cwd=str(self.cfg.paths.esys_home),
+                        env=child_env,
+                        creationflags=creation_flags,
+                    )
             finally:
                 # Close parent's file descriptors immediately; child retains its inherited OS file handles cleanly
                 if out_f is not None:
                     out_f.close()
                 if err_f is not None:
                     err_f.close()
+            if stale_refusal is not None:
+                for unused_log in (stdout_path, stderr_path):
+                    try:
+                        unused_log.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return stale_refusal
             try:
                 proc.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
@@ -1041,6 +1059,10 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 except OSError:
                     stderr = ""
         else:
+            stale_refusal = _stale_refusal()
+            if stale_refusal is not None:
+                return stale_refusal
+            note_request_sent()
             proc = subprocess.Popen(
                 full_args,
                 stdin=subprocess.DEVNULL,
@@ -1050,7 +1072,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 encoding="cp850",
                 errors="replace",
                 cwd=str(self.cfg.paths.esys_home),
-                env=os.environ.copy(),
+                env=child_env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             tree_terminated = False
@@ -1128,28 +1150,23 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 raise
 
         elapsed = round(time.monotonic() - t0, 2)
-        log_write_error = ""
-        try:
-            log_file.write_text(
-                f"COMMAND: {full_args}\nTIMED_OUT: {timed_out}\nPROCESS_LEFT_RUNNING: {process_left_running}\n"
-                f"EXIT_CODE: {proc.returncode}\n\n"
-                f"=== STDOUT ===\n{stdout}\n\n=== STDERR ===\n{stderr}\n",
-                encoding="utf-8",
-                errors="replace",
-            )
-        except OSError as log_err:
-            log_write_error = f"{type(log_err).__name__}: {log_err}"
+        managed_srv_pid: int | None = None
+        if use_server:
+            with self._managed_server_lock:
+                if self._managed_server_proc is not None and self._managed_server_proc.poll() is None:
+                    managed_srv_pid = self._managed_server_proc.pid
+        proc_fields = client_server_fields(
+            client_pid=getattr(proc, "pid", None),
+            client_running=timed_out and proc.poll() is None,
+            use_server=use_server,
+            server_pid=managed_srv_pid,
+        )
 
         if timed_out:
             # With use_server=True, E-Sys.bat -server is a thin forwarder; killing the thin client leaves the
             # persistent Batch Server JVM still executing on the live vehicle bus -> must latch UNKNOWN!
             server_still_running = bool(eff_is_live and use_server)
             if is_mut or process_left_running or server_still_running:
-                managed_srv_pid: int | None = None
-                if server_still_running:
-                    with self._managed_server_lock:
-                        if self._managed_server_proc is not None and self._managed_server_proc.poll() is None:
-                            managed_srv_pid = self._managed_server_proc.pid
                 if server_still_running and managed_srv_pid:
                     eff_pid = managed_srv_pid
                     eff_proc_name = "java.exe"
@@ -1193,9 +1210,9 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                     "log_file": str(log_file),
                     "stdout_path": str(stdout_path) if stdout_path else "",
                     "stderr_path": str(stderr_path) if stderr_path else "",
+                    **proc_fields,
                 }
-                if log_write_error:
-                    res_unk["log_write_error"] = log_write_error
+                write_batch_log(log_file, res_unk, exit_code=proc.returncode, stdout=stdout, stderr=stderr)
                 return res_unk
             res_to: dict[str, Any] = {
                 "ok": False,
@@ -1212,9 +1229,9 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 "log_file": str(log_file),
                 "stdout_tail": "\n".join(stdout.splitlines()[-40:]),
                 "stderr_tail": "\n".join(stderr.splitlines()[-30:]),
+                **proc_fields,
             }
-            if log_write_error:
-                res_to["log_write_error"] = log_write_error
+            write_batch_log(log_file, res_to, exit_code=proc.returncode, stdout=stdout, stderr=stderr)
             return res_to
 
         out_res: dict[str, Any] = {
@@ -1224,7 +1241,6 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
             "use_server": use_server,
             "exit_code": proc.returncode,
             "exit_meaning": ESYS_EXIT_CODES.get(proc.returncode, "Unknown exit code"),
-            **({"log_write_error": log_write_error} if log_write_error else {}),
             "elapsed_s": elapsed,
             "command": full_args,
             "log_file": str(log_file),
@@ -1243,4 +1259,7 @@ class EsysClient(EsysPropertiesMixin, BusGuardMixin):
                 f"({ESYS_EXIT_CODES.get(proc.returncode, 'Unknown')}). ECU state may be partially updated "
                 "(execution_state=UNKNOWN): inspect SVT_ist / FS_LESEN before any further vehicle operation."
             )
+        out_res.update(proc_fields)
+        out_res = apply_tal_status(out_res, cmd_flags, stdout)
+        write_batch_log(log_file, out_res, exit_code=proc.returncode, stdout=stdout, stderr=stderr)
         return out_res

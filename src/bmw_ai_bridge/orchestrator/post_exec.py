@@ -5,7 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from ..arbiter import BusOwner, VehicleBusArbiter
+from ..arbiter import BusOwner, UnresolvedExecutionError, VehicleBusArbiter
+from ..clients._worker_ipc import WorkerNotStartedError, requests_sent_count
 from ..safety import SafetyGate
 from .models import (
     GuardedPlanSpec,
@@ -31,6 +32,12 @@ _POST_SEND_LOSS_TOKENS = frozenset({
     "ERR_MISSING_JOB_STATUS",
     "RESULT_SETS_READ_FAILED",
 })
+# JOB_STATUS texts that do not prove the ECU refused a write: the reply was missing, still pending or malformed, or the
+# ECU failed while already writing. Keep identical to AmbiguousMutatingJobStatusTokens in WorkerSafetyGuard.cs.
+_AMBIGUOUS_MUTATING_JOB_STATUS_TOKENS = (
+    "NO_RESPONSE", "RESPONSE_PENDING", "INCORRECT_LEN", "INCORRECT_RESPONSE_ID",
+    "RESPONSE_NOT_", "ERROR_ECU_RESPONSE_", "PROGRAMMING_FAILURE", "ERROR_VERIFY",
+)
 _EDIABAS_PRE_SEND_ERROR_CODES = frozenset({92, 95, 110})
 _EDIABAS_PRE_SEND_TEXT_MARKERS = (
     "SYS-0002",
@@ -93,6 +100,23 @@ def _is_undocumented_post_dispatch_ediabas_error(obj: dict[str, Any]) -> bool:
     return False
 
 
+def _is_ambiguous_mutating_job_status(obj: dict[str, Any]) -> bool:
+    """True when a sent write job ended with a JOB_STATUS that leaves open whether the ECU carried it out."""
+    if obj.get("ok") is True or "job" not in obj or str(obj.get("execution_outcome") or "").strip().upper() == "NOT_SENT":
+        return False
+    from ..mcp_helpers.ediabas_classifier import is_ediabas_job_mutating
+
+    if not is_ediabas_job_mutating(str(obj.get("job") or "")):
+        return False
+    listed = obj.get("job_statuses")
+    statuses = [str(s or "").strip().upper() for s in (obj.get("job_status"), *(listed if isinstance(listed, list) else []))]
+    # An OKAY next to an error means part of the job was carried out, so it is no clean rejection either. EdiabasBridge.Jobs.cs
+    # applies the same rule.
+    if "OKAY" in statuses and any(s and s != "OKAY" for s in statuses):
+        return True
+    return any(tok in s for s in statuses for tok in _AMBIGUOUS_MUTATING_JOB_STATUS_TOKENS)
+
+
 def _is_unconfirmed_post_launch_ta_result(obj: dict[str, Any]) -> bool:
     """True when a mutating TestAutomation run launched a process and finished without confirmed outcome (#27)."""
     if obj.get("ok") is not False or obj.get("blocked_by_safety") is True:
@@ -153,6 +177,7 @@ def detect_unresolved_mutating_result(
                     or rlr in _POST_SEND_LOSS_TOKENS
                     or (is_ed and obj.get("partial_read_loss") is True)
                     or (is_ed and _is_undocumented_post_dispatch_ediabas_error(obj))
+                    or (is_ed and _is_ambiguous_mutating_job_status(obj))
                     or (bus_owner == "ista_operation" and _is_unconfirmed_post_launch_ta_result(obj))
                 ):
                     return obj
@@ -209,7 +234,10 @@ def attach_session_close_to_result(res: Any, close_status: dict[str, Any] | None
             res.setdefault(
                 "session_close_warning",
                 (
-                    "Primary operation finished, but EDIABAS session close (ediabas_end) ended in UNKNOWN state "
+                    "The operation was refused and not sent, but EDIABAS session close (ediabas_end) ended in UNKNOWN state "
+                    "and the vehicle bus is latched unresolved. Verify the vehicle state before clearing the latch."
+                    if res.get("blocked_by_safety") is True
+                    else "Primary operation finished, but EDIABAS session close (ediabas_end) ended in UNKNOWN state "
                     "and the vehicle bus is latched unresolved. Do NOT retry the completed operation."
                 ),
             )
@@ -343,6 +371,77 @@ def release_ediabas_session_and_capture(
     return None
 
 
+def require_definite_outcome(res: dict[str, Any]) -> dict[str, Any]:
+    """Marks a live reply without a boolean `ok` as UNKNOWN; nobody may read a missing verdict as a clean rejection."""
+    if isinstance(res.get("ok"), bool):
+        return res
+    if res.get("execution_outcome") == "NOT_SENT" or res.get("blocked_by_safety") is True:
+        res["ok"] = False
+        return res
+    res.update(
+        {
+            "ok": False,
+            "unresolved": True,
+            "execution_state": "UNKNOWN",
+            "reported_ok": repr(res.get("ok"))[:64],
+        }
+    )
+    res.setdefault("error_code", "ERR_EXECUTION_STATE_UNKNOWN")
+    res.setdefault("error", "The live operation returned no boolean 'ok', so its effect on the vehicle is unknown.")
+    return res
+
+
+def surface_new_latch(res: Any, arbiter: VehicleBusArbiter) -> None:
+    """Shows a latch that appeared during this lease in the reply, even when the operation itself was refused."""
+    if not isinstance(res, dict) or isinstance(res.get("unresolved_operation"), dict):
+        return
+    latch = arbiter.get_unresolved_operation()
+    if latch is not None and latch.get("active"):
+        res["bus_latched_unresolved"] = True
+        res["unresolved_operation"] = dict(latch)
+        res["do_not_retry_vehicle_operation"] = True
+
+
+def _exception_outcome_fields(exc: BaseException | None) -> dict[str, Any]:
+    """Outcome fields for the audit record of a live operation that ended with an exception instead of a reply."""
+    latch = getattr(exc, "_bmw_unresolved_latch", None)
+    if not isinstance(latch, dict):
+        if not isinstance(exc, UnresolvedExecutionError):
+            return {}
+        latch = exc.latch or {}
+    fields: dict[str, Any] = {
+        "execution_outcome": "UNKNOWN",
+        "execution_state": "UNKNOWN",
+        "error_code": str(latch.get("error_code") or "ERR_EXECUTION_STATE_UNKNOWN")[:128],
+        "unresolved": True,
+        "do_not_retry_vehicle_operation": True,
+    }
+    if isinstance(latch.get("completed_steps"), list):
+        fields["completed_steps_count"] = len(latch["completed_steps"])
+    return fields
+
+
+def run_live_or_prove_not_sent(live_fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Runs the live callback and turns "the worker is not installed" into NOT_SENT, but only when nothing had left before.
+
+    Every other exception, and a missing worker after an earlier request, still reaches the caller, which latches the bus.
+    """
+    sent_before = requests_sent_count()
+    try:
+        return require_definite_outcome(dict(live_fn()))
+    except WorkerNotStartedError as exc:
+        if requests_sent_count() != sent_before or getattr(exc, "_bmw_completed_steps", None):
+            raise
+        return {
+            "ok": False,
+            "execution_outcome": "NOT_SENT",
+            "error_code": "ERR_WORKER_NOT_STARTED",
+            "error": f"Nothing was sent to the vehicle: {exc}",
+            "remediation": "Build or install the missing worker (run `bmw-bridge doctor`), then create a new plan.",
+            "completed_steps": [],
+        }
+
+
 def detach_active_worker_for_latch(
     ista_net: Any,
     esys_java: Any,
@@ -392,6 +491,16 @@ def detach_active_worker_for_latch(
     return None, default_proc_name
 
 
+def _latched_process(hit: dict[str, Any], res: dict[str, Any], default_name: str) -> tuple[int | None, str]:
+    """PID and name of one and the same process; a PID from one reply is never combined with a name from another."""
+    for src in (hit, res):
+        pid = _valid_pid(src.get("pid"))
+        name = str(src.get("process_name") or "").strip()
+        if pid is not None or name:
+            return pid, name or default_name
+    return None, default_name
+
+
 def handle_live_unresolved_result(
     res: dict[str, Any],
     unres_hit: dict[str, Any],
@@ -418,8 +527,7 @@ def handle_live_unresolved_result(
         res["bus_latched_unresolved"] = True
         res.setdefault("unresolved_operation", cur_latch)
     else:
-        pid_int_live = _valid_pid(unres_hit.get("pid"), res.get("pid"))
-        hit_proc = str(unres_hit.get("process_name") or res.get("process_name") or "").strip() or default_proc_name
+        pid_int_live, hit_proc = _latched_process(unres_hit, res, default_proc_name)
         latch = arbiter.mark_unresolved_operation(
             operation=spec.bus_operation,
             owner=spec.bus_owner,
@@ -522,8 +630,7 @@ def handle_readonly_unresolved_result(
         res["bus_latched_unresolved"] = True
         res.setdefault("unresolved_operation", cur_latch)
     else:
-        pid_int_ro = _valid_pid(unres_hit.get("pid"), res.get("pid"))
-        hit_proc = str(unres_hit.get("process_name") or res.get("process_name") or "").strip() or default_proc
+        pid_int_ro, hit_proc = _latched_process(unres_hit, res, default_proc)
         latch = arbiter.mark_unresolved_operation(
             operation=operation,
             owner=owner,
@@ -553,6 +660,7 @@ def record_live_post_exec_audit(
     session_close_info: dict[str, Any] | None,
     arbiter_clear_failed_info: dict[str, Any] | None,
     res: Any,
+    exc: BaseException | None = None,
 ) -> None:
     """Writes structured post-execution audit record including session close and arbiter persistence state."""
     safety.mark_plan_outcome(consumed_hash, ok=exec_ok)
@@ -566,8 +674,9 @@ def record_live_post_exec_audit(
             "ok": exec_ok,
             "duration_ms": dur_ms,
             **({"error": err_msg} if err_msg else {}),
+            **_exception_outcome_fields(exc),
         }
-        if isinstance(res, dict):
+        if exc is None and isinstance(res, dict):
             execution = res.get("execution")
             primary = execution if isinstance(execution, dict) else {}
             for field in ("execution_outcome", "execution_state", "error_code", "unresolved", "do_not_retry_vehicle_operation"):
@@ -603,6 +712,8 @@ def record_live_post_exec_audit(
             res["do_not_retry_vehicle_operation"] = True
             res["audit_write_error"] = str(audit_err)
             res["post_publish_error"] = {"stage": "audit_log", "error": f"{type(audit_err).__name__}: {audit_err}"}
+        if exc is not None:
+            setattr(exc, "_bmw_audit_write_error", f"{type(audit_err).__name__}: {audit_err}")
 
 
 def bus_guard_on_unresolved(
@@ -701,8 +812,7 @@ def latch_unresolved_result(
         res.setdefault("bus_latched_unresolved", bool(existing_out["persisted"]))
         res["unresolved_operation"] = existing_out
         return existing_out
-    pid_i = _valid_pid(hit.get("pid"), res.get("pid"))
-    proc_name = str(hit.get("process_name") or res.get("process_name") or default_proc)
+    pid_i, proc_name = _latched_process(hit, res, default_proc)
     reason = str(hit.get("error") or hit.get("error_text") or res.get("error") or "Live call returned UNKNOWN/timeout")
     lt = arbiter.mark_unresolved_operation(
         owner=owner,
@@ -748,13 +858,7 @@ def handle_dry_run_unresolved_result(
             if not res_unres["persisted"] and res_unres.get("persist_error") and "persist_error" not in latch_dry:
                 latch_dry["persist_error"] = res_unres["persist_error"]
     else:
-        pid_raw = hit_dict.get("pid") if hit_dict.get("pid") is not None else res.get("pid")
-        pid_int = (
-            int(pid_raw)
-            if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) and pid_raw > 0
-            else None
-        )
-        proc_nm = str(hit_dict.get("process_name") or res.get("process_name") or "")
+        pid_int, proc_nm = _latched_process(hit_dict, res, "")
         latch_dry = arbiter.mark_unresolved_operation(
             owner=spec.bus_owner,
             operation=f"{spec.op}:dry_run",

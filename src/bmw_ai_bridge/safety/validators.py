@@ -22,6 +22,8 @@ DME_SGBD_PREFIXES = (
 )
 DME_SGBD_EXACT = {
     "g_motor", "g_motor2", "d_motor", "d_motor2", "d_0012", "d_0013",
+    # Engine groups of older cars and the NA5 second engine address; both groups list engine SGBDs only.
+    "d_0010", "d_0014", "g_tee4", "tee4_60",
     "g_re_dme", "g_mrmot", "d_mrmot", "d_mrma22", "d_mrma24", "x_ae", "x_zes",
     "dme_bx8", "dme8ff_r", "dme8ff_l", "dme861h", "dme840h", "dme841h",
 }
@@ -126,9 +128,32 @@ def normalize_ecu_list(addresses: list[str] | None, *, include: bool = False) ->
     return values
 
 
+def normalize_diag_address(addr: Any) -> str:
+    """Canonical PSdZ address: `'12'` for an ECU, `'78000b'` for a smart actuator behind master ECU 0x78, else `''`.
+
+    PSdZ allows 0x00..0xFF and 0x010000..0xFFFFFF (`DiagAddress`); values in between, such as 0x1FF, are invalid.
+    """
+    ecu = normalize_ecu_hex(addr)
+    if ecu or addr is None or isinstance(addr, bool):
+        return ecu
+    if isinstance(addr, int):
+        val = addr
+    else:
+        raw = unicodedata.normalize("NFKC", str(addr)).strip().lower().removeprefix("0x")
+        if not re.fullmatch(r"[0-9a-f]+", raw):
+            return ""
+        val = int(raw, 16)
+    return f"{val:06x}" if 0x010000 <= val <= 0xFFFFFF else ""
+
+
+def master_ecu_hex(diag_address: str) -> str:
+    """ECU that answers for a normalized address: the master for a smart actuator, the ECU itself otherwise."""
+    return diag_address[:2]
+
+
 def normalize_tal_diag_address(addr: Any) -> str:
-    """Canonical lowercase 2-digit hex diagnostic address for TAL/SVT comparison (P1-17)."""
-    return normalize_ecu_hex(addr)
+    """2-digit address deciding about a TAL line; smart actuators follow their master, as in E-Sys' one-byte TAL filter (P1-17)."""
+    return master_ecu_hex(normalize_diag_address(addr))
 
 
 FA_VIN_XML_NAMES: frozenset[str] = frozenset({"vinlong", "vin", "vin17"})

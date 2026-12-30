@@ -36,12 +36,15 @@ from ..mcp_helpers import (
 from ..presets import resolve_bmw_platform
 from ..safety import is_valid_vin
 from ..safety.standstill import is_auto_transmission_sa
+from ..safety.validators import master_ecu_hex
 from ..server_helpers import (
-    _extract_ecu_vin_from_result,
     _normalize_ecu_vin,
     _select_discovered_enet_vehicle,
 )
 from ..server_helpers.vin_telemetry import (
+    VinObservations,
+    classify_gear_evidence,
+    ecu_vin_conflict_error,
     extract_ecu_vin_info,
     _extract_engine_rpm_detail,
     _extract_voltage_bounds,
@@ -296,11 +299,13 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     else (["g_mrzgw", "g_mrkomb", "x_kombi"] if detected_arch == "MOTORRAD" else ["g_cas", "g_zgw", "g_kombi"])
                 )
                 gw_ident: dict[str, Any] = {"ok": False}
+                vin_obs = VinObservations()
                 gw_sgbd = ""
                 gw_prg = ""
                 for g in gw_candidates:
                     gi = _vc_job(f"gw_{g}", {"sgbd": g, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
                     if gi.get("ok"):
+                        vin_obs.add(extract_ecu_vin_info(gi), source=f"{g}.IDENT")
                         gw_ident = gi
                         gw_sgbd = g
                         gw_prg = str(extract_first_value(gi, ("VARIANTE", "ECU_SGBD")) or g).strip().lower()
@@ -308,26 +313,30 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
 
                 # 3. Universal VIN extraction (C_FG_LESEN / STATUS_FAHRGESTELLNUMMER / AIF_LESEN / IDENT) — never trust unverified vin_hint as live ECU VIN!
                 gw_vin_res: dict[str, Any] = {"ok": False}
-                if extract_ecu_vin_info(gw_ident)["vin_conflict"]:
-                    arbiter.clear_vehicle_context()
-                    return err_response("ERR_VIN_MISMATCH", "Conflicting full VINs within one ECU response.", extra={"vin_conflict": True})
-                raw_vin = _extract_ecu_vin_from_result(gw_ident)
-                if not is_valid_vin(raw_vin):
+                raw_vin = ""
+                vin_err = ecu_vin_conflict_error(vin_obs.classify(), source=f"{gw_sgbd}.IDENT")
+                if vin_err is None:
+                    raw_vin = str(extract_ecu_vin_info(gw_ident)["verified_vin"])
                     vin_probe_order = ([gw_sgbd] if gw_sgbd else []) + [g for g in gw_candidates if g != gw_sgbd]
-                    for v_sgbd in vin_probe_order:
-                        for vjob in ("STATUS_FAHRGESTELLNUMMER", "CPS_LESEN", "C_FG_LESEN", "AIF_LESEN"):
-                            vr = _vc_job(f"vin_{v_sgbd}_{vjob}", {"sgbd": v_sgbd, "job": vjob, "interface": interface, "remote_host": eff_ip})
-                            if vr.get("ok"):
-                                gw_vin_res = vr
-                                if extract_ecu_vin_info(vr)["vin_conflict"]:
-                                    arbiter.clear_vehicle_context()
-                                    return err_response("ERR_VIN_MISMATCH", "Conflicting full VINs within one ECU response.", extra={"vin_conflict": True})
-                                cand_v = _extract_ecu_vin_from_result(vr)
-                                if is_valid_vin(cand_v):
-                                    raw_vin = cand_v
-                                    break
-                        if is_valid_vin(raw_vin):
+                    for v_sgbd, vjob in (
+                        (s, j)
+                        for s in vin_probe_order
+                        for j in ("STATUS_FAHRGESTELLNUMMER", "CPS_LESEN", "C_FG_LESEN", "AIF_LESEN")
+                    ):
+                        if raw_vin or vin_err is not None:
                             break
+                        vr = _vc_job(f"vin_{v_sgbd}_{vjob}", {"sgbd": v_sgbd, "job": vjob, "interface": interface, "remote_host": eff_ip})
+                        if vr.get("ok"):
+                            gw_vin_res = vr
+                            vr_info = extract_ecu_vin_info(vr)
+                            vin_obs.add(vr_info, source=f"{v_sgbd}.{vjob}")
+                            vin_err = ecu_vin_conflict_error(vr_info, source=f"{v_sgbd}.{vjob}") or ecu_vin_conflict_error(
+                                vin_obs.classify(), source=f"{v_sgbd}.{vjob}", detail="across VIN reads"
+                            )
+                            raw_vin = str(vr_info["verified_vin"])
+                if vin_err is not None:
+                    arbiter.clear_vehicle_context()
+                    return vin_err
                 # Compare direct EDIABAS VIN vs ENET discovery VIN whenever BOTH are valid (#157)
                 if is_valid_vin(raw_vin) and is_valid_vin(discovered_vin) and raw_vin != discovered_vin:
                     return err_response(
@@ -343,6 +352,13 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                 vin_source = "live_ediabas" if is_valid_vin(raw_vin) else ("enet_discovery" if is_valid_vin(discovered_vin) else "none")
                 verified_vin = raw_vin if is_valid_vin(raw_vin) else discovered_vin
+                if vin_obs.all_vins and not is_valid_vin(raw_vin):
+                    # A short VIN or a VIN from an incomplete read verifies nothing, yet it can still prove another car.
+                    ref_err = ecu_vin_conflict_error(
+                        vin_obs.classify(discovered_vin, req_vin_hint), detail="between ECU reads and ENET discovery / vin_hint"
+                    )
+                    if ref_err is not None:
+                        return ref_err
                 if req_vin_hint and verified_vin:
                     vin_ok = (
                         (len(req_vin_hint) == 17 and verified_vin == req_vin_hint)
@@ -397,7 +413,10 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 voltage_min_v: float | None = None
                 voltage_max_v: float | None = None
                 voltage_conflict: list[float] | None = None
+                # Every sample below is dated from before its request: the ECU answered some time after that moment,
+                # so the age used by the write gate can only be overstated, never understated.
                 for v_sgbd, v_job, v_args in volt_attempts:
+                    probe_mono = time.monotonic()
                     vp = _vc_job(f"volt_{v_sgbd}", {"sgbd": v_sgbd, "job": v_job, "args": v_args, "interface": interface, "remote_host": eff_ip})
                     vp_assess = assess_ediabas_telemetry_completeness(vp)
                     if vp_assess.has_data_loss:
@@ -415,11 +434,11 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                             voltage_max_v = v_max
                             if len(v_cands) > 1 and (max(v_cands) - min(v_cands)) >= 0.5:
                                 voltage_conflict = sorted(set(v_cands))
-                            voltage_measured_mono = time.monotonic()
+                            voltage_measured_mono = probe_mono
                             break
                         if zero_volt_probe is None:
                             zero_volt_probe = vp
-                            voltage_measured_mono = time.monotonic()
+                            voltage_measured_mono = probe_mono
                 if voltage_v is None and zero_volt_probe is not None:
                     volt_probe = zero_volt_probe
                     voltage_v = 0.0
@@ -469,6 +488,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                         ("STATUS_DREHZAHL", ""),
                         ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
                     ):
+                        probe_mono = time.monotonic()
                         rp = _vc_job(f"rpm_{r_job}", {"sgbd": motor_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
                         rp_assess = assess_ediabas_telemetry_completeness(rp)
                         if rp_assess.has_data_loss:
@@ -481,14 +501,14 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                 rpm_probe = rp
                                 rpm = None
                                 rpm_conflict = f"{motor_grp}.{r_job}: {r_conf}"
-                                rpm1_measured_mono = time.monotonic()
+                                rpm1_measured_mono = probe_mono
                                 rpm_measured_mono = None
                                 break
                             if rv is not None:
                                 telemetry_read_loss.pop("rpm", None)
                                 rpm_probe = rp
                                 rpm = rv
-                                rpm1_measured_mono = time.monotonic()
+                                rpm1_measured_mono = probe_mono
                                 rpm_measured_mono = rpm1_measured_mono
                                 break
                     # Check for V8/V12 Bank 2 DME2 (0x13) and cross-check RPM across both DMEs (#499 [P1], #26 [P2], #09 [P1])
@@ -509,6 +529,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                             ("STATUS_DREHZAHL", ""),
                             ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
                         ):
+                            probe_mono = time.monotonic()
                             rp2 = _vc_job(f"rpm2_{r_job}", {"sgbd": motor2_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
                             rp2_assess = assess_ediabas_telemetry_completeness(rp2)
                             if rp2_assess.has_data_loss:
@@ -521,13 +542,13 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                     rpm2_probe = rp2
                                     rpm2 = None
                                     rpm2_conflict = f"{motor2_grp}.{r_job}: {r2_conf}"
-                                    rpm2_measured_mono = time.monotonic()
+                                    rpm2_measured_mono = probe_mono
                                     break
                                 if rv2 is not None:
                                     telemetry_read_loss.pop("rpm_bank2", None)
                                     rpm2_probe = rp2
                                     rpm2 = rv2
-                                    rpm2_measured_mono = time.monotonic()
+                                    rpm2_measured_mono = probe_mono
                                     break
                         if rpm_conflict or rpm2_conflict:
                             # Never allow a single-bank 0 RPM to clear a conflict on the other bank (#07)
@@ -594,6 +615,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 )
                 spd_probe: dict[str, Any] = {"ok": False}
                 for sj, sa in spd_jobs:
+                    probe_mono = time.monotonic()
                     spd_probe = _vc_job(f"speed_{dsc_grp}", {"sgbd": dsc_grp, "job": sj, "args": sa, "interface": interface, "remote_host": eff_ip})
                     spd_assess = assess_ediabas_telemetry_completeness(spd_probe)
                     if spd_assess.has_data_loss:
@@ -602,7 +624,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                         sv = extract_max_numeric_value(spd_probe, ("GESCHWINDIGKEIT", "SPEED", "V_RAD", "RAD_GESCHW"))
                         if sv is not None and sv > 0.0:
                             vehicle_speed_kmh = float(sv)
-                            speed_measured_mono = time.monotonic()
+                            speed_measured_mono = probe_mono
                             break
                         continue
                     if spd_assess.trusted:
@@ -611,7 +633,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                             telemetry_read_loss.pop("speed", None)
                             # Keep exact unrounded km/h after unit conversion so non-zero motion never rounds down to 0.0
                             vehicle_speed_kmh = float(sv)
-                            speed_measured_mono = time.monotonic()
+                            speed_measured_mono = probe_mono
                             break
                 def _extract_gear_from_probe(
                     gp: dict[str, Any],
@@ -701,6 +723,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                     first_ok_gear_probe: dict[str, Any] | None = None
                     for gj, ga in gear_jobs:
+                        probe_mono = time.monotonic()
                         cand_gp = _vc_job(f"gear_{egs_grp}", {"sgbd": egs_grp, "job": gj, "args": ga, "interface": interface, "remote_host": eff_ip})
                         gp_assess = assess_ediabas_telemetry_completeness(cand_gp)
                         if gp_assess.has_data_loss:
@@ -712,7 +735,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                 gear_probe = cand_gp
                                 gear_position = g_lbl
                                 gear_conflict = g_conf
-                                gear_measured_mono = time.monotonic()
+                                gear_measured_mono = probe_mono
                                 if g_conf:
                                     gear_conflict_source = f"{egs_grp}.{gj}"
                                     gear_conflict_ts_utc = datetime.now(timezone.utc).isoformat()
@@ -727,7 +750,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                 gear_probe = cand_gp
                                 gear_position = g_lbl
                                 gear_conflict = g_conf
-                                gear_measured_mono = time.monotonic()
+                                gear_measured_mono = probe_mono
                                 if g_conf:
                                     gear_conflict_source = f"{egs_grp}.{gj}"
                                     gear_conflict_ts_utc = datetime.now(timezone.utc).isoformat()
@@ -840,7 +863,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                 distinct_svt_addrs: set[str] = set()
                                 svt_has_egs = False
                                 for ecu_el in ecu_els:
-                                    diag_txt = _extract_ecu_diag_from_element(ecu_el)
+                                    diag_txt = master_ecu_hex(_extract_ecu_diag_from_element(ecu_el))
                                     if diag_txt:
                                         distinct_svt_addrs.add(diag_txt)
                                     base_txt = _extract_ecu_basevariant(ecu_el).upper()
@@ -891,6 +914,10 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 standstill_loss_markers.append(f"TELEMETRY_READ_LOSS:speed({telemetry_read_loss['speed']})")
             if "gear" in telemetry_read_loss and not gear_position and not gear_conflict:
                 standstill_loss_markers.append(f"TELEMETRY_READ_LOSS:gear({telemetry_read_loss['gear']})")
+            gear_evidence = classify_gear_evidence(connect_has_egs, gear_position, gear_conflict)
+            telemetry_missing = [
+                k for k, value in (("voltage", voltage_v), ("rpm", rpm), ("speed", vehicle_speed_kmh)) if value is None
+            ] + ([] if gear_evidence in ("measured", "not_applicable") else ["gear"])
             conflict_parts: list[str] = []
             if gear_conflict:
                 conflict_parts.append(
@@ -952,6 +979,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 "vin": vin,
                 "vin_source": vin_source,
                 "vin_verified_from_vehicle": is_valid_vin(raw_vin),
+                **({"vin_incomplete_reads": vin_obs.incomplete_reads} if vin_obs.incomplete_reads and not is_valid_vin(raw_vin) else {}),
                 "series": plat.get("series", ""),
                 "mainseries": plat.get("mainseries", ""),
                 "architecture": detected_arch,
@@ -970,11 +998,11 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 "gear_conflict_detail": gear_conflict_ctx,
                 "telemetry_read_loss": telemetry_read_loss or None,
                 "telemetry_transport_complete": not bool(telemetry_read_loss),
-                "telemetry_missing": [k for k, value in (("voltage", voltage_v), ("rpm", rpm), ("speed", vehicle_speed_kmh)) if value is None]
-                                     + (["gear"] if connect_has_egs and not gear_position else []),
-                "telemetry_complete": bool(comm_ok and not telemetry_read_loss and not voltage_conflict and not rpm_conflict
-                                           and not gear_conflict and voltage_v is not None and rpm is not None
-                                           and vehicle_speed_kmh is not None and (not connect_has_egs or bool(gear_position))),
+                "telemetry_missing": telemetry_missing,
+                "telemetry_complete": bool(
+                    comm_ok and not telemetry_missing and not telemetry_read_loss and not voltage_conflict and not rpm_conflict
+                ),
+                "gear_evidence": gear_evidence,
                 "has_egs": connect_has_egs,
                 "external_bmw_processes": ext_procs,
                 "usb_dcan": ista_net.dcan_info() if interface.strip().upper() in _DCAN_INTERFACES else None,

@@ -183,7 +183,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
         """Search all 1,433 `.prg` + 433 `.grp` BMW SGBDs in ISTA\\Ecu (cached sub-ms) and list BEST/2 job names with optional `job_query` filter."""
         res = ista_net.call("sgbd_catalog", {"query": query, "inspect_sgbd": inspect_sgbd, "job_query": job_query, "job_limit": job_limit, "limit": limit})
         if isinstance(res, dict) and inspect_sgbd.strip() and not query.strip():
-            res.pop("matches", None)
+            for unasked in ("matches", "matched_count", "truncated"):
+                res.pop(unasked, None)
         return _bounded_ro(res, prefix="sgbd_catalog")
 
     @mcp.tool(annotations=RO_OFFLINE_ANN)
@@ -726,6 +727,21 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
             pre_clear_is_snaps: dict[str, Any] = {}
             pre_clear_snap_path = cfg.paths.exports_dir / f"pre_clear_dtc_{safe_filename_slug(ctx.vin or 'vehicle')}_{unique_tag()}.json"
             last_persisted_snap_path = ""
+            # Every FS_LOESCHEN / IS_LOESCHEN that left for the vehicle, whatever the ECU answered.
+            executed_steps: list[dict[str, Any]] = []
+
+            def _dispatch_evidence() -> dict[str, Any]:
+                """What was already sent, for replies that end the series early."""
+                verified = {
+                    (str(item.get("sgbd") or ""), job): item.get(flag) is True
+                    for item in report
+                    for job, flag in (("FS_LOESCHEN", "fs_verified"), ("IS_LOESCHEN", "is_verified"))
+                }
+                return {
+                    "executed_steps": [{**s, "verified": verified.get((s["sgbd"], s["step"]), False)} for s in executed_steps],
+                    "attempted_targets": list(dict.fromkeys(s["sgbd"] for s in executed_steps)),
+                    "do_not_retry_vehicle_operation": bool(executed_steps),
+                }
 
             def _persist_pre_clear_snapshot(
                 new_sgbd: str,
@@ -778,6 +794,8 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     "error_code": "ERR_EXECUTION_STATE_UNKNOWN",
                     "error": err_msg,
                     "results": report,
+                    **_dispatch_evidence(),
+                    "do_not_retry_vehicle_operation": True,
                 }
                 if isinstance(resp, dict) or unres is not None:
                     out["process_left_running"] = bool(
@@ -812,7 +830,9 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     **stale_err,
                     "ok": False,
                     "partial_ok": any_mutated,
-                    "execution_outcome": "PARTIAL_STALE_ABORT" if any_mutated else "NOT_SENT",
+                    # A refused job was sent as well, so NOT_SENT needs an empty list of steps and not just missing successes.
+                    "execution_outcome": "PARTIAL_STALE_ABORT" if executed_steps else "NOT_SENT",
+                    **_dispatch_evidence(),
                     "cleared_ok": cleared_ok_so_far,
                     "total": len(targets),
                     "completed_steps": completed_ecus,
@@ -837,7 +857,15 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                         kw["assert_fresh"] = check_fresh
                 except (TypeError, ValueError):
                     pass
-                return ista_net.call("ediabas_job", params, **kw)
+                step = {"sgbd": str(params["sgbd"]), "step": str(params["job"]), "outcome": "UNKNOWN"}
+                executed_steps.append(step)  # recorded before the call: after an exception the job may still have left
+                resp = ista_net.call("ediabas_job", params, **kw)
+                if isinstance(resp, dict):
+                    if resp.get("execution_outcome") == "NOT_SENT" or resp.get("error_code") == "ERR_TELEMETRY_STALE":
+                        executed_steps.remove(step)
+                    elif not _is_unresolved_mutating_ediabas(resp):
+                        step["outcome"] = "CONFIRMED_OK" if resp.get("ok") is True else "CONFIRMED_REJECTED"
+                return resp
 
             def _is_unresolved_mutating_ediabas(resp: Any) -> bool:
                 if not isinstance(resp, dict):
@@ -1005,6 +1033,10 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
                     return {
                         "ok": False,
                         "partial_ok": cleared_ok_so_far > 0,
+                        **({} if executed_steps else {"execution_outcome": "NOT_SENT"}),
+                        **_dispatch_evidence(),
+                        "completed_steps": [str(item.get("sgbd") or "") for item in report if item.get("verified") is True],
+                        "unexecuted_targets": list(targets[targets.index(sgbd) :]),
                         "cleared_ok": cleared_ok_so_far,
                         "total": len(targets),
                         "error_code": "ERR_BACKUP_WRITE_FAILED",
@@ -1473,6 +1505,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
             return {
                 "ok": all_ok,
                 "partial_ok": 0 < cleared_ok < len(targets),
+                "executed_steps": _dispatch_evidence()["executed_steps"],
                 "cleared_ok": cleared_ok,
                 "total": len(targets),
                 "results": report,

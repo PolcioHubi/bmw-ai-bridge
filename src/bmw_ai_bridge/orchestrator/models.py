@@ -140,6 +140,8 @@ class GuardedPlanSpec:
     require_rpm: bool = True
     require_measured_telemetry: bool = True
     artifact_paths: Mapping[str, str | list[str]] = field(default_factory=dict)
+    # Files the dry-run callback created itself; they are hashed into the plan next to `artifact_paths`.
+    generated_artifacts: dict[str, str] = field(default_factory=dict)
     extra_plan_fields: dict[str, Any] = field(default_factory=dict)
     blocked_message: str = ""
     ttl_s: float = 900.0

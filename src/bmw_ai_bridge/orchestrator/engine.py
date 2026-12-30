@@ -6,6 +6,7 @@ import inspect
 import math
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -42,6 +43,8 @@ from .post_exec import (
     latch_unresolved_result as _latch_unresolved_result,
     record_live_post_exec_audit,
     release_ediabas_session_and_capture,
+    run_live_or_prove_not_sent,
+    surface_new_latch,
 )
 from .snapshots import capture_artifact_snapshots, cleanup_snapshot_dir, safe_file_sha
 
@@ -590,7 +593,7 @@ class ExecutionOrchestrator:
         disc_ecus = fresh_ctx.get("discovered_ecus") or {}
         dyn_engine_prgs = {
             _extract_sgbd_stem(str(disc_ecus.get(k) or ""))
-            for k in ("g_motor", "g_motor2", "d_motor", "d_motor2", "g_mrmot", "d_mrmot", "g_re_dme", "d_0012", "d_0013")
+            for k in ("g_motor", "g_motor2", "d_motor", "d_motor2", "g_mrmot", "d_mrmot", "g_re_dme", "d_0012", "d_0013", "d_0010", "d_0014", "g_tee4")
             if disc_ecus.get(k)
         }
         dyn_engine_prgs.discard("")
@@ -817,6 +820,10 @@ class ExecutionOrchestrator:
                         f"Artifact file/directory contents changed during dry-run for '{spec.op}'; "
                         "refusing to register plan_hash (re-run dry_run=True)."
                     )
+                elif spec.generated_artifacts:
+                    spec = replace(spec, artifact_paths={**spec.artifact_paths, **spec.generated_artifacts})
+                    plan_payload = self.build_canonical_plan_payload(spec, ctx)
+                    computed_hash = self.safety.compute_plan_hash(plan_payload)
             except OSError as post_art_err:
                 artifact_drift_err = (
                     f"Failed to re-verify artifact file/directory after dry-run for '{spec.op}': {post_art_err}"
@@ -1185,6 +1192,7 @@ class ExecutionOrchestrator:
         session_close_info: dict[str, Any] | None = None
         arbiter_clear_failed_info: dict[str, Any] | None = None
         res: dict[str, Any] | None = None
+        failure: BaseException | None = None
         try:
             with self.arbiter.acquire(
                 spec.bus_owner,
@@ -1240,7 +1248,7 @@ class ExecutionOrchestrator:
                             spec.audit_event,
                             {"phase": "blocked_artifact_unreadable_in_lease", "op": spec.op, "risk": spec.risk, "vin": ctx_pre.vin, "error": str(art_err)},
                         )
-                        return {
+                        res = {
                             "ok": False,
                             "error_code": "ERR_ARTIFACT_UNREADABLE",
                             "error": f"Failed to hash required artifact file/directory (fail-closed): {art_err}",
@@ -1248,6 +1256,7 @@ class ExecutionOrchestrator:
                             "risk": spec.risk,
                             **aud_ex,
                         }
+                        return res
                     audit_vin = ctx.vin or ctx_pre.vin
                     if not preflight.passed:
                         extra_blk = extra_block_details(ctx) if extra_block_details else {}
@@ -1261,7 +1270,7 @@ class ExecutionOrchestrator:
                                 "blockers": preflight.blockers,
                             },
                         )
-                        return {
+                        res = {
                             **extra_blk,
                             "ok": False,
                             "error_code": "ERR_SAFETY_BLOCKED",
@@ -1271,6 +1280,7 @@ class ExecutionOrchestrator:
                             "preflight": preflight.to_dict(),
                             **aud_ex,
                         }
+                        return res
                     stale_before_consume = self.assert_telemetry_fresh_before_mutation(spec, ctx)
                     if stale_before_consume is not None:
                         aud_ex = self._safe_block_audit(
@@ -1283,11 +1293,12 @@ class ExecutionOrchestrator:
                                 "reason": stale_before_consume.get("telemetry_failure_reason", ""),
                             },
                         )
-                        return {
+                        res = {
                             **stale_before_consume,
                             "preflight": preflight.to_dict(),
                             **aud_ex,
                         }
+                        return res
                     ok_h, expected_h, msg_h = self.safety.verify_plan_hash(
                         plan_payload,
                         confirm_plan_hash,
@@ -1307,7 +1318,7 @@ class ExecutionOrchestrator:
                                 "reason": msg_h,
                             },
                         )
-                        return {
+                        res = {
                             "ok": False,
                             "error_code": "ERR_PLAN_HASH_MISMATCH",
                             "error": msg_h,
@@ -1315,6 +1326,7 @@ class ExecutionOrchestrator:
                             "risk": spec.risk,
                             **aud_ex,
                         }
+                        return res
                     consumed_hash = expected_h
                     grant = LiveExecutionGrant(
                         plan_hash=expected_h,
@@ -1391,6 +1403,7 @@ class ExecutionOrchestrator:
                                 )
                                 in_flight_marker_id = str(inf_rec.get("marker_id") or "")
                             except BusConflictError as inf_err:
+                                latched_now = self.arbiter.get_unresolved_operation() is not None
                                 aud_ex = self._safe_block_audit(
                                     spec.audit_event,
                                     {
@@ -1401,16 +1414,17 @@ class ExecutionOrchestrator:
                                         "error": str(inf_err),
                                     },
                                 )
-                                return {
+                                res = {
                                     "ok": False,
-                                    "error_code": "ERR_BUS_STATE_UNWRITABLE",
-                                    "error": f"Refusing live write: failed to persist durable in-flight marker ({inf_err}).",
+                                    "error_code": "ERR_BUS_CONFLICT" if latched_now else "ERR_BUS_STATE_UNWRITABLE",
+                                    "error": f"Refusing live write: {inf_err}",
                                     "blocked_by_safety": True,
                                     "risk": spec.risk,
                                     **aud_ex,
                                 }
+                                return res
                         try:
-                            res = dict(live_fn(ctx, preflight, grant))
+                            res = run_live_or_prove_not_sent(lambda: live_fn(ctx, preflight, grant))
                         except UnresolvedExecutionError:
                             if in_flight_marker_id:
                                 self.arbiter.release_active_in_flight_owner(in_flight_marker_id)
@@ -1509,6 +1523,8 @@ class ExecutionOrchestrator:
                     )
                     if session_close_info is not None:
                         attach_session_close_to_result(res, session_close_info)
+                    if not spec.emergency_abort:
+                        surface_new_latch(res, self.arbiter)
             exec_ok = bool(res.get("ok"))
             res["dry_run"] = False
             res["risk"] = spec.risk
@@ -1517,6 +1533,7 @@ class ExecutionOrchestrator:
             return res
         except BaseException as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
+            failure = exc
             raise
         finally:
             if consumed_hash:
@@ -1532,6 +1549,7 @@ class ExecutionOrchestrator:
                     session_close_info=session_close_info,
                     arbiter_clear_failed_info=arbiter_clear_failed_info,
                     res=res,
+                    exc=failure,
                 )
 
     def _release_ediabas_session_and_capture(

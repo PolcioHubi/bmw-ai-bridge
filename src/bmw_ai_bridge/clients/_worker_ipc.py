@@ -5,10 +5,105 @@ from __future__ import annotations
 import queue
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
 MAX_WORKER_LOG_BYTES = 5 * 1024 * 1024  # 5 MB rotation threshold
+
+_requests_sent_lock = threading.Lock()
+_requests_sent = 0
+
+
+class WorkerNotStartedError(FileNotFoundError):
+    """A native worker, or the runtime it needs, is not installed, so the request was never handed to it."""
+
+
+def note_request_sent() -> None:
+    """Counts one request about to leave for a native worker or the E-Sys CLI. Call it before the first byte goes out."""
+    global _requests_sent
+    with _requests_sent_lock:
+        _requests_sent += 1
+
+
+def requests_sent_count() -> int:
+    """Requests handed over by this process so far; an unchanged value proves that nothing was sent in between."""
+    with _requests_sent_lock:
+        return _requests_sent
+
+
+# Longest gap between the last freshness verdict and the first byte leaving. The writer thread enforces it with a plain clock
+# compare: the checker itself takes locks that the waiting caller holds.
+MAX_SEND_START_DELAY_S = 0.25
+_MAX_SEND_ATTEMPTS = 3
+
+
+class GuardedStdinWrite:
+    """One worker request written on a daemon thread, and only right after `assert_fresh` approved it.
+
+    A thread that gets to run too late writes nothing, and the measurements are judged again before the next attempt.
+    `thread` stays available when the caller is interrupted, so a blocked writer can still be detached safely.
+    """
+
+    def __init__(
+        self,
+        write: Callable[[], None],
+        *,
+        name: str,
+        assert_fresh: Callable[[], dict[str, Any] | None] | None = None,
+    ) -> None:
+        self._write = write
+        self._name = name
+        self._assert_fresh = assert_fresh
+        self._state_lock = threading.Lock()  # held only for the flag flips below, never while writing
+        self._began = False
+        self._abandoned = False
+        self.thread: threading.Thread | None = None
+
+    def abandon(self) -> bool:
+        """Forbids a write that has not begun yet. True proves that no byte left; False means the write began."""
+        with self._state_lock:
+            self._abandoned = True
+            return not self._began
+
+    def _run(self, checked_mono: float) -> None:
+        with self._state_lock:
+            too_late = self._assert_fresh is not None and time.monotonic() - checked_mono > MAX_SEND_START_DELAY_S
+            if self._abandoned or too_late:
+                return
+            self._began = True
+        note_request_sent()
+        self._write()
+
+    def send(self, join_timeout_s: Callable[[], float]) -> dict[str, Any] | None:
+        """Returns None once the write began (it may still be blocked), or a NOT_SENT reply when nothing left."""
+        for _attempt in range(_MAX_SEND_ATTEMPTS):
+            if self._assert_fresh is not None:
+                stale = self._assert_fresh()
+                if stale is not None:
+                    refusal = dict(stale)
+                    refusal.setdefault("execution_outcome", "NOT_SENT")
+                    refusal.setdefault("completed_steps", [])
+                    return refusal
+            self.thread = threading.Thread(target=self._run, args=(time.monotonic(),), daemon=True, name=self._name)
+            self.thread.start()
+            self.thread.join(timeout=join_timeout_s())
+            if self._began:
+                return None
+            if self.thread.is_alive():
+                break
+        if not self.abandon():
+            return None
+        return {
+            "ok": False,
+            "blocked_by_safety": True,
+            # Same code as a stale measurement, because a series of jobs has to stop here for the same reason.
+            "error_code": "ERR_TELEMETRY_STALE",
+            "telemetry_failure_reason": "send_delayed_after_final_check",
+            "execution_outcome": "NOT_SENT",
+            "completed_steps": [],
+            "error": "The computer was too busy to send the command right after the last check; nothing was sent.",
+        }
 
 
 def rotate_log_if_large(path: Path, *, max_bytes: int = MAX_WORKER_LOG_BYTES) -> None:
@@ -233,6 +328,7 @@ def make_unknown_state_result(
     process_left_running: bool = True,
     parent_exited: bool | None = None,
     tree_terminated: bool | None = None,
+    **extra: Any,
 ) -> dict[str, Any]:
     """Single Source of Truth for ERR_EXECUTION_STATE_UNKNOWN worker IPC envelopes."""
     out: dict[str, Any] = {
@@ -252,7 +348,31 @@ def make_unknown_state_result(
         out["parent_exited"] = bool(parent_exited)
     if tree_terminated is not None:
         out["tree_terminated"] = bool(tree_terminated)
+    out.update(extra)
     return out
+
+
+def unconfirmed_child_process_fields(
+    *,
+    parent_name: str,
+    parent_pid: int | None,
+    parent_exited: bool,
+    child_name: str,
+    child_pid: int | None = None,
+) -> dict[str, Any]:
+    """Process fields for a run whose worker started a child of its own and nobody confirmed that the whole tree ended.
+
+    `process_name` and `pid` always describe one and the same process: the worker while it lives, otherwise the child, whose
+    PID stays None unless the worker reported it. A None PID makes the latch reset look for the child by name.
+    """
+    return {
+        "process_name": child_name if parent_exited else parent_name,
+        "pid": child_pid if parent_exited else parent_pid,
+        "parent_process_name": parent_name,
+        "parent_pid": parent_pid,
+        "child_process_name": child_name,
+        "child_pid": child_pid,
+    }
 
 
 class BusGuardMixin:

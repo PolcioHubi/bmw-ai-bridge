@@ -16,6 +16,12 @@ from .dtc import (
     is_unresolved_response,
     is_zero_fault_placeholder,
 )
+from .powertrain import (
+    PowertrainCoverage,
+    VehicleFacts,
+    assess_powertrain_coverage,
+    classify_powertrain_topology,
+)
 from .scanner import EcuScanEntry, EdiabasScanner, ScanSummary
 from .verdict import AuditCheck, AuditVerdict, AuditVerdictBuilder, CheckStatus
 
@@ -28,8 +34,12 @@ __all__ = [
     "EcuScanEntry",
     "EdiabasScanner",
     "OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS",
+    "PowertrainCoverage",
     "ScanSummary",
+    "VehicleFacts",
     "_FS_LESEN_META_KEYS",
+    "assess_powertrain_coverage",
+    "classify_powertrain_topology",
     "compute_scan_completeness",
     "expand_powertrain_groups",
     "extract_unparsed_fault_fields",

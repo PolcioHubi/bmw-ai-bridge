@@ -8,6 +8,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..telemetry_completeness import assess_ediabas_telemetry_completeness
+
 try:
     from mcp.types import ToolAnnotations
 except ImportError:  # pragma: no cover
@@ -195,18 +197,40 @@ def normalize_ecu_vin(raw: Any) -> str:
     return s
 
 
+def classify_vin_candidates(full_vins: list[str], short_vins: list[str]) -> dict[str, Any]:
+    """Single agreement rule for VIN readings, whether from one response or gathered over several.
+
+    `vin_conflict` means two different full VINs. `vin_suffix_conflict` means the last seven characters disagree
+    (a full VIN next to a foreign short VIN, or two different short VINs). Either one leaves `best_vin` empty.
+    """
+    fulls = list(dict.fromkeys(full_vins))
+    shorts = list(dict.fromkeys(short_vins))
+    vin_conflict = len(fulls) > 1
+    vin_suffix_conflict = bool(shorts) and len({v[-7:] for v in (*fulls, *shorts)}) > 1
+    best_vin = ""
+    if not vin_conflict and not vin_suffix_conflict:
+        best_vin = next(iter((*fulls, *shorts)), "")
+    return {
+        "best_vin": best_vin,
+        "full_vins": fulls,
+        "short_vins": shorts,
+        "vin_conflict": vin_conflict,
+        "vin_suffix_conflict": vin_suffix_conflict,
+    }
+
+
 def collect_ediabas_vin_candidates(res: Any) -> dict[str, Any]:
     """Collects ALL valid 17-char and 7-char VIN candidates across all EDIABAS result sets/rows (#41).
 
-    Never stops on the first placeholder or first valid full VIN: inspects every matching row/key,
-    surfaces `vin_conflict=True` when two distinct valid 17-char VINs appear, and refuses to assign
-    an ambiguous `best_vin` when a conflict exists.
+    Never stops on the first placeholder or first valid full VIN: inspects every matching row/key and applies
+    `classify_vin_candidates`. `verified_vin` is the full VIN only when nothing disagrees with it and the worker
+    delivered the whole response; a lost result set could have held a contradicting VIN. `best_vin` is just an observation.
     """
     empty_out: dict[str, Any] = {
-        "best_vin": "",
-        "full_vins": [],
-        "short_vins": [],
-        "vin_conflict": False,
+        **classify_vin_candidates([], []),
+        "verified_vin": "",
+        "read_complete": False,
+        "read_loss_reason": "",
         "candidates": [],
     }
     if not isinstance(res, dict) or res.get("ok") is False or (res.get("ok") is None and res.get("error")):
@@ -260,23 +284,13 @@ def collect_ediabas_vin_candidates(res: Any) -> dict[str, Any]:
                 if vku in rku and rv not in (None, ""):
                     _record_raw(str(rk), rv)
 
-    vin_conflict = len(full_vins) > 1
-    if vin_conflict:
-        best_vin = ""
-    elif len(full_vins) == 1:
-        best_vin = full_vins[0]
-    elif len(short_vins) == 1:
-        best_vin = short_vins[0]
-    else:
-        best_vin = ""
-
-    return {
-        "best_vin": best_vin,
-        "full_vins": full_vins,
-        "short_vins": short_vins,
-        "vin_conflict": vin_conflict,
-        "candidates": candidates,
-    }
+    out = classify_vin_candidates(full_vins, short_vins)
+    assessment = assess_ediabas_telemetry_completeness(res)
+    out["verified_vin"] = out["best_vin"] if assessment.trusted and len(out["best_vin"]) == 17 else ""
+    out["read_complete"] = assessment.trusted
+    out["read_loss_reason"] = assessment.reason
+    out["candidates"] = candidates
+    return out
 
 
 def extract_first_value(

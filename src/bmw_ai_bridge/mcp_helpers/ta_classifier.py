@@ -41,14 +41,18 @@ _TA_CODING_ACTIONS = {
     "writefaaction",
 }
 
-_TA_ALLOWED_RO_CONFIG_PREFIXES = (
-    "opapi.",
-    "testergui.",
+# Exact keys, never prefixes: neighbours such as VehicleCommunication.ECUKom.EcuPath or Ediabas.IFHServerPath make
+# ISTA load other ECU files or start another server, so a job named like a read could write.
+# Keep identical to AllowedRoConfigKeys in workers/ista-dotnet/Safety/TestAutomationClassifier.cs.
+_TA_ALLOWED_RO_CONFIG_KEYS = frozenset({
+    "opapi.usenetworkvehicleconnections",
+    "testergui.xvm_vci_defaultinterfacetype",
+    "testergui.xvm_vci_enetip",
+    "testergui.xvm_vci_icomip",
     "bmw.rheingold.apimode",
-    "bmw.rheingold.coreframework.istaoperation.",
-    "bmw.rheingold.vehiclecommunication.",
-    "bmw.rheingold.xvm.",
-)
+    "bmw.rheingold.apimode.defaultdirectoryforsavingfiles",
+    "bmw.rheingold.apimode.vehiclesavepath",
+})
 _TA_FORBIDDEN_CONFIG_TOKENS = (
     "restart",
     "programming",
@@ -286,7 +290,10 @@ def _is_safe_ro_config_change_action(obj: dict[str, Any]) -> bool:
             return False
         if any(tok in kl for tok in _TA_FORBIDDEN_CONFIG_TOKENS):
             return False
-        if not any(kl.startswith(pref) for pref in _TA_ALLOWED_RO_CONFIG_PREFIXES):
+        if kl not in _TA_ALLOWED_RO_CONFIG_KEYS:
+            return False
+        # ISTA expands %VAR% after this check, so the value seen here would not be the value used.
+        if isinstance(cv, str) and "%" in cv:
             return False
         if (
             kl in ("defaultdirectoryforsavingfiles", "vehiclesavepath", "destinationdirectory")

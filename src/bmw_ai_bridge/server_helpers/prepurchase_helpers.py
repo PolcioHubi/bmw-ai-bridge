@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from bmw_ai_bridge.mcp_helpers import unique_tag
-from bmw_ai_bridge.safety import is_valid_vin
+from bmw_ai_bridge.safety import is_valid_vin, normalize_ecu_hex
 
 
 def build_prepurchase_dtc_observations(
@@ -237,12 +237,12 @@ def count_independent_vin17_sources(
 ) -> tuple[int, list[str], list[str]]:
     """Counts unique physical ECU identities that supplied a valid 17-char VIN (audit #23).
 
-    Deduplicates aliases sharing `(real_prg, ecu_addr)` so one physical ECU cannot satisfy the
-    >=2 independent VIN-source threshold. Never assumes independence when physical identity is unknown.
+    One diagnostic address is one physical ECU, whatever PRG name answered on it, so aliases cannot satisfy the
+    >=2 independent VIN-source threshold. Never assumes independence when the PRG or a valid address is unknown.
     Returns `(independent_count, verified_physical_ids, unknown_identity_labels)`.
     """
     verified_phys: list[str] = []
-    seen_phys: set[str] = set()
+    seen_addrs: set[str] = set()
     unknown_labels: list[str] = []
     for ecu_lbl, v_val in (ecu_vins or {}).items():
         vc = (v_val or "").strip().upper()
@@ -253,16 +253,11 @@ def count_independent_vin17_sources(
                 unknown_labels.append(ecu_lbl)
             continue
         phys = ecu_identities.get(ecu_lbl)
-        if (
-            isinstance(phys, tuple)
-            and len(phys) == 2
-            and str(phys[0] or "").strip()
-            and str(phys[1] or "").strip()
-        ):
-            pid_str = f"{str(phys[0]).strip().lower()}@{str(phys[1]).strip().lower()}"
-            if pid_str not in seen_phys:
-                seen_phys.add(pid_str)
-                verified_phys.append(pid_str)
+        prg, addr = (str(phys[0] or "").strip().lower(), normalize_ecu_hex(phys[1])) if phys and len(phys) == 2 else ("", "")
+        if prg and addr:
+            if addr not in seen_addrs:
+                seen_addrs.add(addr)
+                verified_phys.append(f"{prg}@0x{addr}")
         elif ecu_lbl not in unknown_labels:
             unknown_labels.append(ecu_lbl)
     independent_count = len(verified_phys) if verified_phys else (1 if unknown_labels else 0)

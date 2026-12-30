@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import inspect
-import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -9,12 +8,22 @@ from typing import Any, Callable
 from ..arbiter import UnresolvedExecutionError
 from ..mcp_helpers import extract_first_value, parse_all_dtc_hex_candidates, parse_dtc_hex
 from ..mcp_helpers.responses import collect_ediabas_vin_candidates
+from ..safety.validators import normalize_ecu_hex
 from .completeness import OPTIONAL_MUTUALLY_EXCLUSIVE_GROUPS, compute_scan_completeness
 from .dtc import (
     extract_unparsed_fault_fields,
     is_ecu_not_fitted_response,
     is_ecu_transport_error,
     is_unresolved_response,
+)
+from .enrichment import ENRICHMENT_BUDGET_S, PendingDescription, enrich_faults, summarize_prg_lookup
+from .powertrain import (
+    PRIMARY_ENGINE_GROUPS,
+    SECOND_ENGINE_GROUPS,
+    PowertrainTopology,
+    VehicleFacts,
+    assess_powertrain_coverage,
+    classify_powertrain_topology,
 )
 
 
@@ -55,10 +64,14 @@ def project_decoded_dtc(
         out["description_uncertainty_reason"] = f["description_uncertainty_reason"]
     if decode_faults:
         out["prg_hits"] = f.get("prg_hits", [])
+        if "prg_lookup_status" in f:
+            out["prg_lookup_status"] = f["prg_lookup_status"]
     if f.get("prg_lookup_error"):
         out["prg_lookup_error"] = f["prg_lookup_error"]
     if "ista_kb_top" in f:
         out["ista_kb_top"] = f["ista_kb_top"]
+    if "ista_kb_status" in f:
+        out["ista_kb_status"] = f["ista_kb_status"]
     if f.get("ista_kb_error"):
         out["ista_kb_error"] = f["ista_kb_error"]
     if include_freeze_frames:
@@ -79,20 +92,20 @@ def extract_ecu_physical_identity(
 ) -> tuple[str, str] | None:
     """Extracts canonical physical ECU identity `(real_prg, ecu_addr_hex)` from an IDENT response (audit #23).
 
-    Returns `None` when either `real_prg` or `ecu_addr` is missing so callers never assume
-    independence for unidentified modules.
+    Returns `None` when `real_prg` is missing or `ecu_addr` is missing, not an address (`n/a`, `true`) or above 0xFF,
+    so callers never assume independence for unidentified modules.
     """
     if not isinstance(ident_res, dict):
         return None
     real_prg = str(extract_first_value(ident_res, ("VARIANTE", "ECU_SGBD")) or fallback_prg or "").strip().lower()
-    raw_adr_obj = extract_first_value(ident_res, ("ID_SG_ADR", "ADR", "ECU_ADR"))
-    if isinstance(raw_adr_obj, int) and not isinstance(raw_adr_obj, bool):
-        ecu_addr_raw = f"0x{raw_adr_obj:02x}"
-    else:
-        s_adr = str(raw_adr_obj or "").strip().lower()
-        m_adr = re.fullmatch(r"(?:0x)?([0-9a-f]{1,4})", s_adr)
-        ecu_addr_raw = f"0x{int(m_adr.group(1), 16):02x}" if m_adr else s_adr
-    return (real_prg, ecu_addr_raw) if (real_prg and ecu_addr_raw) else None
+    ecu_addr = _ident_ecu_addr(ident_res)
+    return (real_prg, ecu_addr) if (real_prg and ecu_addr) else None
+
+
+def _ident_ecu_addr(ident_res: dict[str, Any]) -> str:
+    """Diagnostic address from IDENT as `0x12`, or `''` when the field holds anything but a one-byte address."""
+    addr = normalize_ecu_hex(extract_first_value(ident_res, ("ID_SG_ADR", "ADR", "ECU_ADR")))
+    return f"0x{addr}" if addr else ""
 
 
 def evaluate_ediabas_result_completeness(res: dict[str, Any] | None) -> list[str]:
@@ -175,6 +188,20 @@ class ScanSummary:
     budget_exceeded: bool
     elapsed_s: float
     partial_detail_frames: list[dict[str, Any]] = field(default_factory=list)
+    powertrain: dict[str, Any] = field(default_factory=dict)
+    pending_descriptions: list[PendingDescription] = field(default_factory=list)
+    description_status: dict[str, Any] = field(default_factory=dict)
+
+
+def _budget_refused(res: Any) -> bool:
+    """True when the call was never sent because the scan time budget ran out; this is not an ECU or lookup error."""
+    return isinstance(res, dict) and res.get("error_code") == "ERR_SCAN_BUDGET"
+
+
+def _failure_text(res: dict[str, Any], default: str) -> str:
+    if _budget_refused(res):
+        return "budget_exceeded"
+    return str(res.get("error_text") or res.get("error") or default)
 
 
 class EdiabasScanner:
@@ -217,6 +244,37 @@ class EdiabasScanner:
         except Exception:  # noqa: BLE001
             self._ocm_store = None
         return self._ocm_store
+
+    def _resolve_topology(self, vin: str) -> PowertrainTopology:
+        """Topology of a verified VIN from the offline typekey tables; anything unresolved stays `unknown`."""
+        decode = getattr(self._ista_kb, "decode_vin_offline", None)
+        if not vin or not callable(decode):
+            return "unknown"
+        try:
+            decoded = decode(vin)
+        except Exception:  # noqa: BLE001
+            return "unknown"
+        info = decoded.get("type_code_info") if isinstance(decoded, dict) else None
+        return classify_powertrain_topology(info if isinstance(info, dict) else None)
+
+    def describe_faults(
+        self, summary: ScanSummary, *, model_filter: str = "", deadline: float | None = None
+    ) -> list[str]:
+        """Attaches local ISTA KB / OpenCAFDMap descriptions to the faults of a finished scan; returns new warnings.
+
+        Uses no vehicle communication, so callers holding a bus lease should release it first (`defer_descriptions=True`).
+        """
+        limit = time.monotonic() + ENRICHMENT_BUDGET_S
+        pending, summary.pending_descriptions = summary.pending_descriptions, []
+        summary.description_status, warnings = enrich_faults(
+            pending,
+            ista_kb=self._ista_kb,
+            get_ocm_store=self._get_ocm_store,
+            model_filter=model_filter,
+            deadline=limit if deadline is None else min(deadline, limit),
+        )
+        summary.warnings.extend(warnings)
+        return warnings
 
     def _call_checked(self, op_tag: str, cmd: str, params: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
         call_params = dict(params)
@@ -277,7 +335,14 @@ class EdiabasScanner:
         model_filter: str = "",
         max_duration_s: float | None = 120.0,
         on_ident_hook: Callable[[str, str, dict[str, Any]], dict[str, Any] | None] | None = None,
+        vehicle_facts: Callable[[], VehicleFacts] | None = None,
+        defer_descriptions: bool = False,
     ) -> ScanSummary:
+        """Scans `targets`; `vehicle_facts` is asked after the loop, because the VIN may be verified during it.
+
+        Local DTC descriptions are looked up after the last ECU read. With `defer_descriptions=True` they are left to
+        `describe_faults`, which the caller runs once the vehicle bus is free.
+        """
         t0 = time.monotonic()
         deadline = (t0 + max(1.0, float(max_duration_s))) if max_duration_s is not None else None
         init_res: dict[str, Any] | None = None
@@ -307,7 +372,7 @@ class EdiabasScanner:
                     discovered_ecus={},
                     ecus=[],
                     faults_summary=[],
-                    warnings=[f"EDIABAS init failed: {init_res.get('error_text') or init_res.get('error') or 'init_failed'}"],
+                    warnings=[f"EDIABAS init failed: {_failure_text(init_res, 'init_failed')}"],
                     budget_exceeded=init_budget_exceeded,
                     elapsed_s=round(time.monotonic() - t0, 3),
                     partial_detail_frames=[],
@@ -347,6 +412,8 @@ class EdiabasScanner:
         skipped_optional_unfitted_count = 0
         ident_transport_errors = 0
         ident_partial_loss = False
+        pending: list[PendingDescription] = []
+        ident_vins: set[str] = set()
 
         for idx, sgbd in enumerate(targets):
             # Check deadline BEFORE idx == 0 as well so init overrun never starts IDENT past budget (#468)
@@ -376,7 +443,7 @@ class EdiabasScanner:
                         skipped_optional_unfitted_count += 1
                     elif is_transport:
                         ident_transport_errors += 1
-                    if deadline is not None and time.monotonic() >= deadline:
+                    if _budget_refused(ident_res) or (deadline is not None and time.monotonic() >= deadline):
                         budget_exceeded = True
                         extra_warnings.append(
                             f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during IDENT on {sgbd}."
@@ -388,20 +455,14 @@ class EdiabasScanner:
                             responding=False,
                             ident=ident_res,
                             extra={
-                                "error": str(ident_res.get("error_text") or ident_res.get("error") or ""),
+                                "error": _failure_text(ident_res, ""),
                                 "not_fitted": is_unfitted,
                             },
                         )
                     )
                     continue
                 real_prg = str(extract_first_value(ident_res, ("VARIANTE", "ECU_SGBD")) or "").strip().lower()
-                raw_adr_obj = extract_first_value(ident_res, ("ID_SG_ADR", "ADR", "ECU_ADR"))
-                if isinstance(raw_adr_obj, int) and not isinstance(raw_adr_obj, bool):
-                    ecu_addr_raw = f"0x{raw_adr_obj:02x}"
-                else:
-                    s_adr = str(raw_adr_obj or "").strip().lower()
-                    m_adr = re.fullmatch(r"(?:0x)?([0-9a-f]{1,4})", s_adr)
-                    ecu_addr_raw = f"0x{int(m_adr.group(1), 16):02x}" if m_adr else s_adr
+                ecu_addr_raw = _ident_ecu_addr(ident_res)
                 ecu_id_key = (real_prg, ecu_addr_raw) if (real_prg and ecu_addr_raw) else None
                 if ecu_id_key is not None:
                     hook_extra["physical_ecu_id"] = ecu_id_key
@@ -410,12 +471,14 @@ class EdiabasScanner:
                 ident_full_vins: list[str] = list(vin_info["full_vins"])
                 ident_short_vins: list[str] = list(vin_info["short_vins"])
                 ident_all_vins: list[str] = list(dict.fromkeys([*ident_full_vins, *ident_short_vins]))
-                if vin_info["vin_conflict"]:
+                ident_vin_conflict = bool(vin_info["vin_conflict"] or vin_info["vin_suffix_conflict"])
+                if vin_info["verified_vin"]:
+                    ident_vins.add(vin_info["verified_vin"])
+                if ident_vin_conflict:
                     hook_extra["vin_conflict"] = True
-                    hook_extra["conflicting_vins"] = list(ident_full_vins)
-                    extra_warnings.append(
-                        f"Conflicting full 17-char VINs in IDENT on {real_prg or sgbd}: {ident_full_vins}."
-                    )
+                    hook_extra["conflicting_vins"] = list(ident_all_vins)
+                    what = "full 17-char VINs" if vin_info["vin_conflict"] else "VIN suffixes"
+                    extra_warnings.append(f"Conflicting {what} in IDENT on {real_prg or sgbd}: {ident_all_vins}.")
                 ident_partial_reasons = evaluate_ediabas_result_completeness(ident_res)
                 if ident_partial_reasons:
                     ident_partial_loss = True
@@ -426,15 +489,16 @@ class EdiabasScanner:
                 if ecu_id_key is not None and ecu_id_key in seen_ecu_identities:
                     discovered[sgbd.lower()] = real_prg
                     prev_vins = seen_ecu_vins.setdefault(ecu_id_key, set())
-                    prev_full = {v for v in prev_vins if len(v) == 17}
-                    all_full = prev_full | set(ident_full_vins)
-                    cross_alias_conflict = len(all_full) > 1
+                    alias_vins = prev_vins | set(ident_all_vins)
+                    all_full = {v for v in alias_vins if len(v) == 17}
+                    cross_alias_conflict = len(all_full) > 1 or len({v[-7:] for v in alias_vins}) > 1
                     if cross_alias_conflict:
+                        what = "full 17-char VINs" if len(all_full) > 1 else "VIN suffixes"
                         extra_warnings.append(
-                            f"Conflicting full 17-char VINs across ECU alias {sgbd} ({real_prg}): {sorted(all_full)}."
+                            f"Conflicting {what} across ECU alias {sgbd} ({real_prg}): {sorted(alias_vins)}."
                         )
                     new_vins = [v for v in ident_all_vins if v not in prev_vins]
-                    if new_vins or vin_info["vin_conflict"] or cross_alias_conflict or ident_partial_reasons:
+                    if new_vins or ident_vin_conflict or cross_alias_conflict or ident_partial_reasons:
                         prev_vins.update(new_vins)
                         if on_ident_hook is not None:
                             on_ident_hook(sgbd, real_prg, ident_res)
@@ -500,7 +564,7 @@ class EdiabasScanner:
                 {"sgbd": sgbd, "job": "FS_LESEN", "interface": interface, "remote_host": remote_host},
                 deadline=deadline,
             )
-            if deadline is not None and time.monotonic() >= deadline:
+            if _budget_refused(fs_res) or (deadline is not None and time.monotonic() >= deadline):
                 budget_exceeded = True
                 extra_warnings.append(
                     f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during FS_LESEN on {sgbd}."
@@ -518,7 +582,7 @@ class EdiabasScanner:
                             responding=False,
                             fs_lesen=fs_res,
                             dtc_read_ok=False,
-                            dtc_read_error=str(fs_res.get("error_text") or fs_res.get("error") or "FS_LESEN failed"),
+                            dtc_read_error=_failure_text(fs_res, "FS_LESEN failed"),
                         )
                     )
                     continue
@@ -532,7 +596,7 @@ class EdiabasScanner:
                             "ok": False,
                             "partial_loss": False,
                             "partial_reasons": [],
-                            "error": str(fs_res.get("error_text") or fs_res.get("error") or "FS_LESEN failed"),
+                            "error": _failure_text(fs_res, "FS_LESEN failed"),
                             "fault_codes": [],
                             "fault_count": 0,
                         }
@@ -543,7 +607,7 @@ class EdiabasScanner:
                 dtc_failed_ecus.append(real_prg or sgbd)
                 if ecu_id_key is not None:
                     failed_ecu_identities[ecu_id_key] = len(ecus)
-                fail_err_msg = str(fs_res.get("error_text") or fs_res.get("error") or "FS_LESEN failed")
+                fail_err_msg = _failure_text(fs_res, "FS_LESEN failed")
                 fail_extra = dict(hook_extra)
                 fail_extra["dtc_observations"] = [
                     {
@@ -657,14 +721,16 @@ class EdiabasScanner:
                                 )
                             else:
                                 entry["detail_partial"] = False
+                        elif _budget_refused(ff):
+                            entry["freeze_frame"] = None
                         else:
                             entry["freeze_frame"] = None
-                            ff_err = str(ff.get("error_text") or ff.get("error") or "FS_LESEN_DETAIL failed")
+                            ff_err = _failure_text(ff, "FS_LESEN_DETAIL failed")
                             entry["freeze_frame_error"] = ff_err
                             extra_warnings.append(
                                 f"Freeze frame read (FS_LESEN_DETAIL) failed for DTC {code_hex} on {real_prg or sgbd}: {ff_err}"
                             )
-                        if deadline is not None and time.monotonic() >= deadline:
+                        if _budget_refused(ff) or (deadline is not None and time.monotonic() >= deadline):
                             budget_exceeded = True
                             if not ff_budget_warned:
                                 ff_budget_warned = True
@@ -677,10 +743,11 @@ class EdiabasScanner:
                         if not decode_budget_warned:
                             decode_budget_warned = True
                             extra_warnings.append(
-                                f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during DTC decoding on {sgbd}; remaining PRG/KB lookups skipped."
+                                f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during DTC decoding on {sgbd}; remaining PRG lookups skipped."
                             )
                         entry["prg_hits"] = []
                     else:
+                        prg_hit: Any = None
                         try:
                             prg_hit = self._call_checked(
                                 f"{op_prefix}_dtc_lookup_{sgbd}",
@@ -688,15 +755,20 @@ class EdiabasScanner:
                                 {"fault_hex": code_hex, "sgbd_hint": dtc_hint, "limit": 3},
                                 deadline=deadline,
                             )
-                            if isinstance(prg_hit, dict) and prg_hit.get("ok") is False:
+                            if _budget_refused(prg_hit):
+                                entry["prg_hits"] = []
+                            elif isinstance(prg_hit, dict) and prg_hit.get("ok") is False:
                                 entry["prg_hits"] = []
                                 p_err = str(prg_hit.get("error") or prg_hit.get("error_text") or "ediabas_lookup_dtc returned ok=False")
                                 entry["prg_lookup_error"] = p_err
+                                entry["prg_lookup_status"] = {**summarize_prg_lookup(prg_hit), "partial": True}
                                 extra_warnings.append(
                                     f"PRG DTC enrichment failed for {code_hex} on {real_prg or sgbd}: {p_err}"
                                 )
                             else:
                                 entry["prg_hits"] = (prg_hit.get("hits") or [])[:2] if isinstance(prg_hit, dict) else []
+                                if isinstance(prg_hit, dict):
+                                    entry["prg_lookup_status"] = summarize_prg_lookup(prg_hit)
                         except UnresolvedExecutionError:
                             raise
                         except Exception as prg_err:  # noqa: BLE001
@@ -705,125 +777,23 @@ class EdiabasScanner:
                             extra_warnings.append(
                                 f"PRG DTC enrichment failed for {code_hex} on {real_prg or sgbd}: {type(prg_err).__name__}: {prg_err}"
                             )
-                        if deadline is not None and time.monotonic() >= deadline:
+                        if _budget_refused(prg_hit) or (deadline is not None and time.monotonic() >= deadline):
                             budget_exceeded = True
                             if not decode_budget_warned:
                                 decode_budget_warned = True
                                 extra_warnings.append(
                                     f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during PRG DTC decoding on {sgbd}."
                                 )
-                if decode_kb_dtcs and self._ista_kb is not None:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        budget_exceeded = True
-                        if not decode_budget_warned:
-                            decode_budget_warned = True
-                            extra_warnings.append(
-                                f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during DTC decoding on {sgbd}; remaining PRG/KB lookups skipped."
-                            )
-                        entry["ista_kb_top"] = []
-                    else:
-                        try:
-                            kb_hit = self._ista_kb.lookup_fault_in_kb(code_hex, model_filter=model_filter, limit=2)
-                            if isinstance(kb_hit, dict) and kb_hit.get("ok") is False:
-                                entry["ista_kb_top"] = []
-                                k_err = str(kb_hit.get("error") or "lookup_fault_in_kb returned ok=False")
-                                entry["ista_kb_error"] = k_err
-                                extra_warnings.append(
-                                    f"ISTA KB enrichment failed for DTC {code_hex} on {real_prg or sgbd}: {k_err}"
-                                )
-                            else:
-                                entry["ista_kb_top"] = [
-                                    {"doc_id": r["doc_id"], "doc_type": r["doc_type"], "title": r["title"]}
-                                    for r in (kb_hit.get("results") or [])[:2]
-                                ]
-                        except Exception as kb_err:  # noqa: BLE001
-                            entry["ista_kb_top"] = []
-                            entry["ista_kb_error"] = f"{type(kb_err).__name__}: {kb_err}"
-                            extra_warnings.append(
-                                f"ISTA KB enrichment failed for DTC {code_hex} on {real_prg or sgbd}: {type(kb_err).__name__}: {kb_err}"
-                            )
-                        if deadline is not None and time.monotonic() >= deadline:
-                            budget_exceeded = True
-                            if not decode_budget_warned:
-                                decode_budget_warned = True
-                                extra_warnings.append(
-                                    f"Scan lease time budget ({max_duration_s:.0f}s) exceeded during ISTA KB decoding on {sgbd}."
-                                )
-                need_ocm_fallback = (decode_kb_dtcs and not entry.get("ista_kb_top")) or (
-                    decode_prg_dtcs and not entry.get("prg_hits") and not str(entry.get("ecu_text") or "").strip()
-                )
-                if need_ocm_fallback and (deadline is None or time.monotonic() < deadline):
-                    ocm_store = self._get_ocm_store()
-                    if ocm_store is not None and getattr(ocm_store, "available", False):
-                        try:
-                            from ..cafd_norm import normalize_ecu_addr
-
-                            norm_ecu_addr = normalize_ecu_addr(ecu_addr_raw) if ecu_addr_raw else ""
-                            ecu_addr_hex = f"0x{norm_ecu_addr}" if norm_ecu_addr else ""
-                            has_direct_desc = bool(
-                                str(entry.get("ecu_text") or "").strip()
-                                or str(entry.get("description") or "").strip()
-                            )
-                            if norm_ecu_addr:
-                                ocm_hit = ocm_store.lookup_dtc(code_hex, ecu_addr=ecu_addr_hex, limit=2)
-                                raw_hits = list(ocm_hit.get("hits") or []) if isinstance(ocm_hit, dict) and ocm_hit.get("ok") else []
-                                exact_hits = [
-                                    h for h in raw_hits
-                                    if isinstance(h, dict) and normalize_ecu_addr(str(h.get("ecu_addr") or "")) == norm_ecu_addr
-                                ]
-                                if exact_hits:
-                                    entry["opencafdmap_dtc_hits"] = exact_hits[:2]
-                                    if not has_direct_desc:
-                                        first_hit = exact_hits[0]
-                                        primary_desc = str(
-                                            first_hit.get("primary_en")
-                                            or first_hit.get("primary_de")
-                                            or ""
-                                        ).strip()
-                                        if primary_desc:
-                                            entry["description"] = primary_desc
-                                            entry["description_source"] = "opencafdmap_dtc"
-                                else:
-                                    # P1-43: Cross-ECU global matches are suggestions only; never assign to description.
-                                    global_hit = ocm_store.lookup_dtc(code_hex, limit=5)
-                                    g_hits = list(global_hit.get("hits") or []) if isinstance(global_hit, dict) and global_hit.get("ok") else []
-                                    if g_hits:
-                                        entry["description_suggestions"] = [
-                                            {
-                                                "ecu_addr": h.get("ecu_addr"),
-                                                "module_en": h.get("module_en", ""),
-                                                "module_de": h.get("module_de", ""),
-                                                "primary_en": h.get("primary_en", ""),
-                                                "primary_de": h.get("primary_de", ""),
-                                                "source": "opencafdmap_dtc",
-                                                "ecu_match": False,
-                                            }
-                                            for h in g_hits[:5]
-                                            if isinstance(h, dict)
-                                        ]
-                            else:
-                                # P1-43: Unknown ECU address — mark uncertainty and store global hits only as suggestions.
-                                global_hit = ocm_store.lookup_dtc(code_hex, limit=5)
-                                g_hits = list(global_hit.get("hits") or []) if isinstance(global_hit, dict) and global_hit.get("ok") else []
-                                if g_hits:
-                                    entry["description_suggestions"] = [
-                                        {
-                                            "ecu_addr": h.get("ecu_addr"),
-                                            "module_en": h.get("module_en", ""),
-                                            "module_de": h.get("module_de", ""),
-                                            "primary_en": h.get("primary_en", ""),
-                                            "primary_de": h.get("primary_de", ""),
-                                            "source": "opencafdmap_dtc",
-                                            "ecu_match": None,
-                                        }
-                                        for h in g_hits[:5]
-                                        if isinstance(h, dict)
-                                    ]
-                                if not has_direct_desc:
-                                    entry["description_uncertain"] = True
-                                    entry["description_uncertainty_reason"] = "unknown_ecu_address"
-                        except Exception:  # noqa: BLE001
-                            pass
+                if decode_kb_dtcs or decode_prg_dtcs:
+                    pending.append(
+                        PendingDescription(
+                            entry=entry,
+                            ecu_label=real_prg or sgbd,
+                            ecu_addr=ecu_addr_raw,
+                            want_kb=decode_kb_dtcs,
+                            want_prg=decode_prg_dtcs,
+                        )
+                    )
                 ecu_faults.append(entry)
 
             obs_record: dict[str, Any] = {
@@ -919,19 +889,39 @@ class EdiabasScanner:
                     )
                 )
 
-        # On pure BEVs (no ICE engine, e.g. i3/i4/iX/iX1/CE 04), g_motor/g_mrmot cleanly returns IFH-0009 while HV ECUs respond.
-        has_ev_drive = any(
-            e.responding and e.group.strip().lower() in ("g_eme", "g_eme2", "g_sme", "g_mrsme")
-            for e in ecus
+        # `discovered` also holds alias groups, which get no entry of their own.
+        responding_groups = {e.group.strip().lower() for e in ecus if e.responding} | set(discovered)
+        target_groups = {t.lower() for t in targets}
+        facts = vehicle_facts() if vehicle_facts is not None else VehicleFacts()
+        scan_vin = next(iter(ident_vins)) if len(ident_vins) == 1 else ""
+        # A VIN known from before the scan proves nothing once an ECU of this car states another one.
+        facts_vin = facts.verified_vin if facts.verified_vin and ident_vins <= {facts.verified_vin} else scan_vin
+        powertrain = assess_powertrain_coverage(
+            responding_groups,
+            topology=self._resolve_topology(facts_vin),
+            known_dual_dme=facts.known_dual_dme,
+            primary_group=next(iter(sorted(target_groups & PRIMARY_ENGINE_GROUPS)), "g_motor"),
         )
-        if has_ev_drive:
+        # Only a confirmed BEV has no combustion engine ECU. On a hybrid (or an unknown drivetrain) the same IFH-0009
+        # from g_motor next to an answering EME/SME means that the engine ECU was not reached.
+        if powertrain.topology == "bev" and powertrain.hv_responded:
             for e in ecus:
                 if (
                     not e.responding
-                    and e.group.strip().lower() in ("g_motor", "g_mrmot")
+                    and e.group.strip().lower() in PRIMARY_ENGINE_GROUPS
                     and is_ecu_not_fitted_response(e.ident)
                 ):
                     skipped_optional_unfitted_count += 1
+        silent_groups = {e.group.strip().lower() for e in ecus if not e.responding}
+        unreached_engine_ecus = [g for g in powertrain.missing_engine_ecus if run_ident and g in silent_groups]
+        for e in ecus:
+            # A second engine ECU that this car is known to have is not optional equipment.
+            if (
+                not e.responding
+                and e.group.strip().lower() in SECOND_ENGINE_GROUPS & set(unreached_engine_ecus)
+                and is_ecu_not_fitted_response(e.ident)
+            ):
+                skipped_optional_unfitted_count -= 1
 
         # SP21/SP25 vs F/G gateway mutual exclusivity:
         # - On F/G with FEM/BDC/CAS4 (0x40), g_cas responds and unfitted g_zgw cleanly returns IFH-0009.
@@ -985,11 +975,19 @@ class EdiabasScanner:
             all_warnings.append(
                 f"EDIABAS IDENT suffered {ident_transport_errors} transport/timeout error(s); vehicle scan is INCOMPLETE."
             )
-        if (budget_exceeded or ident_partial_loss or ident_transport_errors > 0) and scan_status == "complete":
+        if unreached_engine_ecus:
+            all_warnings.append(
+                f"Engine ECU(s) {unreached_engine_ecus} did not answer IDENT (drivetrain topology: {powertrain.topology}); "
+                "no other ECU can stand in for them, so engine faults are UNKNOWN."
+            )
+        if (
+            budget_exceeded or ident_partial_loss or ident_transport_errors > 0 or unreached_engine_ecus
+        ) and scan_status == "complete":
             scan_status = "partial"
             partial_scan = True
 
-        return ScanSummary(
+        final_fault_ids = {id(f) for f in faults_summary}
+        summary = ScanSummary(
             ok=bool(comp["ok"]),
             init_ok=True,
             init_result=init_res,
@@ -998,7 +996,13 @@ class EdiabasScanner:
             dtc_reads_ok=comp["dtc_reads_ok"],
             dtc_reads_failed=comp["dtc_reads_failed"],
             dtc_failed_ecus=comp["dtc_failed_ecus"],
-            dtc_scan_complete=comp["dtc_scan_complete"] and not budget_exceeded and not ident_partial_loss and ident_transport_errors == 0,
+            dtc_scan_complete=(
+                comp["dtc_scan_complete"]
+                and not budget_exceeded
+                and not ident_partial_loss
+                and ident_transport_errors == 0
+                and not unreached_engine_ecus
+            ),
             coverage_ratio=comp["coverage_ratio"],
             scan_status=scan_status,
             partial_scan=partial_scan,
@@ -1009,4 +1013,9 @@ class EdiabasScanner:
             budget_exceeded=budget_exceeded,
             elapsed_s=round(time.monotonic() - t0, 3),
             partial_detail_frames=partial_detail_frames,
+            powertrain=powertrain.to_dict(),
+            pending_descriptions=[p for p in pending if id(p.entry) in final_fault_ids],
         )
+        if summary.pending_descriptions and not defer_descriptions:
+            self.describe_faults(summary, model_filter=model_filter, deadline=deadline)
+        return summary

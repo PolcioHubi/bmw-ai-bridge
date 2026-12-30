@@ -91,6 +91,10 @@ _KNOWN_SERVICE_ACTUATION_JOBS = frozenset({
 })
 
 
+# Words that by themselves mark a persistent write (as opposed to the fail-closed "coding" default for unknown jobs).
+CODING_JOB_TOKENS = ("CODIER", "CAFD", "EEPROM", "SCHREIBEN", "WRITE")
+
+
 def is_ediabas_job_mutating(job_name: str) -> bool:
     """Strict fail-closed EDIABAS job classifier: read-only ONLY if exact-allowlisted (zero prefix/suffix heuristics)."""
     j = (job_name or "").strip().upper()
@@ -169,18 +173,7 @@ def classify_ediabas_mutating_risk(job_name: str) -> str:
         return "security_lifecycle"
     if any(tok in j for tok in ("FSC", "SWT")):
         return "fsc"
-    if any(
-        tok in j
-        for tok in (
-            "CODIER",
-            "CAFD",
-            "FA_SCHREIBEN",
-            "SPEICHER_SCHREIBEN",
-            "EEPROM",
-            "SCHREIBEN",
-            "WRITE",
-        )
-    ):
+    if any(tok in j for tok in CODING_JOB_TOKENS):
         return "coding"
     if j in _KNOWN_SERVICE_ACTUATION_JOBS:
         return "service_actuation"

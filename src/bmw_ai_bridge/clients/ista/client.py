@@ -19,16 +19,29 @@ from ...config import BridgeConfig
 from ...doctor import _read_pe_arch
 from .._worker_ipc import (
     BusGuardMixin,
+    GuardedStdinWrite,
+    WorkerNotStartedError,
     close_proc_streams,
     make_unknown_state_result,
     read_log_tail as _read_log_tail,
     rotate_log_if_large as _rotate_log_if_large,
     schedule_detached_stdin_eof,
     terminate_and_reap_process,
+    unconfirmed_child_process_fields,
 )
 from .dcan import _DCAN_INTERFACES, list_com_ports, normalize_com_port
 
 MAX_TA_CONFIG_BYTES = 16 * 1024 * 1024  # 16 MiB cap (synced with C# WorkerSafetyGuard)
+
+
+def _ta_process_fields(worker_pid: int | None, parent_exited: bool) -> dict[str, Any]:
+    """Name/PID pairs of a TestAutomation run that may still go on; the bridge alone knew the child's PID."""
+    return unconfirmed_child_process_fields(
+        parent_name="BmwIstaBridge.exe",
+        parent_pid=worker_pid,
+        parent_exited=parent_exited,
+        child_name="TestAutomation.exe",
+    )
 
 
 def read_ta_config_bytes_bounded(
@@ -446,7 +459,7 @@ class IstaDotNetClient(BusGuardMixin):
         self._cleanup_handles(kill_if_alive=True, dcan=dcan)
         exe = self.cfg.workers.ista_dotnet_exe
         if not exe.exists():
-            raise FileNotFoundError(
+            raise WorkerNotStartedError(
                 f"BmwIstaBridge.exe not built at {exe}. Run dotnet build on workers/ista-dotnet."
             )
 
@@ -817,16 +830,10 @@ class IstaDotNetClient(BusGuardMixin):
                         req_params["allow_dme_write"] = True
                     if allow_mutating_ta:
                         req_params["allow_mutating_ta"] = True
-                # #02: Final pre-dispatch freshness check after TA config read/HMAC prep and right before stdin write!
-                if assert_fresh is not None:
-                    stale_pre_write = assert_fresh()
-                    if stale_pre_write is not None:
-                        return dict(stale_pre_write)
                 payload = {"id": req_id, "cmd": cmd, "params": req_params}
                 worker_pid = getattr(proc, "pid", None)
                 line_out = json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
                 write_err: list[BaseException] = []
-                wt: threading.Thread | None = None
 
                 def _write_stdin() -> None:
                     try:
@@ -836,15 +843,20 @@ class IstaDotNetClient(BusGuardMixin):
                     except BaseException as we:
                         write_err.append(we)
 
+                sender = GuardedStdinWrite(
+                    _write_stdin,
+                    name="ista-dotnet-dcan-stdin-write" if dcan else "ista-dotnet-stdin-write",
+                    assert_fresh=assert_fresh,
+                )
+                send_deadline = total_deadline
                 try:
-                    # Bound stdin write so >4KB payloads cannot deadlock on Windows 4KB pipe buffer if worker stalls
-                    wt = threading.Thread(
-                        target=_write_stdin,
-                        daemon=True,
-                        name="ista-dotnet-dcan-stdin-write" if dcan else "ista-dotnet-stdin-write",
-                    )
-                    wt.start()
-                    wt.join(timeout=max(0.1, total_deadline - time.monotonic()))
+                    # The final freshness check runs inside send(), after everything else is prepared, right before the first byte.
+                    # Bound stdin write so >4KB payloads cannot deadlock on Windows 4KB pipe buffer if the worker stalls
+                    not_sent = sender.send(lambda: max(0.1, send_deadline - time.monotonic()))
+                    if not_sent is not None:
+                        return not_sent
+                    wt = sender.thread
+                    assert wt is not None
                     if wt.is_alive():
                         err_tail = _read_log_tail(log_path, 2048)
                         detached_reader = self._dcan_reader_thread if dcan else self._reader_thread
@@ -939,12 +951,11 @@ class IstaDotNetClient(BusGuardMixin):
                                         f"and child TestAutomation process tree termination could NOT be confirmed "
                                         f"(parent_exited={parent_exited}, tree_terminated=False); bus latched UNKNOWN. stderr={err_tail[-500:]}"
                                     ),
-                                    process_name="TestAutomation.exe",
-                                    pid=worker_pid,
                                     timed_out=True,
                                     process_left_running=True,
                                     parent_exited=parent_exited,
                                     tree_terminated=False,
+                                    **_ta_process_fields(worker_pid, parent_exited),
                                 )
                             if is_live_cmd and (proc.poll() is None or not parent_exited):
                                 # Child process tree failed to terminate after timeout -> latch UNKNOWN (RT-8)
@@ -992,11 +1003,10 @@ class IstaDotNetClient(BusGuardMixin):
                                                 f"child TestAutomation process exit is NOT confirmed (parent_exited={parent_exited}, tree_terminated=False). "
                                                 f"stderr={err_tail[-500:]}"
                                             ),
-                                            process_name="TestAutomation.exe",
-                                            pid=worker_pid,
                                             process_left_running=True,
                                             parent_exited=parent_exited,
                                             tree_terminated=False,
+                                            **_ta_process_fields(worker_pid, parent_exited),
                                         )
                                     if attempt == 0 and is_idempotent:
                                         last_err = RuntimeError(f"BmwIstaBridge exited ({rc}) during '{cmd}'. stderr={err_tail[-800:]}")
@@ -1033,11 +1043,10 @@ class IstaDotNetClient(BusGuardMixin):
                                         f"BmwIstaBridge EOF during read-only '{cmd}'{read_err_note} without confirming child TestAutomation exit "
                                         f"(parent_exited={parent_exited}, tree_terminated=False); bus latched UNKNOWN. stderr={err_tail[-500:]}"
                                     ),
-                                    process_name="TestAutomation.exe",
-                                    pid=worker_pid,
                                     process_left_running=True,
                                     parent_exited=parent_exited,
                                     tree_terminated=False,
+                                    **_ta_process_fields(worker_pid, parent_exited),
                                 )
                             if is_live_cmd and (proc.poll() is None or not parent_exited):
                                 return make_unknown_state_result(
@@ -1097,16 +1106,19 @@ class IstaDotNetClient(BusGuardMixin):
                                 or str(msg.get("execution_outcome") or "").strip().upper() == "UNKNOWN"
                             )
                             if is_unknown_resp:
-                                if isinstance(worker_pid, int) and worker_pid > 0:
-                                    msg.setdefault("pid", worker_pid)
-                                msg.setdefault("process_name", "BmwIstaBridge.exe")
+                                # A name without a PID (or the reverse) is the worker's own statement; never complete it with ours.
+                                if "pid" not in msg and "process_name" not in msg:
+                                    if isinstance(worker_pid, int) and worker_pid > 0:
+                                        msg["pid"] = worker_pid
+                                    msg["process_name"] = "BmwIstaBridge.exe"
                                 self._cleanup_handles(kill_if_alive=False, dcan=dcan, close_stdin=True)
                                 msg["worker_channel_retired"] = True
                             return msg
                         # Ignore mismatched or empty-id messages so a stale protocol error never hijacks a matching response (#201)
                         continue
                 except BaseException as exc:
-                    if not isinstance(exc, (TimeoutError, RuntimeError)):
+                    wt = sender.thread
+                    if not isinstance(exc, (TimeoutError, RuntimeError)) and not sender.abandon():
                         flat_params = dict(params or {})
                         wt_alive = wt is not None and wt.is_alive()
                         detached_reader = self._dcan_reader_thread if dcan else self._reader_thread
@@ -1154,8 +1166,11 @@ class IstaDotNetClient(BusGuardMixin):
                                     "ok": False,
                                     "execution_state": "UNKNOWN",
                                     "process_left_running": True,
-                                    "pid": worker_pid,
-                                    "process_name": "BmwIstaBridge.exe",
+                                    **(
+                                        _ta_process_fields(worker_pid, proc.poll() is not None)
+                                        if is_ta_ro_cmd
+                                        else {"pid": worker_pid, "process_name": "BmwIstaBridge.exe"}
+                                    ),
                                     "tree_terminated": cleanup_info.get("tree_terminated", False),
                                     "error": f"Live ISTA/EDIABAS command '{cmd}' interrupted without confirmed cleanup ({type(exc).__name__}: {exc})",
                                 },

@@ -8,7 +8,6 @@ from .ediabas_classifier import (
 )
 from .observer import (
     _ACTIVE_TOOL_OBSERVER,
-    _unresolved_latch_err_response,
     set_tool_observer,
     wrap_tool_errors,
 )
@@ -37,7 +36,7 @@ from .responses import (
 )
 from .ta_classifier import (
     _TA_ACTION_IDENT_RE,
-    _TA_ALLOWED_RO_CONFIG_PREFIXES,
+    _TA_ALLOWED_RO_CONFIG_KEYS,
     _TA_CODING_ACTIONS,
     _TA_CONFIG_ACTION_META_KEYS,
     _TA_DOTNET_TYPE_RE,
@@ -67,7 +66,7 @@ __all__ = [
     "_META_SUFFIXES",
     "_READ_ONLY_EXACT_JOBS",
     "_TA_ACTION_IDENT_RE",
-    "_TA_ALLOWED_RO_CONFIG_PREFIXES",
+    "_TA_ALLOWED_RO_CONFIG_KEYS",
     "_TA_CODING_ACTIONS",
     "_TA_CONFIG_ACTION_META_KEYS",
     "_TA_DOTNET_TYPE_RE",
@@ -84,7 +83,6 @@ __all__ = [
     "_sanitize_json_strict",
     "_strict_no_case_dup_pairs",
     "_unit_scale_to_kmh",
-    "_unresolved_latch_err_response",
     "classify_ediabas_mutating_risk",
     "classify_test_automation_config",
     "err_response",

@@ -33,28 +33,72 @@ def _resolve_active_tool_observer() -> Any:
     return _ACTIVE_TOOL_OBSERVER
 
 
-def _unresolved_latch_err_response(
-    exc: Exception,
-    unres_latch: dict[str, Any],
-    *,
-    timed_out: bool = False,
-) -> str:
-    """Single source of truth for ERR_EXECUTION_STATE_UNKNOWN MCP error envelopes in wrap_tool_errors."""
-    if timed_out:
-        msg = f"Live operation timed out after execution started ({exc}); execution state is UNKNOWN and vehicle bus is latched safely."
+_CLEAR_LATCH_HINT = (
+    "Verify ECU and fault state before clearing the unresolved bus latch via "
+    "vehicle_safety_preflight(action='clear_unresolved_bus_state', operator_verified_ecu_state=True)."
+)
+
+
+def _exception_response(exc: Exception) -> str:
+    """Single source of truth for the MCP error envelope of an exception, including UNKNOWN live outcomes and lost audit records."""
+    extra: dict[str, Any] = {}
+    audit_error = getattr(exc, "_bmw_audit_write_error", None)
+    if audit_error:
+        extra.update({"audit_write_ok": False, "audit_write_error": str(audit_error), "do_not_retry_vehicle_operation": True})
+
+    if isinstance(exc, UnresolvedExecutionError):
+        extra.update(
+            {
+                "execution_state": "UNKNOWN",
+                "bus_latched_unresolved": bool(exc.latch.get("persisted", True)) if isinstance(exc.latch, dict) else True,
+                "unresolved_operation": exc.latch,
+                **({"failed_call": exc.result} if exc.result else {}),
+            }
+        )
+        return err_response("ERR_EXECUTION_STATE_UNKNOWN", str(exc), remediation=_CLEAR_LATCH_HINT, extra=extra)
+
+    latch = getattr(exc, "_bmw_unresolved_latch", None)
+    if isinstance(latch, dict):
+        if isinstance(exc, TimeoutError):
+            what = f"timed out after execution started ({exc})"
+        else:
+            what = f"failed after execution started ({exc if isinstance(exc, RuntimeError) else f'{type(exc).__name__}: {exc}'})"
+        extra.update(
+            {
+                "execution_state": "UNKNOWN",
+                "bus_latched_unresolved": bool(latch.get("persisted", True)),
+                "unresolved_operation": latch,
+            }
+        )
+        return err_response(
+            "ERR_EXECUTION_STATE_UNKNOWN",
+            f"Live operation {what}; execution state is UNKNOWN and vehicle bus is latched safely.",
+            remediation=f"Do NOT auto-retry. {_CLEAR_LATCH_HINT}",
+            extra=extra,
+        )
+
+    remediation = ""
+    if isinstance(exc, BusConflictError):
+        code, text = "ERR_BUS_CONFLICT", str(exc)
+        remediation = "Wait for the active bus operation to finish or close persistent E-Sys server connection via esys_ecu_advanced(batch_command='server_close')."
+    elif isinstance(exc, TimeoutError):
+        code, text = "ERR_WORKER_TIMEOUT", str(exc)
+        remediation = "Verify vehicle ignition (KL15) and ENET/ICOM link; check worker status before retrying."
+    elif isinstance(exc, FileNotFoundError):
+        code, text = "ERR_FILE_NOT_FOUND", str(exc)
+    elif isinstance(exc, PermissionError):
+        code, text = "ERR_PERMISSION_DENIED", str(exc)
+    elif isinstance(exc, ET.ParseError):
+        code, text = "ERR_INVALID_XML", f"XML parse error: {exc}"
+    elif isinstance(exc, ValueError):
+        code, text = "ERR_INVALID_INPUT", str(exc)
+    elif isinstance(exc, OSError):
+        code, text = "ERR_OS_ERROR", str(exc)
+    elif isinstance(exc, RuntimeError):
+        code, text = "ERR_WORKER_CRASHED", str(exc)
     else:
-        detail = str(exc) if isinstance(exc, RuntimeError) else f"{type(exc).__name__}: {exc}"
-        msg = f"Live operation failed after execution started ({detail}); execution state is UNKNOWN and vehicle bus is latched safely."
-    return err_response(
-        "ERR_EXECUTION_STATE_UNKNOWN",
-        msg,
-        remediation="Do NOT auto-retry. Verify ECU and fault state before clearing the unresolved bus latch via vehicle_safety_preflight(action='clear_unresolved_bus_state', operator_verified_ecu_state=True).",
-        extra={
-            "execution_state": "UNKNOWN",
-            "bus_latched_unresolved": bool(unres_latch.get("persisted", True)),
-            "unresolved_operation": unres_latch,
-        },
-    )
+        code, text = "ERR_INTERNAL", f"{type(exc).__name__}: {exc}"
+    return err_response(code, text, remediation=remediation, extra=extra)
 
 
 def wrap_tool_errors(fn: Callable[..., str] | None = None, *, observer: Any = None) -> Any:
@@ -75,64 +119,8 @@ def wrap_tool_errors(fn: Callable[..., str] | None = None, *, observer: Any = No
                 call_id = ""
         try:
             out = fn(*args, **kwargs)
-        except UnresolvedExecutionError as e:
-            out = err_response(
-                "ERR_EXECUTION_STATE_UNKNOWN",
-                str(e),
-                remediation="Verify ECU and fault state before clearing the unresolved bus latch via vehicle_safety_preflight(action='clear_unresolved_bus_state', operator_verified_ecu_state=True).",
-                extra={
-                    "execution_state": "UNKNOWN",
-                    "bus_latched_unresolved": bool(e.latch.get("persisted", True)) if isinstance(e.latch, dict) else True,
-                    "unresolved_operation": e.latch,
-                    **({"failed_call": e.result} if e.result else {}),
-                },
-            )
-        except BusConflictError as e:
-            unres_latch = getattr(e, "_bmw_unresolved_latch", None)
-            if isinstance(unres_latch, dict):
-                out = _unresolved_latch_err_response(e, unres_latch)
-            else:
-                out = err_response(
-                    "ERR_BUS_CONFLICT",
-                    str(e),
-                    remediation="Wait for the active bus operation to finish or close persistent E-Sys server connection via esys_ecu_advanced(batch_command='server_close').",
-                )
-        except TimeoutError as e:
-            unres_latch = getattr(e, "_bmw_unresolved_latch", None)
-            if isinstance(unres_latch, dict):
-                out = _unresolved_latch_err_response(e, unres_latch, timed_out=True)
-            else:
-                out = err_response(
-                    "ERR_WORKER_TIMEOUT",
-                    str(e),
-                    remediation="Verify vehicle ignition (KL15) and ENET/ICOM link; check worker status before retrying.",
-                )
-        except (FileNotFoundError, PermissionError, ET.ParseError, ValueError, OSError) as e:
-            unres_latch = getattr(e, "_bmw_unresolved_latch", None)
-            if isinstance(unres_latch, dict):
-                out = _unresolved_latch_err_response(e, unres_latch)
-            elif isinstance(e, FileNotFoundError):
-                out = err_response("ERR_FILE_NOT_FOUND", str(e))
-            elif isinstance(e, PermissionError):
-                out = err_response("ERR_PERMISSION_DENIED", str(e))
-            elif isinstance(e, ET.ParseError):
-                out = err_response("ERR_INVALID_XML", f"XML parse error: {e}")
-            elif isinstance(e, ValueError):
-                out = err_response("ERR_INVALID_INPUT", str(e))
-            else:
-                out = err_response("ERR_OS_ERROR", str(e))
-        except RuntimeError as e:
-            unres_latch = getattr(e, "_bmw_unresolved_latch", None)
-            if isinstance(unres_latch, dict):
-                out = _unresolved_latch_err_response(e, unres_latch)
-            else:
-                out = err_response("ERR_WORKER_CRASHED", str(e))
         except Exception as e:
-            unres_latch = getattr(e, "_bmw_unresolved_latch", None)
-            if isinstance(unres_latch, dict):
-                out = _unresolved_latch_err_response(e, unres_latch)
-            else:
-                out = err_response("ERR_INTERNAL", f"{type(e).__name__}: {e}")
+            out = _exception_response(e)
         except BaseException as be:
             # Ensure CancelledError / KeyboardInterrupt also clears inflight observer state (#333)
             if obs is not None:
