@@ -1039,7 +1039,7 @@ class TestP213KisPagination:
             return {
                 "ok": True,
                 "mapping_count": min(lim, len(rows)),
-                "total_mapping_count": len(rows),
+                "total_mappings": len(rows),
                 "total_cafd_count": 6,
                 "mappings": rows[:lim],
                 "errors": [],
@@ -1065,7 +1065,7 @@ class TestP213KisPagination:
             return {
                 "ok": True,
                 "ecu_count": min(lim, len(ecus)),
-                "total_ecu_count": len(ecus),
+                "total_ecus": len(ecus),
                 "ecus": ecus[:lim],
                 "errors": [],
             }

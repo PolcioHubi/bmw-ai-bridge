@@ -1283,9 +1283,13 @@ final class PsdzFaService {
         VinConflict() { super("Conflicting VINs returned by VCM/FA. Refusing to combine vehicle identities."); }
     }
 
+    static boolean vinsConflict(String first, String second) {
+        return PsdzSessionManager.isUsableRealVin(first) && PsdzSessionManager.isUsableRealVin(second)
+            && !first.trim().equalsIgnoreCase(second.trim());
+    }
+
     static void requireConsistentVin(String first, String second) {
-        if (PsdzSessionManager.isUsableRealVin(first) && PsdzSessionManager.isUsableRealVin(second)
-                && !first.trim().equalsIgnoreCase(second.trim())) throw new VinConflict();
+        if (vinsConflict(first, second)) throw new VinConflict();
     }
 
     /** PSdZ returns an empty StandardFA object when the VCM did not deliver one; that is a failed read, not an FA. */

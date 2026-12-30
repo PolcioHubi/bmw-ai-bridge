@@ -178,6 +178,43 @@ final class PsdzSessionManager {
         return liveVin;
     }
 
+    /** The identity as PSdZ expects it, or empty when no flag is set. PSdZ does not start with only some of the five values. */
+    static Properties identityProperties(
+        String dealerId, String plantId, String testerSerial, String testerUsageCode, String programmingUseCase
+    ) {
+        String[][] flags = {
+            {"--dealer-id", "DealerID", dealerId, "[0-9A-F]{1,6}"},
+            {"--plant-id", "PlantID", plantId, "[0-9A-F]{1,6}"},
+            {"--tester-serial", "ProgrammierGeraeteSeriennummer", testerSerial, "[0-9A-F]{1,10}"},
+            {"--tester-usage-code", "Testereinsatzkennung", testerUsageCode, "[89A-F]"},
+            {"--programming-use-case", "ProgrammingSequenceUseCase", programmingUseCase, "DEVELOPMENT|DEALER|PLANT|RSU|SEPARATE_RESETS"},
+        };
+        Properties props = new Properties();
+        List<String> missing = new ArrayList<>();
+        for (String[] flag : flags) {
+            String value = flag[2] == null ? "" : flag[2].trim().toUpperCase(Locale.ROOT);
+            if (value.isEmpty()) {
+                missing.add(flag[0]);
+            } else if (!value.matches(flag[3])) {
+                throw new IllegalArgumentException("Invalid " + flag[0] + ": expected " + flag[3]);
+            } else {
+                props.setProperty(flag[1], value);
+            }
+        }
+        if (props.isEmpty()) return props;
+        if (!missing.isEmpty()) {
+            throw new IllegalArgumentException("Incomplete PSdZ identity, missing: " + String.join(", ", missing));
+        }
+        boolean noDealer = Long.parseLong(props.getProperty("DealerID"), 16) == 0;
+        boolean noPlant = Long.parseLong(props.getProperty("PlantID"), 16) == 0;
+        if (noDealer == noPlant) {
+            throw new IllegalArgumentException("Exactly one of --dealer-id and --plant-id must be 0");
+        }
+        // PSdZ reads a byte F8..FF here. E-Sys stores only the second digit and adds the F, too.
+        props.setProperty("Testereinsatzkennung", "F" + props.getProperty("Testereinsatzkennung"));
+        return props;
+    }
+
     static void initPsdz(
         String psdzRoot,
         String dealerId,
@@ -186,25 +223,8 @@ final class PsdzSessionManager {
         String testerUsageCode,
         String programmingUseCase
     ) throws Exception {
-        // Validate CLI identity arguments BEFORE initializing PSdZ services
-        if (dealerId != null && !dealerId.isBlank() && !dealerId.trim().matches("^[0-9]{1,6}$")) {
-            throw new IllegalArgumentException("Invalid --dealer-id: " + dealerId);
-        }
-        if (plantId != null && !plantId.isBlank() && !plantId.trim().toUpperCase(Locale.ROOT).matches("^[A-Z0-9]{1,6}$")) {
-            throw new IllegalArgumentException("Invalid --plant-id: " + plantId);
-        }
-        if (testerSerial != null && !testerSerial.isBlank() && !testerSerial.trim().matches("^[0-9]{1,10}$")) {
-            throw new IllegalArgumentException("Invalid --tester-serial: " + testerSerial);
-        }
-        if (testerUsageCode != null && !testerUsageCode.isBlank() && !testerUsageCode.trim().toUpperCase(Locale.ROOT).matches("^[A-Z]$")) {
-            throw new IllegalArgumentException("Invalid --tester-usage-code: " + testerUsageCode);
-        }
-        if (programmingUseCase != null && !programmingUseCase.isBlank()) {
-            String v = programmingUseCase.trim().toUpperCase(Locale.ROOT);
-            if (!v.equals("DEVELOPMENT") && !v.equals("SERVICE") && !v.equals("PLANT") && !v.equals("AFTERMARKET")) {
-                throw new IllegalArgumentException("Invalid --programming-use-case: " + v);
-            }
-        }
+        // Checked before PSdZ starts, because PSdZ then only fails with a general initialization error
+        Properties identity = identityProperties(dealerId, plantId, testerSerial, testerUsageCode, programmingUseCase);
 
         cfg = ServiceLocator.locate(Configuration.class);
         cfg.setCallerApplication("bmw-ai-bridge-esys");
@@ -218,21 +238,10 @@ final class PsdzSessionManager {
             }
             cfg.setRootDirectory(rootDir);
         }
-        // Only apply PSdZ identity properties when explicitly provided by validated configuration
-        boolean hasIdentityOverrides =
-            (dealerId != null && !dealerId.isBlank())
-            || (plantId != null && !plantId.isBlank())
-            || (testerSerial != null && !testerSerial.isBlank())
-            || (testerUsageCode != null && !testerUsageCode.isBlank())
-            || (programmingUseCase != null && !programmingUseCase.isBlank());
-        if (hasIdentityOverrides) {
+        if (!identity.isEmpty()) {
             Properties props = cfg.getPSdZProperties();
             if (props == null) props = new Properties();
-            if (dealerId != null && !dealerId.isBlank()) props.setProperty("DealerID", dealerId.trim());
-            if (plantId != null && !plantId.isBlank()) props.setProperty("PlantID", plantId.trim().toUpperCase(Locale.ROOT));
-            if (testerSerial != null && !testerSerial.isBlank()) props.setProperty("ProgrammierGeraeteSeriennummer", testerSerial.trim());
-            if (testerUsageCode != null && !testerUsageCode.isBlank()) props.setProperty("Testereinsatzkennung", testerUsageCode.trim().toUpperCase(Locale.ROOT));
-            if (programmingUseCase != null && !programmingUseCase.isBlank()) props.setProperty("ProgrammingSequenceUseCase", programmingUseCase.trim().toUpperCase(Locale.ROOT));
+            props.putAll(identity);
             cfg.setPSdZProperties(props);
         }
         logic = ServiceLocator.locate(Logic.class);

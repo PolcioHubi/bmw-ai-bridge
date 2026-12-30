@@ -59,6 +59,7 @@ from ..server_helpers.svt_fa import (
     _publish_idr_manifest_atomic,
 )
 from ..server_helpers.tal_lines import check_tal_file_scope
+from ..server_helpers.tal_result_checks import add_svt_tal_warnings, check_generated_idr_tal
 from .context import audit_completed
 from .context import ServerContext
 from .param_types import (
@@ -1085,23 +1086,11 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                     if isinstance(r_idr, dict) and r_idr.get("ok"):
                         r_idr.update(generated_only=True, restore_executed=False)
-                        gen_err = check_tal_file_scope(out_idr_tal)
-                        if gen_err is not None:
-                            r_idr.update(gen_err, idr_backup_ready_for_restore=False)
+                        if not check_generated_idr_tal(
+                            r_idr, out_idr_tal, idr_targets, _extract_ecus_from_tal(out_idr_tal), restore=im == "restore_live"
+                        ):
+                            r_idr["idr_backup_ready_for_restore"] = False
                             return r_idr
-                        emitted = {normalize_ecu_hex(e) for e in _extract_ecus_from_tal(out_idr_tal)}
-                        confirmed = {normalize_ecu_hex(e) for e in idr_targets}
-                        extra_ecus = sorted(f"0x{e.upper()}" for e in emitted - confirmed)
-                        if extra_ecus or not emitted:
-                            r_idr.update(ok=False, error_code="ERR_INVALID_TAL", idr_backup_ready_for_restore=False,
-                                         error=(f"Generated IDR TAL contains ECUs that were not confirmed: {extra_ecus}."
-                                                if extra_ecus else "Generated IDR TAL contains no ECU from the confirmed targets."))
-                            return r_idr
-                        # PSdZ leaves out ECUs without individual data, which is normal on most cars.
-                        omitted = sorted(f"0x{e.upper()}" for e in confirmed - emitted)
-                        if omitted:
-                            r_idr["omitted_ecus_hex"] = omitted
-                            r_idr["omitted_ecus_note"] = f"PSdZ created no individual-data step for {omitted}; nothing will be {'restored' if im == 'restore_live' else 'saved'} for them."
                         if im == "restore_live":
                             src_err = point_restore_sources_at(out_idr_tal, p_call["backup_dir"], idr_backup_path)
                             # The original may have changed while PSdZ was reading the copy.
@@ -1240,7 +1229,10 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     prefix="idr_tal",
                 )
             out_idr_tal.parent.mkdir(parents=True, exist_ok=True)
-            return _bounded(esys_java.call("idr_tal", idr_p, timeout_s=120.0), prefix="idr_tal")
+            offline_idr = esys_java.call("idr_tal", idr_p, timeout_s=120.0)
+            if offline_idr.get("ok"):
+                check_generated_idr_tal(offline_idr, out_idr_tal, idr_targets, _extract_ecus_from_tal(out_idr_tal), restore=True)
+            return _bounded(offline_idr, prefix="idr_tal")
 
         # Live E-Sys batch -talcalculation defaults to dry_run=True; offline PSdZ Java calc defaults to dry_run=False
         dry_run = bool(use_batch_talcalc) if dry_run is None else bool(dry_run)
@@ -1432,19 +1424,9 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     res["svt_soll_description"] = describe_svt_xml(saved["svt_soll_xml_path"], include_swes=False)
                 except Exception:
                     pass
-        assumed = [k for k in ("istep_shipment", "istep_target") if str(res.get(f"{k}_source") or "").startswith("assumed_")]
-        if assumed:
-            res["istep_warning"] = (
-                f"{' and '.join(f'{k}={res.get(k)}' for k in assumed)} was assumed from the FA and was not read from the car. "
-                "A wrong shipment I-Step can select wrong software. Read the I-Steps with esys_read_vcm and pass them explicitly before flashing."
-            )
+        add_svt_tal_warnings(res)
         if kis_excluded_info:
             res["kis_excluded_ecus"] = kis_excluded_info
-        if res.get("svb_matcher_ok") is False:
-            res["svb_matcher_warning"] = (
-                "KIS found no factory configuration that matches this SVT_ist and FA. Check that both files come from the same car "
-                "and that no ECU was retrofitted or replaced before you use the SVT_soll or TAL."
-            )
         if res.get("has_dme_0x12") or res.get("has_dme2_0x13"):
             res["dme_warning"] = "ALERT: Engine ECU 0x12 (DME/DDE) and/or 0x13 (V8/V12 DME2) is present in this TAL! Protected ECUs are automatically excluded by esys_tal_execute unless allow_dme_flash=True."
         return _bounded(res, prefix="svt_tal_calc")

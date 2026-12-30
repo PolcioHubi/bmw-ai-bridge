@@ -22,6 +22,7 @@ from ..orchestrator import _assert_no_symlink_or_junction
 from ..presets import ALL_SERVICE_PROCEDURES, F48_UKL2_PRGS
 from ..safety import extract_fa_xml_vin, validate_fa_svt_vin_binding
 from ..server_helpers import _fresh_vehicle_ctx
+from ..server_helpers.tal_result_checks import add_svt_tal_warnings
 from .context import ServerContext
 from .param_types import (
     FaXmlPathParam,
@@ -827,6 +828,7 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         istep_target: Annotated[str, Field(description="Optional target I-Step level (e.g. 'F056-24-03-530'; empty = latest).")] = "",
         exclude_ecus_hex: Annotated[list[str] | None, Field(description="Optional list of ECU hex addresses to exclude from plan.")] = None,
         include_xml: Annotated[bool, Field(description="Include raw SVT_soll and TAL XML strings inline in response.")] = False,
+        istep_shipment: Annotated[str, Field(description="Shipment I-Step (e.g. 'F056-18-03-520'). Read it from the car with esys_read_vcm; empty = assumed from the FA, not read.")] = "",
     ) -> str:
         """Calculate a programming measures plan (SVT_soll + structured TAL summary + DME 0x12 alert) using shared ISTA/E-Sys PSdZ data_swi, saving XMLs to exports_dir."""
         # Cross-validate FA.xml vs SVT_ist.xml VINs (fail-closed on cross-vehicle mismatch!)
@@ -853,6 +855,8 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
         if mp_vin_err is not None:
             return _json(mp_vin_err)
         params: dict[str, Any] = {"fa_file": fa_xml_path, "svt_ist_file": svt_ist_xml_path, "include_xml": True}
+        if istep_shipment:
+            params["istep_shipment"] = istep_shipment
         if istep_target:
             params["istep_target"] = istep_target
         if exclude_ecus_hex:
@@ -880,6 +884,7 @@ def register_ista_kb_tools(mcp: Any, ctx: ServerContext) -> None:
             res.pop("svt_ist_xml", None)
         if saved:
             res["saved_files"] = saved
+        add_svt_tal_warnings(res)
         res["local_files_written"] = list(saved.values())
         res["export_scope"] = "measures_plan_svt_tal_xml" if saved else "none"
         swi_info = verify_data_swi_link(cfg.paths.ista_data_swi, cfg.paths.psdz_home)

@@ -34,6 +34,7 @@ import com.bmw.psdz.api.data.to.GenericPsdzResult;
 import com.bmw.psdz.api.data.to.ecu.DiagAddressCto;
 import com.bmw.psdz.api.data.to.ecu.ECUIdentifierCto;
 import com.bmw.psdz.api.data.versions.SVTVersion;
+import com.bmw.psdz.api.exceptions.PSdZResourceException;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -66,6 +67,10 @@ import java.util.Set;
  * ({@code idr_tal}).
  */
 final class PsdzLiveVehicleService {
+    /** PSdZ message ids: no battery ECU with the S1 switch in the SVT, and ECU jobs older than the function needs. */
+    static final int NO_BATTERY_ECU_WITH_SWITCH = 2254;
+    static final int ECU_JOBS_TOO_OLD = 1971;
+
     private PsdzLiveVehicleService() {}
 
     /**
@@ -805,11 +810,35 @@ final class PsdzLiveVehicleService {
         return out;
     }
 
+    /**
+     * Adds the VCM backup FA. A backup of another car is a finding, for example after an ECU was replaced, so it is
+     * reported under its own VIN instead of ending the whole health read.
+     */
+    static void putBackupFa(Map<String, Object> vcmBackup, StandardFA backupFa, String reqVin) {
+        String faVin = PsdzSessionManager.isUsableRealVin(backupFa.getVIN())
+            ? backupFa.getVIN().trim().toUpperCase(Locale.ROOT) : null;
+        String backupVin = (String) vcmBackup.get("vin");
+        String ownVin = faVin != null ? faVin : backupVin;
+        FA fa = PsdzFaService.standardFaToFa(backupFa, ownVin);
+        vcmBackup.put("fa", PsdzFaService.summarizeFa(fa, ownVin));
+        if (PsdzFaService.vinsConflict(reqVin, faVin) || PsdzFaService.vinsConflict(backupVin, faVin)) {
+            vcmBackup.put("fa_vin_mismatch", true);
+        }
+    }
+
+    /** PSdZ reports a part or a function that this car does not have as an exception. That is not a failed read. */
+    static boolean isNotPresent(Throwable t) {
+        if (!(t instanceof PSdZResourceException)) return false;
+        int id = ((PSdZResourceException) t).getMessageId();
+        return id == NO_BATTERY_ECU_WITH_SWITCH || id == ECU_JOBS_TOO_OLD;
+    }
+
     static Map<String, Object> handleLiveEcuHealth(JsonObject req) throws Exception {
         PsdzSessionManager.LiveConnContext ctx = PsdzSessionManager.openPsdzConnection(req);
         Connection conn = ctx.conn;
         Map<String, Object> out = new LinkedHashMap<>();
         Map<String, String> errors = new LinkedHashMap<>();
+        Map<String, String> notAvailable = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("read_only", true);
         out.put("gateway_uri", ctx.gatewayUri);
@@ -946,7 +975,9 @@ final class PsdzLiveVehicleService {
             } catch (Throwable t) {
                 errors.put("vcm_backup_vin", t.getClass().getSimpleName() + ": " + t.getMessage());
             }
-            PsdzFaService.requireConsistentVin(reqVin, (String) vcmBackup.get("vin"));
+            if (PsdzFaService.vinsConflict(reqVin, (String) vcmBackup.get("vin"))) {
+                vcmBackup.put("vin_mismatch", true);
+            }
             try {
                 GenericPsdzResult<GenericFailureResponse<IStufenTriple>> bIs = vcm.requestIStufenFromBackup(conn);
                 if (bIs != null && bIs.getResultObject() != null) {
@@ -976,16 +1007,9 @@ final class PsdzLiveVehicleService {
                         errors.put("vcm_backup_fa_failures", fails.size() + " ECU failure(s)");
                     }
                     if (bFa.getResultObject().getResultObject() != null) {
-                        StandardFA bSfa = PsdzFaService.requireCompleteFa(bFa.getResultObject().getResultObject());
-                        String bVin = (String) vcmBackup.get("vin");
-                        if (bVin == null || bVin.isBlank()) bVin = bSfa.getVIN();
-                        PsdzFaService.requireConsistentVin(reqVin, bVin);
-                        FA fa = PsdzFaService.standardFaToFa(bSfa, bVin);
-                        vcmBackup.put("fa", PsdzFaService.summarizeFa(fa, bVin));
+                        putBackupFa(vcmBackup, PsdzFaService.requireCompleteFa(bFa.getResultObject().getResultObject()), reqVin);
                     }
                 }
-            } catch (PsdzFaService.VinConflict conflict) {
-                throw conflict;
             } catch (Throwable t) {
                 errors.put("vcm_backup_fa", t.getClass().getSimpleName() + ": " + t.getMessage());
             }
@@ -1093,7 +1117,7 @@ final class PsdzLiveVehicleService {
                     }
                 }
             } catch (Throwable t) {
-                errors.put("bat_haf_switch1", t.getClass().getSimpleName() + ": " + t.getMessage());
+                (isNotPresent(t) ? notAvailable : errors).put("bat_haf_switch1", t.getClass().getSimpleName() + ": " + t.getMessage());
             }
 
             // 7. MSM F11 Status
@@ -1163,12 +1187,15 @@ final class PsdzLiveVehicleService {
                             secOut.put("ecus", secList);
                             secOut.put("failures", secFailures);
                             out.put("secoc_state", secOut);
-                            if (!secFailures.isEmpty()) {
+                            if (!secFailures.isEmpty() && secList.isEmpty()) {
+                                // PSdZ asks every ECU and reports the same failure for an ECU that does not know SecOC.
+                                notAvailable.put("secoc_state", "No ECU returned a SecOC state (" + secFailures.size() + " asked)");
+                            } else if (!secFailures.isEmpty()) {
                                 errors.put("secoc_state_failures", secFailures.size() + " ECU failure(s)");
                             }
                         }
                     } else if (secMgmt != null) {
-                        errors.put("secoc_state", "readSecOcState is not supported in installed E-Sys version.");
+                        notAvailable.put("secoc_state", "readSecOcState is not supported in installed E-Sys version.");
                     }
                 }
             } catch (Throwable t) {
@@ -1229,6 +1256,7 @@ final class PsdzLiveVehicleService {
             boolean svtOk = svtObj != null && !ecuIds.isEmpty();
             boolean healthOk = svtOk && anyData;
             out.put("svt_ok", svtOk);
+            if (!notAvailable.isEmpty()) out.put("sections_not_available", notAvailable);
             out.put("partial_errors", !errors.isEmpty());
             out.put("ok", healthOk);
             if (!healthOk) {

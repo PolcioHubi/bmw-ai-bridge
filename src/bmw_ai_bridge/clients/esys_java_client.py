@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from ..config import BridgeConfig
-from ..operation_outcome import unknown_fields
+from ..operation_outcome import not_sent, unknown_fields
 from ..worker_contract import ERR_PSDZ_INIT_FAILED, ESYS_JAVA, build_request, check_reply, not_sent_reply, read_reply_line
+from .psdz_identity import IDENTITY_COMMANDS, PsdzIdentity, resolve_psdz_identity
 from ._worker_ipc import (
     BusGuardMixin,
     GuardedStdinWrite,
@@ -60,6 +61,7 @@ class EsysJavaWorkerClient(WorkerContractMixin, BusGuardMixin):
         self._detached_cleanup_threads: list[threading.Thread] = []
         self._pre_live_guard: Callable[[str, dict[str, Any]], None] | None = None
         self._on_unresolved_hook: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
+        self._identity = PsdzIdentity()  # of the running process
         self._psdz_ready_in: subprocess.Popen[str] | None = None  # the process in which PSdZ is known to run
         self._closed = False
         atexit.register(self.close)
@@ -200,6 +202,9 @@ class EsysJavaWorkerClient(WorkerContractMixin, BusGuardMixin):
             except Exception:
                 pass
 
+    def _resolve_identity(self) -> PsdzIdentity:
+        return resolve_psdz_identity(getattr(self.cfg, "psdz", None), self.cfg.paths.esys_home)
+
     def _ensure_started(self) -> tuple[subprocess.Popen[str], queue.Queue[str | None]]:
         if self._closed:
             self._closed = False
@@ -237,19 +242,9 @@ class EsysJavaWorkerClient(WorkerContractMixin, BusGuardMixin):
             str(self.cfg.paths.backups_dir),
             "--stdio",
         ]
-        # Pass explicitly configured, validated PSdZ developer/environment identity ONLY when configured
-        psdz_id = getattr(self.cfg, "psdz", None)
-        if psdz_id is not None:
-            if psdz_id.dealer_id:
-                cmd += ["--dealer-id", psdz_id.dealer_id]
-            if psdz_id.plant_id:
-                cmd += ["--plant-id", psdz_id.plant_id]
-            if psdz_id.tester_serial:
-                cmd += ["--tester-serial", psdz_id.tester_serial]
-            if psdz_id.tester_usage_code:
-                cmd += ["--tester-usage-code", psdz_id.tester_usage_code]
-            if psdz_id.programming_use_case:
-                cmd += ["--programming-use-case", psdz_id.programming_use_case]
+        # Read at every start, so that a change in E-Sys or in its settings file does not need a new bridge process.
+        self._identity = self._resolve_identity()
+        cmd += self._identity.worker_args()
         try:
             self._stderr_file = self._stderr_log_path.open("a", encoding="utf-8", errors="replace")
             proc = subprocess.Popen(
@@ -320,6 +315,14 @@ class EsysJavaWorkerClient(WorkerContractMixin, BusGuardMixin):
             cmd == "idr_tal" and str((params or {}).get("mode", "")).strip().lower().endswith("_live")
         )
         with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                # PSdZ refuses to start with these values. Say so here, instead of starting a worker that must fail.
+                config_error = self._resolve_identity().config_error
+                if config_error:
+                    return not_sent(
+                        error_code="ERR_CONFIG_INVALID", error=f"{config_error} Nothing was sent.",
+                        remediation="Correct the [psdz] section, or leave its fields empty to use the values of the installed E-Sys.",
+                    )
             if is_live_cmd and self._pre_live_guard is not None:
                 self._pre_live_guard(cmd, dict(params or {}))
             res = self._call_unlocked(
@@ -329,6 +332,8 @@ class EsysJavaWorkerClient(WorkerContractMixin, BusGuardMixin):
                 mutating=eff_mutating,
                 assert_fresh=assert_fresh,
             )
+            if cmd in IDENTITY_COMMANDS and self._identity.warning and isinstance(res, dict):
+                res["psdz_identity_warning"] = self._identity.warning
             if is_live_cmd and isinstance(res, dict):
                 close_unres = self._has_unresolved_connection_close(res)
                 if close_unres:

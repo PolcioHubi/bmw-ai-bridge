@@ -34,7 +34,9 @@ default_dry_run = true
 require_measured_telemetry_for_live_writes = true
 telemetry_max_age_seconds = 15.0
 
-# Optional explicitly validated PSdZ environment identity (leave empty to use native E-Sys defaults)
+# Optional PSdZ caller identity. An empty field takes the value of the installed E-Sys (<esys_home>/config/Esys.properties).
+# dealer_id / plant_id: hexadecimal, exactly one of them is 0. tester_serial: digits. tester_usage_code: 8, 9 or A-F.
+# programming_use_case: DEVELOPMENT, DEALER, PLANT, RSU or SEPARATE_RESETS. PSdZ does not start with any other value.
 [psdz]
 dealer_id = ""
 plant_id = ""

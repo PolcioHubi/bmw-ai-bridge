@@ -311,7 +311,7 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path, request)
     valid_id = PsdzIdentityConfig(dealer_id="00123", plant_id="P01", tester_serial="42", tester_usage_code="F", programming_use_case="DEVELOPMENT")
     assert valid_id.dealer_id == "00123" and valid_id.programming_use_case == "DEVELOPMENT"
     for bad_kwargs in (
-        {"dealer_id": "ABC"},
+        {"dealer_id": "XYZ"},
         {"plant_id": "TOO_LONG_1234"},
         {"tester_serial": "12A"},
         {"tester_usage_code": "FF"},
@@ -519,7 +519,10 @@ def test_wave4_p1_p2_security_hardening_and_worker_guard(cfg, tmp_path, request)
     assert abl_exec_dry["plan_registered"] is False and "plan_hash" not in abl_exec_dry
     assert abl_exec_dry["classified_risk"] == "service_actuation" and Path(abl_exec_dry["config_path"]).exists()
     abl_cfg_txt = Path(abl_exec_dry["config_path"]).read_text(encoding="utf-8")
-    assert "InteractionDataAction" in abl_cfg_txt and "SearchAction" in abl_cfg_txt and "GenerateReportAction" in abl_cfg_txt
+    assert "InteractionDataAction" in abl_cfg_txt and "SearchAction" in abl_cfg_txt
+    # GenerateReportAction needs a page that some ISTA installations lack; there it must be left out.
+    report_page = cfg.paths.ista_release_bin / "XmlComparers" / "TemplatePage.html"
+    assert ("GenerateReportAction" in abl_cfg_txt) is report_page.exists()
     # Live execute_abl without confirm_plan_hash -> ERR_PLAN_HASH_MISMATCH!
     abl_exec_no_hash = json.loads(tp["ista_abl_session"].fn(
         action="execute_abl",
@@ -2244,7 +2247,9 @@ def test_deep_audit_all_waves_regressions(cfg, tmp_path, monkeypatch):
         })
         assert ta_abl_cfg["ok"] is True, ta_abl_cfg
         abl_names = [a["Name"] for a in ta_abl_cfg["config"]["VehiclesActions"][0]["Actions"]]
-        assert abl_names.index("FinalizeTestAction") < abl_names.index("SearchAction") < abl_names.index("GenerateReportAction") < abl_names.index("ZipResultAction"), abl_names
+        report_page = cfg.paths.ista_release_bin / "XmlComparers" / "TemplatePage.html"
+        tail = ["FinalizeTestAction", "SearchAction", *(["GenerateReportAction"] if report_page.exists() else []), "ZipResultAction"]
+        assert [n for n in abl_names if n in (*tail, "GenerateReportAction")] == tail, abl_names
 
         # C# ConWoy DB guard blocks integrity_check, backticked & comment-separated quoted load_extension, and caps huge strings
         r_pragma = cli.call("db_query", {"database": "xml", "sql": "PRAGMA integrity_check"})

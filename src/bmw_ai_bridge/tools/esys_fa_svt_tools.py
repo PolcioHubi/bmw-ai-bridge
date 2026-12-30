@@ -970,7 +970,7 @@ def _normalize_kis_pagination(action: str, res: Any, *, page_limit: int) -> Any:
     if action == "potential_cafds":
         raw_mappings = out.get("mappings")
         mappings_list = list(raw_mappings) if isinstance(raw_mappings, list) else []
-        rep_total_raw = out.get("total_mapping_count")
+        rep_total_raw = out.get("total_mappings")  # the worker's `mapping_count` counts only the page it sent
         if not isinstance(rep_total_raw, int) or isinstance(rep_total_raw, bool):
             rep_total_raw = out.get("total_count")
         if not isinstance(rep_total_raw, int) or isinstance(rep_total_raw, bool):
@@ -990,7 +990,7 @@ def _normalize_kis_pagination(action: str, res: Any, *, page_limit: int) -> Any:
     if action == "potential_swes":
         raw_ecus = out.get("ecus")
         ecus_list = list(raw_ecus) if isinstance(raw_ecus, list) else []
-        rep_total_raw = out.get("total_ecu_count")
+        rep_total_raw = out.get("total_ecus")  # the worker's `ecu_count` counts only the page it sent
         if not isinstance(rep_total_raw, int) or isinstance(rep_total_raw, bool):
             rep_total_raw = out.get("total_count")
         if not isinstance(rep_total_raw, int) or isinstance(rep_total_raw, bool):

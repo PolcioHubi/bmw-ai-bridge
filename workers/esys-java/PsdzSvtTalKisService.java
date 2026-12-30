@@ -953,7 +953,8 @@ final class PsdzSvtTalKisService {
         out.put("svt_soll_ecu_count", sollEcuList.size());
         if (svtSoll == null || sollEcuList.isEmpty()) {
             out.put("ok", false);
-            out.put("error", "PSdZ SVT_soll calculation returned empty SVT for target I-Step " + targ);
+            out.put("error", "PSdZ SVT_soll calculation returned empty SVT for target I-Step " + targ + " and shipment I-Step " + ship
+                + ("requested".equals(shipSource) ? "." : ". The shipment I-Step was assumed. Read it from the car and pass istep_shipment."));
             return out;
         }
 

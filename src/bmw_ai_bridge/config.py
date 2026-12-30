@@ -216,12 +216,18 @@ class VehicleConfig:
             )
 
 
+# The use cases PSdZ accepts. With any other value it does not start.
+PSDZ_USE_CASES = ("DEVELOPMENT", "DEALER", "PLANT", "RSU", "SEPARATE_RESETS")
+# Older versions of this bridge allowed these. The config still loads; the PSdZ client reports the wrong value.
+_OLD_USE_CASES = ("SERVICE", "AFTERMARKET")
+
+
 @dataclass
 class PsdzIdentityConfig:
-    """Optional, explicitly validated PSdZ caller/environment identifiers.
+    """Optional PSdZ caller identity. An empty field takes the value of the installed E-Sys (config/Esys.properties).
 
-    Leave all fields empty in standard/diagnostic setups so PSdZ uses its native
-    E-Sys defaults instead of fabricated DealerID/PlantID/tester values.
+    This class checks each field only. clients/psdz_identity.py checks the combination that goes to PSdZ, because it
+    needs the values of E-Sys too.
     """
     dealer_id: str = ""
     plant_id: str = ""
@@ -243,24 +249,24 @@ class PsdzIdentityConfig:
                 raise ValueError(f"Invalid psdz.{field_name}: expected string, got {type(val).__name__}")
             return s.upper() if upper else s
 
-        self.dealer_id = _norm_psdz_str(self.dealer_id, "dealer_id")
+        self.dealer_id = _norm_psdz_str(self.dealer_id, "dealer_id", upper=True)
         self.plant_id = _norm_psdz_str(self.plant_id, "plant_id", upper=True)
         self.tester_serial = _norm_psdz_str(self.tester_serial, "tester_serial")
         self.tester_usage_code = _norm_psdz_str(self.tester_usage_code, "tester_usage_code", upper=True)
         self.programming_use_case = _norm_psdz_str(self.programming_use_case, "programming_use_case", upper=True)
 
-        if self.dealer_id and not re.fullmatch(r"[0-9]{1,6}", self.dealer_id):
-            raise ValueError(f"Invalid psdz.dealer_id '{self.dealer_id}' (expected 1-6 digits)")
+        if self.dealer_id and not re.fullmatch(r"[0-9A-F]{1,6}", self.dealer_id):
+            raise ValueError(f"Invalid psdz.dealer_id '{self.dealer_id}' (expected 1-6 hexadecimal digits)")
         if self.plant_id and not re.fullmatch(r"[A-Z0-9]{1,6}", self.plant_id):
             raise ValueError(f"Invalid psdz.plant_id '{self.plant_id}' (expected 1-6 alphanumeric chars)")
         if self.tester_serial and not re.fullmatch(r"[0-9]{1,10}", self.tester_serial):
             raise ValueError(f"Invalid psdz.tester_serial '{self.tester_serial}' (expected 1-10 digits)")
-        if self.tester_usage_code and not re.fullmatch(r"[A-Z]", self.tester_usage_code):
-            raise ValueError(f"Invalid psdz.tester_usage_code '{self.tester_usage_code}' (expected single uppercase A-Z letter)")
-        if self.programming_use_case and self.programming_use_case not in {"DEVELOPMENT", "SERVICE", "PLANT", "AFTERMARKET"}:
+        if self.tester_usage_code and not re.fullmatch(r"[A-Z89]", self.tester_usage_code):
+            raise ValueError(f"Invalid psdz.tester_usage_code '{self.tester_usage_code}' (expected one of 8, 9, A-F)")
+        if self.programming_use_case and self.programming_use_case not in PSDZ_USE_CASES + _OLD_USE_CASES:
             raise ValueError(
                 f"Invalid psdz.programming_use_case '{self.programming_use_case}' "
-                "(allowed: DEVELOPMENT, SERVICE, PLANT, AFTERMARKET)"
+                f"(allowed: {', '.join(PSDZ_USE_CASES)})"
             )
 
 
