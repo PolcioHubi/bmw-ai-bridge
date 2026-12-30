@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 
@@ -46,6 +48,57 @@ namespace BmwIstaBridge
             {
                 return RunJobLocked(sgbd, job, args, resultFilter, interfaceType, remoteHost, timeoutMs);
             }
+        }
+
+        private const int EdiabasErrObjectFileNotFound = 92; // SYS-0002
+        private const int EdiabasErrJobNotFound = 98;        // SYS-0008
+
+        /// <summary>True only for EDIABAS errors raised while loading the SGBD or looking the job up, before any job code runs.</summary>
+        private static bool IsJobNeverLoadedError(int errCode, string errText)
+        {
+            string text = errText ?? "";
+            return (errCode == EdiabasErrObjectFileNotFound && text.IndexOf("SYS-0002", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (errCode == EdiabasErrJobNotFound && text.IndexOf("SYS-0008", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        /// <summary>
+        /// Returns a NOT_SENT response when the local SGBD files prove that a write job cannot run, or null when they prove nothing.
+        /// A group file only names its variants, so its jobs are left for EDIABAS to look up.
+        /// </summary>
+        private Dictionary<string, object> DescribeUnloadableMutatingJob(string sgbd, string job)
+        {
+            if (!Directory.Exists(_ecuDir)) return null;
+            int code;
+            string text;
+            string file = ResolveEcuFile(sgbd);
+            if (file == null)
+            {
+                code = EdiabasErrObjectFileNotFound;
+                text = $"SYS-0002: ECU OBJECT FILE NOT FOUND ('{sgbd}' in {_ecuDir}). The job was not sent.";
+            }
+            else
+            {
+                if (!file.EndsWith(".prg", StringComparison.OrdinalIgnoreCase)) return null;
+                List<string> jobs;
+                bool validJobDir;
+                try { jobs = ExtractBest2Jobs(file, out validJobDir); }
+                catch (IOException) { return null; }
+                catch (UnauthorizedAccessException) { return null; }
+                if (!validJobDir || jobs.Count == 0 || jobs.Contains(job, StringComparer.OrdinalIgnoreCase)) return null;
+                code = EdiabasErrJobNotFound;
+                text = $"SYS-0008: JOB NOT FOUND ('{job}' in {Path.GetFileName(file)}). The job was not sent.";
+            }
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["execution_outcome"] = "NOT_SENT",
+                ["sgbd"] = sgbd,
+                ["job"] = job,
+                ["error_code"] = code,
+                ["ediabas_error_code"] = code,
+                ["error_text"] = text,
+                ["error"] = text
+            };
         }
 
         private Dictionary<string, object> RunJobLocked(
@@ -154,6 +207,12 @@ namespace BmwIstaBridge
                 };
             }
 
+            if (isMutatingJob)
+            {
+                var notLoadable = DescribeUnloadableMutatingJob(cleanSgbd, cleanJob);
+                if (notLoadable != null) return notLoadable;
+            }
+
             bool jobDispatched = false;
             bool mutatingDispatched = false;
             Stopwatch sw = null;
@@ -243,7 +302,14 @@ namespace BmwIstaBridge
                     // After _apiJob has been dispatched on a mutating job, ANY API error before JOB_STATUS is read
                     // (timeout, non-timeout state != 1 || errCode != 0, or detached busy handle) has NO proof that
                     // the ECU rejected the mutation -> ALWAYS classify as UNKNOWN, never CONFIRMED_REJECTED (#01).
-                    if ((jobDispatched && isMutatingJob) || handleDetachedBusy)
+                    // The one exception: EDIABAS itself reports that it never found the SGBD variant or the job to run.
+                    if (!timedOut && !handleDetachedBusy && IsJobNeverLoadedError(errCode, errText))
+                    {
+                        errResp["execution_outcome"] = "NOT_SENT";
+                        errResp["ediabas_error_code"] = errCode;
+                        errResp["process_left_running"] = false;
+                    }
+                    else if ((jobDispatched && isMutatingJob) || handleDetachedBusy)
                     {
                         errResp["execution_state"] = "UNKNOWN";
                         errResp["execution_outcome"] = "UNKNOWN";
@@ -508,18 +574,23 @@ namespace BmwIstaBridge
                 //   (2) CONFIRMED_REJECTED (JOB_STATUS definitively read with non-OKAY error status),
                 //   (3) CONFIRMED_OK (JOB_STATUS definitively read as OKAY across all expected sets),
                 //   (4) UNKNOWN (result/status lost after dispatch: !hasSets, unreadSetsCount > 0, jobStatusFieldReadError,
-                //       jobStatuses.Count == 0, broadcastMutatingMissingStatus, or unnamed unread field in statusless broadcast set).
+                //       jobStatuses.Count == 0, broadcastMutatingMissingStatus, or unnamed unread field in statusless broadcast set;
+                //       also a status that says the reply was missing, late or malformed, and any error in a functional broadcast,
+                //       where ECUs that stayed silent leave no trace; and OKAY next to an error, which proves that a part ran).
                 // Auxiliary field errors when JOB_STATUS itself is definitively confirmed are reported separately.
                 bool isBuiltInInfoJob = cleanJob.Equals("INFO", StringComparison.OrdinalIgnoreCase);
                 bool hasDataLoss = resultSetsReadFailed || unreadSetsCount > 0 || unreadFieldsCount > 0 || binaryTruncated;
                 bool broadcastMutatingMissingStatus = isBroadcast && isMutatingJob && broadcastMissingJobStatusSets > 0;
+                bool mixedStatuses = anyOkay && anyErrorStatus;
+                bool ambiguousStatus = mixedStatuses || jobStatuses.Any(WorkerSafetyGuard.IsAmbiguousMutatingJobStatus);
                 bool mutatingResultUnknown = isMutatingJob && (
                     resultSetsReadFailed
                     || unreadSetsCount > 0
                     || jobStatusFieldReadError
                     || jobStatuses.Count == 0
                     || broadcastMutatingMissingStatus
-                    || (isBroadcast && (transportError || (anyOkay && anyErrorStatus)))
+                    || ambiguousStatus
+                    || (isBroadcast && (transportError || anyErrorStatus))
                     || (isBroadcast && unnamedUnreadFieldsInStatuslessSets > 0));
                 bool ecuOk = mutatingResultUnknown
                     ? false
@@ -542,7 +613,7 @@ namespace BmwIstaBridge
                                 ? "JOB_STATUS_READ_ERROR"
                                 : (broadcastMutatingMissingStatus
                                     ? $"MISSING_JOB_STATUS ({broadcastMissingJobStatusSets} ECU set(s) without JOB_STATUS)"
-                                    : "MISSING_JOB_STATUS"))))
+                                    : (!string.IsNullOrEmpty(firstErrorStatus) ? firstErrorStatus : "MISSING_JOB_STATUS")))))
                     : (ecuOk
                         ? (anyErrorStatus ? $"OKAY (partial; also {firstErrorStatus})" : (anyOkay ? "OKAY" : ""))
                         : (!string.IsNullOrEmpty(firstErrorStatus)
@@ -567,7 +638,7 @@ namespace BmwIstaBridge
                     ["broadcast_ecu_status_count"] = isBroadcast ? jobStatuses.Count : 0,
                     ["data_loss"] = hasDataLoss,
                     ["read_incomplete"] = readIncomplete,
-                    ["partial_ecu_errors"] = (anyOkay && anyErrorStatus) || broadcastMissingJobStatusSets > 0 || hasDataLoss,
+                    ["partial_ecu_errors"] = mixedStatuses || broadcastMissingJobStatusSets > 0 || hasDataLoss,
                     ["missing_ecu_job_status_sets"] = broadcastMissingJobStatusSets,
                     ["broadcast_missing_job_status_sets"] = broadcastMissingJobStatusSets,
                     ["unread_sets_count"] = unreadSetsCount,
@@ -591,7 +662,9 @@ namespace BmwIstaBridge
                     response["completed_after_timeout"] = true;
                 if (mutatingResultUnknown)
                 {
-                    string unkErr = $"Post-dispatch result loss on mutating EDIABAS job '{cleanSgbd}.{cleanJob}' ({jobStatus}); execution outcome is UNKNOWN.";
+                    string unkErr = mixedStatuses
+                        ? $"Contradictory JOB_STATUS values on mutating EDIABAS job '{cleanSgbd}.{cleanJob}' ({string.Join(", ", jobStatuses)}); execution outcome is UNKNOWN."
+                        : $"Post-dispatch result loss on mutating EDIABAS job '{cleanSgbd}.{cleanJob}' ({jobStatus}); execution outcome is UNKNOWN.";
                     response["unresolved"] = true;
                     response["execution_state"] = "UNKNOWN";
                     response["error_code"] = "ERR_EDIABAS_RESULT_UNKNOWN";

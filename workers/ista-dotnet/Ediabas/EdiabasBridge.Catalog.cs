@@ -188,10 +188,12 @@ namespace BmwIstaBridge
             }
 
             int maxMatches = Math.Max(1, Math.Min(limit, 500));
-            var matches = all
+            var allMatches = all
                 .Where(f => (includeGroups || f.Kind == "prg") &&
                             (string.IsNullOrWhiteSpace(query) ||
                              f.FileName.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0))
+                .ToList();
+            var matches = allMatches
                 .Take(maxMatches)
                 .Select(f => new Dictionary<string, object>
                 {
@@ -208,6 +210,8 @@ namespace BmwIstaBridge
                 ["total_prg_count"] = prgCount,
                 ["total_grp_count"] = includeGroups ? grpCount : 0,
                 ["query"] = query,
+                ["matched_count"] = allMatches.Count,
+                ["truncated"] = allMatches.Count > matches.Count,
                 ["matches"] = matches
             };
 
@@ -272,16 +276,16 @@ namespace BmwIstaBridge
                     else
                     {
                         int maxJobs = Math.Max(1, Math.Min(jobLimit <= 0 ? 200 : jobLimit, 2000));
-                        var filteredJobs = string.IsNullOrWhiteSpace(jobQuery)
-                            ? allJobs.Take(maxJobs).ToList()
-                            : allJobs.Where(j => j.IndexOf(jobQuery, StringComparison.OrdinalIgnoreCase) >= 0)
-                                     .Take(maxJobs)
-                                     .ToList();
+                        var matchedJobs = string.IsNullOrWhiteSpace(jobQuery)
+                            ? allJobs
+                            : allJobs.Where(j => j.IndexOf(jobQuery, StringComparison.OrdinalIgnoreCase) >= 0).ToList();
                         res["inspected_sgbd"] = Path.GetFileNameWithoutExtension(prgPath);
                         res["inspected_file"] = Path.GetFileName(prgPath);
                         res["inspected_ok"] = true;
                         res["total_jobs_count"] = allJobs.Count;
-                        res["jobs"] = filteredJobs;
+                        res["matched_jobs_count"] = matchedJobs.Count;
+                        res["jobs_truncated"] = matchedJobs.Count > maxJobs;
+                        res["jobs"] = matchedJobs.Take(maxJobs).ToList();
                     }
                 }
             }
@@ -509,6 +513,7 @@ namespace BmwIstaBridge
                 ["ecu_comment"] = ecuComment,
                 ["total_jobs"] = allJobs.Count,
                 ["matched_jobs"] = totalMatched,
+                ["jobs_truncated"] = totalMatched > filtered.Count,
                 ["jobs"] = filtered
             };
         }
@@ -534,8 +539,10 @@ namespace BmwIstaBridge
             if (string.IsNullOrWhiteSpace(tableName))
             {
                 bool hasQ = !string.IsNullOrWhiteSpace(query);
-                var tableList = tables
+                var matchedTables = tables
                     .Where(t => !hasQ || t.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                    .ToList();
+                var tableList = matchedTables
                     .Take(maxItems)
                     .Select(t => new Dictionary<string, object>
                     {
@@ -551,7 +558,9 @@ namespace BmwIstaBridge
                     ["sgbd"] = sgbdName,
                     ["file"] = Path.GetFileName(prgPath),
                     ["total_tables"] = tables.Count,
+                    ["matched_tables"] = matchedTables.Count,
                     ["returned_tables"] = tableList.Count,
+                    ["tables_truncated"] = matchedTables.Count > tableList.Count,
                     ["tables"] = tableList
                 };
             }
@@ -656,6 +665,7 @@ namespace BmwIstaBridge
                 ["rows_read"] = rowsRead,
                 ["matched_rows"] = matchedRows,
                 ["returned_rows"] = outRows.Count,
+                ["rows_truncated"] = matchedRows > outRows.Count,
                 ["truncated"] = tableTruncated,
                 ["incomplete"] = tableTruncated,
                 ["rows"] = outRows

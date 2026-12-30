@@ -112,6 +112,9 @@ namespace BmwIstaBridge
             return ordered.Count > 0;
         }
 
+        private static readonly Regex WritingJobNameRegex = new Regex(
+            @"^(?!(?:STAT|JOB|ARG|ABL)_)(?=.*(?:SCHREIBEN|LOESCHEN|AENDERN|WRITE|ERASE|CODIER|CAFD|PROGRAMMIER|FLASH|EEPROM|DOWNLOAD|TRANSFER_DATA|C_PROG|PROG_START|PROG_ENDE|SEED_KEY|AUTHENTISIERUNG|FAHRGESTELLNUMMER|RESET|REGENERATION|REGISTRIEREN|FSC|SWT))[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$",
+            RegexOptions.Compiled);
         private static readonly Regex AblTokenSplitRegex = new Regex(@"[^A-Za-z0-9]+", RegexOptions.Compiled);
         private static readonly Regex AblChassisCodeRegex = new Regex(@"^([EFGIUKRJ])0?(\d{2})$|^(RR)0?(\d{2})$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex AblChassisFamilyRegex = new Regex(@"^((?:[EFGIUKRJ]\d|RR\d))X$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -422,6 +425,12 @@ namespace BmwIstaBridge
                 // EDIABAS job names (case-insensitive to catch lowercase/mixed-case job references, #542)
                 if (trimmed.Length >= 4 && trimmed.Length <= 64 &&
                     Regex.IsMatch(trimmed, @"^(?:IDENT|STATUS|STEUERN|FS_|IS_|CBS_|ENERGIESPARMODE|ABGLEICH|ANLERN|INITIALISIER|AIF_|SVK_|LESEN|SCHREIBEN|RESET)[A-Z0-9_]*$", RegexOptions.IgnoreCase))
+                {
+                    referencedJobs.Add(trimmed);
+                }
+                // Jobs that write or flash rarely start with one of the prefixes above (C_FG_SCHREIBEN, SFA_WRITE_TOKEN, FLASH_...).
+                // Result names (STAT_, JOB_) and other identifiers are left out.
+                else if (trimmed.Length <= 64 && WritingJobNameRegex.IsMatch(trimmed))
                 {
                     referencedJobs.Add(trimmed);
                 }

@@ -126,6 +126,24 @@ namespace BmwIstaBridge
             return SgbdNameRegex.IsMatch(t);
         }
 
+        // JOB_STATUS texts that do not prove the ECU refused a write: the reply was missing, still pending or malformed, or the
+        // ECU failed while already writing. Keep identical to _AMBIGUOUS_MUTATING_JOB_STATUS_TOKENS in orchestrator/post_exec.py.
+        private static readonly string[] AmbiguousMutatingJobStatusTokens =
+        {
+            "NO_RESPONSE", "RESPONSE_PENDING", "INCORRECT_LEN", "INCORRECT_RESPONSE_ID",
+            "RESPONSE_NOT_", "ERROR_ECU_RESPONSE_", "PROGRAMMING_FAILURE", "ERROR_VERIFY"
+        };
+
+        public static bool IsAmbiguousMutatingJobStatus(string status)
+        {
+            string s = (status ?? "").Trim().ToUpperInvariant();
+            foreach (var token in AmbiguousMutatingJobStatusTokens)
+            {
+                if (s.Contains(token)) return true;
+            }
+            return false;
+        }
+
         // 100% synchronized with Python safety.py
         private static readonly string[] DmeSgbdPrefixes =
         {
@@ -139,6 +157,7 @@ namespace BmwIstaBridge
         private static readonly HashSet<string> DmeSgbdExact = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "g_motor", "g_motor2", "g_re_dme", "d_motor", "d_motor2", "d_0012", "d_0013",
+            "d_0010", "d_0014", "g_tee4", "tee4_60",
             "g_mrmot", "d_mrmot", "d_mrma22", "d_mrma24", "x_ae", "x_zes",
             "dme_bx8", "dme8ff_r", "dme8ff_l", "dme861h", "dme840h", "dme841h"
         };

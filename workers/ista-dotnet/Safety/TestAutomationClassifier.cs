@@ -19,14 +19,18 @@ namespace BmwIstaBridge
         private static readonly Regex ActionIdentRegex = new Regex(@"^[A-Za-z][A-Za-z0-9_]*$", RegexOptions.Compiled);
         private static readonly Regex DotNetTypeRegex = new Regex(@"^[A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)?$", RegexOptions.Compiled);
 
-        private static readonly string[] AllowedRoConfigPrefixes =
+        // Exact keys, never prefixes: neighbours such as VehicleCommunication.ECUKom.EcuPath or Ediabas.IFHServerPath make
+        // ISTA load other ECU files or start another server, so a job named like a read could write.
+        // Keep identical to _TA_ALLOWED_RO_CONFIG_KEYS in mcp_helpers/ta_classifier.py.
+        private static readonly HashSet<string> AllowedRoConfigKeys = new HashSet<string>(StringComparer.Ordinal)
         {
-            "opapi.",
-            "testergui.",
+            "opapi.usenetworkvehicleconnections",
+            "testergui.xvm_vci_defaultinterfacetype",
+            "testergui.xvm_vci_enetip",
+            "testergui.xvm_vci_icomip",
             "bmw.rheingold.apimode",
-            "bmw.rheingold.coreframework.istaoperation.",
-            "bmw.rheingold.vehiclecommunication.",
-            "bmw.rheingold.xvm."
+            "bmw.rheingold.apimode.defaultdirectoryforsavingfiles",
+            "bmw.rheingold.apimode.vehiclesavepath"
         };
 
         private static readonly string[] ForbiddenRoConfigTokens =
@@ -259,16 +263,9 @@ namespace BmwIstaBridge
                 {
                     if (kl.IndexOf(bad, StringComparison.Ordinal) >= 0) return false;
                 }
-                bool allowed = false;
-                foreach (var pref in AllowedRoConfigPrefixes)
-                {
-                    if (kl.StartsWith(pref, StringComparison.Ordinal))
-                    {
-                        allowed = true;
-                        break;
-                    }
-                }
-                if (!allowed) return false;
+                if (!AllowedRoConfigKeys.Contains(kl)) return false;
+                // ISTA expands %VAR% after this check, so the value seen here would not be the value used.
+                if (pair.Value is string rawVal && rawVal.IndexOf('%') >= 0) return false;
 
                 // Explicitly validate values for directory-path keys and EnetIp/IcomIp instead of blacklisting BuildTestAutomationConfig!
                 if (kl == "bmw.rheingold.apimode.defaultdirectoryforsavingfiles" ||

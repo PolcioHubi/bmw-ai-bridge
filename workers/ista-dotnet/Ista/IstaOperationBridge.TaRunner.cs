@@ -661,6 +661,10 @@ namespace BmwIstaBridge
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but {skippedSources} report source file(s) were skipped/uninspected (partial result; execution NOT confirmed).";
                                 else if (pStatus == "empty")
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but generated no fresh post-start report files in result_dir.";
+                                else if (parsed.ContainsKey("unrecognized_step_statuses"))
+                                    result["error"] = $"TestAutomation exited with code {exitCode}, but the report holds step status(es) with an unknown meaning ({string.Join(", ", (List<string>)parsed["unrecognized_step_statuses"])}); execution NOT confirmed.";
+                                else if (parsed.ContainsKey("completion_only_in_logs") && !positiveCompletion && (pStatus == "ok" || pStatus == "completed_with_faults"))
+                                    result["error"] = $"TestAutomation exited with code {exitCode}, but only a log or text file claims positive completion; an XML, JSON or HTML report is required.";
                                 else if (missingPositiveProof && (pStatus == "ok" || pStatus == "completed_with_faults"))
                                     result["error"] = $"TestAutomation exited with code {exitCode}, but post-start report lacked run-level positive completion proof (step/ECU status alone is insufficient).";
                                 else
@@ -718,6 +722,12 @@ namespace BmwIstaBridge
                     result["unresolved"] = true;
                     result["error_code"] = "ERR_EXECUTION_STATE_UNKNOWN";
                     result["process_left_running"] = false;
+                }
+                else
+                {
+                    // The process ended and could not change anything, but nothing proves that the read-only run did its job.
+                    result["execution_outcome"] = "INCOMPLETE";
+                    result["unresolved"] = false;
                 }
 
                 return result;
