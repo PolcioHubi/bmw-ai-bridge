@@ -15,7 +15,7 @@ labels: compatibility
 - **ISTA+ version:** (e.g. `4.39.20`, `4.52.xx`)
 - **Vehicle chassis / interface:** (e.g. `F32`, `G20`, `E90` / `ENET`, `ICOM`, `K+DCAN`)
 
-### Error Output (`.\setup.ps1` or `bmw-ai-bridge doctor`)
+### Error Output (`.\setup.ps1` or `.\.venv\Scripts\bmw-ai-bridge.exe doctor`)
 ```text
 Paste the full error message or javac / dotnet compiler output here
 ```
