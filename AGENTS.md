@@ -1,6 +1,6 @@
 # AGENTS.md — Agent & Contributor Guide
 
-This repository (`bmw-ai-bridge`, v0.3.8) is a native **Windows x64 AI MCP server** for BMW E-Sys 22.06–26.10 / PSdZData 4.62, ISTA+ 4.39–4.62 (x86/x64), and EDIABAS 7.3.0 / 7.7.3. It exposes **exactly 40 MCP tools, 10 resources, and 6 prompts** to MCP clients (Claude Desktop, Cursor, Codex, Antigravity, …) and ships a local **Zero-Write Web UI Cockpit** (`http://127.0.0.1:8765`, PL / EN).
+This repository (`bmw-ai-bridge`, v0.3.9) is a native **Windows x64 AI MCP server** for BMW E-Sys 22.06–26.10 / PSdZData 4.62, ISTA+ 4.39–4.62 (x86/x64), and EDIABAS 7.3.0 / 7.7.3. It exposes **exactly 40 MCP tools, 10 resources, and 6 prompts** to MCP clients (Claude Desktop, Cursor, Codex, Antigravity, …) and ships a local **Zero-Write Web UI Cockpit** (`http://127.0.0.1:8765`, PL / EN).
 
 - **Stack:** Python 3.11+ · Java 11 PSdZ worker · C# .NET Framework 4.8 x64 worker · Windows x64
 - **License:** PolyForm Noncommercial 1.0.0 (`LICENSE`)
@@ -131,7 +131,7 @@ Compiled artifacts (`bin/`, `obj/`, `build/`, `*.class`) are gitignored — neve
 ### 2.7 Running tests
 
 ```powershell
-# Full suite on Windows (287 tests per README)
+# Full suite on Windows (1,836 tests)
 .\.venv\Scripts\pytest.exe -q
 
 # Fast cross-platform subset (Linux / macOS / Windows)

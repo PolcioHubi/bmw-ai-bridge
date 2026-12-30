@@ -9,7 +9,7 @@
 W pakiecie jest również lokalny **Kokpit Web UI Zero-Write** (`http://127.0.0.1:8765`, PL / EN) do podglądu wywołań AI, przeglądania offline baz ISTA+/E-Sys oraz odczytu telemetrii tylko do odczytu.
 
 - **Stack:** Python 3.11+ · worker Java 11 PSdZ · worker C# .NET 4.8 x64/x86 · Windows x64
-- **Zakres:** 40 narzędzi MCP · 10 zasobów MCP · 6 promptów MCP · 287 testów automatycznych na zielono
+- **Zakres:** 40 narzędzi MCP · 10 zasobów MCP · 6 promptów MCP · 1836 testów automatycznych na zielono
 - **Licencja:** [PolyForm Noncommercial 1.0.0](LICENSE) *(bezpłatna pisemna zgoda dla niezależnych warsztatów BMW na prośbę — patrz [Licencja](#licencja))*
 
 ---
@@ -27,7 +27,7 @@ Projekt jest rozwijany i sprawdzany na prawdziwym samochodzie, **ale jak dotąd 
   - Pierwszy zapis kodowania do ECU na żywo (`dry_run=False`) to kolejny krok — z podłączonym stabilizowanym zasilaczem warsztatowym.
   - Kod obsługuje **258 kodów nadwozi BMW / MINI / Rolls-Royce / Motorrad** (23 `mainseries` PSdZ) oraz **32 uniwersalne procedury EDIABAS `.grp`**, ale **fizycznie przetestowane było tylko F48**. Wiele niuansów konkretnych modeli i sterowników da się potwierdzić dopiero na innych samochodach.
   - **E-Sys `23.10.00`, `24.04.00`, `25.10` i `26.10.01`** oraz **ISTA+ `4.39.20` (x86) i `4.62.11` (x64)** zostały skompilowane i zweryfikowane w lokalnych symulacjach na żywo na prawdziwych binarkach/workerach na PC, natomiast testy fizycznie podłączone do auta odbywały się jak dotąd na zestawie bazowym (`E-Sys 25.10`, `PSdZData 4.62.12`, `ISTA+ 4.62.11`, `EDIABAS 7.7.3`).
-- **Testy automatyczne:** `287/287` testów pytest na zielono, `ruff = 0`, `mypy = 0`, bajtkod Java 11 (`v55`), C# `.NET 4.8` (`Release` + `x64\Release` + `x86\Release`, `0` ostrzeżeń / `0` błędów), `go vet` czyste na Windows i Linux.
+- **Testy automatyczne:** `1836` testów pytest na zielono, `ruff = 0`, `mypy = 0`, bajtkod Java 11 (`v55`), C# `.NET 4.8` (`Release` + `x64\Release` + `x86\Release`, `0` ostrzeżeń / `0` błędów), `go vet` czyste na Windows i Linux.
 
 Jeśli uruchomisz `bmw-ai-bridge` na innej serii BMW lub innej wersji ISTA+/E-Sys i trafisz na problem, [załóż Issue na GitHubie](https://github.com/PolcioHubi/bmw-ai-bridge/issues) z logami — raporty z innych aut to najlepsza droga, żeby potwierdzić pełną zgodność.
 
@@ -157,7 +157,7 @@ Skrypt `setup.ps1` wykrywa lokalne instalacje BMW, tworzy `.venv`, kompiluje oba
 # Uruchomienie Kokpitu Web UI Zero-Write (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Instalacja zależności dev i uruchomienie pełnego zestawu testów (287 testów)
+# Instalacja zależności dev i uruchomienie pełnego zestawu testów (1836 testów)
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
