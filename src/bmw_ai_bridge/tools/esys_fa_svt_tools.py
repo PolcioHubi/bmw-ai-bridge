@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import io
 import re
-import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Annotated, Any
@@ -42,7 +41,13 @@ from ..server_helpers import (
     _resolve_live_ctx,
     _stage_nhtsa_safe_fa_for_vcm_write,
 )
-from ..server_helpers.cafd_tool_helpers import normalize_fa_e_ho_word_lists, normalize_fa_sa_code_lists
+from ..server_helpers.cafd_tool_helpers import (
+    annotate_missing_fa_codes,
+    missing_fa_remove_codes,
+    normalize_fa_e_ho_word_lists,
+    normalize_fa_sa_code_lists,
+)
+from ..xml_namespaces import redefined_prefixes, scan_xml_ns_and_qnames, scoped_namespace_prefixes
 from .context import audit_completed
 from .context import ServerContext
 from .param_types import (
@@ -63,51 +68,6 @@ from .param_types import (
     VinParam,
     VoltageParam,
 )
-
-
-_ET_NS_LOCK = threading.Lock()
-
-
-def _scan_xml_ns_and_qnames(
-    source: Path | io.BytesIO,
-) -> tuple[dict[str, set[str]], dict[str, list[str]], list[tuple[str, str, str, str]]]:
-    """Scans XML namespace declarations and xsi:type QName URI bindings using an active scope stack (#14)."""
-    prefix_to_uris: dict[str, set[str]] = {}
-    uri_to_prefixes: dict[str, list[str]] = {}
-    xsi_type_bindings: list[tuple[str, str, str, str]] = []  # (elem_tag, q_pfx, q_local, resolved_uri)
-    ns_stack: list[list[tuple[str, str]]] = [[]]
-    pending_ns: list[tuple[str, str]] = []
-
-    for event, obj in ET.iterparse(source, events=("start-ns", "start", "end")):
-        if event == "start-ns":
-            pfx, uri = obj
-            prefix_to_uris.setdefault(pfx, set()).add(uri)
-            pfxs = uri_to_prefixes.setdefault(uri, [])
-            if pfx not in pfxs:
-                pfxs.append(pfx)
-            pending_ns.append((pfx, uri))
-        elif event == "start":
-            ns_stack.append(pending_ns)
-            pending_ns = []
-            active_ns: dict[str, str] = {}
-            for frame in ns_stack:
-                for fp, fu in frame:
-                    active_ns[fp] = fu
-            for ak, av in obj.attrib.items():
-                if (ak.endswith("}type") or ak.lower() == "xsi:type") and isinstance(av, str):
-                    raw_av = av.strip()
-                    if not raw_av:
-                        continue
-                    if ":" in raw_av:
-                        qp, ql = raw_av.split(":", 1)
-                        qp, ql = qp.strip(), ql.strip()
-                    else:
-                        qp, ql = "", raw_av
-                    xsi_type_bindings.append((obj.tag, qp, ql, active_ns.get(qp, "")))
-        elif event == "end":
-            if len(ns_stack) > 1:
-                ns_stack.pop()
-    return prefix_to_uris, uri_to_prefixes, xsi_type_bindings
 
 
 def _serialize_and_verify_fa_xml(
@@ -161,21 +121,13 @@ def _serialize_and_verify_fa_xml(
             if attr_name not in root.attrib:
                 root.set(attr_name, uri)
 
-    with _ET_NS_LOCK:
-        et_ns_map: dict[str, str] = getattr(ET, "_namespace_map")
-        saved_ns_map = dict(et_ns_map)
-        try:
-            for uri, pfx in uri_to_emitted_pfx.items():
-                ET.register_namespace(pfx, uri)
-            ET.indent(tree, space="  ")
-            fa_xml_bytes = b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="utf-8")
-        finally:
-            et_ns_map.clear()
-            et_ns_map.update(saved_ns_map)
+    with scoped_namespace_prefixes(uri_to_emitted_pfx):
+        ET.indent(tree, space="  ")
+        fa_xml_bytes = b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="utf-8")
 
     # Re-parse and verify well-formedness + every xsi:type QName URI binding BEFORE publishing to disk
     try:
-        _, _, reparsed_xsi = _scan_xml_ns_and_qnames(io.BytesIO(fa_xml_bytes))
+        _, _, reparsed_xsi = scan_xml_ns_and_qnames(io.BytesIO(fa_xml_bytes))
     except ET.ParseError as exc:
         return None, f"Serialized FA XML failed well-formedness check: {exc}"
 
@@ -281,10 +233,10 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
         fa_ns = "http://bmw.com/2005/psdz.data.fa"
         # #14: Scan namespace declarations & QName bindings without mutating global ET._namespace_map
         try:
-            fa_prefix_uris, fa_uri_to_prefixes, src_xsi_bindings = _scan_xml_ns_and_qnames(src)
+            fa_prefix_uris, fa_uri_to_prefixes, src_xsi_bindings = scan_xml_ns_and_qnames(src)
         except ET.ParseError as exc:
             return err_response("ERR_INVALID_XML", f"Malformed FA XML '{src.name}': {exc}")
-        redefined_pfxs = {p: sorted(u) for p, u in fa_prefix_uris.items() if len(u) > 1}
+        redefined_pfxs = redefined_prefixes(fa_prefix_uris)
         if redefined_pfxs:
             return err_response(
                 "ERR_INVALID_XML",
@@ -535,6 +487,9 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
             "write_to_vcm": write_to_vcm,
             "dry_run": dry_run,
         }
+        annotate_missing_fa_codes(
+            res, missing_fa_remove_codes(src, sa=norm_rem_sa, e_words=norm_rem_e, ho_words=norm_rem_ho)
+        )
         if isinstance(psdz_validation, dict) and psdz_validation.get("fp_error_b"):
             res["fp_error_b"] = psdz_validation["fp_error_b"]
         if validate_with_psdz and psdz_validation is not None:
@@ -637,6 +592,12 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                     b_res = esys_cli.run_batch(args_b, use_server=use_server, dry_run=True, log_prefix="vcm_write_bkp")
                     out_d["vcm_write_backup"] = b_res
                     b_ok = bool(b_res.get("ok"))
+                    out_d["vcm_write_backup_note"] = (
+                        "If writing the Master takes longer than live telemetry stays valid "
+                        f"({orch._effective_telemetry_max_age(spec.risk):.0f} s), the Backup is NOT written and the result says so. "
+                        "Then run vehicle_connect and write only the Backup with esys_read_vcm(vcm_target='WRITE_BACKUP_FA', "
+                        f"mode='batch', write_file_path='{out_fa}')."
+                    )
                 val_ok = True
                 if psdz_validation is not None:
                     edited_valid = psdz_validation.get("valid_b") if "valid_b" in psdz_validation else False
@@ -753,7 +714,8 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                     out_l["error"] = (
                         f"VCM Master FA write succeeded, but live telemetry expired before VCM Backup write "
                         f"({stale_before_backup.get('telemetry_failure_reason', 'stale')}). "
-                        "Do NOT repeat VCM Master write; refresh telemetry via vehicle_connect and write ONLY VCM Backup."
+                        "Do NOT repeat VCM Master write; refresh telemetry via vehicle_connect and write ONLY VCM Backup "
+                        f"(esys_read_vcm vcm_target='WRITE_BACKUP_FA', mode='batch', write_file_path='{out_fa}')."
                     )
                     out_l["telemetry_failure_reason"] = stale_before_backup.get("telemetry_failure_reason", "")
                     return out_l
@@ -819,7 +781,8 @@ def register_esys_fa_svt_tools(mcp: Any, ctx: ServerContext) -> None:
                     out_l["error"] = (
                         f"VCM Master FA write succeeded, but live telemetry expired before VCM Backup dispatch "
                         f"({b_res.get('telemetry_failure_reason', 'stale')}). "
-                        "Do NOT repeat VCM Master write; refresh telemetry via vehicle_connect and write ONLY VCM Backup."
+                        "Do NOT repeat VCM Master write; refresh telemetry via vehicle_connect and write ONLY VCM Backup "
+                        f"(esys_read_vcm vcm_target='WRITE_BACKUP_FA', mode='batch', write_file_path='{out_fa}')."
                     )
                 else:
                     out_l["ok"] = False

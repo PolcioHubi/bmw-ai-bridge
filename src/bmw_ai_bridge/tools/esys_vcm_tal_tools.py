@@ -35,6 +35,7 @@ from ..safety import (
     is_valid_vin,
     normalize_ecu_hex,
     svt_vins_match_target,
+    validate_fa_svt_vin_binding,
 )
 from ..server_helpers import (
     _build_psdz_live_params,
@@ -48,11 +49,14 @@ from ..server_helpers import (
     _stage_nhtsa_safe_fa_for_vcm_write,
     _validate_idr_backup_vin_shared,
 )
+from ..server_helpers.idr_readiness import check_idr_restore_readiness
+from ..server_helpers.idr_restore_sources import check_tal_restore_sources, point_restore_sources_at
 from ..server_helpers.svt_fa import (
     _check_idr_backup_target_dir_empty,
     _collect_idr_backup_files,
     _publish_idr_manifest_atomic,
 )
+from ..server_helpers.tal_lines import check_tal_file_scope
 from .context import audit_completed
 from .context import ServerContext
 from .param_types import (
@@ -208,6 +212,74 @@ def _verify_returned_project_selection(
     return None
 
 
+# What each backend of esys_read_vcm can read. BACKUP_* exists only in the E-Sys batch, DISCOVER only in PSdZ.
+_VCM_BATCH_READ_TARGETS = (
+    "FA", "SVT", "SVT_REF", "SVT_SMAC", "VPC", "VCP", "FP", "ISTUFEN", "SVTSOLL", "VIN", "STATUS", "VERSIONS",
+    "BACKUP_FA", "BACKUP_ISTUFEN", "BACKUP_VIN", "BACKUP_STATUS", "BACKUP_VERSIONS",
+)
+_VCM_WRITE_TARGETS = (
+    "WRITE_MASTER_FA", "WRITE_MASTER_ISTUFEN", "WRITE_MASTER_SVTSOLL", "WRITE_BACKUP_FA", "WRITE_BACKUP_ISTUFEN",
+)
+_VCM_JAVA_TARGETS = ("FA", "SVT", "ISTUFEN", "VIN", "VPC", "VCP", "DISCOVER")
+
+
+def _require_vcm_section(res: dict[str, Any], target: str) -> dict[str, Any]:
+    """Withdraws `ok` from a live VCM read that did not return the section it was asked for.
+
+    The worker reads VIN, I-Steps, FA and SVT together and reports success when any of them arrived.
+    """
+    if res.get("ok") is not True:
+        return res
+    sources: list[str] = []
+    keys: tuple[str, ...]
+    missing_note = ""
+    if target == "FA":
+        keys = ("fa",)
+        if isinstance(res.get("fa"), dict) and res["fa"]:
+            sources = ["vcm_master"]
+    elif target == "SVT":
+        keys = ("ecu_svt", "vcm_svt")
+        sources = [src for key, src in (("ecu_svt_ecus", "ecu_direct"), ("vcm_svt_ecus", "vcm_master")) if res.get(key)]
+    elif target == "ISTUFEN":
+        keys = ("istep",)
+        triple = res.get("istep_triple")
+        values = triple if isinstance(triple, dict) else {}
+        absent = [k for k in ("shipment", "last", "current") if not str(values.get(k) or "").strip()]
+        if not absent:
+            sources = ["vcm_master"]
+        elif len(absent) < 3:
+            missing_note = f"I-Step value(s) not stored in the car: {', '.join(absent)}"
+    elif target in ("VPC", "VCP"):
+        keys = ("vpc",)
+        raw_vpc = res.get("vpc")
+        vpc = raw_vpc if isinstance(raw_vpc, dict) else {}
+        if vpc.get("supported") is True and (vpc.get("vpc_version") or vpc.get("vpc_crc_hex")):
+            sources = ["vcm_master"]
+        else:
+            missing_note = str(vpc.get("note") or "")
+    else:
+        keys = ("vin",)
+        if is_valid_vin(str(res.get("vin") or "")):
+            # When the VCM request itself failed, the worker fills the VIN from another live reading or from the FA.
+            sources = ["other_live_source" if res.get("vin_error") or res.get("vin_failures") else "vcm_master"]
+    res["requested_section"] = {"target": target, "present": bool(sources), "sources": sources}
+    if sources:
+        return res
+    details = [missing_note] if missing_note else []
+    for key in keys:
+        details += [f"{k}: {res[k]}" for k in (f"{key}_error", f"{key}_failures") if res.get(k)]
+    res.update(
+        ok=False,
+        partial=True,
+        error_code="ERR_VCM_SECTION_MISSING",
+        error=(
+            f"The car answered, but the requested VCM section {target} was not read"
+            f"{' (' + '; '.join(details)[:600] + ')' if details else ''}. Other sections in this reply may still be usable."
+        ),
+    )
+    return res
+
+
 def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
     cfg = ctx.cfg
     orch = ctx.orch
@@ -227,7 +299,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         enet_ip: EnetIpParam = "",
         vin: VinParam = "",
         mode: Annotated[str, Field(description="Execution backend: 'java_psdz', 'psdz_live', or 'batch'.")] = "java_psdz",
-        vcm_target: Annotated[str, Field(description="VCM target to read (FA/SVT/ISTUFEN/VIN/etc.) or WRITE_* (batch).")] = "FA",
+        vcm_target: Annotated[str, Field(description="VCM target. PSdZ modes read FA, SVT, ISTUFEN, VIN, VPC, VCP, DISCOVER. Mode batch reads all but DISCOVER, also BACKUP_*, and does WRITE_*.")] = "FA",
         write_file_path: Annotated[str, Field(description="Input XML file path for VCM WRITE_MASTER_FA, WRITE_BACKUP_FA, WRITE_MASTER_SVTSOLL, WRITE_MASTER_ISTUFEN, or WRITE_BACKUP_ISTUFEN.")] = "",
         istep_shipment: Annotated[str, Field(description="Shipment I-Step value for WRITE_MASTER_ISTUFEN or WRITE_BACKUP_ISTUFEN (e.g. 'F056-18-03-520').")] = "",
         istep_last: Annotated[str, Field(description="Last I-Step value for WRITE_MASTER_ISTUFEN or WRITE_BACKUP_ISTUFEN.")] = "",
@@ -251,6 +323,20 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         is_write = vt.startswith("WRITE_")
         if is_write and m_mode != "batch":
             return err_response("ERR_INVALID_INPUT", f"vcm_target='{vt}' is a write operation and requires mode='batch'.")
+        # Checked before any session or folder is opened; a target of the other backend must not turn into a different read.
+        if not is_write and vt not in (_VCM_BATCH_READ_TARGETS if m_mode == "batch" else _VCM_JAVA_TARGETS):
+            if m_mode == "batch":
+                hint = " DISCOVER needs mode='java_psdz' or 'psdz_live'." if vt == "DISCOVER" else ""
+                return err_response(
+                    "ERR_INVALID_INPUT",
+                    f"Unknown vcm_target '{vcm_target}' for mode='batch'. "
+                    f"Valid: {', '.join(_VCM_BATCH_READ_TARGETS + _VCM_WRITE_TARGETS)}.{hint}",
+                )
+            return err_response(
+                "ERR_INVALID_INPUT",
+                f"vcm_target '{vcm_target}' is not available in mode='{mode}'. Use mode='batch' for it, "
+                f"or one of: {', '.join(_VCM_JAVA_TARGETS)}.",
+            )
         wf_err = _validate_opt_paths([(write_file_path, "write_file_path")])
         if wf_err:
             return err_response("ERR_INVALID_INPUT", wf_err)
@@ -262,7 +348,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 return err_response("ERR_INVALID_INPUT", f"write_file_path required for {vt}")
             if vt in ("WRITE_MASTER_ISTUFEN", "WRITE_BACKUP_ISTUFEN") and not write_file_path and not (istep_shipment and istep_last and istep_current):
                 return err_response("ERR_INVALID_INPUT", "Provide write_file_path or istep_shipment + istep_last + istep_current")
-            if vt not in ("WRITE_MASTER_FA", "WRITE_MASTER_SVTSOLL", "WRITE_BACKUP_FA", "WRITE_MASTER_ISTUFEN", "WRITE_BACKUP_ISTUFEN"):
+            if vt not in _VCM_WRITE_TARGETS:
                 return err_response("ERR_INVALID_INPUT", f"Unknown write vcm_target '{vcm_target}'.")
 
             def _validate_svtsoll_for_vin(svt_path: Path, target_vin: str) -> dict[str, Any] | None:
@@ -601,13 +687,8 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 args = ["-readVcmStatusBackup", *conn_args]
             elif vt == "VERSIONS":
                 args = ["-readVcmVersionsinfoMaster", *conn_args]
-            elif vt == "BACKUP_VERSIONS":
+            else:  # BACKUP_VERSIONS
                 args = ["-readVcmVersionsinfoBackup", *conn_args]
-            else:
-                return err_response(
-                    "ERR_INVALID_INPUT",
-                    f"Unknown vcm_target '{vcm_target}'. Valid: FA, SVT, SVT_REF, SVT_SMAC, VPC, VCP, FP, ISTUFEN, SVTSOLL, VIN, STATUS, VERSIONS, BACKUP_FA, BACKUP_ISTUFEN, BACKUP_VIN, BACKUP_STATUS, BACKUP_VERSIONS, WRITE_MASTER_FA, WRITE_MASTER_ISTUFEN, WRITE_MASTER_SVTSOLL, WRITE_BACKUP_FA, WRITE_BACKUP_ISTUFEN, DISCOVER.",
-                )
 
             if dry_run:
                 res = esys_cli.run_batch(args, use_server=use_server, dry_run=True, log_prefix="vcm")
@@ -687,7 +768,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 timeout_s=120.0,
             ),
         )
-        return _bounded(res, prefix="vcm_live")
+        return _bounded(_require_vcm_section(res, vt), prefix="vcm_live")
 
     @mcp.tool(annotations=MUTATING_VEHICLE_ANN)
     @wrap_tool_errors
@@ -696,7 +777,7 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
         svt_ist_xml_path: SvtXmlPathParam = "",
         target_selector: Annotated[str, Field(description="PSdZData target selector / project (empty = auto-resolve).")] = "",
         vehicle_info: VehicleInfoParam = "",
-        istep_shipment: Annotated[str, Field(description="Shipment I-Step (e.g. 'F056-18-03-520'; empty = from VCM/FA).")] = "",
+        istep_shipment: Annotated[str, Field(description="Shipment I-Step (e.g. 'F056-18-03-520'). Read it from the car with esys_read_vcm; empty = assumed from the FA, not read.")] = "",
         istep_target: Annotated[str, Field(description="Target I-Step for SVT_soll/TAL calculation (empty = latest).")] = "",
         svt_soll_xml_path: SvtSollXmlPathParam = "",
         exclude_ecus_hex: Annotated[list[str] | None, Field(description="ECU hex addresses to exclude from TAL filter.")] = None,
@@ -883,6 +964,11 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 if n_ex not in excl_norm_set:
                     excl_norm_set.add(n_ex)
                     eff_idr_excl.append(f"0x{n_ex.upper()}")
+            tal_scope_err = check_tal_file_scope(
+                Path(tal_xml_path), include_ecus_hex=include_ecus_hex, exclude_ecus_hex=exclude_ecus_hex
+            )
+            if tal_scope_err is not None:
+                return _json(tal_scope_err)
             tal_ecus = _extract_ecus_from_tal(Path(tal_xml_path))
             clean_idr_incl: list[str] = []
             if include_ecus_hex is not None:
@@ -1008,11 +1094,34 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                     if isinstance(r_idr, dict) and r_idr.get("ok"):
                         r_idr.update(generated_only=True, restore_executed=False)
-                        emitted = {normalize_ecu_hex(e) for e in _extract_ecus_from_tal(out_idr_tal)}
-                        if emitted != {normalize_ecu_hex(e) for e in idr_targets}:
-                            r_idr.update(ok=False, error_code="ERR_INVALID_TAL", idr_backup_ready_for_restore=False,
-                                         error="Generated IDR TAL does not match the confirmed targets.")
+                        gen_err = check_tal_file_scope(out_idr_tal)
+                        if gen_err is not None:
+                            r_idr.update(gen_err, idr_backup_ready_for_restore=False)
                             return r_idr
+                        emitted = {normalize_ecu_hex(e) for e in _extract_ecus_from_tal(out_idr_tal)}
+                        confirmed = {normalize_ecu_hex(e) for e in idr_targets}
+                        extra_ecus = sorted(f"0x{e.upper()}" for e in emitted - confirmed)
+                        if extra_ecus or not emitted:
+                            r_idr.update(ok=False, error_code="ERR_INVALID_TAL", idr_backup_ready_for_restore=False,
+                                         error=(f"Generated IDR TAL contains ECUs that were not confirmed: {extra_ecus}."
+                                                if extra_ecus else "Generated IDR TAL contains no ECU from the confirmed targets."))
+                            return r_idr
+                        # PSdZ leaves out ECUs without individual data, which is normal on most cars.
+                        omitted = sorted(f"0x{e.upper()}" for e in confirmed - emitted)
+                        if omitted:
+                            r_idr["omitted_ecus_hex"] = omitted
+                            r_idr["omitted_ecus_note"] = f"PSdZ created no individual-data step for {omitted}; nothing will be {'restored' if im == 'restore_live' else 'saved'} for them."
+                        if im == "restore_live":
+                            src_err = point_restore_sources_at(out_idr_tal, p_call["backup_dir"], idr_backup_path)
+                            # The original may have changed while PSdZ was reading the copy.
+                            src_err = src_err or _validate_idr_backup_vin(idr_backup_path, ctx.vin)
+                            if src_err is None:
+                                r_idr["id_restore_sources"], src_err = check_tal_restore_sources(out_idr_tal, idr_backup_path, ctx.vin)
+                            if src_err is not None:
+                                return {**r_idr, **src_err, "idr_backup_ready_for_restore": False}
+                            r_idr["backup_dir"] = idr_backup_path
+                            if "tal_xml" in r_idr:
+                                r_idr["tal_xml"] = out_idr_tal.read_text(encoding="utf-8")
                     if im == "backup_live" and isinstance(r_idr, dict) and r_idr.get("ok"):
                         if not is_valid_vin(ctx.vin):
                             r_idr["ok"] = False
@@ -1071,6 +1180,19 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                         r_idr["idr_manifest"] = str(man_path)
                         r_idr["idr_backup_status"] = man_status
                         r_idr["idr_backup_ready_for_restore"] = has_data_files
+                        if has_data_files:
+                            r_idr["idr_restore_limits"], not_ready = check_idr_restore_readiness(bdir_p, ctx.vin)
+                            if not_ready is not None:
+                                # The backup itself succeeded, so `ok` stays; only its later use on this computer is refused.
+                                r_idr.update(
+                                    partial=True,
+                                    local_idr_error=True,
+                                    do_not_rerun_tal=True,
+                                    idr_backup_status="not_restorable",
+                                    idr_backup_ready_for_restore=False,
+                                    idr_restore_error_code=not_ready.get("error_code"),
+                                    idr_backup_warning=not_ready.get("error"),
+                                )
                         r_idr["idr_backup_files"] = sorted(files_sha256.keys())
                         r_idr["idr_backup_sha256"] = files_sha256
                     return r_idr
@@ -1139,6 +1261,14 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                 "ERR_INVALID_INPUT",
                 "include_ecus_hex cannot be empty or blank; omit include_ecus_hex (None) to target all ECUs or specify at least one valid ECU hex address.",
             )
+        for raw_xml, xml_label in ((fa_xml_path, "fa_xml_path"), (svt_ist_xml_path, "svt_ist_xml_path"), (svt_soll_xml_path, "svt_soll_xml_path")):
+            if raw_xml and not Path(raw_xml).is_file():
+                return err_response("ERR_FILE_NOT_FOUND", f"{xml_label} not found: {raw_xml}")
+        _, vin_binding_err = validate_fa_svt_vin_binding(
+            fa_xml_path, [svt_ist_xml_path, svt_soll_xml_path], vin, op_label="SVT_soll/TAL calculation", require_fa_vin=False
+        )
+        if vin_binding_err is not None:
+            return _json(vin_binding_err)
         if use_batch_talcalc:
             if kis_exclude_ecus_hex:
                 return err_response(
@@ -1311,8 +1441,19 @@ def register_esys_vcm_tal_tools(mcp: Any, ctx: ServerContext) -> None:
                     res["svt_soll_description"] = describe_svt_xml(saved["svt_soll_xml_path"], include_swes=False)
                 except Exception:
                     pass
+        assumed = [k for k in ("istep_shipment", "istep_target") if str(res.get(f"{k}_source") or "").startswith("assumed_")]
+        if assumed:
+            res["istep_warning"] = (
+                f"{' and '.join(f'{k}={res.get(k)}' for k in assumed)} was assumed from the FA and was not read from the car. "
+                "A wrong shipment I-Step can select wrong software. Read the I-Steps with esys_read_vcm and pass them explicitly before flashing."
+            )
         if kis_excluded_info:
             res["kis_excluded_ecus"] = kis_excluded_info
+        if res.get("svb_matcher_ok") is False:
+            res["svb_matcher_warning"] = (
+                "KIS found no factory configuration that matches this SVT_ist and FA. Check that both files come from the same car "
+                "and that no ECU was retrofitted or replaced before you use the SVT_soll or TAL."
+            )
         if res.get("has_dme_0x12") or res.get("has_dme2_0x13"):
             res["dme_warning"] = "ALERT: Engine ECU 0x12 (DME/DDE) and/or 0x13 (V8/V12 DME2) is present in this TAL! Protected ECUs are automatically excluded by esys_tal_execute unless allow_dme_flash=True."
         return _bounded(res, prefix="svt_tal_calc")

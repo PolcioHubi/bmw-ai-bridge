@@ -17,6 +17,7 @@ from ..arbiter import (
     BusConflictError,
     UnresolvedExecutionError,
 )
+from ..diagnostics import VehicleFacts
 from ..file_io import atomic_write_text_durable
 from ..mcp_helpers import (
     RO_OFFLINE_ANN,
@@ -268,6 +269,13 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                         fsc_p.write_text(_json(fsc_obj), encoding="utf-8")
                         manifest["files"]["fsc_status_json"] = str(fsc_p)
                         manifest["sha256"]["fsc_status_json"] = sha256_file(fsc_p)
+                        silent = fsc_obj.get("swt_non_responded_ecus")
+                        if silent:
+                            manifest["fsc_partial"] = True
+                            manifest.setdefault("backup_warnings", []).append(
+                                f"{len(silent)} ECU(s) did not answer the FSC request, so FSC_status.json is incomplete: "
+                                f"{', '.join(str(e.get('diag_addr')) for e in silent[:20])}."
+                            )
                     else:
                         manifest["fsc_backup_ok"] = False
                         manifest.setdefault("backup_warnings", []).append("FSC/SWT data was empty/null in live VCM response (FSC_status.json not written).")
@@ -562,6 +570,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                     ("isteps_backup_ok", False),
                     ("fsc_backup_ok", False),
                     ("isteps_partial", True),
+                    ("fsc_partial", True),
                     ("svt_direct_read_failed", True),
                 )
             ):
@@ -649,25 +658,20 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                                     from ..server_helpers.vin_telemetry import extract_ecu_vin_info
 
                                     vr_info = extract_ecu_vin_info(vr)
-                                    if vr_info["vin_conflict"]:
+                                    foreign_vins = [
+                                        v for v in (*vr_info["full_vins"], *vr_info["short_vins"]) if not vin_clean.endswith(v)
+                                    ]
+                                    if foreign_vins:
                                         return {
                                             "__vin_error__": (
                                                 "ERR_VIN_MISMATCH",
-                                                f"Live EDIABAS VIN probe '{pg}.{vjob}' returned conflicting full VINs {vr_info['full_vins']} (expected '{vin_clean}').",
-                                                ",".join(vr_info["full_vins"]),
+                                                f"Live EDIABAS VIN probe '{pg}.{vjob}' returned VIN {foreign_vins} that does NOT match backup VIN '{vin_clean}'.",
+                                                ",".join(foreign_vins),
                                             )
                                         }
-                                    cand_v = str(vr_info["best_vin"] or "")
-                                    if is_valid_vin(cand_v):
-                                        if cand_v != vin_clean:
-                                            return {
-                                                "__vin_error__": (
-                                                    "ERR_VIN_MISMATCH",
-                                                    f"Live EDIABAS VIN '{cand_v}' does NOT match backup VIN '{vin_clean}'.",
-                                                    cand_v,
-                                                )
-                                            }
-                                        live_edi_vin = cand_v
+                                    # A VIN from an incomplete response is not proof: the lost set could have contradicted it.
+                                    if vr_info["verified_vin"]:
+                                        live_edi_vin = str(vr_info["verified_vin"])
                                         break
                             if live_edi_vin:
                                 break
@@ -705,6 +709,7 @@ def register_backup_safety_tools(mcp: Any, ctx: ServerContext) -> None:
                             run_ident=True,
                             read_dtcs=True,
                             on_ident_hook=_verify_ident_vin,
+                            vehicle_facts=lambda: VehicleFacts(vin_clean, arbiter.is_known_dual_dme(vin_clean)),
                         )
                         if scan_vin_conflicts:
                             bad_ecu, bad_vin = scan_vin_conflicts[0]

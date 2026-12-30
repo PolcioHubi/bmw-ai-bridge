@@ -19,72 +19,21 @@ from ..clients.esys_client import (
 )
 from ..orchestrator import _assert_no_symlink_or_junction
 from ..safety import extract_cafd_id_and_version, is_valid_vin, normalize_ecu_hex, sha256_file
-from ..safety.validators import normalize_tal_diag_address
+from .tal_lines import (
+    _INACTIVE_TAL_STATUSES as _INACTIVE_TAL_STATUSES,
+    _TAL_CATEGORY_CANON as _TAL_CATEGORY_CANON,
+    ParsedTalLine as ParsedTalLine,
+    _parse_tal_diag_address as _parse_tal_diag_address,
+    active_global_tal_actions,
+    filter_tal_lines as filter_tal_lines,
+    find_tal_scope_problem,
+    parse_tal_lines as parse_tal_lines,
+)
 
 _SGBMID_CONTAINER_TAGS: frozenset[str] = frozenset(
     {"partidentification", "sgbmid", "standardsgbmid", "id"}
 )
-_INACTIVE_TAL_STATUSES: frozenset[str] = frozenset(
-    {"notexecutable", "excluded", "mustnotbetreated"}
-)
 _VIN_XML_NAMES: frozenset[str] = frozenset({"vin", "vinlong", "vin17"})
-
-_TAL_CATEGORY_CANON: dict[str, str] = {
-    "blupdate": "blUpdate",
-    "blupdateta": "blUpdate",
-    "bl_update": "blUpdate",
-    "cddeploy": "cdDeploy",
-    "cddeployta": "cdDeploy",
-    "cd_deploy": "cdDeploy",
-    "fscbackup": "fscBackup",
-    "fscbackupta": "fscBackup",
-    "fsc_backup": "fscBackup",
-    "fscdeploy": "fscDeploy",
-    "fscdeployta": "fscDeploy",
-    "fsc_deploy": "fscDeploy",
-    "hwdeinstall": "hwDeinstall",
-    "hwdeinstallta": "hwDeinstall",
-    "hw_deinstall": "hwDeinstall",
-    "hwinstall": "hwInstall",
-    "hwinstallta": "hwInstall",
-    "hw_install": "hwInstall",
-    "idbackup": "idBackup",
-    "idbackupta": "idBackup",
-    "id_backup": "idBackup",
-    "idrestore": "idRestore",
-    "idrestoreta": "idRestore",
-    "id_restore": "idRestore",
-    "swdeploy": "swDeploy",
-    "swdeployta": "swDeploy",
-    "sw_deploy": "swDeploy",
-    "ibadeploy": "ibaDeploy",
-    "ibadeployta": "ibaDeploy",
-    "iba_deploy": "ibaDeploy",
-    "hddupdate": "hddUpdate",
-    "hddupdateta": "hddUpdate",
-    "hdd_update": "hddUpdate",
-    "gatewaytabledeploy": "gatewayTableDeploy",
-    "gatewaytabledeployta": "gatewayTableDeploy",
-    "gateway_table_deploy": "gatewayTableDeploy",
-    "ecuactivate": "ecuActivate",
-    "ecuactivateta": "ecuActivate",
-    "ecu_activate": "ecuActivate",
-    "ecupoll": "ecuPoll",
-    "ecupollta": "ecuPoll",
-    "ecu_poll": "ecuPoll",
-    "ecumirrordeploy": "ecuMirrorDeploy",
-    "ecumirrordeployta": "ecuMirrorDeploy",
-    "ecu_mirror_deploy": "ecuMirrorDeploy",
-    "smactransferstart": "smacTransferStart",
-    "smactransferstartta": "smacTransferStart",
-    "smac_transfer_start": "smacTransferStart",
-    "smactransferstatus": "smacTransferStatus",
-    "smactransferstatusta": "smacTransferStatus",
-    "smac_transfer_status": "smacTransferStatus",
-    "sfadeploy": "sfaDeploy",
-    "sfadeployta": "sfaDeploy",
-    "sfa_deploy": "sfaDeploy",
-}
 
 
 @dataclass(frozen=True)
@@ -134,17 +83,6 @@ class NcdEcuBinding:
     btld8: str
     btld_status: str = "matched"  # "matched" | "svt_btld_missing" | "unverified_zero_btld"
     svt_btlds: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class ParsedTalLine:
-    """Canonical parsed representation of a single `<talLine>` element (P1-17)."""
-
-    ecu_hex: str  # Canonical lowercase 2-hex (e.g. "5a") or ""
-    status: str  # Normalized lowercase status
-    is_active: bool
-    active_categories: tuple[str, ...]
-    has_explicit_categories: bool
 
 
 def _local_tag(tag: str) -> str:
@@ -1028,121 +966,6 @@ def extract_tal_allowed_categories(
     return frozenset(k for k, v in flags.items() if v)
 
 
-def _parse_tal_diag_address(el: ET.Element) -> str:
-    for attr_k, attr_v in el.attrib.items():
-        if _local_tag(attr_k) in ("diagaddress", "diagaddr"):
-            return normalize_tal_diag_address(attr_v)
-    return ""
-
-
-def parse_tal_lines(root: ET.Element) -> list[ParsedTalLine]:
-    """Single canonical `<talLine>` parser supporting both `diagAddress` and `diagAddr` with normalized hex/status (P1-17)."""
-    parsed: list[ParsedTalLine] = []
-    for el in root.iter():
-        if _local_tag(el.tag) != "talline":
-            continue
-        line_status = ""
-        for ak, av in el.attrib.items():
-            if _local_tag(ak) == "status":
-                line_status = (av or "").strip().lower()
-                break
-        is_active = line_status not in _INACTIVE_TAL_STATUSES
-        ecu_norm = _parse_tal_diag_address(el)
-
-        saw_explicit = False
-        line_active_cats: list[str] = []
-        for ak, av in el.attrib.items():
-            if _local_tag(ak) in ("category", "categories"):
-                for tok in re.split(r"[\s,;]+", str(av or "").strip()):
-                    if not tok:
-                        continue
-                    # #14: Any explicit category token (even unrecognized) marks the line as explicit,
-                    # never falling back to implicit/unknown-action wildcard behavior.
-                    saw_explicit = True
-                    canon = _TAL_CATEGORY_CANON.get(tok.lower())
-                    if canon and canon not in line_active_cats:
-                        line_active_cats.append(canon)
-        _NON_ACTION_TAL_CHILD_TAGS = frozenset({
-            "talline", "sgbmid", "sgbmids", "expectedsgbmids", "expectedsgbmid",
-            "prerequisites", "prerequisite", "cause", "throwable", "target",
-            "basevariant", "diagaddress", "diagaddr", "ecu", "identifier",
-            "id", "mainversion", "subversion", "patchversion", "processclass",
-            "comment", "description", "status", "metadata", "info",
-        })
-        for sub in el.iter():
-            if sub is el:
-                continue
-            sub_loc = _local_tag(sub.tag)
-            canon = _TAL_CATEGORY_CANON.get(sub_loc)
-            if not canon:
-                if (
-                    sub.tag in (child.tag for child in el)
-                    and sub_loc not in _NON_ACTION_TAL_CHILD_TAGS
-                    and any(
-                        sub_loc.endswith(sfx)
-                        for sfx in ("deploy", "update", "backup", "restore", "install", "activate", "poll", "transfer", "action")
-                    )
-                ):
-                    saw_explicit = True
-                continue
-            saw_explicit = True
-            sub_status = ""
-            for sak, sav in sub.attrib.items():
-                if _local_tag(sak) == "status":
-                    sub_status = (sav or "").strip().lower()
-                    break
-            if sub_status not in _INACTIVE_TAL_STATUSES and canon not in line_active_cats:
-                line_active_cats.append(canon)
-
-        parsed.append(
-            ParsedTalLine(
-                ecu_hex=ecu_norm,
-                status=line_status,
-                is_active=is_active,
-                active_categories=tuple(line_active_cats),
-                has_explicit_categories=saw_explicit,
-            )
-        )
-    return parsed
-
-
-def filter_tal_lines(
-    lines: Sequence[ParsedTalLine],
-    *,
-    include_ecus_hex: Sequence[str] | None = None,
-    exclude_ecus_hex: Sequence[str] | None = None,
-    allowed_categories: set[str] | frozenset[str] | None = None,
-    active_only: bool = True,
-    require_explicit_categories: bool = False,
-) -> list[tuple[ParsedTalLine, tuple[str, ...]]]:
-    """Filters parsed TAL lines normalizing ECU hex case BEFORE include/exclude set comparison (P1-17)."""
-    inc_set = {normalize_tal_diag_address(a) for a in (include_ecus_hex or []) if normalize_tal_diag_address(a)}
-    exc_set = {normalize_tal_diag_address(a) for a in (exclude_ecus_hex or []) if normalize_tal_diag_address(a)}
-    allowed_lower = {c.lower() for c in allowed_categories} if allowed_categories is not None else None
-
-    kept: list[tuple[ParsedTalLine, tuple[str, ...]]] = []
-    for ln in lines:
-        if active_only and not ln.is_active:
-            continue
-        if inc_set and (not ln.ecu_hex or ln.ecu_hex not in inc_set):
-            continue
-        if ln.ecu_hex and ln.ecu_hex in exc_set:
-            continue
-        if ln.has_explicit_categories:
-            cats = tuple(
-                c for c in ln.active_categories
-                if allowed_lower is None or c.lower() in allowed_lower
-            )
-            if cats:
-                kept.append((ln, cats))
-        else:
-            if require_explicit_categories:
-                continue
-            if allowed_lower is None or len(allowed_lower) > 0:
-                kept.append((ln, ()))
-    return kept
-
-
 def validate_tal_xml_content(
     tal_path: Path | str,
     *,
@@ -1151,8 +974,11 @@ def validate_tal_xml_content(
     exclude_ecus_hex: Sequence[str] | None = None,
     allowed_categories: set[str] | frozenset[str] | None = None,
     require_explicit_cd_deploy: bool = False,
+    svt_soll_path: Path | str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Parses and inspects a supplied TAL XML for structural validity, VIN conflicts, and non-empty post-filter scope.
+
+    With `svt_soll_path`, also refuses a TAL that writes software the SVT_soll does not list for the same ECU.
 
     Does NOT require every TAL to contain a VIN; rejects explicit conflicting VINs when present.
     """
@@ -1219,6 +1045,14 @@ def validate_tal_xml_content(
 
     # 2. Inspect <talLine> elements via unified parser and compute post-filter effective scope (P1-17)
     all_lines = parse_tal_lines(root)
+    scope_err = find_tal_scope_problem(
+        all_lines,
+        include_ecus_hex=include_ecus_hex,
+        exclude_ecus_hex=exclude_ecus_hex,
+        allowed_categories=allowed_categories,
+    )
+    if scope_err is not None:
+        return {}, scope_err
     kept_lines = filter_tal_lines(
         all_lines,
         include_ecus_hex=include_ecus_hex,
@@ -1227,6 +1061,18 @@ def validate_tal_xml_content(
         active_only=True,
         require_explicit_categories=require_explicit_cd_deploy,
     )
+
+    # What the filter removes. Without a working filter E-Sys would execute exactly these actions too.
+    kept_by_line = {id(ln): {c.lower() for c in cats} for ln, cats in kept_lines}
+    outside: list[str] = []
+    for ln in (x for x in all_lines if x.is_active):
+        ecu_txt = f"0x{ln.ecu_hex.upper()}" if ln.ecu_hex else "unknown ECU"
+        if id(ln) not in kept_by_line:
+            outside.append(f"{ecu_txt} {', '.join(ln.active_categories) or 'unknown action'}")
+        elif ln.has_explicit_categories:
+            outside.extend(f"{ecu_txt} {c}" for c in ln.active_categories if c.lower() not in kept_by_line[id(ln)])
+        elif allowed_categories is not None:
+            outside.append(f"{ecu_txt} unknown action")
 
     total_lines = len(all_lines)
     effective_lines = len(kept_lines)
@@ -1282,6 +1128,8 @@ def validate_tal_xml_content(
         "implicit_action_ecus_hex": sorted(implicit_action_ecus),
         "per_ecu_actions": per_ecu_summary,
         "has_implicit_action_lines": saw_implicit_action_line,
+        "actions_outside_filter": outside,
+        "global_actions": active_global_tal_actions(root),
     }
     if effective_lines == 0:
         scope_hint = "cdDeploy for target ECU" if require_explicit_cd_deploy else "configured ECU/action filters"
@@ -1295,4 +1143,15 @@ def validate_tal_xml_content(
             ),
             "tal_inspection": summary,
         }
+    if svt_soll_path is not None:
+        from .tal_svt_binding import check_tal_against_svt_soll
+
+        summary["svt_soll_binding"], bind_err = check_tal_against_svt_soll(
+            root,
+            Path(svt_soll_path),
+            in_scope_ecus={ln.ecu_hex for ln, _cats in kept_lines if ln.ecu_hex},
+            allowed_categories=allowed_categories,
+        )
+        if bind_err is not None:
+            return summary, {**bind_err, "tal_inspection": summary}
     return summary, None

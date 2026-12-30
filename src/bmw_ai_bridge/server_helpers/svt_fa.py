@@ -30,6 +30,7 @@ from ..safety import (
     normalize_ecu_hex,
     sha256_file,
 )
+from .idr_restore_sources import IDR_BACKUP_FILENAME, read_idr_backup_vin
 from .transport import _fresh_vehicle_ctx
 
 
@@ -224,7 +225,17 @@ _IDR_MANIFEST_NAMES_LOWER: frozenset[str] = frozenset(n.lower() for n in _IDR_MA
 _IDR_MAX_MANIFEST_BYTES = 1024 * 1024
 _IDR_MAX_SCAN_FILES = 5000
 _IDR_MAX_XML_SCAN = 2000
+# Creation, readiness check and restore all count through `_walk_idr_backup_dir`; the Java worker follows the same rule.
+IDR_COUNT_RULE = (
+    "Every file below the backup folder is one data file, also when it is empty or lies in a subfolder. Only "
+    "idr_manifest.json, idr_backup_manifest.json and golden_manifest.json directly in the backup folder are not counted. "
+    "XML files are the data files whose name ends with .xml in any case."
+)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def is_idr_xml_file(name: str) -> bool:
+    return name.lower().endswith(".xml")
 
 
 def _extract_path_foreign_vins(resolved_dir: Path, target_vin: str) -> set[str]:
@@ -407,7 +418,16 @@ def _walk_idr_backup_dir(
         dp = Path(dirpath)
         for dn in sorted(dirnames, key=str.lower):
             sub = dp / dn
-            if sub.is_symlink() or getattr(sub, "is_junction", lambda: False)():
+            try:
+                is_link = sub.is_symlink() or getattr(sub, "is_junction", lambda: False)()
+            except OSError as exc:
+                return [], set(), {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_IDR_SCAN_FAILED",
+                    "error": f"Failed to stat IDR backup directory '{sub}': {exc}",
+                }
+            if is_link:
                 return [], set(), {
                     "ok": False,
                     "blocked_by_safety": True,
@@ -416,7 +436,16 @@ def _walk_idr_backup_dir(
                 }
         for fn in sorted(filenames, key=str.lower):
             fp = dp / fn
-            if fp.is_symlink():
+            try:
+                is_link = fp.is_symlink()
+            except OSError as exc:
+                return [], set(), {
+                    "ok": False,
+                    "blocked_by_safety": True,
+                    "error_code": "ERR_IDR_SCAN_FAILED",
+                    "error": f"Failed to stat IDR backup file '{fp}': {exc}",
+                }
+            if is_link:
                 return [], set(), {
                     "ok": False,
                     "blocked_by_safety": True,
@@ -443,7 +472,7 @@ def _walk_idr_backup_dir(
                     "error_code": "ERR_IDR_SCAN_FAILED",
                     "error": f"Failed to stat IDR backup file '{fp}': {exc}",
                 }
-            if fp.suffix.lower() == ".xml":
+            if is_idr_xml_file(fn):
                 xml_count += 1
                 if xml_count > _IDR_MAX_XML_SCAN:
                     return [], set(), {
@@ -458,6 +487,10 @@ def _walk_idr_backup_dir(
                 for sv in extract_svt_xml_vins(fp):
                     if is_valid_vin(sv):
                         xml_vins.add(sv)
+            elif fn.lower() == IDR_BACKUP_FILENAME.lower():
+                bv = read_idr_backup_vin(fp)
+                if bv and is_valid_vin(bv):
+                    xml_vins.add(bv)
             rel = fp.relative_to(root_res).as_posix()
             data_files.append((fp, rel, int(st.st_size)))
 

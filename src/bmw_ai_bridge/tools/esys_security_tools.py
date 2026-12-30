@@ -11,6 +11,7 @@ from pydantic import Field
 from ..bmw_dictionaries import (
     FSC_DESCRIPTIONS,
     SFA_TOKEN_DESCRIPTIONS,
+    SFA_UNVERIFIED_NOTE,
     enrich_fsc_output,
     enrich_sfa_output,
     lookup_fsc_description,
@@ -78,6 +79,12 @@ from .param_types import (
     DryRunParam, EcuDiagHexParam, EnetIpParam, FaXmlPathParam, InterfaceParam,
     ProjectParam, RpmParam, SvtSollXmlPathParam, SvtXmlPathParam, TalXmlPathParam,
     UseServerParam, VehicleInfoParam, VinParam, VoltageParam,
+)
+
+
+ABORT_TAL_NOTE = (
+    "The abort only asks E-Sys to stop the TAL at its next stopping point. A transfer to an ECU that is already running is not cut off "
+    "and may go on after this reply. Keep the power supply connected; an ECU can be left in bootloader mode."
 )
 
 
@@ -520,6 +527,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
             bound_ip = sess_ip or req_ip
             post_abort_steps = [
                 "Keep stabilized power supply connected — do NOT switch off ignition until ECU states are verified.",
+                "Wait until the E-Sys TAL command itself has ended and its report is written; the abort reply does not prove that.",
                 "Run esys_read_vcm(mode='psdz_live') to inspect SVT_ist and verify no ECU is left in Bootloader/Programming mode (missing SWFL/CAFD).",
                 "Run vehicle_health_report() / FS_LESEN across affected ECUs to inspect stored faults before any retry or recovery TAL.",
             ]
@@ -529,7 +537,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                 return {
                     "ok": bool(r.get("ok")),
                     "emergency_abort": True,
-                    "warning": "Emergency TAL abort interrupts an active flashing/coding transaction and may leave an ECU in bootloader mode.",
+                    "warning": ABORT_TAL_NOTE,
                     "next_step": f"Re-call 'esys_ecu_advanced' with batch_command='server_abort_tal', dry_run=False, confirm_plan_hash='{pf.plan_hash}' to confirm emergency TAL abort.",
                     "post_abort_verification_steps": post_abort_steps,
                     "execution": r,
@@ -551,6 +559,8 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
                     "ok": bool(r.get("ok")),
                     "emergency_abort": True,
                     "requires_ecu_state_verification": True,
+                    "tal_may_still_be_running": True,
+                    "warning": ABORT_TAL_NOTE,
                     "post_abort_verification_steps": post_abort_steps,
                     "execution": r,
                 }
@@ -1024,7 +1034,7 @@ def register_esys_security_tools(mcp: Any, ctx: ServerContext) -> None:
         if act == "describe_sfa":
             if operation and operation.strip():
                 return _json({"ok": True, "action": "describe_sfa", "sfa": lookup_sfa_description(operation)})
-            return _json({"ok": True, "action": "describe_sfa", "count": len(SFA_TOKEN_DESCRIPTIONS), "sfa_descriptions": SFA_TOKEN_DESCRIPTIONS})
+            return _json({"ok": True, "action": "describe_sfa", "verified": False, "note": SFA_UNVERIFIED_NOTE, "count": len(SFA_TOKEN_DESCRIPTIONS), "sfa_descriptions": SFA_TOKEN_DESCRIPTIONS})
 
         sec_p_err = _validate_opt_paths([
             (fa_xml_path, "fa_xml_path"), (tal_xml_path, "tal_xml_path"),

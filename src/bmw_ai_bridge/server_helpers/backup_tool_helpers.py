@@ -204,6 +204,8 @@ def build_fsc_status_payload(live_vcm_data: dict[str, Any], vin_clean: str) -> d
         "swt_ecu_count": swt_ecu_cnt,
         "swt_entry_count": swt_ent_cnt,
     }
+    if live_vcm_data.get("swt_non_responded_ecus"):
+        fsc_obj["swt_non_responded_ecus"] = live_vcm_data["swt_non_responded_ecus"]
     if swt_xml_v:
         fsc_obj["swt_xml"] = swt_xml_v
     enrich_fsc_output(fsc_obj)
@@ -511,16 +513,23 @@ def select_rollback_backup_dir(
     check_ecus = hint_ecus if hint_ecus is not None else svt_hint_ecus
     check_cafds_map: dict[str, list[tuple[str, str]]] = {}
     lv_svt_parse_err = False
+    without_cafd: set[str] = set()
     for ea in check_ecus:
         req_lv = req_cafds_for_ecu(lv_svt_p, ea)
         if req_lv.status == "parse_error":
             lv_svt_parse_err = True
             break
+        if req_lv.status == "empty" and not explicit_mode:
+            # The SVT proves that this ECU has nothing to code, so no backup can ever hold an NCD for it.
+            without_cafd.add(ea)
+            continue
         check_cafds_map[ea] = list(req_lv.cafd_specs)
+    nothing_to_cover = bool(without_cafd) and without_cafd == check_ecus
+    check_ecus = check_ecus - without_cafd
     latest_covers_all = (
         latest_fresh
         and not lv_svt_parse_err
-        and backup_covers_ecus_per_ecu(latest_ver, check_ecus, check_cafds_map)
+        and (nothing_to_cover or backup_covers_ecus_per_ecu(latest_ver, check_ecus, check_cafds_map))
     )
     if not latest_covers_all:
         ncd_cand: Path | None = None
@@ -686,11 +695,14 @@ def build_rollback_fa_step(
         fa_step["ready"] = True
         fa_step["blocked_by_safety_policy"] = False
         fa_step["safety_backup_dir"] = str(latest_fresh_bdir)
-        fa_step["note"] = (
-            f"Selected backup ({bdir.name}) is expired/stale (age={ver_age_exact:.4f}h, max={backup_max_age_hours}h), "
-            f"but non-expired verified backup ({latest_fresh_bdir.name}) satisfies SafetyGate FA freshness."
-        )
-        warnings.append(str(fa_step["note"]))
+        if selected_backup_fresh:
+            fa_step["note"] = f"Selected backup ({bdir.name}) is verified and fresh enough for SafetyGate."
+        else:
+            fa_step["note"] = (
+                f"Selected backup ({bdir.name}) is expired/stale (age={ver_age_exact:.4f}h, max={backup_max_age_hours}h), "
+                f"but non-expired verified backup ({latest_fresh_bdir.name}) satisfies SafetyGate FA freshness."
+            )
+            warnings.append(str(fa_step["note"]))
     else:
         fa_step["ready"] = False
         fa_step["blocked_by_safety_policy"] = True
@@ -756,9 +768,14 @@ def build_rollback_ncd_step(
             ncd_step["ready"] = False
             ncd_step["blocked_by_safety_policy"] = True
             ncd_step["missing_ncd_ecus"] = uncovered_fresh_ecus
+            selected_state = (
+                f"Selected backup ({bdir.name}) is fresh but does not contain every required NCD"
+                if selected_backup_fresh
+                else f"Selected backup ({bdir.name}) does not satisfy SafetyGate freshness/created_utc requirements "
+                f"(age={ver_age_exact:.4f}h, max={backup_max_age_hours}h, created_utc_valid={ver.get('created_utc_valid')})"
+            )
             ncd_step["blocker_reason"] = (
-                f"Selected backup ({bdir.name}) does not satisfy SafetyGate freshness/created_utc requirements "
-                f"(age={ver_age_exact:.4f}h, max={backup_max_age_hours}h, created_utc_valid={ver.get('created_utc_valid')}) "
+                f"{selected_state} "
                 f"and no non-expired verified backup covers all required CAFD versions for ECU(s) {uncovered_fresh_ecus}."
             )
             blocked.append("restore_ncd_fdl")

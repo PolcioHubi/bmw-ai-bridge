@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import secrets
+import stat
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -26,6 +27,71 @@ from .validators import (
     validate_fa_xml_restore_content,
     validate_svt_xml_restore_content,
 )
+
+
+# Kinds of `error_kind`: "access" means the file system refused, so nothing is known about the content.
+_ACCESS = "access"
+
+
+def _is_access_error(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) or isinstance(exc.__cause__, OSError)
+
+
+def _stat_or_none(p: Path) -> os.stat_result | None:
+    """`stat` that returns None only for a missing path. `Path.exists` and `is_dir` answer False on denied access too."""
+    try:
+        return p.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _is_file_strict(p: Path) -> bool:
+    st = _stat_or_none(p)
+    return st is not None and stat.S_ISREG(st.st_mode)
+
+
+def _unread_backup_record(path: Path, vin: str, exc: BaseException, *, stage: str) -> dict[str, Any]:
+    """Placeholder for a folder that could not be verified, so that the listing shows it instead of dropping it."""
+    text = f"Backup directory unreadable: {exc}"
+    return {
+        "ok": False,
+        "error": text,
+        "error_kind": _ACCESS if _is_access_error(exc) else "verification_aborted",
+        "error_stage": stage,
+        "partial": False,
+        "ncd_partial_failure": False,
+        "backup_warnings": [text],
+        "path": str(path),
+        "name": path.name,
+        "vin": vin,
+        "created_utc": "",
+        "created_utc_valid": False,
+        "provenance_ok": False,
+        "age_hours": 0.0,
+        "age_hours_exact": 0.0,
+        "has_fa": False,
+        "has_svt": False,
+        "has_both_fa_and_svt": False,
+        "ncd_count": 0,
+        "hash_errors": [],
+        "xml_errors": [text],
+    }
+
+
+def _backup_read_errors(info: dict[str, Any]) -> list[dict[str, str]]:
+    """Read failures of one listed backup, from its data fields only; a damaged manifest that was read is not one."""
+    out = [
+        {"name": str(info.get("name") or Path(str(info.get("path") or "")).name), **{k: str(v) for k, v in e.items()}}
+        for e in (info.get("access_errors") or [])
+    ]
+    if not out and info.get("error_kind") in (_ACCESS, "verification_aborted"):
+        out.append({
+            "name": str(info.get("name") or Path(str(info.get("path") or "")).name),
+            "error_kind": str(info["error_kind"]),
+            "stage": str(info.get("error_stage") or ""),
+            "error": str(info.get("error") or ""),
+        })
+    return out
 
 
 def _safe_dir_mtime(p: Path) -> float:
@@ -118,11 +184,8 @@ def _parse_utc_timestamp_age(raw: Any, now_ts: float) -> tuple[bool, float | Non
 
 
 def is_unpublished_backup_dir(backup_dir: Path) -> bool:
-    """Return True when a backup directory still carries an '.unpublished' marker (#26)."""
-    try:
-        return (backup_dir / ".unpublished").is_file()
-    except OSError:
-        return False
+    """Return True when a backup directory still carries an '.unpublished' marker (#26); raises OSError when that is unknown."""
+    return _is_file_strict(backup_dir / ".unpublished")
 
 
 def _norm_path_ci(p: Path | str) -> str:
@@ -533,12 +596,23 @@ class BackupVerifier:
     def verify_backup_dir(self, backup_dir: Path, *, expected_vin: str = "") -> dict[str, Any]:
         """Thoroughly verifies a Golden Backup directory (manifest, files, SHA-256 hashes, XML validity)."""
         manifest_path = backup_dir / "golden_manifest.json"
-        if not manifest_path.exists():
-            return {"ok": False, "path": str(backup_dir), "error": "Missing golden_manifest.json"}
+
+        def _refused(text: str, kind: str, stage: str) -> dict[str, Any]:
+            return {"ok": False, "path": str(backup_dir), "error": text, "error_kind": kind, "error_stage": stage}
+
         try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception as e:
-            return {"ok": False, "path": str(backup_dir), "error": f"Corrupt manifest JSON: {e}"}
+            if _stat_or_none(manifest_path) is None:
+                return _refused("Missing golden_manifest.json", "missing_manifest", "manifest_stat")
+        except OSError as e:
+            return _refused(f"Cannot access golden_manifest.json: {e}", _ACCESS, "manifest_stat")
+        try:
+            manifest_raw = manifest_path.read_bytes()
+        except OSError as e:
+            return _refused(f"Cannot read golden_manifest.json: {e}", _ACCESS, "manifest_read")
+        try:
+            data = json.loads(manifest_raw.decode("utf-8"))
+        except (ValueError, RecursionError) as e:
+            return _refused(f"Corrupt manifest JSON: {e}", "corrupt_manifest", "manifest_parse")
         if not isinstance(data, dict):
             return {"ok": False, "path": str(backup_dir), "error": f"Manifest JSON root must be an object, got {type(data).__name__}"}
 
@@ -565,6 +639,10 @@ class BackupVerifier:
         verified_file_paths: dict[str, str] = {}
         hash_errors: list[str] = []
         xml_errors: list[str] = []
+        access_errors: list[dict[str, str]] = []
+
+        def _note_access(stage: str, exc: BaseException) -> None:
+            access_errors.append({"error_kind": _ACCESS, "stage": stage, "error": str(exc)})
 
         # Cryptographic provenance verification (#68) BEFORE touching any external path in data["files"]:
         # reject locally fabricated/unsealed golden_manifest.json files before resolving/statting external paths.
@@ -579,6 +657,8 @@ class BackupVerifier:
             try:
                 existing_key = self._load_existing_backup_hmac_key()
             except Exception as hmac_err:
+                if _is_access_error(hmac_err):
+                    _note_access("hmac_key_read", hmac_err)
                 hash_errors.append(f"Golden Backup manifest HMAC verification failed: {hmac_err}")
             else:
                 if existing_key is None:
@@ -699,6 +779,7 @@ class BackupVerifier:
                 hash_errors.append(f"Path escape outside backup_dir for '{key}': {raw_p}")
                 continue
             except OSError as e:
+                _note_access(f"artifact_stat:{key}", e)
                 hash_errors.append(f"Unreadable/inaccessible file path for '{key}' ({raw_p}): {e}")
                 continue
             try:
@@ -710,6 +791,7 @@ class BackupVerifier:
                     continue
                 actual_sha = sha256_file(p)
             except OSError as e:
+                _note_access(f"artifact_read:{key}", e)
                 hash_errors.append(f"Unreadable file for '{key}' ({p.name}): {e}")
                 continue
             if actual_sha != sha_map[key]:
@@ -748,6 +830,8 @@ class BackupVerifier:
                             xml_errors.append(f"{svt_content_err} in {p.name}")
                             continue
                 except (ET.ParseError, OSError, UnicodeError) as e:
+                    if isinstance(e, OSError):
+                        _note_access(f"artifact_read:{key}", e)
                     xml_errors.append(f"Invalid XML in {p.name}: {e}")
                     continue
             verified_files.append(key)
@@ -831,6 +915,7 @@ class BackupVerifier:
         try:
             dir_mtime = backup_dir.stat().st_mtime
         except OSError as stat_err:
+            _note_access("directory_stat", stat_err)
             hash_errors.append(f"Golden Backup directory vanished or became unreadable during verification: {stat_err}")
             dir_mtime = None
         mtime_age_h = max(0.0, (now_ts - dir_mtime) / 3600.0) if dir_mtime is not None else 0.0
@@ -960,6 +1045,7 @@ class BackupVerifier:
             "verified_file_paths": verified_file_paths,
             "hash_errors": hash_errors,
             "xml_errors": xml_errors,
+            **({"access_errors": access_errors} if access_errors else {}),
         }
 
     def _list_verified_backup_pairs(
@@ -974,7 +1060,7 @@ class BackupVerifier:
             return []
         vin_dir = self.cfg.paths.backups_dir / vin_clean
         try:
-            exists = vin_dir.exists()
+            exists = vin_dir.exists() or _stat_or_none(vin_dir) is not None
         except OSError:
             if raise_on_dir_error:
                 raise
@@ -988,61 +1074,41 @@ class BackupVerifier:
             if raise_on_dir_error:
                 raise
             return []
+        verified_pairs: list[tuple[Path, dict[str, Any]]] = []
         for p in entries:
             try:
-                if not p.is_dir():
+                st_p = _stat_or_none(p)
+                if st_p is None or not stat.S_ISDIR(st_p.st_mode):
                     continue
                 # #26: Filter unpublished / in-progress / UNKNOWN-worker directories BEFORE status calculation
                 # (without deleting UNKNOWN-worker directories!).
                 if is_unpublished_backup_dir(p):
                     continue
                 # Exclude non-Golden-Backup IDR (Instant Data Restore) archive directories from Golden Backup lists (#560)
-                if not (p / "golden_manifest.json").is_file():
-                    if (p / "idr_manifest.json").is_file() or p.name.lower().startswith("idr_"):
+                if not _is_file_strict(p / "golden_manifest.json"):
+                    if _is_file_strict(p / "idr_manifest.json") or p.name.lower().startswith("idr_"):
                         continue
                     alt_m = p / "manifest.json"
-                    if alt_m.is_file():
+                    if _is_file_strict(alt_m):
+                        alt_raw = alt_m.read_bytes()
                         try:
-                            am_data = json.loads(alt_m.read_text(encoding="utf-8"))
-                            if isinstance(am_data, dict) and (
-                                str(am_data.get("kind") or am_data.get("type") or "").strip().lower() == "idr"
-                                or "idr_files" in am_data
-                            ):
-                                continue
-                        except Exception:
-                            pass
+                            am_data = json.loads(alt_raw.decode("utf-8"))
+                        except (ValueError, RecursionError):
+                            am_data = None
+                        if isinstance(am_data, dict) and (
+                            str(am_data.get("kind") or am_data.get("type") or "").strip().lower() == "idr"
+                            or "idr_files" in am_data
+                        ):
+                            continue
                 raw_dirs.append(p)
-            except OSError:
-                continue
+            except OSError as exc:
+                verified_pairs.append((p, _unread_backup_record(p, vin_clean, exc, stage="directory_entry")))
         do_verify = verify_fn if verify_fn is not None else self.verify_backup_dir
-        verified_pairs: list[tuple[Path, dict[str, Any]]] = []
         for c in raw_dirs:
             try:
                 verified_pairs.append((c, do_verify(c, expected_vin=vin_clean)))
             except (OSError, RuntimeError, UnicodeError) as exc:
-                verified_pairs.append((
-                    c,
-                    {
-                        "ok": False,
-                        "partial": False,
-                        "ncd_partial_failure": False,
-                        "backup_warnings": [f"Backup directory unreadable: {exc}"],
-                        "path": str(c),
-                        "name": c.name,
-                        "vin": vin_clean,
-                        "created_utc": "",
-                        "created_utc_valid": False,
-                        "provenance_ok": False,
-                        "age_hours": 0.0,
-                        "age_hours_exact": 0.0,
-                        "has_fa": False,
-                        "has_svt": False,
-                        "has_both_fa_and_svt": False,
-                        "ncd_count": 0,
-                        "hash_errors": [],
-                        "xml_errors": [f"Backup directory unreadable: {exc}"],
-                    },
-                ))
+                verified_pairs.append((c, _unread_backup_record(c, vin_clean, exc, stage="verification")))
         verified_pairs.sort(key=lambda pair: _backup_sort_key(pair[1], pair[0]), reverse=True)
         return verified_pairs
 
@@ -1079,7 +1145,7 @@ class BackupVerifier:
             }
         vin_dir = self.cfg.paths.backups_dir / vin_clean
         try:
-            dir_exists = vin_dir.exists()
+            dir_exists = vin_dir.exists() or _stat_or_none(vin_dir) is not None
         except PermissionError as exc:
             return {
                 "ok": False,
@@ -1142,11 +1208,9 @@ class BackupVerifier:
                 "complete": False,
             }
         items = [info for _c, info in verified_pairs]
-        unreadable_items = [
-            info.get("name") or info.get("path")
-            for info in items
-            if any(str(w).startswith("Backup directory unreadable:") for w in (info.get("backup_warnings") or []))
-        ]
+        errors_by_item = [_backup_read_errors(info) for info in items]
+        read_errors = [e for errs in errors_by_item for e in errs]
+        unreadable_items = [info.get("name") or info.get("path") for info, errs in zip(items, errors_by_item) if errs]
         status = "empty_dir" if not items else ("partial_read" if unreadable_items else "ok")
         return {
             "ok": True,
@@ -1156,7 +1220,8 @@ class BackupVerifier:
             "count": len(items),
             "backups": items,
             "complete": len(unreadable_items) == 0,
-            **({"unreadable_backups": unreadable_items} if unreadable_items else {}),
+            "skipped_count": len(unreadable_items),
+            **({"unreadable_backups": unreadable_items, "read_errors": read_errors} if unreadable_items else {}),
         }
 
     def find_latest_backup(
