@@ -425,7 +425,7 @@ namespace BmwIstaBridge
                                         ediabas.ActiveRemoteHost);
                                     if (guardErr == null)
                                     {
-                                        mutatingEdiabasCmd = WorkerSafetyGuard.IsJobMutating(jobArg);
+                                        mutatingEdiabasCmd = WorkerSafetyGuard.IsJobMutating(jobArg, sgbdArg, argsArg);
                                         res = ediabas.RunJob(
                                             sgbdArg,
                                             jobArg,

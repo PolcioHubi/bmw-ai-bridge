@@ -53,6 +53,7 @@ from ..vin_policy import vins_agree, vins_conflict
 from ..server_helpers.vin_telemetry import (
     VinObservations,
     ecu_vin_conflict_error,
+    engine_rpm_probes,
     extract_ecu_vin_info,
     _extract_engine_rpm_detail,
     _extract_voltage_bounds,
@@ -71,6 +72,7 @@ from ..server_helpers.health_audit_helpers import (
     is_acsm_edr_supported_prg,
     merge_dual_dme_rpm_detailed,
     parse_dde_operating_hours,
+    read_gearbox_odometer,
     render_health_report_markdown,
     resolve_health_report_scan_targets,
     resolve_hv_battery_probe_args,
@@ -95,6 +97,11 @@ from .param_types import (
     SeriesHintParam,
     VehicleInfoParam,
 )
+
+
+def _resolved_prg(ident: dict[str, Any]) -> str:
+    """SGBD that EDIABAS loaded for a group, taken from its IDENT reply."""
+    return str(extract_first_value(ident, ("VARIANTE", "ECU_SGBD")) or "").strip().lower() if ident.get("ok") else ""
 
 
 def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
@@ -349,27 +356,27 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     )
                 )
             )
-            for r_job, r_args in (
-                ("STATUS_LESEN", "ARG;INMOT"),
-                ("STATUS_MOTORDREHZAHL", ""),
-                ("STATUS_DREHZAHL", ""),
-                ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
-            ):
+            # Some engines report their speed only in a job that has to be sent to the resolved SGBD, so ask for its name first.
+            m1_id_hr = ista_net.call("ediabas_job", {"sgbd": motor_grp, "job": "IDENT", "interface": interface, "remote_host": eff_ip})
+            lt_m1 = _latch_if_unresolved(m1_id_hr, owner="ediabas", operation=f"hr_ident_{motor_grp}", default_proc="BmwIstaBridge.exe")
+            if lt_m1 is not None:
+                return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN {motor_grp}.IDENT; bus latched.", extra={**latched_fields(lt_m1)})
+            for r_sgbd, r_job, r_args in engine_rpm_probes(motor_grp, _resolved_prg(m1_id_hr)):
                 probe_mono = time.monotonic()
-                rp = ista_net.call("ediabas_job", {"sgbd": motor_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
+                rp = ista_net.call("ediabas_job", {"sgbd": r_sgbd, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
                 lt_rp = _latch_if_unresolved(rp, owner="ediabas", operation=f"hr_rpm_{r_job}", default_proc="BmwIstaBridge.exe")
                 if lt_rp is not None:
                     return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN RPM probe '{r_job}'; bus latched.", extra={**latched_fields(lt_rp)})
                 rp_a = assess_ediabas_telemetry_completeness(rp)
                 if rp_a.has_data_loss:
-                    hr_telemetry_read_loss["rpm"] = f"{motor_grp}.{r_job}: {rp_a.reason}"
+                    hr_telemetry_read_loss["rpm"] = f"{r_sgbd}.{r_job}: {rp_a.reason}"
                     continue
                 if rp_a.trusted:
                     rv, r_conf, _r_vals = _extract_engine_rpm_detail(rp)
                     if r_conf is not None:
                         hr_telemetry_read_loss.pop("rpm", None)
                         rpm = None
-                        rpm_conflict_hr = f"{motor_grp}.{r_job}: {r_conf}"
+                        rpm_conflict_hr = f"{r_sgbd}.{r_job}: {r_conf}"
                         rpm1_measured_mono_hr = probe_mono
                         rpm_measured_mono = None
                         break
@@ -390,22 +397,22 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                     hr_dual_dme = True
                     rpm2_hr: float | None = None
                     rpm2_conflict_hr: str | None = None
-                    for r_job, r_args in (("STATUS_LESEN", "ARG;INMOT"), ("STATUS_MOTORDREHZAHL", ""), ("STATUS_DREHZAHL", ""), ("STATUS_LESEN", "ARG;MOTORDREHZAHL")):
+                    for r_sgbd, r_job, r_args in engine_rpm_probes(motor2_grp_hr, _resolved_prg(m2_id_hr)):
                         probe_mono = time.monotonic()
-                        rp2 = ista_net.call("ediabas_job", {"sgbd": motor2_grp_hr, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
+                        rp2 = ista_net.call("ediabas_job", {"sgbd": r_sgbd, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
                         lt_rp2 = _latch_if_unresolved(rp2, owner="ediabas", operation=f"hr_rpm2_{r_job}", default_proc="BmwIstaBridge.exe")
                         if lt_rp2 is not None:
                             return err_response("ERR_EXECUTION_STATE_UNKNOWN", f"vehicle_health_report aborted on UNKNOWN {motor2_grp_hr} RPM probe; bus latched.", extra={**latched_fields(lt_rp2)})
                         rp2_a = assess_ediabas_telemetry_completeness(rp2)
                         if rp2_a.has_data_loss:
-                            hr_telemetry_read_loss["rpm_bank2"] = f"{motor2_grp_hr}.{r_job}: {rp2_a.reason}"
+                            hr_telemetry_read_loss["rpm_bank2"] = f"{r_sgbd}.{r_job}: {rp2_a.reason}"
                             continue
                         if rp2_a.trusted:
                             rv2, r2_conf, _r2_vals = _extract_engine_rpm_detail(rp2)
                             if r2_conf is not None:
                                 hr_telemetry_read_loss.pop("rpm_bank2", None)
                                 rpm2_hr = None
-                                rpm2_conflict_hr = f"{motor2_grp_hr}.{r_job}: {r2_conf}"
+                                rpm2_conflict_hr = f"{r_sgbd}.{r_job}: {r2_conf}"
                                 rpm2_measured_mono_hr = probe_mono
                                 break
                             if rv2 is not None:
@@ -1171,16 +1178,8 @@ def register_health_audit_tools(mcp: Any, ctx: ServerContext) -> None:
                         )
                 if egs_grp in discovered_prgs:
                     egs_prg = discovered_prgs[egs_grp]
+                    read_gearbox_odometer(_aud_job, egs_prg, {"interface": interface, "remote_host": eff_ip}, audit, vb)
                     if egs_prg.startswith(("gsb", "gsz")):
-                        egs_km = _aud_job("egs_km", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": "ARG;KILOMETERSTAND_WERT", "interface": interface, "remote_host": eff_ip})
-                        egs_km_assess = assess_ediabas_telemetry_completeness(egs_km)
-                        km_v = extract_numeric_value(egs_km, ("KILOMETER", "KM", "WEGSTRECKE", "WERT"))
-                        if egs_km_assess.trusted and km_v is not None and 0 < km_v < 2_000_000:
-                            audit["odometer_sources"]["egs_zf8hp_km"] = km_v
-                        elif egs_km_assess.has_data_loss:
-                            audit.setdefault("incomplete_reads", {})["egs_zf8hp_km"] = f"{egs_prg}: {egs_km_assess.reason}"
-                            if km_v is not None and 0 < km_v < 2_000_000:
-                                audit.setdefault("untrusted_partial_odometer_sources", {})["egs_zf8hp_km"] = km_v
                         audit["powertrain_wear"]["zf8hp_clutch_adapt_1"] = _aud_job("egs_fla1", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": "ARG;ADAPTIONSWERTE_FLA_1", "interface": interface, "remote_host": eff_ip})
                         audit["powertrain_wear"]["zf8hp_clutch_adapt_2"] = _aud_job("egs_fla2", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": "ARG;ADAPTIONSWERTE_FLA_2", "interface": interface, "remote_host": eff_ip})
                 if kombi_grp in discovered_prgs:

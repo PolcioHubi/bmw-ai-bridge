@@ -115,6 +115,21 @@ namespace BmwIstaBridge
             "STATUS_GWSZ_ANZEIGE", "STATUS_ABSOLUTER_GWSZ", "STATUS_KILOMETERSTAND"
         };
 
+        // Jobs that only read in the SGBDs named here; everywhere else the same name counts as mutating. Keep identical to
+        // _READ_ONLY_JOBS_BY_SGBD in mcp_helpers/ediabas_classifier.py, which explains how the list was found.
+        private static readonly Dictionary<string, HashSet<string>> ReadOnlyJobsBySgbd =
+            new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["STATUS_MESSWERTE"] = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "me9e65_6", "me9k42", "me9k_ng4", "me9n45", "me9n62", "me9n62_2", "mev9n46", "mev9n46l",
+                "mevd172", "mevd1724", "mevd1725", "mevd172y", "mevd174k", "mevd176k", "mevd17kw", "ms450ds0",
+                "msd80", "msd80n43", "msd85", "msd85l6", "msd85y", "msd85yl6", "msd87", "msd87_l0",
+                "msd87_r0", "msv80", "msv90", "mvd1722", "n55_alp", "n62_tue", "n62_tue2", "n63tu_l0",
+                "n63tu_r0", "n73_l0", "n73_r0", "n73tu_l0", "n73tu_r0", "s55", "s63tu_l0", "s63tu_r0"
+            }
+        };
+
         private static readonly Regex JobNameRegex = new Regex(@"^[A-Z0-9_]+$", RegexOptions.Compiled);
         private static readonly Regex SgbdNameRegex = new Regex(@"^[A-Za-z0-9_.-]{1,63}$", RegexOptions.Compiled);
 
@@ -193,6 +208,15 @@ namespace BmwIstaBridge
             string j = (job ?? "").Trim().ToUpperInvariant();
             if (string.IsNullOrEmpty(j) || !JobNameRegex.IsMatch(j)) return true; // fail-closed
             return !ReadOnlyExactJobs.Contains(j);
+        }
+
+        // For a concrete call: a job that only reads in some SGBDs is no write when it runs in one of them without arguments.
+        public static bool IsJobMutating(string job, string sgbd, string args)
+        {
+            if (!IsJobMutating(job)) return false;
+            return !(string.IsNullOrEmpty(args)
+                && ReadOnlyJobsBySgbd.TryGetValue((job ?? "").Trim(), out HashSet<string> sgbds)
+                && sgbds.Contains((sgbd ?? "").Trim()));
         }
 
         public static bool IsFunctionalBroadcastSgbd(string sgbd)
@@ -294,7 +318,7 @@ namespace BmwIstaBridge
                     "ERR_WORKER_SAFETY_BLOCKED",
                     $"WorkerSafetyGuard blocked EDIABAS job with invalid SGBD identifier '{sgbd}' (must match ^[A-Za-z0-9_.-]{{1,63}}$ without '..' or trailing '.').");
             }
-            if (!IsJobMutating(job))
+            if (!IsJobMutating(job, sgbd, args))
                 return null; // Read-only job allowed
 
             // Prevent unauthenticated ediabas_init from silently redirecting a signed mutating job with empty transport

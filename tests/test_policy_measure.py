@@ -355,7 +355,7 @@ FULL_CAR = {
     ("g_motor", ""): _reply({"VARIANTE": "mevd17", "STAT_UBATT_WERT": 13.8, "STAT_UBATT_EINH": "V"}),
     ("g_motor", "ARG;INMOT"): _reply({"STAT_MOTORDREHZAHL_WERT": 0, "STAT_MOTORDREHZAHL_EINH": "1/min"}),
     ("g_dsc", "ARG;GESCHWINDIGKEIT_RAD"): _reply({"STAT_GESCHWINDIGKEIT_WERT": 0, "STAT_GESCHWINDIGKEIT_EINH": "km/h"}),
-    ("g_egs", "ARG;WAEHLHEBEL_STELLUNG"): _reply({"STAT_WAEHLHEBEL_STELLUNG_TEXT": "P"}),
+    ("g_egs", "ARG;ISTGANG"): _reply({"STAT_FAHRSTUFE_TEXT": "P"}),
 }
 
 
@@ -366,7 +366,7 @@ FULL_CAR = {
         ({("g_motor", "ARG;INMOT"): _reply({"STAT_MOTORDREHZAHL_WERT": 0, "STAT_MOTORDREHZAHL_EINH": "%"})}, ["rpm"]),
         ({("g_motor", ""): _reply({"VARIANTE": "mevd17", "STAT_UBATT_WERT": 13.8, "STAT_UBATT_EINH": "A"})}, ["voltage"]),
         ({("g_dsc", "ARG;GESCHWINDIGKEIT_RAD"): _reply({"STAT_GESCHWINDIGKEIT_STATUS": 0})}, ["speed"]),
-        ({("g_egs", "ARG;WAEHLHEBEL_STELLUNG"): _reply({"STAT_WAEHLHEBEL_STELLUNG_TEXT": "P"}, unread_fields_count=1)}, ["gear"]),
+        ({("g_egs", "ARG;ISTGANG"): _reply({"STAT_FAHRSTUFE_TEXT": "P"}, unread_fields_count=1)}, ["gear"]),
     ],
     ids=["complete", "rpm_in_percent", "voltage_in_ampere", "speed_metadata", "gear_partly_lost"],
 )

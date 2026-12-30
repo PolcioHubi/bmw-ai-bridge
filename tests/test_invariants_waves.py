@@ -1923,7 +1923,7 @@ def test_wave28_audit_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             # SafetyGate MUST block missing 0000DEAD Golden Backup (not silently pass because canon_one had 000017be!)
             assert r_mix["ok"] is False and r_mix.get("error_code") == "ERR_SAFETY_BLOCKED", r_mix
 
-            # 10. vehicle_connect E-series voltage (d_kombi.STATUS_KLEMMENSPANNUNG) & gear (STAT_WH_POSITION_TEXT)
+            # 10. vehicle_connect E-series voltage (d_kombi.STATUS_KLEMMENSPANNUNG) & gear (STAT_GETRIEBEPOSITION_TEXT)
             def _fake_ediabas_call(cmd: str, params: dict[str, Any], timeout_s: float = 30.0) -> dict[str, Any]:
                 sgbd = str(params.get("sgbd") or "").lower()
                 job = str(params.get("job") or "").upper()
@@ -1935,8 +1935,8 @@ def test_wave28_audit_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
                     return {"ok": True, "sets": [{"STAT_KLEMMENSPANNUNG_WERT": 13.6}]}
                 if "RADGESCHWINDIGKEIT" in job or "GESCHWINDIGKEIT" in job:
                     return {"ok": True, "sets": [{"STAT_GESCHWINDIGKEIT_WERT": 0.0}]}
-                if job == "STATUS_WH_POSITION":
-                    return {"ok": True, "sets": [{"STAT_WH_POSITION_TEXT": "P"}]}
+                if job == "STATUS_GETRIEBEPOSITION":
+                    return {"ok": True, "sets": [{"STAT_GETRIEBEPOSITION_TEXT": "P"}]}
                 if "DREHZAHL" in job or "INMOT" in str(params.get("args") or ""):
                     return {"ok": True, "sets": [{"STAT_DREHZAHL_WERT": 0.0}]}
                 return {"ok": False, "error": f"unhandled {sgbd}.{job}"}

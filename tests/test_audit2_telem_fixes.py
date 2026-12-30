@@ -288,7 +288,7 @@ def test_a04_slow_reply_counts_towards_sample_age(bridge: Any, monkeypatch: pyte
             VOLT: _slow("voltage", _volts(13.6)),
             RPM1: _slow("rpm", _rpm(0.0)),
             ("g_dsc", "STATUS_LESEN", "ARG;GESCHWINDIGKEIT_RAD"): _slow("speed", _ok({"STAT_GESCHWINDIGKEIT_RAD_WERT": 0.0, "STAT_GESCHWINDIGKEIT_RAD_EINH": "km/h"})),
-            ("g_egs", "STATUS_LESEN", "ARG;WAEHLHEBEL_STELLUNG"): _slow("gear", _ok({"STAT_WAEHLHEBEL_STELLUNG_TEXT": "P"})),
+            ("g_egs", "STATUS_LESEN", "ARG;ISTGANG"): _slow("gear", _ok({"STAT_FAHRSTUFE_TEXT": "P"})),
         },
     )
     orch, tools = bridge(car)
@@ -463,7 +463,7 @@ def test_a07_connect_reports_unknown_egs_as_incomplete(bridge: Any) -> None:
     assert res["telemetry_missing"] == ["gear"] and res["telemetry_complete"] is False
 
     car.ecus = {**F48, "g_egs": ("GSB231", 0x18)}
-    car.jobs[("g_egs", "STATUS_LESEN", "ARG;WAEHLHEBEL_STELLUNG")] = _ok({"STAT_WAEHLHEBEL_STELLUNG_TEXT": "P"})
+    car.jobs[("g_egs", "STATUS_LESEN", "ARG;ISTGANG")] = _ok({"STAT_FAHRSTUFE_TEXT": "P"})
     res = _connect(tools)
     assert res["gear_evidence"] == "measured" and res["telemetry_missing"] == [] and res["telemetry_complete"] is True
 

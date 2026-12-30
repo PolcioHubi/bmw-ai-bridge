@@ -257,8 +257,8 @@ def test_p0_01_vehicle_connect_refuses_standstill_on_partial_zero_and_blocks_man
             return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_MOTORDREHZAHL_WERT": 0.0}]}
         if sgbd == "g_dsc" and "GESCHWINDIGKEIT" in args:
             return {"ok": True, loss_field: 1, "sets": [{"JOB_STATUS": "OKAY", "STAT_V_RAD_VL_WERT": 0.0}]}
-        if sgbd == "g_egs" and "WAEHLHEBEL" in args:
-            return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_WAEHLHEBEL_STELLUNG_TEXT": "P"}]}
+        if sgbd == "g_egs" and "ISTGANG" in args:
+            return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_FAHRSTUFE_TEXT": "P"}]}
         return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
 
     tools, arbiter, safety, _ = _build_tools(tmp_path, _handler)
@@ -320,8 +320,8 @@ def test_p0_01_vehicle_connect_complete_zero_vs_moving_and_partial_moving(tmp_pa
                 "unread_fields_count": 1,
                 "sets": [{"JOB_STATUS": "OKAY", "STAT_V_RAD_VL_WERT": 0.0, "STAT_V_RAD_VR_WERT": 11.0}],
             }
-        if sgbd == "g_egs" and "WAEHLHEBEL" in args:
-            return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_WAEHLHEBEL_STELLUNG_TEXT": "P"}]}
+        if sgbd == "g_egs" and "ISTGANG" in args:
+            return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_FAHRSTUFE_TEXT": "P"}]}
         return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
 
     tools, arbiter, safety, _ = _build_tools(tmp_path, _handler)
@@ -392,11 +392,11 @@ def test_p0_01_vehicle_connect_partial_gear_invalidates_park_but_preserves_drive
             return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_MOTORDREHZAHL_WERT": 0.0}]}
         if sgbd == "g_dsc" and "GESCHWINDIGKEIT" in args:
             return {"ok": True, "sets": [{"JOB_STATUS": "OKAY", "STAT_V_RAD_VL_WERT": 0.0}]}
-        if sgbd == "g_egs" and "WAEHLHEBEL" in args:
+        if sgbd == "g_egs" and "ISTGANG" in args:
             return {
                 "ok": True,
                 "unread_fields_count": 1,
-                "sets": [{"JOB_STATUS": "OKAY", "STAT_WAEHLHEBEL_STELLUNG_TEXT": gear_state["val"]}],
+                "sets": [{"JOB_STATUS": "OKAY", "STAT_FAHRSTUFE_TEXT": gear_state["val"]}],
             }
         return {"ok": False, "error_text": "IFH-0009: NO RESPONSE FROM CONTROLUNIT"}
 

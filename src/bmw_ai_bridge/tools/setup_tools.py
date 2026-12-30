@@ -37,6 +37,7 @@ from ..measurement_policy import (
     is_unproven_dual_dme_zero,
     merge_engine_banks,
     missing_signals,
+    read_gear,
     shows_motion,
     voltage_spread_conflict,
 )
@@ -53,9 +54,12 @@ from ..server_helpers import (
     _select_discovered_enet_vehicle,
 )
 from ..server_helpers.vin_telemetry import (
+    GEAR_PROBES_E_SERIES,
+    GEAR_PROBES_FG,
     VinObservations,
     classify_gear_evidence,
     ecu_vin_conflict_error,
+    engine_rpm_probes,
     extract_ecu_vin_info,
     _extract_engine_rpm_detail,
     _extract_voltage_bounds,
@@ -492,17 +496,12 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                     if motor_prg:
                         connect_discovered_ecus[motor_grp.lower()] = motor_prg
                     drivetrain = "ice_diesel" if (motor_prg.startswith("dde") or bool(re.match(r"^d[4-9]\d", motor_prg))) else "ice_petrol"
-                    for r_job, r_args in (
-                        ("STATUS_LESEN", "ARG;INMOT"),
-                        ("STATUS_MOTORDREHZAHL", ""),
-                        ("STATUS_DREHZAHL", ""),
-                        ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
-                    ):
+                    for r_sgbd, r_job, r_args in engine_rpm_probes(motor_grp, motor_prg):
                         probe_mono = time.monotonic()
-                        rp = _vc_job(f"rpm_{r_job}", {"sgbd": motor_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
+                        rp = _vc_job(f"rpm_{r_job}", {"sgbd": r_sgbd, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
                         rp_assess = assess_ediabas_telemetry_completeness(rp)
                         if rp_assess.has_data_loss:
-                            telemetry_read_loss["rpm"] = f"{motor_grp}.{r_job}: {rp_assess.reason}"
+                            telemetry_read_loss["rpm"] = f"{r_sgbd}.{r_job}: {rp_assess.reason}"
                             continue
                         if rp_assess.trusted:
                             rv, r_conf, _r_vals = _extract_engine_rpm_detail(rp)
@@ -510,7 +509,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                 telemetry_read_loss.pop("rpm", None)
                                 rpm_probe = rp
                                 rpm = None
-                                rpm_conflict = f"{motor_grp}.{r_job}: {r_conf}"
+                                rpm_conflict = f"{r_sgbd}.{r_job}: {r_conf}"
                                 rpm1_measured_mono = probe_mono
                                 rpm_measured_mono = None
                                 break
@@ -533,17 +532,12 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                         rpm2: float | None = None
                         rpm2_conflict: str | None = None
                         rpm2_probe: dict[str, Any] = {"ok": False}
-                        for r_job, r_args in (
-                            ("STATUS_LESEN", "ARG;INMOT"),
-                            ("STATUS_MOTORDREHZAHL", ""),
-                            ("STATUS_DREHZAHL", ""),
-                            ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
-                        ):
+                        for r_sgbd, r_job, r_args in engine_rpm_probes(motor2_grp, m2_prg):
                             probe_mono = time.monotonic()
-                            rp2 = _vc_job(f"rpm2_{r_job}", {"sgbd": motor2_grp, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
+                            rp2 = _vc_job(f"rpm2_{r_job}", {"sgbd": r_sgbd, "job": r_job, "args": r_args, "interface": interface, "remote_host": eff_ip})
                             rp2_assess = assess_ediabas_telemetry_completeness(rp2)
                             if rp2_assess.has_data_loss:
-                                telemetry_read_loss["rpm_bank2"] = f"{motor2_grp}.{r_job}: {rp2_assess.reason}"
+                                telemetry_read_loss["rpm_bank2"] = f"{r_sgbd}.{r_job}: {rp2_assess.reason}"
                                 continue
                             if rp2_assess.trusted:
                                 rv2, r2_conf, _r2_vals = _extract_engine_rpm_detail(rp2)
@@ -551,7 +545,7 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                                     telemetry_read_loss.pop("rpm_bank2", None)
                                     rpm2_probe = rp2
                                     rpm2 = None
-                                    rpm2_conflict = f"{motor2_grp}.{r_job}: {r2_conf}"
+                                    rpm2_conflict = f"{r_sgbd}.{r_job}: {r2_conf}"
                                     rpm2_measured_mono = probe_mono
                                     break
                                 if rv2 is not None:
@@ -621,80 +615,6 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                             vehicle_speed_kmh = float(sv)
                             speed_measured_mono = probe_mono
                             break
-                def _extract_gear_from_probe(
-                    gp: dict[str, Any],
-                    *,
-                    allow_partial_blocking: bool = False,
-                ) -> tuple[str, list[str]]:
-                    if not isinstance(gp, dict):
-                        return "", []
-                    gp_assess = assess_ediabas_telemetry_completeness(gp)
-                    if not gp_assess.trusted and not (allow_partial_blocking and gp_assess.has_data_loss):
-                        return "", []
-                    _gear_hints = ("WAEHLHEBEL", "STELLUNG", "GANG", "GEAR", "WH_POSITION", "GETRIEBEPOSITION")
-                    _textual_gear_tokens = {
-                        "P", "N", "D", "R", "S", "M", "L", "B",
-                        "PARK", "PARKEN", "NEUT", "NEUTRAL", "LEERLAUF",
-                        "DRIVE", "FAHREN", "REVERSE", "RUECKWAERTS", "SPORT", "MANUAL",
-                        "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8",
-                        "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8",
-                        "D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8",
-                    }
-
-                    def _norm_gear_label(val: Any, *, is_text: bool) -> tuple[str, bool]:
-                        gv_s = re.sub(r"\s+", " ", str(val).strip().upper())
-                        if not gv_s:
-                            return ("", False)
-                        if gv_s in {"P", "PARK", "PARKEN", "POSITION P", "STELLUNG P"}:
-                            return ("P", True)
-                        if gv_s in {"N", "NEUT", "NEUTRAL", "LEERLAUF", "POSITION N", "STELLUNG N"}:
-                            return ("N", True)
-                        if gv_s in {"D", "DRIVE", "FAHREN", "POSITION D", "STELLUNG D"}:
-                            return ("D", True)
-                        if gv_s in {"R", "REVERSE", "RUECKWAERTS", "POSITION R", "STELLUNG R"}:
-                            return ("R", True)
-                        if is_text or gv_s in _textual_gear_tokens:
-                            return (gv_s, True)
-                        return (f"RAW:{gv_s}", False)
-
-                    text_labels: set[str] = set()
-                    non_text_labels: set[str] = set()
-                    for grow in gp.get("sets") or []:
-                        if not isinstance(grow, dict):
-                            continue
-                        for gk, gv_item in grow.items():
-                            gku = str(gk).upper()
-                            if gv_item in (None, "") or isinstance(gv_item, bool):
-                                continue
-                            if not any(h in gku for h in _gear_hints):
-                                continue
-                            if gku.endswith("_TEXT"):
-                                nl, _ = _norm_gear_label(gv_item, is_text=True)
-                                if nl:
-                                    text_labels.add(nl)
-                            elif not gku.endswith(("_EINH", "_UNIT", "_INFO", "_MIN", "_MAX", "_STATUS", "_NAME", "_BEZ")):
-                                nl, is_textual = _norm_gear_label(gv_item, is_text=False)
-                                if nl:
-                                    if is_textual:
-                                        text_labels.add(nl)
-                                    else:
-                                        non_text_labels.add(nl)
-                    if len(text_labels) == 1:
-                        lbl = next(iter(text_labels))
-                        if not gp_assess.trusted and lbl in {"P", "N"}:
-                            return "", []
-                        return lbl, []
-                    if len(text_labels) > 1:
-                        return "", sorted(text_labels)
-                    if len(non_text_labels) == 1:
-                        lbl = next(iter(non_text_labels))
-                        if not gp_assess.trusted and lbl in {"P", "N"}:
-                            return "", []
-                        return lbl, []
-                    if len(non_text_labels) > 1:
-                        return "", sorted(non_text_labels)
-                    return "", []
-
                 egs_grp = "d_egs" if detected_arch == "BN2000_E_SERIES" else "g_egs"
                 gear_probe: dict[str, Any] = {"ok": False}
                 gear_conflict: list[str] = []
@@ -702,47 +622,39 @@ def register_setup_tools(mcp: Any, ctx: ServerContext) -> None:
                 gear_conflict_ts_utc: str = ""
                 egs_ident_probe: dict[str, Any] = {"ok": False}
                 if detected_arch != "MOTORRAD" and drivetrain != "bev":
-                    gear_jobs = (
-                        (("STATUS_WH_POSITION", ""), ("STATUS_GETRIEBEPOSITION", ""), ("STATUS_LESEN", "ARG;WAEHLHEBEL_STELLUNG"))
-                        if detected_arch == "BN2000_E_SERIES"
-                        else (("STATUS_LESEN", "ARG;WAEHLHEBEL_STELLUNG"),)
-                    )
                     first_ok_gear_probe: dict[str, Any] | None = None
-                    for gj, ga in gear_jobs:
+                    driving_hint: tuple[str, float, dict[str, Any]] | None = None
+                    for gj, ga in GEAR_PROBES_E_SERIES if detected_arch == "BN2000_E_SERIES" else GEAR_PROBES_FG:
                         probe_mono = time.monotonic()
                         cand_gp = _vc_job(f"gear_{egs_grp}", {"sgbd": egs_grp, "job": gj, "args": ga, "interface": interface, "remote_host": eff_ip})
                         gp_assess = assess_ediabas_telemetry_completeness(cand_gp)
+                        if not gp_assess.trusted and not gp_assess.has_data_loss:
+                            if first_ok_gear_probe is None:
+                                gear_probe = cand_gp
+                            if _is_ecu_not_fitted_response(cand_gp):
+                                break  # nobody answers there; the other arguments would only wait for the same timeout
+                            continue
+                        if first_ok_gear_probe is None:
+                            first_ok_gear_probe = cand_gp
                         if gp_assess.has_data_loss:
                             telemetry_read_loss["gear"] = f"{egs_grp}.{gj}: {gp_assess.reason}"
-                            if first_ok_gear_probe is None:
-                                first_ok_gear_probe = cand_gp
-                            g_lbl, g_conf = _extract_gear_from_probe(cand_gp, allow_partial_blocking=True)
-                            if g_lbl or g_conf:
-                                gear_probe = cand_gp
-                                gear_position = g_lbl
-                                gear_conflict = g_conf
-                                gear_measured_mono = probe_mono
-                                if g_conf:
-                                    gear_conflict_source = f"{egs_grp}.{gj}"
-                                    gear_conflict_ts_utc = datetime.now(timezone.utc).isoformat()
-                                break
-                            continue
-                        if gp_assess.trusted:
-                            if first_ok_gear_probe is None:
-                                first_ok_gear_probe = cand_gp
-                            g_lbl, g_conf = _extract_gear_from_probe(cand_gp)
-                            if g_lbl or g_conf:
+                        reading = read_gear(cand_gp.get("sets"), complete=gp_assess.trusted)
+                        if reading.position or reading.conflict:
+                            if gp_assess.trusted:
                                 telemetry_read_loss.pop("gear", None)
-                                gear_probe = cand_gp
-                                gear_position = g_lbl
-                                gear_conflict = g_conf
-                                gear_measured_mono = probe_mono
-                                if g_conf:
-                                    gear_conflict_source = f"{egs_grp}.{gj}"
-                                    gear_conflict_ts_utc = datetime.now(timezone.utc).isoformat()
-                                break
-                        elif first_ok_gear_probe is None:
                             gear_probe = cand_gp
+                            gear_position = reading.position
+                            gear_conflict = list(reading.conflict)
+                            gear_measured_mono = probe_mono
+                            if gear_conflict:
+                                gear_conflict_source = f"{egs_grp}.{gj}"
+                                gear_conflict_ts_utc = datetime.now(timezone.utc).isoformat()
+                            break
+                        if reading.driving_hint and driving_hint is None:
+                            driving_hint = (reading.driving_hint, probe_mono, cand_gp)
+                    if driving_hint is not None and not gear_position and not gear_conflict:
+                        # No ECU told the position, but the lever or the engaged gear speaks for driving: that has to block.
+                        gear_position, gear_measured_mono, gear_probe = driving_hint
                     if not gear_probe.get("ok") and first_ok_gear_probe is not None:
                         gear_probe = first_ok_gear_probe
                     if not gear_probe.get("ok") and spd_probe.get("ok"):

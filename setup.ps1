@@ -436,6 +436,55 @@ function Publish-JavaClasses([string]$StageDir, [string[]]$SourceFiles, [string[
     }
 }
 
+# Running workers that belong to this folder. Windows does not let the build replace a running BmwIstaBridge.exe, and a Java
+# worker loads its classes on demand, so it would mix old and new ones. A process that hides its path counts as ours.
+function Select-BridgeWorkerProcess([object[]]$Processes, [string]$RepoDir) {
+    $dotnetDir = (Join-Path $RepoDir "workers\ista-dotnet") + "\"
+    $javaDir = Join-Path $RepoDir "workers\esys-java"
+    foreach ($p in $Processes) {
+        if ($null -eq $p) { continue }
+        if ($p.Name -ieq "BmwIstaBridge.exe") {
+            if (-not $p.ExecutablePath -or $p.ExecutablePath.StartsWith($dotnetDir, [System.StringComparison]::OrdinalIgnoreCase)) { $p }
+        } elseif ($p.Name -imatch '^javaw?\.exe$' -and $p.CommandLine) {
+            $cmdLine = $p.CommandLine.Replace('/', '\')
+            if ($cmdLine -match '\bEsysPsdzWorker\b' -and $cmdLine.IndexOf($javaDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $p }
+        }
+    }
+}
+
+function Get-RunningBridgeWorker([string]$RepoDir) {
+    $found = @(Get-CimInstance Win32_Process -Filter "Name='BmwIstaBridge.exe' OR Name='java.exe' OR Name='javaw.exe'" -ErrorAction Stop)
+    return @(Select-BridgeWorkerProcess -Processes $found -RepoDir $RepoDir)
+}
+
+function Get-WorkerExePath([string]$RepoDir, [string]$Arch) {
+    $bin = Join-Path $RepoDir "workers\ista-dotnet\bin"
+    $candidates = if ($Arch -eq "x86") {
+        @("Release\x86\BmwIstaBridge.exe", "Release\x86\net48\BmwIstaBridge.exe")
+    } else {
+        @("Release\net48\BmwIstaBridge.exe", "Release\BmwIstaBridge.exe", "x64\Release\net48\BmwIstaBridge.exe")
+    }
+    $candidates = @($candidates | ForEach-Object { Join-Path $bin $_ })
+    $existing = Find-FirstExisting $candidates
+    if ($existing) { return $existing }
+    return $candidates[0]
+}
+
+# Lines of the [workers] section that a kept bridge.toml needs so that the bridge starts what was just built. The file belongs
+# to the user, so the lines are only shown. $Built maps a key to the accepted locations; the first one is suggested.
+function Get-WorkerConfigChange([string]$TomlText, [string]$CfgDir, [System.Collections.IDictionary]$Built) {
+    foreach ($key in $Built.Keys) {
+        $current = ""
+        if ($TomlText -match ('(?m)^\s*' + $key + '\s*=\s*(?:"([^"]*)"|''([^'']*)'')')) {
+            $current = if ($matches[1]) { $matches[1] -replace '\\\\', '\' } else { [string]$matches[2] }
+        }
+        $wanted = @($Built[$key])
+        $kept = try { Resolve-AbsolutePath $current $CfgDir } catch { "" }
+        if ($kept -and ($wanted -icontains $kept.TrimEnd('\'))) { continue }
+        "$key = `"$(Escape-Toml $wanted[0])`""
+    }
+}
+
 # Single source for the closing message and the exit code, so "Setup complete" is never shown next to a build error.
 function Get-SetupExitCode([int]$DoctorExitCode, [string[]]$BuildErrorList) {
     if ($DoctorExitCode -ne 0) { return $DoctorExitCode }
@@ -605,6 +654,17 @@ Write-Ok "ISTA+:      $IstaHome"
 Write-Ok "EDIABAS:    $EdiabasBin (ECU: $EdiabasEcu)"
 Write-Ok "Java JRE:   $JavaHome"
 
+if (-not $SkipBuild) {
+    $runningWorkers = @()
+    try { $runningWorkers = @(Get-RunningBridgeWorker $RepoRoot) } catch { Write-Warn "Could not check for running workers: $($_.Exception.Message)" }
+    if ($runningWorkers.Count -gt 0) {
+        Write-Host "`n[ERROR] The bridge is running, so its workers cannot be replaced:" -ForegroundColor Red
+        foreach ($rw in $runningWorkers) { Write-Host "  $($rw.Name) (PID $($rw.ProcessId))" -ForegroundColor Red }
+        Write-Host "Close the MCP client (Claude Desktop, Cursor, ...) and the Web UI Cockpit, then run setup.ps1 again. Nothing was changed." -ForegroundColor Red
+        exit 1
+    }
+}
+
 # 2. Python virtual environment + package install
 Write-Step "2/5 Setting up Python environment..."
 function Find-SystemPython {
@@ -660,6 +720,7 @@ if (-not $SkipVenv) {
 
 # 3. Build C# (.NET 4.8 x64/x86) and Java (PSdZ) workers
 $buildErrors = @()
+$builtWorkers = [ordered]@{}
 $buildIstaGui = if ($BuildIstaHome) { Join-Path $BuildIstaHome "TesterGUI\bin\Release\ISTAGUI.exe" } else { "" }
 $buildIstaArch = Get-PeArch $buildIstaGui
 $buildWorkerArch = if ($buildIstaArch -eq "x86") { "x86" } else { "x64" }
@@ -717,6 +778,7 @@ if (-not $SkipBuild) {
             $buildErrors += "C# worker build failed (exit $dotnetRc)"
         } else {
             Write-Ok "Built BmwIstaBridge.exe (.NET 4.8 $buildWorkerArch)"
+            $builtWorkers["ista_dotnet_exe"] = @(Get-WorkerExePath $RepoRoot $buildWorkerArch)
         }
     }
 
@@ -804,6 +866,7 @@ if (-not $SkipBuild) {
                 } else {
                     try {
                         Publish-JavaClasses -StageDir $javaStageDir -SourceFiles $javaSrcFiles -TargetDirs @($javaBuildDir, $javaSrcDir)
+                        $builtWorkers["esys_java_classes"] = @($javaBuildDir, $javaSrcDir)
                         Write-Ok "Built Java 11 PSdZ worker classes ($($javaSrcFiles.Count) source files, Java 11 bytecode)"
                     } catch {
                         Write-Warn "Failed to deploy compiled Java 11 .class files: $($_.Exception.Message)"
@@ -824,23 +887,12 @@ if (-not $SkipBuild) {
 Write-Step "4/5 Generating config/bridge.toml..."
 $cfgPath = Join-Path $RepoRoot "config\bridge.toml"
 $dataDir = Join-Path $RepoRoot "data"
-if ($cfgWorkerArch -eq "x86") {
-    $dotnetExe = Find-FirstExisting @(
-        (Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\x86\BmwIstaBridge.exe"),
-        (Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\x86\net48\BmwIstaBridge.exe")
-    )
-    if (-not $dotnetExe) { $dotnetExe = Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\x86\BmwIstaBridge.exe" }
-} else {
-    $dotnetExe = Find-FirstExisting @(
-        (Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\net48\BmwIstaBridge.exe"),
-        (Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\BmwIstaBridge.exe"),
-        (Join-Path $RepoRoot "workers\ista-dotnet\bin\x64\Release\net48\BmwIstaBridge.exe")
-    )
-    if (-not $dotnetExe) { $dotnetExe = Join-Path $RepoRoot "workers\ista-dotnet\bin\Release\net48\BmwIstaBridge.exe" }
-}
+$dotnetExe = Get-WorkerExePath $RepoRoot $cfgWorkerArch
 $javaClasses = Join-Path $RepoRoot "workers\esys-java\build"
 
+$configChanges = @()
 if ((Test-Path -LiteralPath $cfgPath) -and (-not $ForceConfig)) {
+    $configChanges = @(Get-WorkerConfigChange (Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8) (Split-Path -Parent $cfgPath) $builtWorkers)
     Write-Warn "config/bridge.toml already exists — keeping your current file (use -ForceConfig to overwrite)."
 } else {
     $toml = @"
@@ -939,6 +991,11 @@ Write-Host @"
 Write-Host "`nOptional Zero-Write Web UI Cockpit (127.0.0.1:8765):" -ForegroundColor Cyan
 Write-Host "  `"$PythonExe`" -X utf8 -m bmw_ai_bridge.cli ui" -ForegroundColor White
 
+if ($configChanges.Count -gt 0) {
+    Write-Host "`n[WARN] Your config/bridge.toml still points to other workers than the ones just built. Until you change it, the bridge keeps starting the old ones." -ForegroundColor Yellow
+    Write-Host "  Set in the [workers] section of $cfgPath, then restart the MCP client:" -ForegroundColor Yellow
+    foreach ($line in $configChanges) { Write-Host "    $line" -ForegroundColor White }
+}
 if ($buildErrors.Count -gt 0) {
     Write-Host "`n[WARN] One or more worker builds failed or were skipped: $($buildErrors -join '; ')" -ForegroundColor Yellow
 }

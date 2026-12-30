@@ -51,6 +51,7 @@ VOLTAGE_PRIMARY_HINTS = (
     "KL_30",
     "KL30",
     "KLEMMENSPANNUNG",
+    "KLEMMEN_SPANNUNG_30",
     "U_BATT",
     "UBATT",
     "VBATT",
@@ -79,10 +80,14 @@ VOLTAGE_GENERIC_KEYS = frozenset({
 VOLTAGE_EXCLUDE_RE = re.compile(
     r"(?:^|_)(?:SENSOR|SONDE|LAMBDA|KL15|KL_15|KLEMME_15|KLEMME15|KLR|KL_R|KLEMME_R|"
     r"KL50|KL_50|KLEMME_50|KL58|KL_58|KLEMME_58|SOLL|TARGET|DIFF|OFFSET|MIN|MAX|"
-    r"GRENZ|SCHWELLE|ZELLE|CELL|HV|HOCHVOLT|REF|DIAGNOSE|TEST|AKTOR|PWM|5V|3V3)(?:_|$)"
+    r"GRENZ|SCHWELLE|ZELLE|CELL|(?:KL)?30ELV|ELV|HV|HOCHVOLT|REF|DIAGNOSE|TEST|AKTOR|PWM|5V|3V3)(?:_|$)"
 )
 
-VOLTAGE_SECONDARY_RE = re.compile(r"(?:^|_)(?:KL30[BF]|KLEMME_30[BF])(?:_|$)")
+VOLTAGE_SECONDARY_RE = re.compile(r"(?:^|_)(?:KL30[BF]|KLEMME_30[BF]|KLEMMEN_SPANNUNG_30[BF])(?:_|$)")
+
+# All bits set in the 16-bit millivolt value: the body controllers document it as "invalid", e.g. for an output that is not
+# fitted (BDC_G05, BCP_SP21). It measures nothing, so it is neither a battery voltage nor an overvoltage.
+INVALID_VOLTAGE_MARKER_V = 65.535
 
 RPM_PRIMARY_HINTS = (
     "MOTORDREHZAHL",
@@ -211,6 +216,10 @@ def volts_from_reading(val: float, unit: str) -> float | None:
     return float(val)
 
 
+def is_invalid_voltage_marker(volts: float) -> bool:
+    return abs(volts - INVALID_VOLTAGE_MARKER_V) < 0.0005
+
+
 def is_rpm_unit(unit: str) -> bool:
     """True for a missing or an rpm unit; a zero in %, Hz or km/h does not prove that the engine stands still."""
     return unit.rstrip(".") in _RPM_UNITS
@@ -243,6 +252,94 @@ def is_dead_supply_line(volts: float) -> bool:
 def shows_motion(speed_kmh: float | None) -> bool:
     """A positive speed blocks even when the reply was incomplete; a zero from such a reply proves nothing."""
     return speed_kmh is not None and speed_kmh > 0.0
+
+
+# --- 1b. One reading: gearbox position ------------------------------------------------------------------------------
+
+_GEAR_HINTS = ("WAEHLHEBEL", "STELLUNG", "GANG", "GEAR", "WH_POSITION", "GETRIEBEPOSITION", "FAHRSTUFE", "PRND")
+_GEAR_META_SUFFIXES = ("_EINH", "_UNIT", "_INFO", "_MIN", "_MAX", "_STATUS", "_NAME", "_BEZ")
+
+# The lever springs back to its rest position on most cars, so its text describes a hand movement, not the gearbox.
+_LEVER_FIELD_RE = re.compile(r"WAEHLHEBEL|WH_POSITION")
+# The engaged or displayed gear. "Neutral" here only means that no clutch is closed; the park lock is a separate matter.
+_ENGAGED_GEAR_FIELD_RE = re.compile(r"ISTGANG|GANGANZEIGE")
+
+_GEAR_WORDS = {
+    "PARK": "P", "PARKEN": "P",
+    "NEUT": "N", "NEUTRAL": "N", "LEERLAUF": "N",
+    "DRIVE": "D", "FAHREN": "D",
+    "REVERSE": "R", "RUECKWAERTS": "R",
+}
+# "P", "POSITION P", "P - parken", "D - dauer", "M - manuelle Schaltgasse"
+_GEAR_LETTER_RE = re.compile(r"(?:(?:POSITION|STELLUNG) )?([PRNDSM])(?: - .*)?")
+# What the ECUs say instead of a position. The umlaut may arrive in another code page.
+_GEAR_NOT_MEASURED_RE = re.compile(r"UNG.{1,3}LTI|UNDEF|^FEHLER$|^DUNKELSCHALT|^NA$")
+_DRIVING_LEVER_RE = re.compile(r"[DRSM]|M/S|M ?[+-]|N[DR]")
+_DRIVING_GEAR_RE = re.compile(r"R|R.{1,3}CKW.{1,3}RTSGANG|(?:GANG )?[1-9]\d?|[1-9]\d?\. ?GANG")
+_GEAR_TOKENS = frozenset({"P", "R", "N", "D", "S", "M", "L", "B", *_GEAR_WORDS, *(f"{c}{n}" for c in "MSD" for n in range(1, 9))})
+
+
+@dataclass(frozen=True)
+class GearReading:
+    """What one gearbox reply proves.
+
+    `position` is the position of the gearbox. `driving_hint` is a lever or gear that speaks for driving while the position
+    itself was not reported: never a proof of Park or Neutral, yet enough to block.
+    """
+
+    position: str = ""
+    conflict: tuple[str, ...] = ()
+    driving_hint: str = ""
+
+
+def _gear_label(raw: Any) -> str:
+    """Short label of a gear text; '' when the ECU reports no valid value. An unknown text is kept, because it must block."""
+    text = re.sub(r"\s+", " ", str(raw).strip().upper())
+    if not text or _GEAR_NOT_MEASURED_RE.search(text):
+        return ""
+    letter = _GEAR_LETTER_RE.fullmatch(text)
+    return letter.group(1) if letter else _GEAR_WORDS.get(text, text)
+
+
+def read_gear(rows: Any, *, complete: bool = True) -> GearReading:
+    """Judges the result sets of one gearbox reply. An incomplete reply can prove a driving position, never Park or Neutral."""
+    labels: set[str] = set()
+    numbers: set[str] = set()
+    driving: set[str] = set()
+    has_text = False
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        for key, raw in row.items():
+            name = str(key).upper()
+            if raw in (None, "") or isinstance(raw, bool) or name.endswith(_GEAR_META_SUFFIXES):
+                continue
+            if not any(h in name for h in _GEAR_HINTS):
+                continue
+            label = _gear_label(raw)
+            is_text = name.endswith("_TEXT") or re.sub(r"\s+", " ", str(raw).strip().upper()) in _GEAR_TOKENS
+            if _LEVER_FIELD_RE.search(name):
+                if _DRIVING_LEVER_RE.fullmatch(label):
+                    driving.add(label)
+            elif _ENGAGED_GEAR_FIELD_RE.search(name):
+                if is_text and _DRIVING_GEAR_RE.fullmatch(label):
+                    driving.add(label)
+            elif is_text:
+                has_text = True
+                labels.add(label)
+            elif label:
+                numbers.add(f"RAW:{label}")
+    found = labels - {""}
+    if not has_text:
+        found = numbers  # a bare number without its text cannot be interpreted, so it blocks as it is
+    if found and found <= {"P", "N"} and driving:
+        return GearReading(conflict=tuple(sorted(found | driving)))
+    if len(found) > 1:
+        return GearReading(conflict=tuple(sorted(found)))
+    if found:
+        position = next(iter(found))
+        return GearReading() if not complete and position in {"P", "N"} else GearReading(position=position)
+    return GearReading(driving_hint=min(driving, default=""))
 
 
 # --- 2. Two engine ECUs ----------------------------------------------------------------------------------------------

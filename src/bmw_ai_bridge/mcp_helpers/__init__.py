@@ -3,6 +3,7 @@ from __future__ import annotations
 from .ediabas_classifier import (
     _KNOWN_SERVICE_ACTUATION_JOBS,
     _READ_ONLY_EXACT_JOBS,
+    _READ_ONLY_JOBS_BY_SGBD,
     classify_ediabas_mutating_risk,
     is_ediabas_job_mutating,
 )
@@ -65,6 +66,7 @@ __all__ = [
     "_KNOWN_SERVICE_ACTUATION_JOBS",
     "_META_SUFFIXES",
     "_READ_ONLY_EXACT_JOBS",
+    "_READ_ONLY_JOBS_BY_SGBD",
     "_TA_ACTION_IDENT_RE",
     "_TA_ALLOWED_RO_CONFIG_KEYS",
     "_TA_CODING_ACTIONS",

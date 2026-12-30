@@ -16,6 +16,7 @@ from ..measurement_policy import (
     VOLTAGE_PRIMARY_HINTS as _VOLTAGE_KL30_PRIMARY_HINTS,  # noqa: F401
     VOLTAGE_SECONDARY_RE as _VOLTAGE_SECONDARY_KL30_RE,  # noqa: F401
     is_dead_supply_line,
+    is_invalid_voltage_marker,
     is_rpm_unit,
     paired_unit,
     parse_reading,
@@ -31,6 +32,7 @@ from ..mcp_helpers.responses import (
     err_response,
     normalize_ecu_vin as normalize_ecu_vin,
 )
+from ..mcp_helpers.ediabas_classifier import is_ediabas_job_mutating
 from ..telemetry_completeness import (
     TelemetryReadAssessment as TelemetryReadAssessment,
     _JOB_UNSUPPORTED_TOKENS as _JOB_UNSUPPORTED_TOKENS,
@@ -41,6 +43,37 @@ from ..vin_policy import VinReadings
 
 # Universal engine group keys (ICE, dual-DME V8/V12, E-series, Motorrad, i3 REx, generic DME/DDE addresses)
 _ENGINE_GROUP_KEYS = ("g_motor", "g_motor2", "d_motor", "d_motor2", "g_mrmot", "d_mrmot", "g_re_dme", "d_0012", "d_0013", "d_0010", "d_0014", "g_tee4")
+
+
+_ENGINE_RPM_JOBS = (
+    ("STATUS_LESEN", "ARG;INMOT"),
+    ("STATUS_MOTORDREHZAHL", ""),
+    ("STATUS_DREHZAHL", ""),
+    ("STATUS_LESEN", "ARG;MOTORDREHZAHL"),
+)
+
+
+def engine_rpm_probes(group: str, prg: str) -> list[tuple[str, str, str]]:
+    """Ordered `(sgbd, job, args)` probes for the speed of one engine ECU.
+
+    Several E-series engines (MEVD17 of the E70, MSD85, ...) report it in STATUS_MESSWERTE only. That job is a read just for
+    the SGBDs on the allow-list, so it goes to the resolved `prg`, never to the group.
+    """
+    probes = [(group, job, args) for job, args in _ENGINE_RPM_JOBS]
+    if not is_ediabas_job_mutating("STATUS_MESSWERTE", prg, ""):
+        probes.append((prg, "STATUS_MESSWERTE", ""))
+    return probes
+
+
+# Every automatic gearbox reports its own position under one of these arguments; an SGBD without the argument refuses the
+# job before anything is sent. The lever comes last: it can only show that somebody is selecting a driving position.
+GEAR_PROBES_FG = (
+    ("STATUS_LESEN", "ARG;ISTGANG"),
+    ("STATUS_LESEN", "ARG;POS_PRND"),
+    ("STATUS_LESEN", "ARG;GANGANZEIGE"),
+    ("STATUS_LESEN", "ARG;WAEHLHEBEL_STELLUNG"),
+)
+GEAR_PROBES_E_SERIES = (("STATUS_GETRIEBEPOSITION", ""), ("STATUS_WH_POSITION", ""), ("STATUS_LESEN", "ARG;WAEHLHEBEL_STELLUNG"))
 
 
 def extract_ecu_vin_info(res: Any) -> dict[str, Any]:
@@ -192,7 +225,7 @@ def _extract_voltage_candidates(job_res: dict[str, Any]) -> tuple[float | None, 
                 continue
 
             scaled = _scale_voltage_candidate(ku, num, upper_row)
-            if scaled is None or scaled < 0.0:
+            if scaled is None or scaled < 0.0 or is_invalid_voltage_marker(scaled):
                 continue
             # Within the same KL30/UBATT tier, prefer explicit *_WERT and positive (>0V) channels over unused 0V lines
             rank = (*field_rank, 1 if is_dead_supply_line(scaled) else 0, 0 if ku.endswith("_WERT") else 1)

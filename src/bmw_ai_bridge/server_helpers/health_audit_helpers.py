@@ -5,13 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from ..bmw_dictionaries import lookup_ecu_description
 from ..diagnostics.powertrain import assess_powertrain_coverage
 from ..mcp_helpers import (
     err_response,
     extract_first_value,
+    extract_numeric_value,
     parse_finite_float,
 )
 from ..measurement_policy import merge_engine_banks
@@ -503,6 +504,42 @@ def resolve_hv_battery_probe_args(sme_prg: str) -> tuple[tuple[str, ...], tuple[
     return (
         ("ARG;ALTERUNG_KAPAZITAET", "ARG;ALTERUNG_KAPAZITAET_HVS", "ARG;ALTERUNG_KAPAZITAET_TS"),
         ("ARG;ISOLATIONSWIDERSTAND", "ARG;ISOLATIONSWIDERSTAND_G2X", "ARG;ISOLATION"),
+    )
+
+
+def read_gearbox_odometer(
+    run_job: Callable[[str, dict[str, Any]], dict[str, Any]],
+    egs_prg: str,
+    transport: dict[str, Any],
+    audit: dict[str, Any],
+    vb: Any,
+) -> None:
+    """Reads the odometer copy of the gearbox and says so when there is none, because it is one of few independent sources.
+
+    The argument is KILOMETERSTAND_WERT on the F-series boxes (GSB231, GS100A, GKEB23) and KILOMETERSTAND on the later ones
+    (GSZFB1, GSZF04). An SGBD without the argument refuses the job before anything is sent.
+    """
+    reason = ""
+    loss = ""
+    for arg in ("KILOMETERSTAND_WERT", "KILOMETERSTAND"):
+        res = run_job("egs_km", {"sgbd": egs_prg, "job": "STATUS_LESEN", "args": f"ARG;{arg}", **transport})
+        assess = assess_ediabas_telemetry_completeness(res)
+        km = extract_numeric_value(res, ("KILOMETER", "KM", "WEGSTRECKE", "WERT"))
+        plausible = km is not None and 0 < km < 2_000_000
+        if assess.trusted and plausible:
+            audit["odometer_sources"]["egs_zf8hp_km"] = km
+            return
+        reason = f"implausible value {km}" if assess.trusted else str(res.get("job_status") or res.get("error_text") or assess.reason)
+        if assess.has_data_loss:
+            loss = assess.reason
+            if plausible:
+                audit.setdefault("untrusted_partial_odometer_sources", {})["egs_zf8hp_km"] = km
+    if loss:
+        audit.setdefault("incomplete_reads", {})["egs_zf8hp_km"] = f"{egs_prg}: {loss}"
+    vb.unavailable(
+        "gearbox_odometer",
+        f"The gearbox ({egs_prg}) gave no usable odometer reading ({loss or reason}); its mileage was NOT compared with the other ECUs.",
+        required_for_pass=False,
     )
 
 

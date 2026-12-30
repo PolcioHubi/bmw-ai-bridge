@@ -32,6 +32,14 @@ MUTATIONS: list[tuple[str, str, str, str, str]] = [
      "return False", "tests/test_policy_vin.py"),
     ("a lost answer is a rejection", "operation_outcome.py", 'if facts.transport in ("ANSWER_LOST", "CONTRADICTORY") or', "if", "tests/test_policy_outcome.py"),
     ("NOT_SENT after a sent step", "operation_outcome.py", 'return "PARTIAL" if sent else "NOT_SENT"', 'return "NOT_SENT"', "tests/test_policy_outcome.py"),
+    ("a resting lever is a gear", "measurement_policy.py", 'if _LEVER_FIELD_RE.search(name):', "if False:", "tests/test_release_scan_diag.py::test_gear_reading"),
+    ("a gear engaged in Park is ignored", "measurement_policy.py", 'if found and found <= {"P", "N"} and driving:', "if False:",
+     "tests/test_release_scan_diag.py::test_gear_reading"),
+    ("a lever moved to D does not block", "tools/setup_tools.py", "if driving_hint is not None and not gear_position and not gear_conflict:", "if False:",
+     "tests/test_release_scan_diag.py::test_vehicle_connect_reads_the_gearbox_instead_of_the_lever"),
+    ("65.535 V is a voltage", "server_helpers/vin_telemetry.py", " or is_invalid_voltage_marker(scaled)", "", "tests/test_release_scan_diag.py::test_supply_voltage"),
+    ("STATUS_MESSWERTE is a read everywhere", "mcp_helpers/ediabas_classifier.py", '(sgbd or "").strip().lower() in _READ_ONLY_JOBS_BY_SGBD.get(j, frozenset())',
+     "j in _READ_ONLY_JOBS_BY_SGBD", "tests/test_release_scan_diag.py::test_status_messwerte_is_a_read_only_where_it_was_verified"),
 ]
 
 

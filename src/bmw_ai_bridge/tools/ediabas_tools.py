@@ -252,7 +252,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
         except ValueError as ve:
             return err_response("ERR_INVALID_INPUT", str(ve))
         job_u = job.strip().upper()
-        is_mutating = is_ediabas_job_mutating(job_u)
+        is_mutating = is_ediabas_job_mutating(job_u, sgbd, args)
         effective_dry = is_mutating if dry_run is None else dry_run
         t_ms = max(1000, min(int(timeout_ms), 300000))
 
@@ -446,7 +446,7 @@ def register_ediabas_tools(mcp: Any, ctx: ServerContext) -> None:
             dedup_plan_items.append({**it, "label": eff_lbl})
         plan_items = dedup_plan_items
 
-        blocked = [f"{it['sgbd']}.{it['job']}" for it in plan_items if is_ediabas_job_mutating(it["job"])]
+        blocked = [f"{it['sgbd']}.{it['job']}" for it in plan_items if is_ediabas_job_mutating(it["job"], it["sgbd"], str(it.get("args") or ""))]
         if blocked:
             return err_response(
                 "ERR_SAFETY_BLOCKED",

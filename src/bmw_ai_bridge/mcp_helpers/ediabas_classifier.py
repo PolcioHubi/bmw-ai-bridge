@@ -95,13 +95,33 @@ _KNOWN_SERVICE_ACTUATION_JOBS = frozenset({
 CODING_JOB_TOKENS = ("CODIER", "CAFD", "EEPROM", "SCHREIBEN", "WRITE")
 
 
-def is_ediabas_job_mutating(job_name: str) -> bool:
-    """Strict fail-closed EDIABAS job classifier: read-only ONLY if exact-allowlisted (zero prefix/suffix heuristics)."""
+# Jobs that only read in the SGBDs named here. The same name does something else elsewhere: STATUS_MESSWERTE of ME17N45 and
+# MEV17N46 first redefines a measuring block in the ECU (KWP service 2C), and ZUHEIZ_B was never examined. In these SGBDs the
+# job sends 22 40 00 and at most 1A 80 before it, whatever the ECU answers. A group name (d_motor) does not tell which SGBD
+# runs, so it stays mutating, and so does a call with arguments. Identical to ReadOnlyJobsBySgbd in WorkerSafetyGuard.cs.
+_READ_ONLY_JOBS_BY_SGBD: dict[str, frozenset[str]] = {
+    "STATUS_MESSWERTE": frozenset({
+        "me9e65_6", "me9k42", "me9k_ng4", "me9n45", "me9n62", "me9n62_2", "mev9n46", "mev9n46l",
+        "mevd172", "mevd1724", "mevd1725", "mevd172y", "mevd174k", "mevd176k", "mevd17kw", "ms450ds0",
+        "msd80", "msd80n43", "msd85", "msd85l6", "msd85y", "msd85yl6", "msd87", "msd87_l0",
+        "msd87_r0", "msv80", "msv90", "mvd1722", "n55_alp", "n62_tue", "n62_tue2", "n63tu_l0",
+        "n63tu_r0", "n73_l0", "n73_r0", "n73tu_l0", "n73tu_r0", "s55", "s63tu_l0", "s63tu_r0",
+    }),
+}
+
+
+def is_ediabas_job_mutating(job_name: str, sgbd: str = "", args: str | None = None) -> bool:
+    """Strict fail-closed EDIABAS job classifier: read-only ONLY if exact-allowlisted (zero prefix/suffix heuristics).
+
+    A caller that knows the SGBD and the arguments passes both; without them a job that only reads in some SGBDs counts
+    as mutating.
+    """
     j = (job_name or "").strip().upper()
     if not j or not re.fullmatch(r"[A-Z0-9_]+", j):
         return True
-
-    return j not in _READ_ONLY_EXACT_JOBS
+    if j in _READ_ONLY_EXACT_JOBS:
+        return False
+    return not (args == "" and (sgbd or "").strip().lower() in _READ_ONLY_JOBS_BY_SGBD.get(j, frozenset()))
 
 
 def classify_ediabas_mutating_risk(job_name: str) -> str:

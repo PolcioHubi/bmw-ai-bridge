@@ -192,7 +192,7 @@ namespace BmwIstaBridge
                 };
             }
             string effectiveFilter = EnsureJobStatusInResultFilter(resultFilter);
-            bool isMutatingJob = WorkerSafetyGuard.IsJobMutating(cleanJob);
+            bool isMutatingJob = WorkerSafetyGuard.IsJobMutating(cleanJob, cleanSgbd, cleanArgs);
             string opLabel = $"ediabas_job:{cleanSgbd}.{cleanJob}";
 
             if (!_initialized || _handle == 0 || _apiJob == null)
