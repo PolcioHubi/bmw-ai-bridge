@@ -480,3 +480,14 @@ def test_no_second_measurement_judgement() -> None:
 def test_policy_stays_in_layer_zero() -> None:
     tree = ast.parse(Path(mp.__file__).read_text(encoding="utf-8"))
     assert {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.level} == {"config"}
+
+
+@pytest.mark.parametrize(
+    ("risk", "limit"),
+    [("coding", 12.2), ("fsc", 12.2), ("service_actuation", 12.2), ("flash", 13.2), ("security_lifecycle", 13.2)],
+)
+def test_voltage_limits_are_written_out_here(risk: str, limit: float) -> None:
+    """Literal numbers on purpose: a test that reads the limit from config would accept a lowered one."""
+    lax = SimpleNamespace(min_voltage_coding_v=1.0, min_voltage_flash_v=1.0)  # a config file must not get below the floor
+    assert mp.judge_voltage(risk, lax, limit - 0.01).ok is False
+    assert mp.judge_voltage(risk, lax, limit).ok is True
