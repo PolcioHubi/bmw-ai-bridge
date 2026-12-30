@@ -392,9 +392,14 @@ def test_setup_finds_a_running_worker_of_this_folder(tmp_path: Path) -> None:
     exe = tmp_path / "workers" / "ista-dotnet" / "bin" / "Release" / "net48" / "BmwIstaBridge.exe"
     exe.parent.mkdir(parents=True)
     shutil.copy2(Path(r"C:\Windows\System32\PING.EXE"), exe)  # stands in for the worker: any program that keeps running
-    ask = f"'{tmp_path}', '{tmp_path / 'other'}' | ForEach-Object {{ @(Get-RunningBridgeWorker $_).Count }}"
+    # Asked by PID: workers of other test runs exist on this PC too, and one that is just ending counts for every folder.
+    ask = (
+        f"'{tmp_path}', '{tmp_path / 'other'}' | ForEach-Object "
+        "{ [int](@(Get-RunningBridgeWorker $_ | ForEach-Object { $_.ProcessId }) -contains PID) }"
+    )
     worker = subprocess.Popen([str(exe), "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL)
     try:
+        ask = ask.replace("PID", str(worker.pid))
         assert _run_setup_function(tmp_path, ask).split() == ["1", "0"]
     finally:
         worker.kill()

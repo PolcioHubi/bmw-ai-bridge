@@ -9,7 +9,7 @@
 It also ships with a local **Zero-Write Web UI Cockpit** (`http://127.0.0.1:8765`, PL / EN) for monitoring AI tool calls, browsing offline ISTA+/E-Sys data, and viewing live read-only telemetry.
 
 - **Stack:** Python 3.11+ · Java 11 PSdZ worker · C# .NET 4.8 x64/x86 worker · Windows x64
-- **Surface:** 40 MCP tools · 10 MCP resources · 6 MCP prompts · 1,836 automated tests passing
+- **Surface:** 40 MCP tools · 10 MCP resources · 6 MCP prompts · 2,598 automated tests passing
 - **License:** [PolyForm Noncommercial 1.0.0](LICENSE) *(free written permission granted to independent BMW workshops on request — see [License](#license))*
 
 ---
@@ -27,7 +27,7 @@ This project is actively developed and tested on real hardware, **but only on th
   - Live ECU writing (`dry_run=False`) is the next hardware milestone (planned with an external stabilized power supply).
   - Chassis coverage includes **258 BMW / MINI / Rolls-Royce / Motorrad codes** (23 PSdZ `mainseries`) and **32 universal EDIABAS `.grp` procedures**, but **only F48 has been tested on a real car**. Many vehicle-specific quirks simply cannot be found or confirmed without physical access to other models.
   - **E-Sys `23.10.00`, `24.04.00`, `25.10`, and `26.10.01`** plus **ISTA+ `4.39.20` (x86) and `4.62.11` (x64)** have all been compiled and verified via live local binary/worker simulations on PC, while physical on-car testing so far has been on the reference stack (`E-Sys 25.10`, `PSdZData 4.62.12`, `ISTA+ 4.62.11`, `EDIABAS 7.7.3`).
-- **Automated test suite:** `1,836` pytest tests passing, `ruff = 0`, `mypy = 0`, Java 11 bytecode (`v55`), C# `.NET 4.8` (`Release` + `x64\Release` + `x86\Release`, `0` warnings / `0` errors), and `go vet` clean on Windows and Linux.
+- **Automated test suite:** `2,598` pytest tests passing, `ruff = 0`, `mypy = 0`, Java 11 bytecode (`v55`), C# `.NET 4.8` (`Release` + `x64\Release` + `x86\Release`, `0` warnings / `0` errors), and `go vet` clean on Windows and Linux.
 
 If you run `bmw-ai-bridge` on another BMW series or software version and hit an edge case, please [open an issue](https://github.com/PolcioHubi/bmw-ai-bridge/issues) with logs — real-world reports from other cars are the main way compatibility gets verified.
 
@@ -157,7 +157,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 # Start Zero-Write Web UI Cockpit (http://127.0.0.1:8765)
 .\.venv\Scripts\python.exe -X utf8 -m bmw_ai_bridge.cli ui
 
-# Install dev dependencies and run the full test suite (1,836 tests)
+# Install dev dependencies and run the full test suite (2,598 tests)
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 .\.venv\Scripts\pytest.exe -q
 ```
